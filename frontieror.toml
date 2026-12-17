@@ -1,0 +1,7 @@
+[environment]
+requirements = []
+
+[agent]
+entry = "harness:find_algorithm"
+iterations = 16
+# Set model here only for paid OpenAI API runs.

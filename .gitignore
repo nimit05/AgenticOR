@@ -1,0 +1,10 @@
+.venv/
+.uv-cache/
+__pycache__/
+runs/
+.env*
+/starter/
+/data/
+/algorithms/
+
+.ruff_cache/
