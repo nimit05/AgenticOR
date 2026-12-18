@@ -207,6 +207,11 @@ def model_source(reply):
             if any(i.name in FORBIDDEN or i.name == "*" for i in node.names):
                 raise Rejected("Unsupported import member")
         name = node.id if isinstance(node, ast.Name) else getattr(node, "attr", "")
+        if name == "__getitem__":
+            raise Rejected(
+                f"Use ordinary indexing instead of __getitem__ at line {node.lineno}. "
+                "For a sort key, use a lambda with ordinary indexing."
+            )
         if name in FORBIDDEN or name.startswith("__"):
             raise Rejected("Unsupported access or second entry point")
     return code
@@ -248,15 +253,18 @@ def verified_results(problem, report, *, feedback=False):
             claimed, r.objective, rel_tol=1e-9, abs_tol=1e-8
         ):
             raise Rejected("Claim differs from checker objective")
-        if problem.slug == "fischetti1998":
-            from orienteering import verify_tour
-
-            verify_tour(json.loads(case.path.read_bytes()), solution)
         rows[r.instance] = {
             "objective": r.objective,
             "seconds": r.wall_s,
             "limit": case.time_limit_s,
         }
+        if problem.slug == "fischetti1998":
+            from orienteering import check_growth, verify_tour
+
+            data = json.loads(case.path.read_bytes())
+            rows[r.instance].update(verify_tour(data, solution))
+            if feedback:
+                check_growth(data, solution, rows[r.instance])
     return rows
 
 
@@ -275,9 +283,17 @@ def score(value, reference, direction):
 def rank(rows, reference, direction):
     if not rows or rows.keys() != reference.keys():
         raise Rejected("Inconsistent evaluation cases")
-    quality = sum(
-        score(row["objective"], reference[k]["objective"], direction)
-        for k, row in rows.items()
-    ) / len(rows)
+    # A two-stop reference can saturate the contest's 2x ratio cap for every
+    # useful tour. Use the same instance-specific prize bound for every route.
+    if all("available_prize" in row for row in reference.values()):
+        quality = sum(
+            row["objective"] / max(1, reference[k]["available_prize"])
+            for k, row in rows.items()
+        ) / len(rows)
+    else:
+        quality = sum(
+            score(row["objective"], reference[k]["objective"], direction)
+            for k, row in rows.items()
+        ) / len(rows)
     runtime = sum(row["seconds"] / row["limit"] for row in rows.values()) / len(rows)
     return quality, -runtime

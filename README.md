@@ -31,6 +31,19 @@ starter/.venv/bin/frontieror test --docker fischetti1998
 
 Omitting the slug in the first command starts jobs for every downloaded problem without an existing algorithm. Use `--force` for deliberate regeneration. Default budgets are in [frontieror.toml](frontieror.toml). Each accepted solver goes to `algorithms/<slug>/solve.py`. Keep the associated `runs/<slug>/generation/` records and `verified.json`. Changes to code, inputs or the execution environment require fresh verification. Never manually change solver code.
 
+## Weekly Codex budget
+
+For a signed-in Codex account used through CLIProxy, initialize the meter on the controller once. Running initialization again preserves the existing cutoff.
+
+```sh
+python3 codex_budget.py --init
+python3 codex_budget.py
+```
+
+The harness serializes calls to port 8317 or the configured `CLIPROXY_BASE_URL`. It reads the Codex weekly meter before and after each call. The first window allows a 10 percentage point increase from initialization. Subsequent windows stop at 10% used. This includes other activity on that account. A request in progress or delayed meter updates can overshoot the cutoff. This guard covers the harness only. Direct requests to CLIProxy and other Codex clients are outside its control.
+
+The controller stores an account fingerprint, starting percentage, peak reading and reset time under `~/.local/state/frontieror/`. Missing or invalid readings and account changes stop generation. Existing accepted candidates still go through normal selection and validation. The account used by CLIProxy must match the signed-in Codex CLI.
+
 ## Prepare a local review archive
 
 ```sh

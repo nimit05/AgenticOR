@@ -14,6 +14,7 @@ from frontieror.config import Project
 from frontieror.data import Problem
 from frontieror.tools import Tools
 
+from codex_budget import BudgetStop, guard
 from policy import (
     MODULES,
     Rejected,
@@ -52,14 +53,24 @@ def ask(model, prompt):
         raise Rejected("Use separate model credentials")
     require_clean_text(model, prompt)
     headers = {"Authorization": f"Bearer {key}"} if key else {}
-    with httpx.Client(timeout=120, trust_env=False, follow_redirects=False) as client:
+    payload = {"model": model, "messages": [{"role": "user", "content": prompt}]}
+    if model == "gpt-6.3-astra":
+        effort = os.environ.get("FRONTIEROR_REASONING", "medium")
+        if effort not in {"low", "medium", "high"}:
+            raise Rejected("Invalid FRONTIEROR_REASONING")
+        payload["reasoning_effort"] = effort
+    with (
+        guard(parsed),
+        httpx.Client(
+            timeout=httpx.Timeout(600, connect=15),
+            trust_env=False,
+            follow_redirects=False,
+        ) as client,
+    ):
         response = client.post(
             url,
             headers=headers,
-            json={
-                "model": model,
-                "messages": [{"role": "user", "content": prompt}],
-            },
+            json=payload,
         )
         response.raise_for_status()
         reply = response.json()["choices"][0]["message"]["content"]
@@ -95,7 +106,78 @@ def parent_for(population, islands, iteration):
     return population[result.stdout.strip()]
 
 
-def task(problem):
+# Guidance for the testing round. Unknown slugs retain the schema-based prompt.
+ROUND_GUIDANCE = {
+    "hoffman1993": (
+        "Find a cheap exact partition with a verified incumbent early. Use "
+        "zero-based indices, the declared dimensions and unique in-range legs "
+        "per column. Preserve base constraints, including fractional weights. "
+        "Deduplicate only equivalent coverage and base profiles. Handle tens "
+        "of thousands of rotations with sparse data. Try forced columns, "
+        "cheap singleton completion when available, and a time-bounded "
+        "exact-cover search for an early feasible incumbent. Improve by "
+        "cost-aware exchanges and restricted optimization retaining the "
+        "incumbent's columns. Consider LP guidance or independent components. "
+        "Do not rely on singleton availability. Avoid large unrestricted MIP "
+        "presolve or late fallback model construction. Bound every phase "
+        "against one monotonic deadline, including preprocessing, imports, "
+        "model construction and output. Native solver limits can overrun. "
+        "For a 60 s budget aim to finish search by 43 s and exit by 50 s. "
+        "Verify exact coverage and base bounds before replacing a solution. "
+        "Output both selected_rotations and consistent variable_values."
+    ),
+    "cordeau2006": (
+        "Use efficient multi-start constrained pickup and dropoff insertion with "
+        "regret, restarts, destroy/reinsert and local improvement or OR-Tools "
+        "routing if appropriate. Check time windows, max ride, waiting, depot "
+        "starts, max duration, signed load, unused vehicles and service times "
+        "accurately. Consider exact continuous temporal propagation with "
+        "difference constraints for every route. Find feasibility very reliably "
+        "before improvements. Handle 36+ pairs."
+    ),
+    "bodur2017": (
+        "Large scale 50 x 50 x 1500 scenarios or larger. Sparse shipment outputs "
+        "with only positive quantities and all scenarios. Avoid giant MILP and "
+        "huge Python loops. Select a low-cost subset of facilities using fixed and "
+        "shipping costs, satisfy worst scenario, optimize transportation per "
+        "scenario efficiently with reusable LP or min cost flow, use fast feasible "
+        "greedy fallback on time pressure. Return within output size limit and "
+        "meet floating tolerances."
+    ),
+    "barnhart2000": (
+        "Solve integral path packing with rejection fallback. Consider shortest "
+        "and multiple alternative paths and sparse scipy.optimize.milp with "
+        "feasible fallback on large cases, maximize saved penalty. Check direction "
+        "and artificial arc convention. For both optimization and reporting, "
+        "a rejected commodity costs artificial_arc_cost * demand regardless of "
+        "the revenue field. Multiply physical arc costs by demand as well."
+    ),
+    "nagy2015": (
+        "Consider simultaneous delivery then pickup at same location where "
+        "feasible, route savings, multistart, local search or OR-Tools to improve. "
+        "Respect load at every step and required visits of expanded nodes. Include "
+        "accurate detailed output. Up to 200+ customers."
+    ),
+    "stocksim2026": (
+        "Implement precise integer simulation including warehouse, FIFO and "
+        "expiration, supplier and pack limits and arrival timing. Use an efficient "
+        "adaptive stochastic inventory optimization approach with attainable "
+        "feasible baseline, optimize expected cost, compute exact reported cost. "
+        "Handle larger cases efficiently."
+    ),
+    "wang2019_lmts": (
+        "Consider bounded-time OR-Tools CP-SAT or integer optimization for "
+        "dispatch and assignment with fleet availability. Prioritize feasibility, "
+        "then improve, handle much larger cases with a constructive fallback."
+    ),
+}
+
+
+def task(problem, *, extended=False):
+    if problem.slug == "fischetti1998":
+        from orienteering import task as route_task
+
+        return route_task(problem, extended=extended)
     # Show the serialization of nested dictionary keys, without sending case values.
     sample = min(problem.instances, key=lambda i: i.path.stat().st_size)
     data = json.loads(sample.path.read_bytes())
@@ -108,19 +190,7 @@ def task(problem):
         if isinstance(data, dict)
         else {}
     )
-    contract = ""
-    if problem.slug == "fischetti1998":
-        contract = """
-Orienteering interface checks:
-- Each travel_times key is ONE string like "(1,2)". Remove parentheses and split on
-  comma before converting both identifiers to integers. Reverse links have the same cost.
-  No self-link is present. The prizes mapping also has string keys.
-- A valid tour has at least three distinct cities, starts at the depot, and repeats
-  the depot at the end. List every visited node including the depot exactly once in
-  visited_nodes. Include every consecutive pair in edges, including the return link.
-- Compute prize from the distinct visited nodes. Count the return trip against t0.
-"""
-    return f"""Design an original, general solver for {problem.slug}. Direction {problem.objective}.
+    prompt = f"""Design an original, general solver for {problem.slug}. Direction {problem.objective}.
 Statement
 {problem.description}
 Input schema
@@ -142,14 +212,25 @@ Prioritize a simple valid solution before optimization. Check required decisions
 consistent and satisfy the minimum sizes and constraints even when time is short.
 Prefer short functions. Verify the syntax and all dictionary lookups before responding.
 Allowed imports {", ".join(sorted(MODULES))}.
-{contract}
 """
+    if extended and problem.slug in ROUND_GUIDANCE:
+        prompt += "\n" + ROUND_GUIDANCE[problem.slug] + "\n"
+        prompt += (
+            "The provided Python environment includes SciPy 1.18.1, NumPy 2.5.3, "
+            "OR-Tools 9.15.6755, HiGHS 1.15.1 and networkx 3.7. Use in-process solvers "
+            "only, set solver thread limits to 1 or 2. Avoid names open, vars, eval, "
+            "exec, compile, getattr, os, sys, any double underscore methods, "
+            "attributes load/save. Avoid I/O, prints, comments about specific "
+            "instances, try to be compact. Return only the complete new Python file."
+        ) + "\n"
+    return prompt
 
 
 def search(problem, tools, settings, folder, model):
     runner = tools._runner
     direction = problem.objective
-    base = task(problem)
+    extended = model == "gpt-6.3-astra"
+    base = task(problem, extended=extended)
     attempts = 0
     population = {}
     training = {}
@@ -170,10 +251,33 @@ def search(problem, tools, settings, folder, model):
         trial = Tools(Project(folder / label, [], {}), subset, runner)
         return verified_results(subset, trial.test(code), feedback=split == "train")
 
-    def generate(instruction, parent=None):
+    def generate(index_in_phase, parent=None):
         nonlocal attempts
-        prompt = base + instruction
+        if problem.slug == "fischetti1998":
+            from orienteering import design
+
+            instruction = design(
+                index_in_phase, improving=parent is not None, extended=extended
+            )
+        elif parent:
+            instruction = (
+                "Improve the complete algorithm, including logic or parameters."
+            )
+        elif index_in_phase == 0:
+            instruction = "Prioritize robust feasibility."
+        else:
+            instruction = (
+                "Try an independent design using local improvement or decomposition."
+            )
+        goal = base + "\nDesign goal: " + instruction
+        prompt = goal
         parent_hash = parent["id"] if parent else None
+        if parent:
+            prompt += (
+                "\nPreserve the working checks and input parsing in this parent. "
+                f"Training results {json.dumps(training[parent_hash])}.\n{parent['code']}"
+                "\nReturn the complete improved solver as Python code only."
+            )
         for _ in range(settings["repairs"] + 1):
             index = attempts
             attempts += 1
@@ -195,11 +299,12 @@ def search(problem, tools, settings, folder, model):
             except Rejected as error:
                 event["rejection"] = str(error)
                 prompt = (
-                    base
-                    + "\nRepair this previous response. Return a complete replacement.\n"
+                    goal
+                    + "\nRepair this previous response and retain the design goal.\n"
                     + reply
                     + "\nFailure: "
                     + str(error)
+                    + "\nReturn a complete replacement as Python code only."
                 )
                 parent_hash = event.get("source_sha256")
             else:
@@ -217,25 +322,21 @@ def search(problem, tools, settings, folder, model):
             finally:
                 write_json(folder / f"attempt-{index}.json", event)
 
-    for i in range(settings["seeds"]):
-        generate(
-            f"\nIndependent design {i + 1}. "
-            + (
-                "Prioritize robust feasibility."
-                if i == 0
-                else "Use a different strategy from a simple constructive heuristic. Consider local improvement or decomposition."
-            )
-        )
+    try:
+        for i in range(settings["seeds"]):
+            generate(i)
+        islands = len(population)
+        if islands:
+            for i in range(settings["iterations"]):
+                parent = parent_for(population, islands, i)
+                generate(i, parent)
+    except BudgetStop as error:
+        tools.log(str(error))
+        write_json(folder / "budget-stop.json", {"reason": str(error)})
+        if not population:
+            raise
     if not population:
         raise Rejected("No feasible agent-generated seed")
-    islands = len(population)
-    for i in range(settings["iterations"]):
-        parent = parent_for(population, islands, i)
-        generate(
-            f"\nImprove the following complete algorithm, including logic or parameters. "
-            f"Training results {json.dumps(training[parent['id']])}.\n{parent['code']}",
-            parent,
-        )
 
     baseline = next(iter(population))
     reference = training[baseline]
@@ -246,18 +347,22 @@ def search(problem, tools, settings, folder, model):
     if "select" in splits:
         shortlist = list(dict.fromkeys([baseline, *order[:3]]))
         selection = {}
+        rejected = {}
         for key in shortlist:
             try:
                 selection[key] = evaluate(
                     population[key]["code"], "select", "select-" + key
                 )
-            except Rejected:
-                if key == baseline:
-                    raise
+            except Rejected as error:
+                rejected[key] = str(error)
         write_json(folder / "selection.json", selection)
-        winner = max(
-            selection, key=lambda k: rank(selection[k], selection[baseline], direction)
-        )
+        if rejected:
+            write_json(folder / "selection-rejections.json", rejected)
+        if not selection:
+            raise Rejected("No shortlisted candidate passed selection")
+        reference = next(iter(selection.values()))
+        winner = max(selection, key=lambda k: rank(selection[k], reference, direction))
+        write_json(folder / "winner.json", {"source_sha256": winner})
         blind = evaluate(population[winner]["code"], "blind", "blind")
         write_json(folder / "blind.json", blind)
     return population[winner]["code"]

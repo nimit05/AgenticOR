@@ -21,12 +21,27 @@ Reviewed against the published rules on **18 December 2026**. This page supersed
 
 ## How a solver reaches review
 
-1. **Generate.** The official starter dispatches one job per problem. The configured model sees the statement, schemas, optimization direction, constraints and time classes. Two initial attempts use different instructions. A failed attempt can trigger a bounded repair. The default configuration allows at most ten model calls per problem, including the three subsequent search iterations and their repairs.
+1. **Generate.** The official starter dispatches one job per problem. The default prompt includes the statement, schemas, optimization direction, constraints and time classes. Orienteering uses a shorter prompt with the input schema, route constraints, objective and output fields. Two initial attempts use different instructions. A repair retains the design goal and adds failure details. The default configuration allows at most ten model calls per problem, including the three subsequent search iterations and their repairs.
 2. **Evaluate.** The starter runs the solver and published checker in separate Docker containers. The official environment uses x86-64, 2 vCPUs, 4 GB with no swap, no network, 256 processes and threads, 1,024 open files, read-only inputs and algorithm files, 1 GB for work and 64 MB for temporary files. Only the output directory and temporary space are writable. Time classes are 10, 60 and 300 seconds. Local Docker is an approximation. We conservatively count the measured wall time including container startup. Stop if Docker, the image or checker is unavailable.
 3. **Evolve.** The first feasible model program is the baseline. The Python 3.12 [OpenEvolve adapter](../population.py) reconstructs the population from successful source strings and training scores and samples a parent by island. The model proposes the entire replacement program. Automated changes may affect parameters alone. The terms do not expressly settle whether tuning a predefined solver suffices. Our pilot is excluded from generation, fallback and release. Neither a particular optimizer nor multiple agents are compulsory.
-4. **Select.** Compare candidates on identical cases against a fixed feasible local reference. Use signed, direction-aware objective ratios capped at two, then lower mean runtime share. [Orienteering](../orienteering.py) generates fresh synthetic splits before search. Training uses 25 and 150 cities. The baseline and up to three training leaders face 32 and 450 cities. Freeze one winner for a single 60- and 500-city blind pass. Independently verify tours, edges, travel and prizes. A failed blind run stops promotion. Other problems use public development cases and the published checker only. They have no independent blind-test claim.
+4. **Select.** Compare candidates on identical cases. The default score uses signed, direction-aware objective ratios against the first feasible program, capped at two. Orienteering uses the mean fraction of available prize collected so that strong programs can be distinguished even when the first feasible program is weak. In both cases lower mean runtime share breaks ties. Only Orienteering has a separate synthetic holdout. Other problems use public development cases and the published checker.
 5. **Verify.** Test the frozen solver on every public case with the official loader. Save only matching bytes. Keep prompts, replies, parent hashes, settings, case seed, checks and verification receipts under ignored `runs/`. Preserve the framework source and environment pins separately. The receipts detect accidental drift. They cannot prove authorship against someone rewriting the entire record.
 6. **Prepare locally.** Refresh public data in a temporary project. Compare statement, schemas, checker files, cases, time limits, image metadata and saved source against the recorded run. Reconstruct the exact file from the accepted model response and loader. Retest those bytes in Docker before building the archive. Produce a separate review manifest. No code in this release command sends a submission.
+
+## Orienteering search
+
+The [Orienteering workflow](../orienteering.py) asks the model to keep an affordable triangle as a fallback and build variable-length routes. The compact prompts try greedy walks with different tradeoffs between prize and distance. For GPT-6.3 Astra the harness defaults to medium reasoning and gives the model room for iterated local search, route perturbations and exchanges. All executable algorithm code comes from model responses.
+
+Each search generates fresh small Euclidean cases and larger cases with shortest-path distances on random weighted graphs. The job record contains the seed. The published checker and an independent verifier check route validity, travel and prize.
+
+| Phase | Cities | Decision |
+|---|---|---|
+| Training | 25 and 150 | Send the model prize, stops, travel, budget and timing. Request a repair if a two-stop route leaves a profitable insertion within budget. |
+| Selection | 32 and 450 | Test the first accepted seed and up to three training leaders. Record failures separately. Freeze the highest-ranked survivor or stop if all fail. |
+| Blind evaluation | 60 and 500 | Test the frozen winner once. A failure stops promotion. |
+| Public replay | All downloaded public instances | Check the same solver against the published inputs. Only the Docker workflow can issue a release receipt. |
+
+Selection and blind results stay out of model prompts. The local fraction of prize is useful for comparing candidates on the same cases. A competition score uses a separate reference objective.
 
 ## Human review before any upload
 
@@ -44,4 +59,21 @@ The local suite exercises the real loader, OpenEvolve parent selection, rejectio
 
 On 18 December 2026 a separate diagnostic on gpu7 used Qwen2.5-Coder 32B on the A100 to generate Python solvers. Docker was unavailable. Each solver ran on the CPU in a fresh CPython 3.14 WebAssembly guest with a 60-second external timeout. The published checker ran separately. The default search failed to produce a feasible seed. A smaller run with an explicit three-city seed instruction, one evolution iteration and up to three repairs passed both training, selection, blind and public cases. All four proposed revisions failed training, so the original generated seed survived. It scored 181 and 200 on the public cases, well below the historical baseline. The checker and independent verifier confirmed both saved solutions again locally.
 
-The competition server completed evaluation of the generated Orienteering solver in the testing stage. This diagnostic produced no Docker verification receipt. Full generation with the published Docker images and a full-round run remain unverified.
+The competition server completed evaluation of the generated Orienteering solver in the testing stage. This diagnostic produced no Docker verification receipt. Full generation with the published Docker images remains unverified.
+
+The follow-up testing run used one GPT-6.3 Astra response at medium reasoning. Generation and GPU7 evaluation were separated so an interrupted SSH connection could be retried without regenerating the candidate. The harness matched the recorded prompt, tested the unchanged response in Python 3.14 WebAssembly on GPU7, and checked the serialized program again before packaging it. This run used 10-second synthetic cases and the published 60-second limit for each public case. There was no evolutionary iteration in this comparison.
+
+| Public case | Previous generated solver | Astra solver, both replays | Non-depot stops | Travel used | Slower replay |
+|---|---:|---:|---:|---:|---:|
+| Tiny | 181 | 287 | 6 | 44 of 44 | 0.82 s |
+| Large | 200 | 15,528 | 224 | 242 of 242 | 43.61 s |
+
+These are public prize totals. Only the portal can establish the private score. The testing archive has no Docker release receipt.
+
+## Eight-problem testing run
+
+On 18 December 2026 the testing run reused the exact previous Orienteering file. GPT-6.3 Astra generated seven more solvers through the metered controller. It replaced two candidates after a network cost mismatch and a blocked Python attribute. The run used one candidate per problem plus those repairs and skipped OpenEvolve iterations. The framework now gives Astra separate guidance for each testing problem and retains a schema-based prompt for unfamiliar problems.
+
+GPU7 ran the solvers on CPU in isolated Python 3.14 processes with restricted file access, no network, a two-CPU affinity limit and a 4 GB address space limit. The solver packages came from the contest dependency lock. The starter and published checkers accepted all 12 public cases twice. The slowest run took 56.4 seconds of 60. These tests used Linux Landlock and seccomp on GPU7. They do not certify the Docker release workflow.
+
+The controller matched each solver to its saved model response plus the fixed starter loader. It also checked the current problem definitions, public inputs, checkers and environment before submitting one ZIP with all eight solvers. The ignored `runs/testing-eight/` directory holds model records, public reports, the archive and the portal receipt. Keep this directory private.
