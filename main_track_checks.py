@@ -18,6 +18,7 @@ from frontieror.testing import InstanceResult, Report
 from frontieror.tools import Tools
 
 import codex_budget as budget
+import crew
 import harness
 import release
 from harness import ask as request_model
@@ -120,6 +121,42 @@ class WeeklyBudgetTests(unittest.TestCase):
             self.assertEqual(self.meter.call_count, 3)
 
 
+class CrewTests(unittest.TestCase):
+    def test_generated_partitions_are_feasible_and_reproducible(self):
+        for bases, singletons in ((0, False), (3, True), (4, False)):
+            args = (48, 900, bases, singletons)
+            data, selected = crew.make_case(Random(17), *args)
+            self.assertEqual((data, selected), crew.make_case(Random(17), *args))
+            self.assertNotIn("witness", data)
+            cols = data["constraint_matrix_A"]["columns"]
+            self.assertEqual(len(cols), len(data["cost_vector"]))
+            self.assertEqual(any(len(c) == 1 for c in cols), singletons)
+            legs = [i for j in selected for i in cols[j]]
+            self.assertEqual(sorted(legs), list(range(48)))
+            if bases:
+                base = data["base_constraints"]
+                for i, weights in enumerate(base["D_matrix"]["rows"]):
+                    total = sum(weights[j] for j in selected)
+                    self.assertLessEqual(base["lower_bounds_d1"][i], total)
+                    self.assertLessEqual(total, base["upper_bounds_d2"][i])
+
+    def test_rotation_fields_agree(self):
+        data = {"dimensions": {"num_cols": 4}}
+        solution = {"selected_rotations": [1, 2], "variable_values": {"1": 1, "2": 1}}
+        self.assertEqual(crew.verify_rotations(data, solution), {"rotations": 2})
+        for change in (
+            {"selected_rotations": [1, 1, 2]},
+            {"selected_rotations": [True, 2]},
+            {"selected_rotations": [1, 4]},
+            {"variable_values": {"1": 1}},
+            {"variable_values": {"1": 1, "2": 1, "3": 1}},
+            {"variable_values": {"1": 1, "2": 0.5}},
+            {"variable_values": {"1": 1, "2": 1, "03": 0}},
+        ):
+            with self.assertRaises(Rejected):
+                crew.verify_rotations(data, solution | change)
+
+
 class WorkflowTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -161,7 +198,14 @@ class WorkflowTests(unittest.TestCase):
         keep.mkdir(parents=True)
         (keep / "solution.json").write_text(json.dumps({"objective_value": value}))
         return InstanceResult(
-            instance.name, "ok", "", 1, 60, value, output_dir=keep, checked=True
+            instance.name,
+            "ok",
+            "",
+            1,
+            instance.time_limit_s,
+            value,
+            output_dir=keep,
+            checked=True,
         )
 
     def generate(self, **budget):
@@ -421,6 +465,29 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn("blind-", prompt)
         self.assertNotIn("select-", prompt)
         self.assertIn('"stops": 4', prompt)
+
+    def test_crew_runs_all_phases_and_keeps_holdouts_out_of_prompts(self):
+        self.problem = replace(self.problem, slug="hoffman1993", objective="minimize")
+        self.tools = Tools(self.project, self.problem, self.runner, lambda _: None)
+        seen = []
+
+        def replay(algorithm, problem, instance, keep):
+            seen.append((instance.name, instance.time_limit_s))
+            return self.fake_run(algorithm, problem, instance, keep)
+
+        self.runner.run.side_effect = replay
+        self.ask.side_effect = [SEED, CHILD]
+        with patch("crew.verify_rotations", return_value={"rotations": 4}):
+            path = self.generate(iterations=1)
+        self.assertEqual(path.read_bytes(), executable(SEED))
+        self.assertEqual(seen.count(("public", 60)), 3)
+        self.assertEqual(seen.count(("train-crew-2200", 10)), 2)
+        self.assertEqual(seen.count(("select-crew-42000", 15)), 2)
+        self.assertEqual(seen.count(("blind-crew-50000", 60)), 1)
+        prompt = self.ask.call_args.args[1]
+        self.assertIn("train-crew-3200", prompt)
+        self.assertNotIn("select-crew", prompt)
+        self.assertNotIn("blind-crew", prompt)
 
     def test_selection_skips_failed_baseline_and_preserves_goal(self):
         self.problem = replace(self.problem, slug="fischetti1998")

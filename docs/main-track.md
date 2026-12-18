@@ -24,7 +24,7 @@ Reviewed against the published rules on **18 December 2026**. This page supersed
 1. **Generate.** The official starter dispatches one job per problem. The default prompt includes the statement, schemas, optimization direction, constraints and time classes. Orienteering uses a shorter prompt with the input schema, route constraints, objective and output fields. Two initial attempts use different instructions. A repair retains the design goal and adds failure details. The default configuration allows at most ten model calls per problem, including the three subsequent search iterations and their repairs.
 2. **Evaluate.** The starter runs the solver and published checker in separate Docker containers. The official environment uses x86-64, 2 vCPUs, 4 GB with no swap, no network, 256 processes and threads, 1,024 open files, read-only inputs and algorithm files, 1 GB for work and 64 MB for temporary files. Only the output directory and temporary space are writable. Time classes are 10, 60 and 300 seconds. Local Docker is an approximation. We conservatively count the measured wall time including container startup. Stop if Docker, the image or checker is unavailable.
 3. **Evolve.** The first feasible model program is the baseline. The Python 3.12 [OpenEvolve adapter](../population.py) reconstructs the population from successful source strings and training scores and samples a parent by island. The model proposes the entire replacement program. Automated changes may affect parameters alone. The terms do not expressly settle whether tuning a predefined solver suffices. Our pilot is excluded from generation, fallback and release. Neither a particular optimizer nor multiple agents are compulsory.
-4. **Select.** Compare candidates on identical cases. The default score uses signed, direction-aware objective ratios against the first feasible program, capped at two. Orienteering uses the mean fraction of available prize collected so that strong programs can be distinguished even when the first feasible program is weak. In both cases lower mean runtime share breaks ties. Only Orienteering has a separate synthetic holdout. Other problems use public development cases and the published checker.
+4. **Select.** Compare candidates on identical cases. The default score uses signed, direction-aware objective ratios against the first feasible program, capped at two. Orienteering uses the mean fraction of available prize collected so that strong programs can be distinguished even when the first feasible program is weak. In both cases lower mean runtime share breaks ties. Orienteering and airline crew scheduling have separate synthetic holdouts. The other problems use public development cases and the published checker.
 5. **Verify.** Test the frozen solver on every public case with the official loader. Save only matching bytes. Keep prompts, replies, parent hashes, settings, case seed, checks and verification receipts under ignored `runs/`. Preserve the framework source and environment pins separately. The receipts detect accidental drift. They cannot prove authorship against someone rewriting the entire record.
 6. **Prepare locally.** Refresh public data in a temporary project. Compare statement, schemas, checker files, cases, time limits, image metadata and saved source against the recorded run. Reconstruct the exact file from the accepted model response and loader. Retest those bytes in Docker before building the archive. Produce a separate review manifest. No code in this release command sends a submission.
 
@@ -42,6 +42,18 @@ Each search generates fresh small Euclidean cases and larger cases with shortest
 | Public replay | All downloaded public instances | Check the same solver against the published inputs. Only the Docker workflow can issue a release receipt. |
 
 Selection and blind results stay out of model prompts. The local fraction of prize is useful for comparing candidates on the same cases. A competition score uses a separate reference objective.
+
+## Airline crew scheduling
+
+The public case has 25 candidate rotations. It cannot exercise the cost of a large optimization model. The [crew test generator](../crew.py) builds additional instances from a recorded random seed, including cases with fractional base utilization bounds and cases without single-leg rotations. Each instance contains a feasible partition. The generator shuffles the columns and keeps the witness out of the solver input.
+
+| Phase | Synthetic rotations | Local limit per case |
+|---|---:|---:|
+| Training, alongside the public case | 2,200 and 3,200 | 10 s |
+| Selection | 5,000 and 42,000 | 15 s |
+| Blind evaluation | 9,000 and 50,000 | 60 s |
+
+The published checker verifies coverage, base constraints and objective. The harness also checks that the selected rotation IDs agree with the binary variable values. Only training results go into a revision prompt. The final public replay still uses the original public time limit. Synthetic results measure performance on these generated inputs and cannot establish a private score.
 
 ## Human review before any upload
 

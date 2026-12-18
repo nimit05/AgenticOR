@@ -265,6 +265,11 @@ def verified_results(problem, report, *, feedback=False):
             rows[r.instance].update(verify_tour(data, solution))
             if feedback:
                 check_growth(data, solution, rows[r.instance])
+        elif problem.slug == "hoffman1993":
+            from crew import verify_rotations
+
+            data = json.loads(case.path.read_bytes())
+            rows[r.instance].update(verify_rotations(data, solution))
     return rows
 
 

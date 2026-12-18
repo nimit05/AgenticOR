@@ -123,6 +123,8 @@ ROUND_GUIDANCE = {
         "against one monotonic deadline, including preprocessing, imports, "
         "model construction and output. Native solver limits can overrun. "
         "For a 60 s budget aim to finish search by 43 s and exit by 50 s. "
+        "Choose one native optimization backend. The pinned Linux wheels for "
+        "highspy and OR-Tools conflict when imported together in either order. "
         "Verify exact coverage and base bounds before replacing a solution. "
         "Output both selected_rotations and consistent variable_values."
     ),
@@ -242,6 +244,11 @@ def search(problem, tools, settings, folder, model):
         from orienteering import suites
 
         splits = suites(folder, seed, min(i.time_limit_s for i in problem.instances))
+    elif problem.slug == "hoffman1993":
+        from crew import suites
+
+        splits = suites(folder, seed, min(i.time_limit_s for i in problem.instances))
+        splits["train"] = [*problem.instances, *splits["train"]]
     else:
         # Published cases are development data. Never represent them as a blind suite.
         splits = {"train": problem.instances}
