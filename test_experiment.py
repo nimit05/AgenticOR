@@ -1,12 +1,15 @@
+import argparse
+import asyncio
 import itertools
 import json
 import subprocess
 import sys
 import tempfile
 import unittest
-import zipfile
 from pathlib import Path
+from unittest.mock import patch
 
+import experiment
 from evaluator import check, distance, instance, optimum, parameters, ratios
 from solve import solve
 
@@ -43,19 +46,21 @@ class ExperimentTests(unittest.TestCase):
             self.assertTrue(0 <= score <= 1)
 
     def test_export(self):
-        archives = sorted(Path('runs').glob('*/practice.zip'))
-        if not archives:
-            self.skipTest('Run experiment.py to test the exported archive')
-        with tempfile.TemporaryDirectory() as td, zipfile.ZipFile(archives[-1]) as z:
+        # Reproduce the diagnostic in a fresh directory instead of executing a previous run.
+        with tempfile.TemporaryDirectory() as td:
             root = Path(td)
+            for filename in ('solve.py', 'evaluator.py', 'seed.py'):
+                (root/filename).write_bytes((experiment.ROOT/filename).read_bytes())
+            with patch.object(experiment, 'ROOT', root):
+                asyncio.run(experiment.run(argparse.Namespace(model=None, iterations=3)))
+            pilot, = (root/'runs').glob('*/pilot.py')
+            self.assertFalse(list(root.rglob('*.zip')))
             d = instance(1000)
             (root/'input.json').write_text(json.dumps(d))
-            path = root/'solve.py'
-            path.write_bytes(z.read('fischetti1998/solve.py'))
-            subprocess.run([sys.executable, '-I', 'solve.py', '--problem', 'fischetti1998',
+            subprocess.run([sys.executable, '-I', str(pilot), '--problem', 'fischetti1998',
                             '--instance', 'input.json', '--output', 'out.json',
                             '--time-limit', '60'], cwd=td, timeout=5, check=True)
             result = json.loads((root/'out.json').read_text())
             check(d, result)
-            params = json.loads((archives[-1].parent/'report.json').read_text())['winner']['params']
+            params = json.loads((pilot.parent/'report.json').read_text())['winner']['params']
             self.assertEqual(result, solve(d, 60, *params))

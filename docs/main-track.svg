@@ -1,0 +1,102 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1270" viewBox="0 0 1600 1270" font-family="Helvetica Neue,Helvetica,Arial,sans-serif">
+<title>FrontierOR Main track qualification workflow</title>
+<desc>Four stages from public input to agent-generated programs, isolated search and verified release. A separate holdout cannot feed the search loop.</desc>
+<rect x="0" y="0" width="1600" height="1270" rx="0" fill="#f5f8fb" stroke="#f5f8fb" stroke-width="1.5"/>
+<rect x="0" y="0" width="1600" height="143" rx="0" fill="#112944" stroke="#112944" stroke-width="1.5"/>
+<text x="60" y="45" font-size="19" fill="#87e4d5" stroke="#87e4d5" stroke-width="0.47500000000000003" font-weight="bold">FRONTIEROR     /     MAIN TRACK                                        QUALIFICATION     •     18 DEC 2026</text>
+<text x="57" y="108" font-size="50" fill="#ffffff" stroke="#ffffff" stroke-width="1.25" font-weight="bold">From problem statement to tested solver</text>
+<text x="63" y="190" font-size="22" fill="#2754a3" stroke="#2754a3" stroke-width="0.55" font-weight="bold">01</text>
+<text x="116" y="190" font-size="27" fill="#2754a3" stroke="#2754a3" stroke-width="0.675" font-weight="bold">Round orchestration</text>
+<text x="590" y="190" font-size="21" fill="#415970" stroke="none" stroke-width="0.525" font-weight="normal">One job per problem. People configure the workflow. No manual solver edits.</text>
+<rect x="60" y="211" width="450" height="129" rx="14" fill="#ffffff" stroke="#d3dfe8" stroke-width="1.5"/>
+<rect x="81" y="233" width="6" height="26" rx="3" fill="#2754a3" stroke="#2754a3" stroke-width="1.5"/>
+<text x="100" y="255" font-size="25" fill="#2754a3" stroke="#2754a3" stroke-width="0.625" font-weight="bold">Official starter</text>
+<text x="82" y="293" font-size="21" fill="#415970" stroke="none" stroke-width="0.525" font-weight="normal">Load the statement, schemas,</text>
+<text x="82" y="321" font-size="21" fill="#415970" stroke="none" stroke-width="0.525" font-weight="normal">public cases and required checker.</text>
+<rect x="575" y="211" width="450" height="129" rx="14" fill="#ffffff" stroke="#d3dfe8" stroke-width="1.5"/>
+<rect x="596" y="233" width="6" height="26" rx="3" fill="#2754a3" stroke="#2754a3" stroke-width="1.5"/>
+<text x="615" y="255" font-size="25" fill="#2754a3" stroke="#2754a3" stroke-width="0.625" font-weight="bold">Round controller</text>
+<text x="597" y="293" font-size="21" fill="#415970" stroke="none" stroke-width="0.525" font-weight="normal">Set model budgets and use the</text>
+<text x="597" y="321" font-size="21" fill="#415970" stroke="none" stroke-width="0.525" font-weight="normal">same image for all problems.</text>
+<rect x="1090" y="211" width="450" height="129" rx="14" fill="#ffffff" stroke="#d3dfe8" stroke-width="1.5"/>
+<rect x="1111" y="233" width="6" height="26" rx="3" fill="#2754a3" stroke="#2754a3" stroke-width="1.5"/>
+<text x="1130" y="255" font-size="25" fill="#2754a3" stroke="#2754a3" stroke-width="0.625" font-weight="bold">Problem analysis</text>
+<text x="1112" y="293" font-size="21" fill="#415970" stroke="none" stroke-width="0.525" font-weight="normal">Extract constraints, objective,</text>
+<text x="1112" y="321" font-size="21" fill="#415970" stroke="none" stroke-width="0.525" font-weight="normal">data shape and runtime limit.</text>
+<path d="M522 276h41m-10 -9l10 9 -10 9" fill="none" stroke="#2754a3" stroke-linecap="round" stroke-linejoin="round" stroke-width="3"/>
+<path d="M1037 276h41m-10 -9l10 9 -10 9" fill="none" stroke="#2754a3" stroke-linecap="round" stroke-linejoin="round" stroke-width="3"/>
+<text x="63" y="390" font-size="22" fill="#112944" stroke="#112944" stroke-width="0.55" font-weight="bold">02</text>
+<text x="116" y="390" font-size="27" fill="#112944" stroke="#112944" stroke-width="0.675" font-weight="bold">Independent preparation</text>
+<text x="590" y="390" font-size="21" fill="#415970" stroke="none" stroke-width="0.525" font-weight="normal">The published checker runs separately. Orienteering adds independent tests.</text>
+<rect x="60" y="412" width="450" height="129" rx="14" fill="#ffffff" stroke="#d3dfe8" stroke-width="1.5"/>
+<rect x="81" y="434" width="6" height="26" rx="3" fill="#112944" stroke="#112944" stroke-width="1.5"/>
+<text x="100" y="456" font-size="25" fill="#112944" stroke="#112944" stroke-width="0.625" font-weight="bold">LLM solver agent</text>
+<text x="82" y="494" font-size="21" fill="#415970" stroke="none" stroke-width="0.525" font-weight="normal">Propose distinct approaches and</text>
+<text x="82" y="522" font-size="21" fill="#415970" stroke="none" stroke-width="0.525" font-weight="normal">write complete Python solvers.</text>
+<rect x="575" y="412" width="450" height="129" rx="14" fill="#ffffff" stroke="#d3dfe8" stroke-width="1.5"/>
+<rect x="596" y="434" width="6" height="26" rx="3" fill="#112944" stroke="#112944" stroke-width="1.5"/>
+<text x="615" y="456" font-size="25" fill="#112944" stroke="#112944" stroke-width="0.625" font-weight="bold">Test builder</text>
+<text x="597" y="494" font-size="21" fill="#415970" stroke="none" stroke-width="0.525" font-weight="normal">Create training, selection and</text>
+<text x="597" y="522" font-size="21" fill="#415970" stroke="none" stroke-width="0.525" font-weight="normal">blind cases for Orienteering.</text>
+<rect x="1090" y="412" width="450" height="129" rx="14" fill="#ffffff" stroke="#d3dfe8" stroke-width="1.5"/>
+<rect x="1111" y="434" width="6" height="26" rx="3" fill="#112944" stroke="#112944" stroke-width="1.5"/>
+<text x="1130" y="456" font-size="25" fill="#112944" stroke="#112944" stroke-width="0.625" font-weight="bold">Independent verifier</text>
+<text x="1112" y="494" font-size="21" fill="#415970" stroke="none" stroke-width="0.525" font-weight="normal">Run the published checker and</text>
+<text x="1112" y="522" font-size="21" fill="#415970" stroke="none" stroke-width="0.525" font-weight="normal">verify tour details for Orienteering.</text>
+<rect x="30" y="567" width="1540" height="280" rx="19" fill="#e1f3ee" stroke="#c2e5dc" stroke-width="1.5"/>
+<text x="63" y="614" font-size="22" fill="#006e65" stroke="#006e65" stroke-width="0.55" font-weight="bold">03</text>
+<text x="116" y="614" font-size="27" fill="#006e65" stroke="#006e65" stroke-width="0.675" font-weight="bold">OpenEvolve search</text>
+<text x="590" y="614" font-size="21" fill="#415970" stroke="none" stroke-width="0.525" font-weight="normal">Only training results guide code changes. Preserve a feasible baseline.</text>
+<rect x="60" y="636" width="450" height="129" rx="14" fill="#ffffff" stroke="#d3dfe8" stroke-width="1.5"/>
+<rect x="81" y="658" width="6" height="26" rx="3" fill="#006e65" stroke="#006e65" stroke-width="1.5"/>
+<text x="100" y="680" font-size="25" fill="#006e65" stroke="#006e65" stroke-width="0.625" font-weight="bold">Generate and revise</text>
+<text x="82" y="718" font-size="21" fill="#415970" stroke="none" stroke-width="0.525" font-weight="normal">Start with agent-written seeds.</text>
+<text x="82" y="746" font-size="21" fill="#415970" stroke="none" stroke-width="0.525" font-weight="normal">Evolve solver code across islands.</text>
+<rect x="575" y="636" width="450" height="129" rx="14" fill="#ffffff" stroke="#d3dfe8" stroke-width="1.5"/>
+<rect x="596" y="658" width="6" height="26" rx="3" fill="#006e65" stroke="#006e65" stroke-width="1.5"/>
+<text x="615" y="680" font-size="25" fill="#006e65" stroke="#006e65" stroke-width="0.625" font-weight="bold">Run in isolation</text>
+<text x="597" y="718" font-size="21" fill="#415970" stroke="none" stroke-width="0.525" font-weight="normal">No network or credentials. Apply</text>
+<text x="597" y="746" font-size="21" fill="#415970" stroke="none" stroke-width="0.525" font-weight="normal">CPU, memory and time limits.</text>
+<rect x="1090" y="636" width="450" height="129" rx="14" fill="#ffffff" stroke="#d3dfe8" stroke-width="1.5"/>
+<rect x="1111" y="658" width="6" height="26" rx="3" fill="#006e65" stroke="#006e65" stroke-width="1.5"/>
+<text x="1130" y="680" font-size="25" fill="#006e65" stroke="#006e65" stroke-width="0.625" font-weight="bold">Evaluate and rank</text>
+<text x="1112" y="718" font-size="21" fill="#415970" stroke="none" stroke-width="0.525" font-weight="normal">Reject invalid outputs. Compare</text>
+<text x="1112" y="746" font-size="21" fill="#415970" stroke="none" stroke-width="0.525" font-weight="normal">quality, then runtime for ties.</text>
+<path d="M522 701h41m-10 -9l10 9 -10 9" fill="none" stroke="#006e65" stroke-linecap="round" stroke-linejoin="round" stroke-width="3"/>
+<path d="M1037 701h41m-10 -9l10 9 -10 9" fill="none" stroke="#006e65" stroke-linecap="round" stroke-linejoin="round" stroke-width="3"/>
+<path d="M1315 765V807H898 M705 807H285V766 M275 777L285 766L295 777" fill="none" stroke="#006e65" stroke-linecap="round" stroke-linejoin="round" stroke-width="3"/>
+<text x="727" y="814" font-size="19" fill="#006e65" stroke="#006e65" stroke-width="0.47500000000000003" font-weight="bold">Training feedback</text>
+<text x="63" y="898" font-size="22" fill="#2754a3" stroke="#2754a3" stroke-width="0.55" font-weight="bold">04</text>
+<text x="116" y="898" font-size="27" fill="#2754a3" stroke="#2754a3" stroke-width="0.675" font-weight="bold">Selection and release</text>
+<text x="590" y="898" font-size="21" fill="#415970" stroke="none" stroke-width="0.525" font-weight="normal">Freeze the winner. Retest the exact program for release. No automatic upload.</text>
+<rect x="60" y="922" width="450" height="129" rx="14" fill="#ffffff" stroke="#d3dfe8" stroke-width="1.5"/>
+<rect x="81" y="944" width="6" height="26" rx="3" fill="#2754a3" stroke="#2754a3" stroke-width="1.5"/>
+<text x="100" y="966" font-size="25" fill="#2754a3" stroke="#2754a3" stroke-width="0.625" font-weight="bold">Select one solver</text>
+<text x="82" y="1004" font-size="21" fill="#415970" stroke="none" stroke-width="0.525" font-weight="normal">Rank against the baseline. Reserve</text>
+<text x="82" y="1032" font-size="21" fill="#415970" stroke="none" stroke-width="0.525" font-weight="normal">blind tests for one winner.</text>
+<rect x="575" y="922" width="450" height="129" rx="14" fill="#ffffff" stroke="#d3dfe8" stroke-width="1.5"/>
+<rect x="596" y="944" width="6" height="26" rx="3" fill="#2754a3" stroke="#2754a3" stroke-width="1.5"/>
+<text x="615" y="966" font-size="25" fill="#2754a3" stroke="#2754a3" stroke-width="0.625" font-weight="bold">Validate frozen code</text>
+<text x="597" y="1004" font-size="21" fill="#415970" stroke="none" stroke-width="0.525" font-weight="normal">Require a pass in Docker for</text>
+<text x="597" y="1032" font-size="21" fill="#415970" stroke="none" stroke-width="0.525" font-weight="normal">every public case and checker.</text>
+<rect x="1090" y="922" width="450" height="129" rx="14" fill="#ffffff" stroke="#d3dfe8" stroke-width="1.5"/>
+<rect x="1111" y="944" width="6" height="26" rx="3" fill="#2754a3" stroke="#2754a3" stroke-width="1.5"/>
+<text x="1130" y="966" font-size="25" fill="#2754a3" stroke="#2754a3" stroke-width="0.625" font-weight="bold">Prepare for review</text>
+<text x="1112" y="1004" font-size="21" fill="#415970" stroke="none" stroke-width="0.525" font-weight="normal">Verify round, quota, hashes and</text>
+<text x="1112" y="1032" font-size="21" fill="#415970" stroke="none" stroke-width="0.525" font-weight="normal">coverage. Cap the upload at 4 MB.</text>
+<path d="M522 987h41m-10 -9l10 9 -10 9" fill="none" stroke="#2754a3" stroke-linecap="round" stroke-linejoin="round" stroke-width="3"/>
+<path d="M1037 987h41m-10 -9l10 9 -10 9" fill="none" stroke="#2754a3" stroke-linecap="round" stroke-linejoin="round" stroke-width="3"/>
+<rect x="60" y="1075" width="1480" height="62" rx="12" fill="#112944" stroke="#112944" stroke-width="1.5"/>
+<text x="85" y="1115" font-size="18" fill="#89e8d4" stroke="#89e8d4" stroke-width="0.45" font-weight="bold">ORGANIZERS</text>
+<text x="287" y="1115" font-size="23" fill="#ffffff" stroke="#ffffff" stroke-width="0.5750000000000001" font-weight="bold">Public checks</text>
+<path d="M488 1106h41m-10 -9l10 9 -10 9" fill="none" stroke="#ffffff" stroke-linecap="round" stroke-linejoin="round" stroke-width="3"/>
+<text x="562" y="1115" font-size="23" fill="#ffffff" stroke="#ffffff" stroke-width="0.5750000000000001" font-weight="bold">Private sandbox</text>
+<path d="M785 1106h41m-10 -9l10 9 -10 9" fill="none" stroke="#ffffff" stroke-linecap="round" stroke-linejoin="round" stroke-width="3"/>
+<text x="860" y="1115" font-size="23" fill="#ffffff" stroke="#ffffff" stroke-width="0.5750000000000001" font-weight="bold">Recomputed objectives</text>
+<path d="M1150 1106h41m-10 -9l10 9 -10 9" fill="none" stroke="#ffffff" stroke-linecap="round" stroke-linejoin="round" stroke-width="3"/>
+<text x="1233" y="1115" font-size="23" fill="#ffffff" stroke="#ffffff" stroke-width="0.5750000000000001" font-weight="bold">Round score</text>
+<text x="63" y="1186" font-size="18" fill="#2754a3" stroke="#2754a3" stroke-width="0.45" font-weight="bold">AUDIT TRAIL</text>
+<text x="279" y="1186" font-size="22" fill="#112944" stroke="none" stroke-width="0.55" font-weight="normal">Keep prompts, model versions, source history, test results and hashes outside the upload.</text>
+<text x="63" y="1233" font-size="18" fill="#99441e" stroke="#99441e" stroke-width="0.45" font-weight="bold">REVIEW</text>
+<text x="279" y="1233" font-size="22" fill="#112944" stroke="none" stroke-width="0.55" font-weight="normal">Check rights and behavior. Never edit solver code. The fixed pilot is excluded.</text>
+</svg>

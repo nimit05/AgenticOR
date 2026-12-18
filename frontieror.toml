@@ -1,7 +1,10 @@
 [environment]
+# This workflow uses only the packages included in the official image.
 requirements = []
 
 [agent]
 entry = "harness:find_algorithm"
-iterations = 16
-# Set model here only for paid OpenAI API runs.
+seeds = 2
+repairs = 1
+iterations = 3
+# Set FRONTIEROR_MODEL and FRONTIEROR_MODEL_URL locally to enable generation.

@@ -14,6 +14,7 @@ from frontieror.testing import Runner
 from frontieror.tools import Tools
 
 from evaluator import check, instance
+from policy import Rejected
 
 SCHEMA = {
     "type": "object",
@@ -63,7 +64,13 @@ class HarnessTest(unittest.TestCase):
             )
             runner = Runner(project, image, env=env)
             tools = Tools(project, problem, runner)
-            entry(problem, tools, {"iterations": 8})
+            with self.assertRaisesRegex(Rejected, "docker"):
+                entry(problem, tools, {"iterations": 8})
+            self.assertFalse(tools.algorithm_folder.exists())
+            # Exercise only the trusted offline fixture under the native runner.
+            code = Path(__file__).with_name("solve.py").read_text()
+            self.assertTrue(tools.test(code, add_data_loader=False).passed)
+            tools.save(code, add_data_loader=False)
             for sample in samples:
                 result = runner.run(
                     tools.algorithm_folder,

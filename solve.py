@@ -1,4 +1,4 @@
-"""Standalone generated solver for fischetti1998."""
+"""Fixed Orienteering pilot for offline experiments only."""
 import argparse
 import json
 import time

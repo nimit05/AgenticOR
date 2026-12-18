@@ -1,48 +1,50 @@
 # AgenticOR
 
-## FrontierOR orienteering pilot
+[Main-track architecture and rules](docs/main-track.md) · [Diagram](docs/main-track.svg)
 
-Local Main-track prototype for [fischetti1998](https://frontieror-challenge.com/problems/fischetti1998).
-Run from this directory with Python 3.12.
+The competition agent asks a model to write complete Python solvers, checks them in Docker, and uses OpenEvolve to choose parents for further model-generated revisions. The separate Orienteering experiment remains a local diagnostic. No project command below uploads a competition entry.
+
+## Local setup and offline tests
+
+Run from the project root. The [pinned starter](https://github.com/Alpha-Z-Pte-Ltd/frontieror-challenge-starter/tree/5ba3093645b17d9994fcc24e4990073f5809392b) and its toolkit stay unchanged.
 
 ```sh
 uv venv --python 3.12 .venv
 uv pip install -r requirements.txt
-.venv/bin/python experiment.py --iterations 16
-.venv/bin/python -m unittest -v
-```
-
-Each run creates a timestamped directory under `runs/` with OpenEvolve logs, a report and a single-problem practice archive. Nothing is uploaded. Tests include a CLI round trip on the latest locally generated archive. Only run tests on archives you trust.
-
-## Design
-
-The solver chooses a feasible triangle then inserts cities by prize divided by a power of adjusted incremental distance. OpenEvolve proposes two numeric parameters. The offline provider samples independent proposals and ignores feedback. This exercises the pipeline and supplies a random search control. For a feedback-driven run, set OPENAI_API_KEY in your environment and pass --model with a supported OpenAI model name. That option sends prompts to the API and can incur charges.
-
-The evaluator extracts bounded numbers and passes them to the fixed solver. Export also uses the fixed template. The workflow does not execute proposed source as a solver. Arbitrary code evolution would need separate isolation.
-
-Thirty synthetic Euclidean cases of 7–11 cities drive selection. Thirty other cases measure the selected candidate once per run. Each score is the average fraction of exact optimal prize, computed using subset dynamic programming. Treat a repeatedly consulted holdout as validation and generate fresh cases for final evaluation.
-
-The practice archive always contains the training winner, even if it regresses on the holdout. Check report.json before use. The solver assumes a feasible depot triangle exists, which can fail on nonmetric inputs. Triangle search is quadratic and has no timeout guard. The local checker and tests do not reproduce the official checker or resource limits. Official public instances and large stress cases remain to be tested.
-
-## Official starter integration
-
-Run from the project root after setting up the Python 3.12 environment above.
-
-```sh
 sh setup_starter.sh
-starter/.venv/bin/python smoke_harness.py
+.venv/bin/python -m unittest -v
+starter/.venv/bin/python -m unittest -v smoke_harness main_track_checks
 ```
 
-The setup script pins the [official starter](https://github.com/Alpha-Z-Pte-Ltd/frontieror-challenge-starter/tree/5ba3093645b17d9994fcc24e4990073f5809392b) in starter/ and installs its frozen Python 3.14 environment. Keep the current directory at the project root so the CLI uses our frontieror.toml. The offline test uses the toolkit's native runner, a local schema, three synthetic cases and a temporary algorithms directory. It checks the saved solver independently and tests rejection of invalid output.
+The starter uses Python 3.14. The Python 3.12 environment runs OpenEvolve. Offline tests use a trusted native fixture, simulated model replies and simulated Docker and portal results. They require no account or GPU.
 
-For authenticated practice, set FRONTIEROR_TOKEN in the project's ignored .env or use browser login. Browser login replaces the current account API token and can also be triggered by an invalid token. Skip the OpenRouter prompt for this agent.
+## Generate a competition candidate
+
+1. Have Docker running with linux/amd64 support and access to the published images. Generated code is never run through the native runner by the configured agent.
+2. For a new practice round, run `starter/.venv/bin/frontieror init` to refresh public data. Keep `FRONTIEROR_TOKEN` in the local ignored `.env` or the controller environment. Browser login replaces the account's previous token, including if an existing token is invalid. Skip the starter's OpenRouter prompt for this workflow.
+3. Configure `FRONTIEROR_MODEL` with your model ID and `FRONTIEROR_MODEL_URL` with a full chat completions endpoint over HTTPS or loopback HTTP. Set `FRONTIEROR_MODEL_KEY` only if needed. Use a provider authorized to process competition material. The model receives the problem specification, previous code and bounded development feedback. External calls can incur charges. No provider is selected by default.
 
 ```sh
-starter/.venv/bin/frontieror init
-starter/.venv/bin/frontieror find-algorithms fischetti1998
-starter/.venv/bin/frontieror test fischetti1998
+starter/.venv/bin/frontieror find-algorithms --docker fischetti1998
+starter/.venv/bin/frontieror test --docker fischetti1998
 ```
 
-The configured agent runs the Python 3.12 experiment in a subprocess. It tests the selected standalone solver on all downloaded public instances via tools.test and calls tools.save only after success. The solver already has its own CLI, so the toolkit loader is disabled. The official checker runs when published. Look for checker=True in the agent log. The resulting file is algorithms/fischetti1998/solve.py. The experiment's practice.zip is a separate diagnostic artifact created before harness validation.
+Omitting the slug in the first command starts jobs for every downloaded problem without an existing algorithm. Use `--force` for deliberate regeneration. Default budgets are in [frontieror.toml](frontieror.toml). Each accepted solver goes to `algorithms/<slug>/solve.py`. Keep the associated `runs/<slug>/generation/` records and `verified.json`. Changes to code, inputs or the execution environment require fresh verification. Never manually change solver code.
 
-Only fischetti1998 is supported. The CLI skips existing algorithms unless you explicitly add --force to find-algorithms. The default runner is native. Use --docker with Docker installed for sandbox resource limits. None of these commands submits an entry.
+## Prepare a local review archive
+
+```sh
+starter/.venv/bin/python release.py
+```
+
+This uses the authenticated read API, refreshes the public problems in temporary storage, checks the current round and quota, verifies source history and repeats all public tests in Docker. Missing problems block preparation by default. Only add `--acknowledge-missing` after reviewing the zero scores for omitted problems. A successful run writes `runs/releases/<id>/submission.zip` and `review.json`.
+
+Follow the [team review checklist](docs/main-track.md#human-review-before-any-upload). The upstream starter's direct submit command bypasses these checks. Review and retain the exact ZIP and select Python 3.14 with no extra packages. Preparing a ZIP consumes no submission quota.
+
+## Historical pilot
+
+```sh
+.venv/bin/python experiment.py --iterations 16
+```
+
+This tunes two constants of a fixed heuristic on tiny synthetic cases. The default provider samples random proposals. Optional `--model` uses `OPENAI_API_KEY` and can incur charges. Reports and `pilot.py` stay under `runs/<id>/`. The pilot no longer creates a competition ZIP or exports into the agent. Older `practice.zip` files are excluded. Never submit them.

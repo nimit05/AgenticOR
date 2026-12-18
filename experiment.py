@@ -5,7 +5,6 @@ import os
 import random
 import statistics
 import time
-import zipfile
 from pathlib import Path
 
 from openevolve.config import Config, LLMConfig, LLMModelConfig
@@ -64,17 +63,14 @@ async def run(args):
         source = source.replace(f'{name} = 1.0', f'{name} = {value}')
     if parameters(source) != winner:
         raise RuntimeError('Parameter export failed')
-    with zipfile.ZipFile(out/'practice.zip', 'w') as archive:
-        archive.writestr('fischetti1998/solve.py', source)
+    # Diagnostic artifact only. Never construct a competition archive here.
+    (out/'pilot.py').write_text(source)
     (out/'report.json').write_text(json.dumps(report, indent=2))
-    if args.export:
-        args.export.write_text(source)
     print(out, report)
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
-    parser.add_argument('--export', type=Path, help='Write the selected standalone solver here')
     parser.add_argument('--iterations', type=int, default=16)
     parser.add_argument('--model', help='Use an OpenAI API model in place of offline sampling')
     asyncio.run(run(parser.parse_args()))
