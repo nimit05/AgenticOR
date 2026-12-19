@@ -7,6 +7,7 @@ model calls it made to ctx.budget. Standard library only. Owner: SEARCH agent.
 from __future__ import annotations
 
 import os
+import shutil
 import signal
 import subprocess
 import time
@@ -71,6 +72,9 @@ def run_job(job: dict, ctx: Context, *, timeout: float) -> dict:
     evolve_store.write_json(job_path, job)
     for stale in (out / "result.json", evolve_store.calls_path(out)):
         stale.unlink(missing_ok=True)
+    # Cached evaluations are keyed by code only: they are valid within one job (its cases and references), never
+    # for a later job in the same folder (an improve phase run again regenerates its training cases).
+    shutil.rmtree(evolve_store.evals_dir(out), ignore_errors=True)
     env = dict(os.environ)
     env["PYTHONPATH"] = str(ROOT) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
     env["PYTHONUNBUFFERED"] = "1"

@@ -255,6 +255,33 @@ class BaselineTests(unittest.TestCase):
         self.assertEqual(state["status"], "released")
         self.assertIn("r2", h.released_source())  # the repaired candidate was frozen
 
+    def test_c1_routes_by_finding_owner_not_by_feedback_keys(self):
+        # A5 writes feedback for both A1 and A2 at every C1; only the confirmed findings decide the routing.
+        h = Harness(self)
+        code_defect = review("C1", REVISE, "A2")
+        code_defect.feedback["A1"] = "No defect is attributed to you by this review."
+        hypothesis = Finding(observation="R1 may be misread", owner="A1", confirmed=False)
+        code_defect.findings.append(hypothesis)
+        h.reviews["C1"] = [code_defect, PASS]
+        state = coordinator.baseline_phase(h.problem, h.ctx)
+        self.assertEqual(h.names().count("revise"), 0)
+        self.assertEqual(h.names().count("repair"), 1)
+        self.assertEqual(state["formulation"]["version"], 1)
+        self.assertEqual(h.history("review")[1]["owners"], ["A2"])
+
+    def test_reproduced_counterexample_becomes_a_regression_case(self):
+        h = Harness(self)
+        witness = h.ctx.run_dir / "cases" / "regression" / "C1-1_w1.json"
+        witness.parent.mkdir(parents=True, exist_ok=True)
+        witness.write_text(Path(h.problem.public[0].path).read_text())
+        case = Case("C1-1_w1", str(witness), 5, TINY, expected={"feasible": True, "objective": 10.0})
+        h.reviews["C1"] = [review("C1", REVISE, "A2", evidence={"regression_cases": [case.to_dict()]}), PASS]
+        state = coordinator.baseline_phase(h.problem, h.ctx)
+        self.assertEqual(state["kit"]["regression"], ["C1-1_w1"])
+        c1_again = [cases for tag, cases in h.evaluations][1]
+        self.assertIn("C1-1_w1", [c.name for c in c1_again])  # the repair is retested on it
+        self.assertEqual(next(c for c in c1_again if c.name == "C1-1_w1").kind, REGRESSION)
+
     def test_c1_model_defect_goes_to_a1_then_rebuild(self):
         h = Harness(self)
         h.reviews["C1"] = [review("C1", REVISE, "A1"), PASS]
@@ -373,6 +400,8 @@ class BaselineTests(unittest.TestCase):
         self.assertTrue(binding["same_model"])  # fora.toml uses one model order for every role
         self.assertEqual(next(e for e in state["history"] if e["stage"] == "C1")["record"], "reviews/C1-2.json")
         self.assertEqual(state["release"]["review_record"], "reviews/C5-1.json")  # written by the coordinator
+        c0 = json.loads((folder / "C0-1.binding.json").read_text())
+        self.assertEqual(c0["formulation_version"], 1)  # the version under review (none was reviewed before)
 
     def test_review_error_becomes_hold(self):
         h = Harness(self)

@@ -275,7 +275,8 @@ class _Run:
         self.ctx.log(f"{label} {cand.id}: {report.feasible}/{len(report.results)} feasible")
         return report
 
-    def review(self, checkpoint: str, fn, /, *args, subject: str, author: str, **kw) -> Review:
+    def review(self, checkpoint: str, fn, /, *args, subject: str, author: str, version: int | None = None,
+               **kw) -> Review:
         """Call an A5 review (retried once on an error; a review that cannot be obtained is a HOLD) and land the
         decision in the history. A5 writes the shareable record reviews/C<k>-<n>.json itself (next free n); the
         coordinator adds the binding beside it (C<k>-<n>.binding.json) and writes the record itself only when
@@ -312,11 +313,16 @@ class _Run:
         binding = {"checkpoint": checkpoint, "record": name, "decision": review.decision, "subject": subject,
                    "author": author, "reviewer": "A5", "author_models": author_models, "reviewer_models": a5_models,
                    "same_model": bool(a5_models and author_models and a5_models[0] == author_models[0]),
-                   "formulation_version": self.reviewed.version if self.reviewed else None,
+                   "formulation_version": version if version is not None else (self.reviewed.version if self.reviewed else None),
                    "phase": self.st.get("phase"), "time": _now()}
         record.with_name(record.stem + ".binding.json").write_text(json.dumps(binding, indent=2))
         self.event(checkpoint, "review", decision=review.decision, subject=subject, record=name,
-                   owners=sorted(review.owners()), untested=review.untested[:10])
+                   owners=sorted({f.owner for f in review.findings if f.confirmed}), untested=review.untested[:10])
+        self.keep_witnesses(review)
+        audit = review.evidence.get("audit") if isinstance(review.evidence, dict) else None
+        if isinstance(audit, dict) and audit.get("corrected") and self.kit is not None:
+            self.set_kit(self.kit)  # A5 corrected its verifier in the kit it was given; keep the coordinator's copy
+            self.event("A5", "verifier corrected", why=f"{audit.get('requirement')}: {str(audit.get('explanation'))[:200]}")
         for finding in review.findings:
             if finding.confirmed and finding.witness:
                 self.remember("failures", {
@@ -325,6 +331,25 @@ class _Run:
                     "witness": finding.witness, "retest": finding.retest, "severity": finding.severity,
                 }, private=self._private(finding))
         return review
+
+    def keep_witnesses(self, review: Review) -> None:
+        """A counterexample A5 reproduced becomes a permanent regression case (design section 4, step 6)."""
+        rows = review.evidence.get("regression_cases") if isinstance(review.evidence, dict) else None
+        if not rows or self.kit is None:
+            return
+        taken = {c.name for c in (*self.kit.tiny, *self.kit.regression, *self.kit.stress)}
+        fresh = []
+        for row in rows:
+            try:
+                case = Case.from_dict(row)
+            except (TypeError, ValueError):
+                continue
+            if case.name not in taken and Path(case.path).is_file():
+                fresh.append(replace(case, kind=REGRESSION))
+                taken.add(case.name)
+        if fresh:
+            self.set_kit(replace(self.kit, regression=[*self.kit.regression, *fresh]))
+            self.event("A5", "regression cases", why=f"reproduced counterexamples kept: {[c.name for c in fresh]}")
 
     @staticmethod
     def _records(folder: Path, checkpoint: str) -> list[Path]:
@@ -492,7 +517,8 @@ class _Run:
         revisions = 0
         while True:
             review = self.review("C0", a5.review_formulation, self.p, self.kit, formulation, self.ctx,
-                                 subject=f"formulation v{formulation.version}", author=formulation.author or "A1")
+                                 subject=f"formulation v{formulation.version}", author=formulation.author or "A1",
+                                 version=formulation.version)
             if review.decision == PASS:
                 return formulation, review
             if review.decision == HOLD:
@@ -553,6 +579,12 @@ class _Run:
         return new
 
     @staticmethod
+    def owners(review: Review) -> set[str]:
+        """The authors a C1/C2 review asks to act: owners of its confirmed findings. Review.owners() also counts
+        every feedback key, and A5 writes feedback for both A1 and A2 at every C1, so it cannot route."""
+        return {f.owner for f in review.findings if f.confirmed and f.owner in ("A1", "A2")}
+
+    @staticmethod
     def signature(report: Report | None, review: Review) -> tuple:
         """Failure signature: status + message prefix (digits normalised) per failed case; the confirmed
         findings when every case passed."""
@@ -607,7 +639,7 @@ class _Run:
                         return True
                     review = record["review_obj"]
                     report = record["report_obj"]
-                elif review.decision == HOLD and not (review.owners() & {"A1", "A2"}):
+                elif review.decision == HOLD and not self.owners(review):
                     self.held(cand, review)
                     return frozen
             # REVISE (or an actionable HOLD at C2, or a failed release of the frozen baseline): route by owner.
@@ -630,7 +662,7 @@ class _Run:
                         return frozen
                     stage = "C1"
                     break
-                owners = review.owners()
+                owners = self.owners(review) or {"A2"}
                 if "A1" in owners and revisions < revision_limit and not frozen:
                     revisions += 1
                     try:

@@ -124,7 +124,8 @@ FORMAT = """Reply with one ```json block and nothing else:
   "attributions": {{"D1": {{"owner": "<owner>", "hypothesis": "<suspected cause>", "requirement": "<R id or null>", "retest": "<how to retest>"}}}},
   "findings": [{{"owner": "<owner>", "observation": "<what you directly see>", "hypothesis": "<suspected cause or null>",
                 "requirement": "<R id or null>", "severity": "critical" | "major" | "minor", "confirmed": true | false,
-                "witness": "<case name or null>", "retest": "<how to retest>"}}],
+                "witness": "<case name or null>", "retest": "<how to retest>",
+                "instance": <null, or a small complete input instance object (only where the task asks for one)>}}],
   "feedback": {{"<owner>": "<the separate, concrete action for that owner>"}},
   "untested": ["<an assumption the evidence did not test>"],
   "summary": "<two sentences>"
@@ -136,6 +137,17 @@ when the issue is directly visible in the text or code or demonstrated by the ev
 hypothesis; "feedback" must have a non-empty entry for {required}; a PASS must list at least one
 "untested" assumption; a REVISE needs at least one finding or attribution with a concrete retest."""
 
+REPRODUCE_RULE = """Reproduction rule (design: REVISE needs a reproducible defect). A new finding about the candidate's
+behaviour that the run evidence above does not already show must carry "instance": one small, complete
+input with exactly the structure of the public instances (same keys, types and nesting), with values in
+the ranges the statement and the public instances suggest, on which you expect the candidate to fail
+(crash, timeout, no or invalid output, a solution the checks reject, or an objective better than the proven
+optimum). The framework runs the candidate, the published checker, A5's verifier and A5's exhaustive
+enumeration on it. Only a reproduced failure confirms the finding (it then becomes a permanent regression
+case); a finding without an instance, or whose instance does not fail, is recorded as an unreproduced
+hypothesis and cannot make the decision REVISE. Inputs the statement or the public instances never suggest
+(extreme magnitudes, signs or sizes) belong in "untested", not in findings."""
+
 TASKS = {
     "C0": """# Task: checkpoint C0, formulation review
 Examine the formulation against the statement and A5's invariants, requirement by requirement:
@@ -144,7 +156,10 @@ decisions it excludes; (3) variable domains (integrality, bounds, units); (4) th
 signs, units, penalties, constants, rounding); (5) whether a valid output in the solution schema can be
 reconstructed from the variables; (6) whether model_kind (exact, relaxation, restriction) is honest.
 Challenge the model on A5's tiny cases: would its optimum equal the proven optimum, and does it admit
-the proven optimal solution? Do not judge method choice or speed. Model defects belong to {author}.""",
+the proven optimal solution? Do not judge method choice or speed. Model defects belong to {author}.
+Judge the model on the inputs the statement and the public instances suggest: a concern that needs inputs
+they never suggest (extreme magnitudes, signs or sizes, floating-point limits) belongs in "untested", not in
+findings, and is no reason to REVISE.""",
     "C1": """# Task: checkpoint C1, first runnable solver (first-instance protocol)
 (1) Reproduce: the run evidence records the version, inputs, limits, statuses, raw decisions, objectives
 and runtimes. (2) Check feasibility: trace each hard requirement against the returned decisions and A5's
@@ -195,8 +210,8 @@ for exhaustive enumeration. Reply with one ```json block and nothing else:
 {"instances": [{"name": "<short id>", "instance": {...}, "why": "<what was removed and why the failure should persist>"}]}"""
 
 AUDIT_TASK = """# Task: audit a disagreement in A5's own kit
-A5's verifier (below) and the published competition checker disagree on solutions produced by A5's own
-exhaustive enumeration (evidence below). Decide, from the statement alone, which reading is right.
+A5's verifier (below) and the published competition checker disagree on solutions produced by <SOURCE>
+(evidence below). Decide, from the statement alone, which reading is right.
 Reply with a ```json block:
 {"verdict": "verifier_wrong" | "checker_lax" | "unclear", "requirement": "<invariant id or statement quote>",
  "explanation": "<why, quoting the statement>"}
@@ -585,9 +600,15 @@ def _expect_one(problem: Problem, ctx: Context, verifier: str, name: str, instan
         return ({"feasible": False, "objective": None, "source": "enumeration",
                  "why": why or "exhaustive enumeration found no feasible solution"}, None, None)
     solution, objective = brute.get("solution"), brute.get("objective")
-    check = engine.check(ctx.python, problem.checker, instance, Path(solution)) if problem.checker else None
     verdict = _verify_many(ctx, verifier, [(name, instance, solution)])[name] if verifier else None
     usable = verdict is not None and not verdict.get("error")
+    if usable and isinstance(verdict.get("objective"), (int, float)) and solution and Path(solution).is_file():
+        # The checker judges the enumerated decisions and the verifier's recomputed objective, not brute_force's
+        # own arithmetic (a misread objective there would otherwise look like an infeasible solution).
+        data = _read_json(Path(solution))
+        if isinstance(data, dict) and data.get("objective_value") != verdict["objective"]:
+            _write_json(Path(solution), data | {"objective_value": verdict["objective"]})
+    check = engine.check(ctx.python, problem.checker, instance, Path(solution)) if problem.checker else None
     expected = {"feasible": None, "objective": None, "why": why, "source": "enumeration", "solution": solution,
                 "checks": {"checker": None if check is None else {"status": check[0], "objective": check[2],
                                                                   "message": check[1][:200]},
@@ -643,18 +664,19 @@ def _fix_verifier(ctx: Context, conversation: list[dict] | None, message: str) -
 
 
 def _audit(problem: Problem, spec: str, ctx: Context, invariants: list[str], verifier: str, disputes: list[str],
-           rows: list[dict]) -> dict | None:
+           rows: list[dict], *, source: str = "A5's own exhaustive enumeration") -> dict | None:
     evidence = []
+    label = "A5's enumerated solution" if source.startswith("A5's own") else "The solution"
     for row in rows:
         if not any(d.startswith(row["name"] + ":") for d in disputes):
             continue
         instance = Path(row["file"]).read_text()
         solution = Path(row["brute"]["solution"]).read_text() if row["brute"].get("solution") else "null"
         evidence.append(f"## {row['name']}\nInstance:\n```json\n{_clip(instance, 4000)}\n```\n"
-                        f"A5's enumerated solution:\n```json\n{_clip(solution, 3000)}\n```")
+                        f"{label}:\n```json\n{_clip(solution, 3000)}\n```")
     prompt = (spec + "\n\n# A5's invariants\n" + "\n".join(invariants) + "\n\n# A5's verifier\n```python\n"
               + _clip(verifier, CODE_CHARS) + "\n```\n\n# Disagreements\n" + "\n".join(disputes) + "\n\n"
-              + "\n\n".join(evidence) + "\n\n" + AUDIT_TASK)
+              + "\n\n".join(evidence) + "\n\n" + AUDIT_TASK.replace("<SOURCE>", source))
 
     def parse(reply: str) -> dict:
         data = _json_of(reply)
@@ -670,6 +692,29 @@ def _audit(problem: Problem, spec: str, ctx: Context, invariants: list[str], ver
                     parse, reasks=1)[0]
     except _Unavailable as error:
         return {"verdict": "unavailable", "explanation": str(error), "code": None, "requirement": None}
+
+
+def _fix_tiny(problem: Problem, spec: str, ctx: Context, source: str, mismatched: list[str], audit: dict | None,
+              count: int) -> tuple[list[dict], str] | None:
+    """One repair of the tiny module when brute_force's objective disagrees with the published checker and A5's
+    verifier on its own enumerated solutions (its optimum is then not proven). Returns (rows, source) or None."""
+    reason = ("\n\nThe objective was audited against the statement: " + str(audit.get("explanation"))[:1200]
+              if audit and audit.get("verdict") == "verifier_wrong" else "")
+    messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": (
+        spec + "\n\n" + TINY_TASK.format(n=count) + "\n\n# Your previous module\n```python\n" + _clip(source, CODE_CHARS)
+        + "\n```\n\n# Problem\nOn the solutions brute_force enumerated, its objective disagrees with the objective the "
+        "published checker and A5's verifier recompute from the same decisions:\n" + "\n".join(mismatched)[:3000]
+        + reason + "\nCorrect brute_force so that it optimizes and reports the objective exactly as the statement "
+        "defines it, and return the complete module in one ```python block.")}]
+    parse = lambda reply: _checked_code(_code_of(reply), "brute_force", 1, also=(("tiny_instances", 0),))  # noqa: E731
+    try:
+        code, _ = _ask(ctx, "a5:tiny", messages, parse, reasks=1)
+    except _Unavailable:
+        return None
+    rows, _problems = _run_tiny(problem, ctx, code, _private(ctx) / "tiny" / "fixed", _signatures(problem), count)
+    if not rows or len(rows) < max(1, (count + 1) // 2):
+        return None
+    return rows, code
 
 
 def _find_witness(case: Case) -> Path | None:
@@ -796,8 +841,20 @@ def prepare(problem: Problem, ctx: Context) -> Kit:
             disputes = [d for _, d, _ in settled.values() if d]
             notes.append(f"AUDIT verifier corrected ({audit.get('requirement')}): {audit['explanation'][:400]}; "
                          f"earlier disagreements: {' | '.join(before)[:600]}")
+            amendment = (f"I-AUDIT [correction] {audit.get('requirement') or 'objective/feasibility'} corrected after "
+                         f"auditing the published checker: {audit['explanation'][:300]}")
+            invariants = [*invariants, amendment]
         else:
             notes.append(f"AUDIT {audit.get('verdict')} ({audit.get('requirement')}): {audit.get('explanation', '')[:400]}")
+    mismatched = [i for _, _, i in settled.values() if i and "brute_force reports" in i]
+    if mismatched and tiny_source and ctx.settings.data.get("a5_audit", True):
+        fixed = _fix_tiny(problem, spec, ctx, tiny_source, mismatched, audit, count)
+        if fixed is not None:
+            rows, tiny_source = fixed
+            settled = _settle(problem, ctx, rows, verifier) if rows else {}
+            disputes = [d for _, d, _ in settled.values() if d]
+            notes.append("REPAIRED brute_force objective after it disagreed with the checker and the verifier: "
+                         + " | ".join(mismatched)[:400])
     notes += [f"DISAGREE {d}" for d in disputes]
     notes += [f"BRUTE {i}" for _, _, i in settled.values() if i]
 
@@ -1057,7 +1114,7 @@ def _parse_critique(reply: str, *, count: int, owners: tuple, required: tuple) -
     decision = str(data.get("decision") or "").strip().upper()
     if decision not in RANK:
         raise ValueError('"decision" must be "PASS", "REVISE" or "HOLD"')
-    findings = []
+    findings, instances_given = [], []
     raw = data.get("findings") or []
     if not isinstance(raw, list):
         raise ValueError('"findings" must be a list')
@@ -1076,6 +1133,7 @@ def _parse_critique(reply: str, *, count: int, owners: tuple, required: tuple) -
                                 requirement=_opt(item.get("requirement")), hypothesis=_opt(item.get("hypothesis")),
                                 witness=_opt(item.get("witness")), retest=_opt(item.get("retest")),
                                 confirmed=item.get("confirmed") is True))
+        instances_given.append(item.get("instance") if isinstance(item.get("instance"), dict) else None)
     attributions = {}
     raw = data.get("attributions") or {}
     if not isinstance(raw, dict):
@@ -1111,7 +1169,7 @@ def _parse_critique(reply: str, *, count: int, owners: tuple, required: tuple) -
     if decision == REVISE and not findings and not attributions and not count:
         raise ValueError("a REVISE needs at least one finding with a concrete retest")
     return {"decision": decision, "findings": findings, "attributions": attributions, "feedback": feedback,
-            "untested": untested, "summary": str(data.get("summary") or "")[:1000]}
+            "untested": untested, "summary": str(data.get("summary") or "")[:1000], "instances": instances_given}
 
 
 def _critique(ctx: Context, checkpoint: str, context: str, issues: list[_Issue], *, owners: tuple, required: tuple,
@@ -1341,18 +1399,187 @@ def _minimize(problem: Problem, kit: Kit, candidate: Candidate, issues: list[_Is
                         for c, r in zip(cases, report.results)]}
 
 
+def _agrees(verdict: dict | None, status: str, objective: float | None) -> bool:
+    """A5's verifier verdict agrees with the published checker's (status, objective)."""
+    if not verdict or verdict.get("error"):
+        return False
+    if (status == OK) != (verdict.get("feasible") is True):
+        return False
+    return status != OK or objective is None or verdict.get("objective") is None or _close(verdict["objective"], objective)
+
+
+def _resolve_disputes(problem: Problem, kit: Kit, report: Report, rows: list[dict], issues: list[_Issue], ctx: Context,
+                      *, owner: str, cases=(), known=frozenset(), label: str = "") -> tuple[list[dict], list[_Issue], dict | None]:
+    """A disagreement between A5's verifier and the published checker found during a review (design section 4:
+    investigate it before accepting; a wrong test is corrected against its requirement and every affected
+    candidate is rerun). Audited once per verifier version (role a5:audit). A corrected verifier is adopted only
+    if it agrees with the checker on the disputed solutions AND on every enumerated tiny solution; it then
+    replaces the kit's verifier (the kit object is updated in place and saved) and the report is assessed
+    again. Returns (rows, issues, audit record or None)."""
+    disputes = [i for i in issues if i.case and (i.kind == "dispute" or (
+        i.kind == "defect" and i.finding.owner == "A5" and "independent checks disagree" in i.finding.observation))]
+    if not disputes or not kit.verifier or not problem.checker or not ctx.settings.data.get("a5_audit", True):
+        return rows, issues, None
+    state = _state(ctx)
+    tag = digest(kit.verifier)
+    if tag in state.get("audited", []):
+        return rows, issues, {"verdict": "already audited", "corrected": False}
+    state.setdefault("audited", []).append(tag)
+    _save_state(ctx, state)
+    by_case, index = {r["case"]: r for r in rows}, _index(problem, kit, cases)
+    evidence, texts = [], []
+    for issue in disputes:
+        row, case = by_case.get(issue.case), index.get(issue.case)
+        if len(evidence) >= 3 or not row or not case or not row.get("solution") or not Path(row["solution"]).is_file():
+            continue
+        evidence.append({"name": issue.case, "file": case.path, "brute": {"solution": row["solution"]},
+                         "status": row["status"], "objective": row["objective"]})
+        texts.append(f"{issue.case}: {issue.finding.observation}")
+    if not evidence:
+        return rows, issues, None
+    audit = _audit(problem, _spec_context(problem), ctx, kit.invariants, kit.verifier, texts, evidence,
+                   source="a candidate solver under review (the checker's verdict is in the disagreement)")
+    record = {"verdict": audit.get("verdict"), "requirement": audit.get("requirement"),
+              "explanation": (audit.get("explanation") or "")[:600], "cases": [e["name"] for e in evidence],
+              "corrected": False}
+    code = audit.get("code")
+    if audit.get("verdict") != "verifier_wrong" or not code:
+        return rows, issues, record
+    jobs = [(f"d:{e['name']}", e["file"], e["brute"]["solution"]) for e in evidence]
+    expect = {f"d:{e['name']}": (e["status"], e["objective"]) for e in evidence}
+    for case in kit.tiny:
+        exp = case.expected or {}
+        check = (exp.get("checks") or {}).get("checker")
+        if exp.get("solution") and check and Path(exp["solution"]).is_file():
+            jobs.append((f"t:{case.name}", case.path, exp["solution"]))
+            expect[f"t:{case.name}"] = (check.get("status"), check.get("objective"))
+    verdicts = _verify_many(ctx, code, jobs)
+    still = [key for key, (status, objective) in expect.items() if not _agrees(verdicts.get(key), status, objective)]
+    if still:
+        record["why"] = f"the corrected verifier still disagrees with the checker on {still[:5]}"
+        return rows, issues, record
+    note = f"{record['requirement'] or 'objective/feasibility'} corrected after a review-time audit: {record['explanation'][:300]}"
+    kit.verifier = code
+    kit.invariants = [*kit.invariants, f"I-AUDIT [correction] {note}"]
+    correction = f"AUDIT verifier corrected during review ({record['requirement']}): {record['explanation'][:400]}"
+    kit.notes = "\n".join(filter(None, [kit.notes, correction]))
+    _save_kit(ctx, kit)
+    record["corrected"] = True
+    record["checked"] = len(jobs)
+    ctx.log(f"A5: verifier corrected after auditing {len(evidence)} disagreement(s) with the published checker")
+    rows, issues = _assess(problem, kit, report, ctx, owner=owner, cases=cases, known=known, label=label)
+    return rows, issues, record
+
+
+REPRODUCE_MAX = 3  # counterexample instances run per review
+
+
+def _reproduce(problem: Problem, kit: Kit, candidate: Candidate, critique: dict | None, ctx: Context, *,
+               label: str) -> list[dict]:
+    """Run the candidate on the counterexample instances the critique attached to its new author-owned findings
+    (REPRODUCE_RULE). A finding stays confirmed only when its instance reproduces a failure (the same
+    deterministic classification as every other case, with A5's enumeration as the expected outcome when
+    the instance is small enough); the instance is then kept as a shareable regression case. Every other
+    confirmed author finding becomes an unreproduced hypothesis. Returns one record per examined finding."""
+    if not critique:
+        return []
+    given = critique.get("instances") or []
+    records, jobs = [], []
+    folder = ctx.run_dir / "cases" / "regression"
+    signatures = _signatures(problem)
+    tiny_path = _private(ctx) / "tiny.py"
+    tiny_source = _read_text(tiny_path).strip()
+    tiny_module = _module_file(ctx, tiny_source + "\n", "tiny") if tiny_source else None
+
+    def unreproduced(finding: Finding, why: str) -> None:
+        finding.confirmed = False
+        finding.hypothesis = ((finding.hypothesis + " ") if finding.hypothesis else "") + f"[not reproduced: {why}]"
+
+    for k, finding in enumerate(critique.get("findings") or []):
+        if finding.owner not in AUTHORS or not finding.confirmed:
+            continue
+        instance = given[k] if k < len(given) else None
+        record = {"finding": k + 1, "owner": finding.owner, "observation": finding.observation[:300]}
+        if instance is None:
+            unreproduced(finding, "no counterexample instance was given")
+            records.append(record | {"reproduced": False, "why": "no instance"})
+            continue
+        if len(jobs) >= REPRODUCE_MAX:
+            unreproduced(finding, f"only {REPRODUCE_MAX} counterexamples are run per review")
+            records.append(record | {"reproduced": False, "why": "over the per-review limit"})
+            continue
+        if not _same_structure(instance, signatures):
+            unreproduced(finding, "the instance does not have the structure of the public instances")
+            records.append(record | {"reproduced": False, "why": "structure differs"})
+            continue
+        name = f"{label}_w{k + 1}"
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"{name}.json"
+        _write_json(path, instance)
+        expected = None
+        if tiny_module is not None:
+            brute = _brute(ctx, tiny_module, str(path), folder / f"{name}.solution.json")
+            if not brute.get("error"):
+                expected, _, _ = _expect_one(problem, ctx, kit.verifier, name, str(path), brute)
+        jobs.append((finding, record, Case(name=name, path=str(path.resolve()), time_limit=_tiny_limit(problem, ctx),
+                                           kind=TINY, expected=expected)))
+    if not jobs:
+        return records
+    cases = [case for _, _, case in jobs]
+    report = engine.evaluate(engine.compose(candidate.solver, candidate.strengthening), cases, slug=problem.slug,
+                             python=ctx.python, checker=problem.checker, workers=ctx.workers,
+                             keep=ctx.run_dir / "reviews" / "witnesses" / label)
+    verdicts = _verify_many(ctx, kit.verifier, [(r.case, c.path, r.solution) for c, r in zip(cases, report.results)
+                                                if r.solution]) if kit.verifier else {}
+    for (finding, record, case), r in zip(jobs, report.results):
+        _, found = _classify(r, case, verdicts.get(case.name), problem.direction, finding.owner, False)
+        defects = [i for i in found if i.kind == "defect" and i.finding.confirmed and i.finding.owner in AUTHORS]
+        outcome = {"case": case.name, "status": r.status, "objective": r.objective,
+                   "expected": (case.expected or {}).get("objective")}
+        if defects:
+            finding.witness = case.path
+            finding.observation = finding.observation.rstrip() + f" Reproduced on {case.name}: " + \
+                defects[0].finding.observation.split(": ", 1)[-1][:300]
+            regression = replace(case, kind=REGRESSION, expected={
+                "feasible": (case.expected or {}).get("feasible"), "objective": (case.expected or {}).get("objective"),
+                "why": f"reproduced counterexample of review {label}: {finding.observation[:200]}"})
+            records.append(record | {"reproduced": True, "run": outcome, "case": regression.to_dict()})
+        else:
+            unreproduced(finding, f"on {case.name} the candidate returned {r.status}"
+                                  + (f" with objective {r.objective}" if r.objective is not None else "")
+                                  + ", which establishes no defect")
+            records.append(record | {"reproduced": False, "why": "no failure", "run": outcome})
+    return records
+
+
 # ------------------------------------------------------------------------------------------ reviews
 
 
 def _finish(ctx: Context, problem: Problem, checkpoint: str, path: Path, *, subject: str, issues: list[_Issue],
             critique: dict | None, unavailable: str | None, required: tuple, evidence: dict,
             aliases: dict[str, str], untested: list[str], private: dict | None = None,
-            deterministic_only: bool = False) -> Review:
+            deterministic_only: bool = False, reproduction: list[dict] | None = None) -> Review:
+    """`reproduction` (C1-C4): the _reproduce records. Then the critique's REVISE stands only when the
+    deterministic evidence or a reproduced counterexample backs it; a reproduced counterexample alone makes
+    the decision REVISE; unreproduced findings are listed among the untested assumptions."""
     merged = _merge(issues, critique)
     decision = _decide(merged)
     evidence = dict(evidence) | {"deterministic_decision": _decide(issues)}
     if critique:
-        decision = _worst(decision, critique["decision"])
+        said = critique["decision"]
+        if reproduction is not None:
+            reproduced = [r for r in reproduction if r.get("reproduced")]
+            if reproduced:
+                said = REVISE
+            elif said == REVISE and decision != REVISE:
+                said = decision  # an unreproduced claim cannot make REVISE
+                evidence["critique_revise_unbacked"] = True
+            evidence["reproduction"] = reproduction
+            untested = list(untested) + [f"Unreproduced hypothesis ({f.owner}): {f.observation[:240]}"
+                                         for f in critique.get("findings") or []
+                                         if not f.confirmed and f.owner in AUTHORS][:6]
+            evidence["regression_cases"] = [r["case"] for r in reproduced]
+        decision = _worst(decision, said)
         evidence |= {"critique": "ok", "critique_decision": critique["decision"], "summary": critique["summary"]}
     elif not deterministic_only:
         evidence["critique"] = f"unavailable: {unavailable}"
@@ -1461,6 +1688,7 @@ def _run_review(problem: Problem, kit: Kit, formulation: Formulation | None, can
                 ctx: Context, *, checkpoint: str, required: tuple, cases=()) -> Review:
     n, path = _reserve(ctx, checkpoint)
     rows, issues = _assess(problem, kit, report, ctx, owner="A2", cases=cases)
+    rows, issues, audit = _resolve_disputes(problem, kit, report, rows, issues, ctx, owner="A2", cases=cases)
     index = _index(problem, kit, cases)
     minimized = _minimize(problem, kit, candidate, issues, ctx, ctx.run_dir / "reviews" / "witnesses" / f"{checkpoint}-{n}",
                           index)
@@ -1474,7 +1702,8 @@ def _run_review(problem: Problem, kit: Kit, formulation: Formulation | None, can
                               verifier=show_verifier), aliases)
     scrubbed = [replace(i, finding=replace(i.finding, observation=_scrub(i.finding.observation, aliases))) for i in issues]
     critique, unavailable = _critique_or_none(ctx, checkpoint, context, scrubbed, owners=("A1", "A2", "A5", "engine"),
-                                              required=required, task=TASKS[checkpoint])
+                                              required=required, task=TASKS[checkpoint] + "\n\n" + REPRODUCE_RULE)
+    reproduction = _reproduce(problem, kit, candidate, critique, ctx, label=f"{checkpoint}-{n}")
     untested = []
     if not kit.verifier:
         untested.append("A5 has no independent verifier: feasibility rests on the published checker alone.")
@@ -1484,11 +1713,12 @@ def _run_review(problem: Problem, kit: Kit, formulation: Formulation | None, can
                 "formulation_version": formulation.version if formulation else candidate.formulation_version,
                 "limits": {r["case"]: r["limit"] for r in rows if r["kind"] != STRESS},
                 "cases": _public_rows(rows, disclosed), "stress": _stress_summary(rows), "disclosed": sorted(disclosed),
-                "kit_disputes": _kit_disputes(kit), "minimized": minimized,
+                "kit_disputes": _kit_disputes(kit), "minimized": minimized, "audit": audit,
                 "deterministic": [_brief(i) for i in issues if not i.stress or i.case in disclosed]}
     return _finish(ctx, problem, checkpoint, path, subject=candidate.id, issues=issues, critique=critique,
                    unavailable=unavailable, required=required, evidence=evidence, aliases=aliases, untested=untested,
-                   private={"rows": rows, "issues": [_brief(i) | {"case": i.case} for i in issues]})
+                   private={"rows": rows, "issues": [_brief(i) | {"case": i.case} for i in issues]},
+                   reproduction=reproduction)
 
 
 def review_first_run(problem: Problem, kit: Kit, formulation: Formulation, candidate: Candidate,
@@ -1536,13 +1766,17 @@ def review_candidate(problem: Problem, kit: Kit, incumbent: Candidate, candidate
     Read from `comparison`: "candidate" and "incumbent" (Report or Report.to_dict()), or "reports"
     {candidate id: Report | dict}; every other key (the table, references, admission records) is shown to
     the critique as is."""
-    _, path = _reserve(ctx, checkpoint)
+    n, path = _reserve(ctx, checkpoint)
     owners = _origin_owners(candidate.origin)
     reports = comparison.get("reports") or {}
     mine = _as_report(comparison.get("candidate")) or _as_report(reports.get(candidate.id))
     theirs = _as_report(comparison.get("incumbent")) or _as_report(reports.get(incumbent.id))
     known = {r.case for r in theirs.results if r.ok and r.checked} if theirs else set()
     rows, issues = _assess(problem, kit, mine, ctx, owner=owners[0], cases=cases, known=known) if mine else ([], [])
+    audit = None
+    if mine:
+        rows, issues, audit = _resolve_disputes(problem, kit, mine, rows, issues, ctx, owner=owners[0], cases=cases,
+                                                known=known)
     deltas = []
     if mine and theirs:
         before = {r.case: r for r in theirs.results}
@@ -1572,15 +1806,16 @@ def review_candidate(problem: Problem, kit: Kit, incumbent: Candidate, candidate
     scrubbed = [replace(i, finding=replace(i.finding, observation=_scrub(i.finding.observation, aliases))) for i in issues]
     critique, unavailable = _critique_or_none(ctx, checkpoint, context, scrubbed,
                                               owners=("A1", "A2", "A3", "A4", "A5", "engine"), required=tuple(owners),
-                                              task=TASKS["C4" if checkpoint == "C4" else "C3"])
+                                              task=TASKS["C4" if checkpoint == "C4" else "C3"] + "\n\n" + REPRODUCE_RULE)
+    reproduction = _reproduce(problem, kit, candidate, critique, ctx, label=f"{checkpoint}-{n}")
     untested = [] if mine else ["The comparison carried no per-case report: A5 could not re-verify the candidate's solutions."]
     evidence = {"problem": problem.slug, "candidate": candidate.id, "incumbent": incumbent.id, "origin": candidate.origin,
                 "cases": _public_rows(rows, disclosed), "stress": _stress_summary(rows), "disclosed": sorted(disclosed),
                 "changes": [d for d in deltas if d["kind"] != STRESS][:30], "surprising_gains": surprising[:10],
-                "deterministic": [_brief(i) for i in issues if not i.stress or i.case in disclosed]}
+                "audit": audit, "deterministic": [_brief(i) for i in issues if not i.stress or i.case in disclosed]}
     return _finish(ctx, problem, checkpoint, path, subject=candidate.id, issues=issues, critique=critique,
                    unavailable=unavailable, required=tuple(owners), evidence=evidence, aliases=aliases, untested=untested,
-                   private={"rows": rows, "changes": deltas})
+                   private={"rows": rows, "changes": deltas}, reproduction=reproduction)
 
 
 def _refutation(evidence) -> tuple[bool, str | None]:
@@ -1686,6 +1921,8 @@ def review_release(problem: Problem, kit: Kit, candidate: Candidate, native: Rep
     check. Mostly deterministic; PASS or REVISE (revert to the last verified version)."""
     _, path = _reserve(ctx, "C5")
     rows, issues = _assess(problem, kit, native, ctx, owner="A2", cases=cases, label="[native] ")
+    rows, issues, audit = _resolve_disputes(problem, kit, native, rows, issues, ctx, owner="A2", cases=cases,
+                                            label="[native] ")
     if docker is not None:
         docker_rows, docker_issues = _assess(problem, kit, docker, ctx, owner="A2", cases=cases, label="[docker] ")
         rows += [r | {"run": "docker"} for r in docker_rows]
@@ -1724,7 +1961,7 @@ def review_release(problem: Problem, kit: Kit, candidate: Candidate, native: Rep
     evidence = {"problem": problem.slug, "candidate": candidate.id, "package_digest": digest(source),
                 "cases": _public_rows(rows, disclosed), "stress": _stress_summary([r for r in rows if r.get("run") != "docker"]),
                 "disclosed": sorted(disclosed), "dependencies": dependency, "docker": docker is not None,
-                "kit_disputes": _kit_disputes(kit),
+                "kit_disputes": _kit_disputes(kit), "audit": audit,
                 "deterministic": [_brief(i) for i in issues if not i.stress or i.case in disclosed]}
     return _finish(ctx, problem, "C5", path, subject=candidate.id, issues=issues, critique=None, unavailable=None,
                    required=(), evidence=evidence, aliases=_aliases(kit, disclosed, cases), untested=untested,

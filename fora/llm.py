@@ -64,19 +64,29 @@ def _post(model: str, messages: list[dict], reasoning: str | None, timeout: floa
     return text, body.get("usage") or {}
 
 
+MIN_CALL_S = 30.0  # the shortest request timeout worth sending when a deadline is near
+
+
 def chat(role: str, messages: list[dict], *, models: list[str], record: Path | None = None,
-         reasoning: str | None = None, timeout: float = 900, retries: int = 2, **kw) -> tuple[str, str]:
-    """Ask the first model that answers. Returns (reply, model). Raises LLMError if all fail."""
+         reasoning: str | None = None, timeout: float = 900, retries: int = 2, deadline: float | None = None,
+         **kw) -> tuple[str, str]:
+    """Ask the first model that answers. Returns (reply, model). Raises LLMError if all fail.
+    `deadline` (epoch seconds): no attempt starts after it and each request's timeout ends at it (at least
+    MIN_CALL_S), so a slow or hung endpoint cannot hold the caller past its budget."""
     errors = []
     for model in models:
         for attempt in range(retries + 1):
             start = time.time()
+            if deadline is not None and start >= deadline:
+                raise LLMError(f"{role}: deadline reached before a model answered" +
+                               (": " + " | ".join(errors[-4:]) if errors else ""))
+            limit = timeout if deadline is None else min(timeout, max(MIN_CALL_S, deadline - start))
             row = {"time": start, "role": role, "model": model, "messages": messages}
             try:
                 if _responder is not None:
                     text, usage = _responder(role, messages, model), {}
                 else:
-                    text, usage = _post(model, messages, reasoning, timeout, **kw)
+                    text, usage = _post(model, messages, reasoning, limit, **kw)
                 if not isinstance(text, str) or not text.strip():
                     raise LLMError("empty reply")
                 if len(text.encode()) > MAX_REPLY_BYTES:
@@ -95,7 +105,10 @@ def chat(role: str, messages: list[dict], *, models: list[str], record: Path | N
                 transient = not isinstance(error, urllib.error.HTTPError) or error.code in (429, 500, 502, 503, 504)
                 if not transient:
                     break
-                time.sleep(min(60, 5 * 2**attempt))
+                pause = min(60, 5 * 2**attempt)
+                if deadline is not None:
+                    pause = min(pause, max(0.0, deadline - time.time()))
+                time.sleep(pause)
                 continue
             row |= {"reply": text, "usage": usage, "seconds": round(time.time() - start, 2)}
             if record:

@@ -144,6 +144,38 @@ def _claimed(path: Path | None) -> float | None:
     return float(value)
 
 
+CONTAINER_PREFIX = "frontieror-"  # the starter names its solver and checker containers frontieror-<hex>
+
+
+def _under(path: str, folder: Path) -> bool:
+    try:
+        return Path(path).resolve().is_relative_to(folder)
+    except (OSError, ValueError):
+        return False
+
+
+def cleanup(folder: Path) -> list[str]:
+    """Kill the starter's running containers that bind-mount anything under `folder` (a run directory whose
+    coordinator was killed mid-replay: `docker kill` of the CLI process does not stop its container).
+    Containers of other problems are left alone. Returns the killed container ids."""
+    folder = Path(folder).resolve()
+    listed = subprocess.run(["docker", "ps", "-q", "--filter", f"name={CONTAINER_PREFIX}"], capture_output=True,
+                            text=True, timeout=30, check=False)
+    ids = listed.stdout.split() if listed.returncode == 0 else []
+    if not ids:
+        return []
+    inspected = subprocess.run(["docker", "inspect", *ids], capture_output=True, text=True, timeout=60, check=False)
+    try:
+        containers = json.loads(inspected.stdout or "[]")
+    except ValueError:
+        return []
+    victims = [c["Id"] for c in containers if isinstance(c, dict) and c.get("Id")
+               and any(_under(m.get("Source") or "", folder) for m in c.get("Mounts") or [])]
+    if victims:
+        subprocess.run(["docker", "kill", *victims], capture_output=True, timeout=120, check=False)
+    return victims
+
+
 def _remove(folder: Path) -> None:
     """rmtree that also removes the read-only folders the starter's workspaces leave behind."""
     def unlock(function, path, _error):

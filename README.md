@@ -110,6 +110,9 @@ keeps its improvement time), `final_testing_minutes` reserved for the release ch
 `formulation_revisions` per C0 loop, `same_failure_limit`, search iterations, `patience` and the smallest
 quality gain that counts (`threshold`). When the deadline nears, the coordinator stops generating and
 verifies and releases the incumbent. A problem with no verified baseline is recorded as unresolved.
+Model calls stop at the deadline too. As a last resort `fora.run` kills a coordinator phase that is still
+running 15 minutes after its unspent budget plus the release reserve (with every process it started and the
+Docker containers working on its run folder) and records the kill in its `state.json`; the other problems go on.
 
 ## Run layout
 

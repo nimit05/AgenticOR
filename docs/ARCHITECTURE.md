@@ -72,6 +72,8 @@ seeds and checkpoints. Each problem has its own run folder.
 |---|---|
 | A5 starts from the problem only, before seeing A1's model or A2's code | `a5.prepare(problem, ctx)` runs in parallel with `a1.formulate`; the kit is frozen in `a5_private/coordinator-kit.json` |
 | Independent objective and invariants; run the published checker too | A5's verifier (`a5.verify`); the engine always runs the published checker |
+| Checks disagree: investigate before accepting; a wrong test is corrected against its requirement | The checker judges A5's enumerated tiny solutions with the verifier's recomputed `objective_value` (decisions, not brute-force arithmetic); a brute force whose objective still disagrees with checker and verifier gets one repair (`a5._fix_tiny`). Disagreements are audited at prepare time on those solutions, and again in any review whose evidence shows a verifier-vs-checker disagreement (`a5._resolve_disputes`, once per verifier version, role `a5:audit`): a corrected verifier is adopted only if it agrees with the checker on the disputed solutions and on every enumerated tiny solution; the kit is updated (`I-AUDIT` invariant, notes) and the evidence reassessed. Otherwise the disagreement stays a HOLD |
+| Revise means a reproducible defect | A critique finding about the candidate that the run evidence does not show must carry a counterexample `instance`; `a5._reproduce` runs the candidate, the checker, A5's verifier and A5's enumeration on it. A reproduced failure confirms the finding and becomes a permanent `regression` case (`_Run.keep_witnesses`); an unreproduced one is recorded as a hypothesis (`untested`) and cannot make the decision REVISE |
 | Cross-review of each deliverable | C0 `review_formulation` (A1), C1/C2 `review_first_run`/`review_baseline` (A2), C3 `review_candidate` (A3), C4 `review_validity` + `review_candidate` with a module (A4, A2+A4), C5 `review_release` |
 | Bind each decision to part, version, hash, author, reviewer, tests | A5 writes the review record `reviews/C<k>-<n>.json` (next free number, held-out names aliased); `_Run.review` finds it and writes `reviews/C<k>-<n>.binding.json` (checkpoint, subject id, author, author and reviewer models, `same_model`, formulation version, phase, time) and a history entry; when A5 wrote no record (an error), the coordinator writes it |
 | A changed artifact needs a new review | Every new candidate id (hash of solver + module) goes through C1/C2 or C3/C4 and C5 again |
@@ -88,7 +90,8 @@ Checkpoint table:
 | C4 | each A4 family left `open` by certification; a proposed winner with an A4 module | Family PASS -> `proved`; otherwise the module stays a hypothesis. Winner: as C3 |
 | C5 | every release (the baseline early, then each promoted winner) | PASS + gate (public natively, Docker replay, dependencies): write the release. Otherwise: baseline -> back to A2; promoted winner -> revert to the last verified version |
 
-C1/C2 routing (`_Run.develop`), from the review's owners:
+C1/C2 routing (`_Run.develop`), from the owners of the review's confirmed findings (`_Run.owners`; not the
+feedback keys, since A5 writes feedback for both A1 and A2 at every C1):
 
 | Owners | Action |
 |---|---|
@@ -151,7 +154,7 @@ Data separation as enforced by the coordinator:
 | Redirect A4's allocation when it cannot help | `a4.applicable` false -> A3 |
 | Repeated failure | `same_failure_limit` -> back to the reviewed model -> next method; incumbent preserved |
 | Plateau | A3/A4 `patience` (early stop inside the searches) |
-| Deadline | `BudgetExceeded` in any stage stops generation; the incumbent is verified and released if it has not been; a problem without a verified baseline is `unresolved` |
+| Deadline | `BudgetExceeded` in any stage stops generation; the incumbent is verified and released if it has not been; a problem without a verified baseline is `unresolved`. Model calls end at the budget deadline (`llm.chat(deadline=)`: no attempt starts after it, each request times out at it), and `fora.run` kills a coordinator still running `compute_minutes` (unspent) + `final_testing_minutes` + 15 min after its start, with every process below it and the Docker containers working on its run folder (`docker_gate.cleanup`); the kill is recorded in `state.json` |
 
 ## Section 9 · Main Track boundary
 

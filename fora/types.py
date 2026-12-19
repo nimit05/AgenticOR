@@ -427,10 +427,16 @@ class Context:
 
         self.budget.charge(role)
         base = role.split(":")[0]
-        reply, _model = llm.chat(
-            role, messages, models=self.settings.models(base), record=self.record,
-            reasoning=self.settings.reasoning, **kw,
-        )
+        kw.setdefault("deadline", self.budget.deadline)  # a slow endpoint cannot hold the problem past its budget
+        try:
+            reply, _model = llm.chat(
+                role, messages, models=self.settings.models(base), record=self.record,
+                reasoning=self.settings.reasoning, **kw,
+            )
+        except llm.LLMError as error:
+            if self.budget.remaining_s() <= 0:
+                raise BudgetExceeded(f"wall-clock budget spent during a {base} model call: {error}") from error
+            raise
         return reply
 
     def save(self, name: str, data: Any) -> Path:

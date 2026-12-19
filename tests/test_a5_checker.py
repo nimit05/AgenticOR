@@ -252,6 +252,23 @@ class TestPrepare(A5Base):
         self.assertNotIn("DISAGREE", kit.notes)
         self.assertFalse(any(c.expected.get("disputed") for c in kit.tiny))
 
+    def test_brute_force_with_a_misread_objective_is_repaired_once(self):
+        # brute_force reports twice the value: the checker judges the decisions with the verifier's objective, so
+        # nothing looks infeasible, and the objective mismatch triggers one repair of the tiny module
+        doubled = GOOD_TINY.replace('"objective": float(best)', '"objective": 2.0 * best').replace(
+            '"objective_value": float(best)', '"objective_value": 2.0 * best')
+        self.assertNotEqual(doubled, GOOD_TINY)
+        ctx = self.ctx({"a5:verifier": [kit_reply()], "a5:tiny": [fenced(doubled), fenced(GOOD_TINY)]})
+        kit = a5.prepare(self.problem, ctx)
+        tiny_requests = [m for role, m, _ in self.script.requests if role == "a5:tiny"]
+        self.assertEqual(len(tiny_requests), 2)
+        self.assertIn("brute_force reports", tiny_requests[1][-1]["content"])
+        self.assertNotIn("DISAGREE", kit.notes)
+        self.assertIn("REPAIRED brute_force objective", kit.notes)
+        optima = {c.name: c.expected["objective"] for c in kit.tiny}
+        self.assertEqual(optima["a5_greedy_trap"], 10.0)
+        self.assertTrue(all(c.expected["feasible"] is True for c in kit.tiny))
+
     def test_audit_can_correct_the_verifier_with_a_reason(self):
         ctx = self.ctx({"a5:verifier": [kit_reply(STRICT_VERIFIER)], "a5:tiny": [fenced(GOOD_TINY)],
                         "a5:audit": [as_json({"verdict": "verifier_wrong", "requirement": "I1",
@@ -262,6 +279,7 @@ class TestPrepare(A5Base):
         self.assertIn("AUDIT verifier corrected", kit.notes)
         self.assertIn("earlier disagreements", kit.notes)
         self.assertEqual(kit.verifier.strip(), GOOD_VERIFIER.strip())
+        self.assertTrue(kit.invariants[-1].startswith("I-AUDIT [correction] I1"))  # the stale invariant is amended
 
     def test_malformed_reply_is_re_asked_with_the_reason(self):
         ctx = self.ctx({"a5:verifier": ["no blocks at all", kit_reply()], "a5:tiny": [fenced(GOOD_TINY)]})
@@ -356,15 +374,91 @@ class TestReviews(A5Base):
         prompt = json.dumps(script.requests[0][1])
         self.assertIn("def solve", prompt)  # from C1 on the critique sees the candidate code
 
+    def test_c1_unreproduced_critique_claims_cannot_revise(self):
+        kit, ctx = self.kit()
+        report = self.run_candidate(FEASIBLE, [self.problem.public[0], *kit.tiny], ctx)
+        holds = {"capacity": 4, "items": [{"id": 0, "weight": 2, "value": 3}, {"id": 1, "weight": 2, "value": 3}]}
+        script = Script({"a5:c1": [critique("REVISE", feedback={"A1": "No change.", "A2": "Guard the overflow."}, findings=[
+            {"owner": "A2", "observation": "an absurdly large value would overflow", "severity": "critical",
+             "confirmed": True, "retest": "value 10**309"},
+            {"owner": "A2", "observation": "two equal items might be mishandled", "severity": "major",
+             "confirmed": True, "retest": "run it", "instance": holds}])]})
+        llm.set_responder(script)
+        review = a5.review_first_run(self.problem, kit, formulation(), Candidate(FEASIBLE, "A2"), report, ctx)
+        self.assertEqual(review.decision, PASS)
+        self.assertTrue(review.evidence["critique_revise_unbacked"])
+        self.assertEqual([r["reproduced"] for r in review.evidence["reproduction"]], [False, False])
+        claims = [f for f in review.findings if f.owner == "A2" and "overflow" in f.observation or "equal" in f.observation]
+        self.assertTrue(claims and not any(f.confirmed for f in claims))
+        self.assertTrue(any(u.startswith("Unreproduced hypothesis") for u in review.untested))
+        self.assertEqual(review.evidence["regression_cases"], [])
+        self.assertIn("Reproduction rule", json.dumps(script.requests[0][1]))
+
+    def test_c1_reproduced_counterexample_confirms_and_becomes_regression(self):
+        kit, ctx = self.kit()
+        crashy = GREEDY.replace("LIMIT", "4")  # crashes on five or more items
+        report = self.run_candidate(crashy, [self.problem.public[0], *kit.tiny], ctx)
+        five = {"capacity": 6, "items": [{"id": i, "weight": 2, "value": i + 1} for i in range(5)]}
+        llm.set_responder(Script({"a5:c1": [critique("PASS", feedback={"A1": "No change.", "A2": "Size guard."}, findings=[
+            {"owner": "A2", "observation": "solve raises on five items", "severity": "critical", "confirmed": True,
+             "retest": "five items", "instance": five}])]}))
+        review = a5.review_first_run(self.problem, kit, formulation(), Candidate(crashy, "A2"), report, ctx)
+        self.assertEqual(review.decision, REVISE)
+        record = review.evidence["reproduction"][0]
+        self.assertTrue(record["reproduced"])
+        self.assertEqual(record["run"]["status"], CRASH)
+        case = Case.from_dict(review.evidence["regression_cases"][0])
+        self.assertEqual(case.kind, REGRESSION)
+        self.assertEqual(case.expected["objective"], 12.0)  # A5's enumeration: items 2, 3, 4
+        self.assertTrue(Path(case.path).is_file() and "cases/regression" in case.path)
+        claim = next(f for f in review.findings if "five items" in f.observation)
+        self.assertTrue(claim.confirmed)
+        self.assertEqual(claim.witness, case.path)
+
     def test_c1_checker_and_verifier_disagree_holds(self):
         kit, ctx = self.kit(STRICT_VERIFIER)
         report = self.run_candidate(FEASIBLE, [self.problem.public[0], *kit.tiny], ctx)
-        llm.set_responder(Script({"a5:c1": [critique("PASS")]}))
+        script = Script({"a5:c1": [critique("PASS"), critique("PASS")], "a5:audit": [as_json(
+            {"verdict": "unclear", "requirement": "I1", "explanation": "scripted"})]})
+        llm.set_responder(script)
         review = a5.review_first_run(self.problem, kit, formulation(), Candidate(FEASIBLE, "A2"), report, ctx)
         self.assertEqual(review.decision, HOLD)
         held = [f for f in review.findings if "checks disagree" in f.observation]
         self.assertTrue(held and all(f.owner == "A5" for f in held))
         self.assertTrue(review.evidence["kit_disputes"])
+        self.assertEqual(review.evidence["audit"]["verdict"], "unclear")
+        self.assertFalse(review.evidence["audit"]["corrected"])
+        self.assertIn("a candidate solver under review", json.dumps(script.requests[0][1]))
+        again = a5.review_first_run(self.problem, kit, formulation(), Candidate(FEASIBLE, "A2"), report, ctx)
+        self.assertEqual(again.evidence["audit"]["verdict"], "already audited")  # one audit per verifier version
+        self.assertEqual([r for r, _, _ in script.requests].count("a5:audit"), 1)
+
+    def test_review_time_audit_corrects_a_misread_verifier(self):
+        kit, ctx = self.kit(STRICT_VERIFIER)
+        report = self.run_candidate(FEASIBLE, [self.problem.public[0], *kit.tiny], ctx)
+        llm.set_responder(Script({"a5:audit": [as_json({"verdict": "verifier_wrong", "requirement": "I1",
+                                                        "explanation": "at most allows equality"}) + "\n\n" + fenced(GOOD_VERIFIER)],
+                                  "a5:c1": [critique("PASS")]}))
+        review = a5.review_first_run(self.problem, kit, formulation(), Candidate(FEASIBLE, "A2"), report, ctx)
+        self.assertTrue(review.evidence["audit"]["corrected"])
+        self.assertEqual(review.decision, PASS)
+        self.assertFalse([f for f in review.findings if "checks disagree" in f.observation])
+        self.assertEqual(kit.verifier, GOOD_VERIFIER.strip() + "\n")  # the caller's kit carries the correction
+        self.assertTrue(any(i.startswith("I-AUDIT") for i in kit.invariants))
+        self.assertEqual(a5.load_kit(ctx.run_dir).verifier, kit.verifier)
+
+    def test_review_time_audit_rejects_a_correction_that_still_disagrees(self):
+        kit, ctx = self.kit(STRICT_VERIFIER)
+        report = self.run_candidate(FEASIBLE, [self.problem.public[0], *kit.tiny], ctx)
+        worse = GOOD_VERIFIER.replace("float(sum(", "1.0 + float(sum(")  # feasible verdicts now, wrong objective
+        llm.set_responder(Script({"a5:audit": [as_json({"verdict": "verifier_wrong", "requirement": "I1",
+                                                        "explanation": "x"}) + "\n\n" + fenced(worse)],
+                                  "a5:c1": [critique("PASS")]}))
+        review = a5.review_first_run(self.problem, kit, formulation(), Candidate(FEASIBLE, "A2"), report, ctx)
+        self.assertFalse(review.evidence["audit"]["corrected"])
+        self.assertIn("still disagrees", review.evidence["audit"]["why"])
+        self.assertEqual(review.decision, HOLD)
+        self.assertEqual(kit.verifier, STRICT_VERIFIER.strip() + "\n")
 
     def test_c1_infeasible_solution_accepted_by_a_lax_checker(self):
         folder = self.tmp / "laxknap"

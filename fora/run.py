@@ -26,6 +26,18 @@ from fora import problem as problem_loader
 from fora.coordinator import STATE, algorithm_python, latest_run, parse_sets
 
 _print_lock = threading.Lock()
+WATCHDOG_SLACK_S = 900.0  # beyond budget + release reserve before a coordinator counts as hung
+_live: dict[int, tuple[subprocess.Popen, Path]] = {}  # running coordinators (their own sessions: Ctrl+C misses them)
+_live_lock = threading.Lock()
+
+
+def stop_all() -> None:
+    """Kill every running coordinator and what it started (fora.run was interrupted)."""
+    with _live_lock:
+        running = list(_live.values())
+    for process, run_dir in running:
+        if process.poll() is None:
+            _kill_coordinator(process, run_dir)
 
 
 def ensure_environment(root: Path, data_dir: Path, log=print) -> str:
@@ -45,9 +57,62 @@ def _say(line: str) -> None:
         print(line, flush=True)
 
 
+def phase_timeout(settings, run_dir: Path) -> float:
+    """Hard wall-clock limit for one coordinator phase: the problem's unspent compute budget, plus the
+    release reserve (a C5 that starts late may extend past the deadline by that much), plus WATCHDOG_SLACK_S
+    for an in-flight model call or Docker replay. The coordinator stops itself well before this; the
+    watchdog only catches a hang."""
+    budget_s = 60.0 * float(settings.budget.get("compute_minutes", 100))
+    spent = 0.0
+    try:
+        spent = float(((json.loads((run_dir / STATE).read_text()).get("clock") or {}).get("spent_s")) or 0.0)
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+    reserve = 60.0 * float(settings.budget.get("final_testing_minutes", 0))
+    return max(0.0, budget_s - spent) + reserve + WATCHDOG_SLACK_S
+
+
+def _kill_coordinator(process: subprocess.Popen, run_dir: Path) -> None:
+    """SIGKILL the coordinator and every process below it (solver runs, A5 helpers and OpenEvolve workers
+    start their own sessions, so the tree is collected before the kill), then stop Docker containers still
+    working on this run's files."""
+    from fora.evolve_run import kill_tree
+
+    kill_tree(process.pid)
+    try:
+        from fora import docker_gate
+
+        docker_gate.cleanup(run_dir)
+    except Exception as error:  # noqa: BLE001 - best effort; the containers also stop at their own time limits
+        _say(f"Docker cleanup for {run_dir} failed: {type(error).__name__}: {error}")
+
+
+def _mark_killed(run_dir: Path, phase: str, seconds: float) -> None:
+    """Record a watchdog kill in the run's state (the coordinator could not)."""
+    path = run_dir / STATE
+    try:
+        state = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return
+    reason = f"{phase} phase killed by the watchdog after {seconds / 60:.1f} min (hung)"
+    state.setdefault("unresolved", []).append(reason)
+    clock = state.setdefault("clock", {})
+    if clock.get("phase_started"):
+        clock["spent_s"] = round(float(clock.get("spent_s") or 0.0) + time.time() - float(clock["phase_started"]), 1)
+        clock["phase_started"] = None
+    incumbent = state.get("incumbent") or {}
+    state["status"] = "released" if incumbent.get("released") else "verified" if incumbent else "unresolved"
+    state.setdefault("history", []).append({"time": round(time.time(), 3), "phase": phase, "stage": "watchdog",
+                                            "event": "killed", "why": reason})
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, indent=2, default=str))
+    os.replace(tmp, path)
+
+
 def run_coordinator(slug: str, phase: str, *, root: Path, run_id: str, python: str, data: str | None,
-                    sets: list[str], out: Path) -> int:
-    """One coordinator process; its output is shown with a [slug] prefix and saved to `out`."""
+                    sets: list[str], out: Path, timeout: float | None = None) -> int:
+    """One coordinator process; its output is shown with a [slug] prefix and saved to `out`. After `timeout`
+    seconds the process and everything it started are killed (a hang never blocks the other problems)."""
     command = [sys.executable, "-m", "fora.coordinator", slug, "--phase", phase, "--run-id", run_id,
                "--python", python]
     if data:
@@ -57,33 +122,64 @@ def run_coordinator(slug: str, phase: str, *, root: Path, run_id: str, python: s
     out.parent.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, PYTHONUNBUFFERED="1")
     prefix = f"[{slug}]"
+    killed = threading.Event()
+    start = time.time()
     with out.open("a") as saved:
         with subprocess.Popen(command, cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                              text=True, errors="replace", bufsize=1) as process:
-            assert process.stdout is not None
-            for line in process.stdout:
-                line = line.rstrip("\n")
-                shown = line if line.startswith(prefix) else f"{prefix} {line}"
-                _say(shown)
-                saved.write(shown + "\n")
-                saved.flush()
-            code = process.wait()
-    _say(f"{prefix} {phase} phase exited with code {code}")
+                              text=True, errors="replace", bufsize=1, start_new_session=True) as process:
+            def watchdog() -> None:
+                killed.set()
+                _say(f"{prefix} {phase} phase still running after {timeout / 60:.1f} min: killing it")
+                _kill_coordinator(process, out.parent)
+
+            timer = threading.Timer(timeout, watchdog) if timeout else None
+            if timer:
+                timer.daemon = True
+                timer.start()
+            with _live_lock:
+                _live[process.pid] = (process, out.parent)
+            try:
+                assert process.stdout is not None
+                for line in process.stdout:
+                    line = line.rstrip("\n")
+                    shown = line if line.startswith(prefix) else f"{prefix} {line}"
+                    _say(shown)
+                    saved.write(shown + "\n")
+                    saved.flush()
+                code = process.wait()
+            finally:
+                if timer:
+                    timer.cancel()
+                with _live_lock:
+                    _live.pop(process.pid, None)
+    if killed.is_set():
+        _mark_killed(out.parent, phase, time.time() - start)
+    _say(f"{prefix} {phase} phase exited with code {code}" + (" (killed by the watchdog)" if killed.is_set() else ""))
     return code
 
 
 def run_pass(phase: str, slugs: list[str], *, root: Path, runs_dir: Path, run_ids: dict[str, str], python: str,
-             data: str | None, sets: list[str], concurrency: int) -> dict[str, int]:
+             data: str | None, sets: list[str], concurrency: int, settings=None) -> dict[str, int]:
     def one(slug: str) -> int:
         try:
+            run_dir = runs_dir / slug / run_ids[slug]
+            timeout = phase_timeout(settings, run_dir) if settings is not None else None
             return run_coordinator(slug, phase, root=root, run_id=run_ids[slug], python=python, data=data, sets=sets,
-                                   out=runs_dir / slug / run_ids[slug] / f"{phase}.out")
+                                   out=run_dir / f"{phase}.out", timeout=timeout)
         except Exception as error:  # a launcher failure for one problem never stops the others
             _say(f"[{slug}] could not run the {phase} phase: {type(error).__name__}: {error}")
             return -1
 
     with ThreadPoolExecutor(max_workers=max(1, concurrency)) as pool:
-        return dict(zip(slugs, pool.map(one, slugs), strict=True))
+        futures = [pool.submit(one, slug) for slug in slugs]
+        try:
+            return {slug: future.result() for slug, future in zip(slugs, futures, strict=True)}
+        except KeyboardInterrupt:
+            _say("Interrupted: stopping every coordinator")
+            for future in futures:
+                future.cancel()
+            stop_all()
+            raise
 
 
 # ------------------------------------------------------------------------------------------- summary
@@ -249,7 +345,7 @@ def main(argv=None) -> None:
     for phase in phases:
         _say(f"=== pass: {phase} ===")
         codes = run_pass(phase, slugs, root=root, runs_dir=settings.runs_dir, run_ids=run_ids, python=python,
-                         data=args.data, sets=sets, concurrency=concurrency)
+                         data=args.data, sets=sets, concurrency=concurrency, settings=settings)
         for slug, code in codes.items():
             exits[slug][phase] = code
     summary = summarize(settings.runs_dir, slugs, run_ids, exits)

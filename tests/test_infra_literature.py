@@ -132,6 +132,14 @@ class LiteratureTest(unittest.TestCase):
         self.assertNotIn("openalex", {r["source"] for r in results})
         self.assertTrue(any("openalex failed" in line for line in self.logs))
 
+    def test_a_service_failing_repeatedly_is_skipped(self):
+        net = FakeNet(fail={"export.arxiv.org"})  # e.g. timing out on every request
+        results = self.search(net, queries=["q one", "q two", "q three", "q four"])
+        self.assertTrue(results)
+        self.assertEqual(sum(h == "export.arxiv.org" for h, *_ in net.requests), literature.MAX_FAILURES)
+        self.assertEqual(sum(h == "api.openalex.org" for h, *_ in net.requests), 4)
+        self.assertTrue(any("arxiv failed 2 times in a row" in line for line in self.logs))
+
     def test_rate_limits(self):
         net = FakeNet(limited={"api.semanticscholar.org": 1})  # one 429, then the retry succeeds
         results = self.search(net)

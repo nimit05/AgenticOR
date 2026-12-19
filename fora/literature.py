@@ -30,6 +30,9 @@ _ATOM = "{http://www.w3.org/2005/Atom}"
 _ARXIV = "{http://arxiv.org/schemas/atom}"
 
 
+MAX_FAILURES = 2  # consecutive failures of one service before the search stops asking it
+
+
 class _RateLimited(RuntimeError):
     pass
 
@@ -44,16 +47,22 @@ def search(queries: list[str], *, per_query: int = 5, timeout: float = 20, log=p
 
     def run(name: str) -> list[dict]:
         found: list[dict] = []
+        failures = 0
         for i, query in enumerate(queries):
             if i:
                 time.sleep(PAUSE_S[name])
             try:
                 found += services[name](query, per_query, timeout)
+                failures = 0
             except _RateLimited:
                 log(f"literature: {name} is rate limiting anonymous requests; skipping it for this search")
                 break
             except Exception as error:  # one service's failure never fails the search
+                failures += 1
                 log(f"literature: {name} failed for {query!r}: {type(error).__name__}: {str(error)[:160]}")
+                if failures >= MAX_FAILURES:  # e.g. timing out: do not wait on it for every query
+                    log(f"literature: {name} failed {failures} times in a row; skipping it for this search")
+                    break
         return found
 
     with ThreadPoolExecutor(max_workers=len(services)) as pool:

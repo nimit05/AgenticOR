@@ -1,6 +1,7 @@
 """fora.run summary and the coordinator's command-line context, on fake run folders. Owner: COORD."""
 
 import json
+import os
 import shutil
 import tempfile
 import time
@@ -118,6 +119,92 @@ class RunPassTests(unittest.TestCase):
         self.assertEqual(out.read_text().splitlines(), ["[alpha] already prefixed", "[alpha] raw line"])
         self.assertEqual(commands[0][1:], ["-m", "fora.coordinator", "alpha", "--phase", "baseline", "--run-id", "r1",
                                            "--python", "py", "--set", "run.docker=false"])
+
+    def test_hung_coordinator_is_killed_with_its_process_tree(self):
+        tmp = Path(tempfile.mkdtemp(prefix="fora-hang-"))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        run_dir = tmp / "alpha" / "r1"
+        run_dir.mkdir(parents=True)
+        coordinator.save_state(run_dir, coordinator.new_state("alpha", "r1")
+                               | {"status": "running", "clock": {"spent_s": 10.0, "phase_started": time.time()}})
+        pid_file = tmp / "child.pid"
+        script = tmp / "hang.py"
+        # A stand-in coordinator that starts a child in its own session (as solver runs do) and hangs.
+        script.write_text(
+            "import subprocess, sys, time\n"
+            f"child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(600)'], start_new_session=True)\n"
+            f"open({str(pid_file)!r}, 'w').write(str(child.pid))\n"
+            "print('started', flush=True)\n"
+            "time.sleep(600)\n")
+        original_popen = run.subprocess.Popen
+
+        def popen(command, *args, **kw):  # only the coordinator is replaced (the watchdog itself runs ps)
+            if "fora.coordinator" in command:
+                return original_popen([algo_python(), str(script)], *args, **kw)
+            return original_popen(command, *args, **kw)
+
+        start = time.time()
+        with mock.patch.object(run.subprocess, "Popen", side_effect=popen), \
+                mock.patch("fora.docker_gate.cleanup", return_value=[]) as cleanup:
+            code = run.run_coordinator("alpha", "baseline", root=tmp, run_id="r1", python="py", data=None, sets=[],
+                                       out=run_dir / "baseline.out", timeout=3)
+        self.assertLess(time.time() - start, 60)
+        self.assertNotEqual(code, 0)
+        cleanup.assert_called_once()
+        child = int(pid_file.read_text())
+        for _ in range(50):  # the orphaned child is killed too
+            try:
+                os.kill(child, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.1)
+        else:
+            os.kill(child, 9)
+            self.fail("the coordinator's child survived the watchdog")
+        state = json.loads((run_dir / "state.json").read_text())
+        self.assertEqual(state["status"], "unresolved")
+        self.assertIn("killed by the watchdog", state["unresolved"][-1])
+        self.assertIsNone(state["clock"]["phase_started"])
+        self.assertGreater(state["clock"]["spent_s"], 10.0)
+
+    def test_interrupt_stops_running_coordinators(self):
+        import threading
+
+        tmp = Path(tempfile.mkdtemp(prefix="fora-stop-"))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        script = tmp / "hang.py"
+        script.write_text("import time\nprint('started', flush=True)\ntime.sleep(600)\n")
+        original_popen = run.subprocess.Popen
+
+        def popen(command, *args, **kw):
+            if "fora.coordinator" in command:
+                return original_popen([algo_python(), str(script)], *args, **kw)
+            return original_popen(command, *args, **kw)
+
+        codes = []
+        with mock.patch.object(run.subprocess, "Popen", side_effect=popen), \
+                mock.patch("fora.docker_gate.cleanup", return_value=[]):
+            worker = threading.Thread(target=lambda: codes.append(run.run_coordinator(
+                "alpha", "baseline", root=tmp, run_id="r1", python="py", data=None, sets=[],
+                out=tmp / "alpha" / "r1" / "baseline.out")))
+            worker.start()
+            for _ in range(100):
+                if run._live:
+                    break
+                time.sleep(0.05)
+            run.stop_all()
+            worker.join(30)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(codes, [-9])
+        self.assertFalse(run._live)
+
+    def test_phase_timeout_covers_the_unspent_budget_and_the_reserve(self):
+        tmp = Path(tempfile.mkdtemp(prefix="fora-timeout-"))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        settings = config.load(overrides={"budget": {"compute_minutes": 100, "final_testing_minutes": 15}})
+        self.assertEqual(run.phase_timeout(settings, tmp), 115 * 60 + run.WATCHDOG_SLACK_S)
+        coordinator.save_state(tmp, coordinator.new_state("alpha", "r1") | {"clock": {"spent_s": 1800.0}})
+        self.assertEqual(run.phase_timeout(settings, tmp), 85 * 60 + run.WATCHDOG_SLACK_S)
 
 
 class ContextTests(unittest.TestCase):
