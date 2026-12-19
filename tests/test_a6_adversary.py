@@ -234,6 +234,16 @@ class AnalysisAndBuildTest(Base):
         self.assertIn("not enough time left", " ".join(out["notes"]))
         self.assertTrue(all(r["round"] == 0 for r in out["rows"]))
 
+    def test_outcomes_during_a_host_sleep_are_not_defeats(self):
+        from unittest import mock
+        ctx = self.ctx(adversary=QUICK | {"rounds": 0})
+        with mock.patch.object(a6, "_slept", return_value=900.0):
+            out = a6.challenge(self.problem, ctx, a6.Spec(features=[]), KNOB_GEN, engine.compose(FRAGILE),
+                               out_dir=self.tmp / "adv", seed=1)
+        self.assertTrue(out["rows"] and all(r["defeat"] is None and r["suspect"] for r in out["rows"]))
+        self.assertEqual(out["train"], [])
+        self.assertIn("the host slept 900 s", " ".join(out["notes"]))
+
     def test_analysis_failure_falls_back_to_schema_features(self):
         ctx = self.ctx({"a6:analysis": ["no idea", "still no idea"]})
         spec = a6.analyse(optional_problem(self.tmp / "opt"), ctx, out_dir=self.tmp / "spec")

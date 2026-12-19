@@ -62,6 +62,7 @@ LADDER = [
 ]
 ADVERSARY = {"minutes": 10.0, "rounds": 2, "probes": 4, "keep": 4, "gap": 0.10, "repairs": 2}
 FAILED = {CRASH, MEMORY, NO_OUTPUT, INVALID_JSON, TOO_LARGE, INFEASIBLE}
+SLEEP_DRIFT_S = 2.0  # wall-clock minus monotonic time over a round's runs above this: the host slept
 
 SYSTEM = ("You are A6, the adversarial instance generator in a team that builds solvers for optimization "
           "problems. You read only the problem's specification and the outcomes of the solvers you challenge, "
@@ -426,8 +427,10 @@ def challenge(problem: Problem, ctx: Context, spec: Spec, code: str, incumbent: 
         if problems:
             notes.append(f"round {round_index} generation: {problems[:3]}")
         records = instances.records(folder)
+        wall, mono = time.time(), time.monotonic()
         report = engine.evaluate(incumbent, made, slug=problem.slug, python=ctx.python, checker=problem.checker,
                                  workers=ctx.workers, keep=folder / "runs") if made else None
+        slept = _slept(wall, mono)
         measured = coverage.measure(problem, ctx, made, schema=[]) if made else {}
         for case, result in zip(made, report.results if report else []):
             row = classify(problem, case, result, gap)
@@ -435,8 +438,12 @@ def challenge(problem: Problem, ctx: Context, spec: Spec, code: str, incumbent: 
             axis, levels = _probe_of(case.name, probes)
             row.update(axis=axis, levels=levels, knobs=rec.get("knobs"), measures=rec.get("measures"),
                        ratio=round(measured.get(case.name, {}).get("entities", 0) / reference, 2), round=round_index)
+            if slept > SLEEP_DRIFT_S:  # solvers saw the sleep as elapsed time: their outcomes say nothing
+                row.update(defeat=None, suspect=f"the host slept {slept:.0f} s during this round's runs")
             rows.append(row)
             cases_by_name[case.name] = case
+        if slept > SLEEP_DRIFT_S:
+            notes.append(f"round {round_index}: the host slept {slept:.0f} s during the runs; outcomes not counted")
         ctx.log(f"A6: adversarial round {round_index}: {len(made)} probe(s), "
                 f"{sum(1 for r in rows if r.get('round') == round_index and r['defeat'])} defeat(s)")
         if round_index >= int(cfg["rounds"]):
@@ -466,6 +473,12 @@ def challenge(problem: Problem, ctx: Context, spec: Spec, code: str, incumbent: 
     ctx.log(f"A6: adversarial loop kept {len(kept)} defeating case(s) of {len(rows)} in {record['minutes']} min")
     return {"train": train, "validation": validation, "rows": rows, "generator": current, "notes": notes,
             "minutes": record["minutes"], "calls": record["calls"]}
+
+
+def _slept(wall: float, mono: float) -> float:
+    """Seconds the host was suspended since (wall, mono): wall-clock time advances during a sleep, the monotonic
+    clock (the engine's timers) does not, while solvers read the wall clock for their deadlines."""
+    return (time.time() - wall) - (time.monotonic() - mono)
 
 
 def _probe_of(name: str, probes) -> tuple[str, dict]:
