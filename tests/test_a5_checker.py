@@ -15,7 +15,7 @@ from unittest import mock
 from fora import engine, instances, llm
 from fora.agents import a5_checker as a5
 from fora.types import (CRASH, HOLD, OK, PASS, REGRESSION, REVISE, STRESS, TINY, Candidate, Case, Formulation, Kit,
-                        Method, Report, Requirement, RunResult)
+                        Finding, Method, Report, Requirement, RunResult)
 from tests.support import Script, as_json, fenced, make_ctx, toy_problem
 
 INVARIANTS = {"invariants": [
@@ -415,16 +415,17 @@ class TestReviews(A5Base):
         self.assertTrue(claim.confirmed)
         self.assertEqual(claim.witness, case.path)
 
-    def test_c1_checker_and_verifier_disagree_holds(self):
+    def test_c1_unestablished_objection_to_an_accepted_solution_does_not_block(self):
         kit, ctx = self.kit(STRICT_VERIFIER)
         report = self.run_candidate(FEASIBLE, [self.problem.public[0], *kit.tiny], ctx)
         script = Script({"a5:c1": [critique("PASS"), critique("PASS")], "a5:audit": [as_json(
             {"verdict": "unclear", "requirement": "I1", "explanation": "scripted"})]})
         llm.set_responder(script)
         review = a5.review_first_run(self.problem, kit, formulation(), Candidate(FEASIBLE, "A2"), report, ctx)
-        self.assertEqual(review.decision, HOLD)
+        self.assertEqual(review.decision, PASS)  # the published checker accepts; A5's reading is not established
         held = [f for f in review.findings if "checks disagree" in f.observation]
-        self.assertTrue(held and all(f.owner == "A5" for f in held))
+        self.assertTrue(held and all(f.owner == "A5" and not f.confirmed for f in held))
+        self.assertTrue(all("not established" in (f.hypothesis or "") for f in held))
         self.assertTrue(review.evidence["kit_disputes"])
         self.assertEqual(review.evidence["audit"]["verdict"], "unclear")
         self.assertFalse(review.evidence["audit"]["corrected"])
@@ -457,8 +458,42 @@ class TestReviews(A5Base):
         review = a5.review_first_run(self.problem, kit, formulation(), Candidate(FEASIBLE, "A2"), report, ctx)
         self.assertFalse(review.evidence["audit"]["corrected"])
         self.assertIn("still disagrees", review.evidence["audit"]["why"])
-        self.assertEqual(review.decision, HOLD)
+        self.assertEqual(review.decision, PASS)  # A5 itself found its verifier wrong; the checker accepts
         self.assertEqual(kit.verifier, STRICT_VERIFIER.strip() + "\n")
+
+    def test_lax_checker_verdict_keeps_the_objection_blocking(self):
+        kit, ctx = self.kit(STRICT_VERIFIER)
+        report = self.run_candidate(FEASIBLE, [self.problem.public[0], *kit.tiny], ctx)
+        llm.set_responder(Script({"a5:audit": [as_json({"verdict": "checker_lax", "requirement": "I1",
+                                                        "explanation": "scripted"})], "a5:c1": [critique("PASS")]}))
+        review = a5.review_first_run(self.problem, kit, formulation(), Candidate(FEASIBLE, "A2"), report, ctx)
+        self.assertEqual(review.decision, HOLD)
+        held = [f for f in review.findings if "checks disagree" in f.observation]
+        self.assertTrue(held and all(f.owner == "A5" and f.confirmed for f in held))
+
+    def test_disagreements_are_audited_per_kind_and_settled(self):
+        def issue(case, text, kind="defect", owner="A5"):
+            return a5._Issue(kind, Finding(observation=f"{case} [stress]: {text}", owner=owner), case, accepted=True)
+
+        sparse = issue("s1", "the published checker accepts the solution (objective 5) but A5's independent verifier "
+                             "rejects it: I7: y[0] missing key '3'. The independent checks disagree.")
+        rounding = issue("s2", "the published checker accepts the solution (objective 5) but A5's independent verifier "
+                               "rejects it: I9: shortfall 6e-14. The independent checks disagree.")
+        objective = issue("s3", "objective disagreement on a feasible solution: published checker 5 vs A5's verifier 6.",
+                          kind="dispute")
+        beats = issue("s4", "the published checker accepts ... independent checks disagree. Better than the optimum.",
+                      owner="A2")
+        self.assertEqual({a5._dispute_kind(i) for i in (sparse, rounding, objective)},
+                         {"verifier-rejects:I7", "verifier-rejects:I9", "objective"})
+        settled = a5._settle_accepted([sparse, rounding, objective, beats], {"verifier-rejects:I9": "checker_lax"})
+        kinds = {i.case: (i.kind, i.blocking, i.finding.confirmed) for i in settled}
+        self.assertEqual(kinds["s1"], ("unverified", False, False))
+        self.assertEqual(kinds["s2"], ("defect", True, True))  # audited: the checker misses a stated requirement
+        self.assertEqual(kinds["s3"], ("unverified", False, False))
+        self.assertEqual(kinds["s4"][0], "defect")  # corroborated by A5's proven optimum: stays the author's
+        self.assertEqual(a5._decide([i for i in settled if i.case != "s4"]), HOLD)
+        self.assertEqual(a5._decide([i for i in settled if i.case in ("s1", "s3")]), PASS)
+        self.assertEqual(a5._decide(settled), REVISE)
 
     def test_c1_infeasible_solution_accepted_by_a_lax_checker(self):
         folder = self.tmp / "laxknap"

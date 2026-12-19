@@ -77,7 +77,10 @@ Using ONLY the specification above, write:
        verify(instance: dict, solution: dict) -> {"feasible": bool, "objective": float | None, "violations": [str]}
    It independently recomputes feasibility and the objective from the solution's DECISIONS alone: check
    every invariant, including the solution's structure against the solution schema (missing, unknown or
-   duplicated ids, wrong types, missing entries). "objective" is the value recomputed from the decisions
+   duplicated ids, wrong types, missing required fields). Where the schema maps ids to quantities, an entry
+   left out means zero unless the statement says every entry must be listed. Compare numbers with a
+   tolerance: a constraint is violated only when it is off by more than 1e-6 * max(1, |right-hand side|)
+   (floating-point rounding is not a violation). "objective" is the value recomputed from the decisions
    (None only if the decisions cannot be read). Do NOT compare with the reported objective_value: the
    framework does that. "violations" lists each violated invariant with its id and concrete numbers
    (at most 20). It must never raise (catch errors and report them as violations), must not print, read
@@ -211,7 +214,11 @@ for exhaustive enumeration. Reply with one ```json block and nothing else:
 
 AUDIT_TASK = """# Task: audit a disagreement in A5's own kit
 A5's verifier (below) and the published competition checker disagree on solutions produced by <SOURCE>
-(evidence below). Decide, from the statement alone, which reading is right.
+(evidence below). Decide, from the statement alone, which reading is right. The published checker defines
+feasibility for scoring in this track, so "checker_lax" needs a requirement the statement states explicitly
+and the solution clearly violates. A violation within 1e-6 * max(1, |right-hand side|) is floating-point
+rounding, and an entry left out of an id -> quantity map reads as zero unless the statement requires every
+entry: in those cases the verifier is wrong.
 Reply with a ```json block:
 {"verdict": "verifier_wrong" | "checker_lax" | "unclear", "requirement": "<invariant id or statement quote>",
  "explanation": "<why, quoting the statement>"}
@@ -901,6 +908,7 @@ class _Issue:
     locked: bool = False  # hard evidence (official checker rejection, run failure): only authors may own it
     blocking: bool = True  # for "unverified": blocks a PASS
     stress: bool = False
+    accepted: bool = False  # the published checker accepted the solution; only A5's own checks object
 
 
 def _index(problem: Problem, kit: Kit, extra=()) -> dict[str, Case]:
@@ -940,11 +948,11 @@ def _classify(r: RunResult, case: Case | None, verdict: dict | None, direction: 
     issues: list[_Issue] = []
 
     def add(what: str, observation: str, *, severity="major", who=owner, locked=False, confirmed=True,
-            hypothesis=None, blocking=True):
+            hypothesis=None, blocking=True, accepted=False):
         issues.append(_Issue(what, Finding(
             observation=observation, owner=who, severity=severity, hypothesis=hypothesis,
             witness=None if stress or not case else case.path, retest=_retest(r.case, kind, expected),
-            confirmed=confirmed), r.case, locked, blocking, stress))
+            confirmed=confirmed), r.case, locked, blocking, stress, accepted))
 
     verdict_ok = verdict is not None and not verdict.get("error")
     value, outcome = None, r.status
@@ -996,7 +1004,7 @@ def _classify(r: RunResult, case: Case | None, verdict: dict | None, direction: 
                 if known_infeasible:
                     add("dispute", f"{where}: A5's enumeration found no feasible solution and its verifier rejects this "
                                    f"one ({_vtext(verdict)}), yet the published checker accepts it (objective {r.objective}).",
-                        who="A5", hypothesis="the published checker is lax, or A5 misread the statement")
+                        who="A5", hypothesis="the published checker is lax, or A5 misread the statement", accepted=True)
                 else:
                     # An infeasible solution accepted by a check is a correctness defect; uncorroborated by a third
                     # signal it stays with A5 (HOLD: the checks disagree) until the critique attributes it.
@@ -1005,11 +1013,11 @@ def _classify(r: RunResult, case: Case | None, verdict: dict | None, direction: 
                                   f"independent verifier rejects it: {_vtext(verdict)}. The independent checks disagree."
                                   + beat_text, who=owner if beats else "A5",
                         hypothesis="the solution violates a requirement the published checker does not test, or A5's "
-                                   "verifier misreads the statement")
+                                   "verifier misreads the statement", accepted=True)
             else:
                 if verdict.get("objective") is not None and r.objective is not None and not _close(verdict["objective"], r.objective):
                     add("dispute", f"{where}: objective disagreement on a feasible solution: published checker {r.objective} "
-                                   f"vs A5's verifier {verdict['objective']}.", who="A5")
+                                   f"vs A5's verifier {verdict['objective']}.", who="A5", accepted=True)
                 if known_infeasible:
                     outcome = "defect"
                     add("defect", f"{where}: A5's enumeration found no feasible solution, yet the published checker and A5's "
@@ -1408,27 +1416,51 @@ def _agrees(verdict: dict | None, status: str, objective: float | None) -> bool:
     return status != OK or objective is None or verdict.get("objective") is None or _close(verdict["objective"], objective)
 
 
-def _resolve_disputes(problem: Problem, kit: Kit, report: Report, rows: list[dict], issues: list[_Issue], ctx: Context,
-                      *, owner: str, cases=(), known=frozenset(), label: str = "") -> tuple[list[dict], list[_Issue], dict | None]:
-    """A disagreement between A5's verifier and the published checker found during a review (design section 4:
-    investigate it before accepting; a wrong test is corrected against its requirement and every affected
-    candidate is rerun). Audited once per verifier version (role a5:audit). A corrected verifier is adopted only
+AUDIT_MAX = 4  # verifier-vs-checker audits per run (role a5:audit)
+AUDIT_ROUNDS = 2  # audits within one review: a corrected verifier can expose another kind of disagreement
+
+
+def _is_dispute(issue: _Issue) -> bool:
+    return bool(issue.case) and (issue.kind == "dispute" or (
+        issue.kind == "defect" and issue.finding.owner == "A5" and "independent checks disagree" in issue.finding.observation))
+
+
+def _dispute_kind(issue: _Issue) -> str:
+    """What a disagreement is about: its form plus the invariant ids A5's verifier cites. Each kind is audited
+    once per verifier version, so a disagreement of a new kind is never covered by an earlier audit."""
+    text = issue.finding.observation
+    form = ("objective" if "objective disagreement" in text else "checker-rejects" if "checker rejects" in text
+            else "enumeration" if "enumeration found no feasible" in text else "verifier-rejects")
+    ids = sorted(set(re.findall(r"\bI(?:\d+|-AUDIT)\b", text.split(": ", 1)[-1])))
+    return form + (":" + ",".join(ids) if ids else "")
+
+
+def _settle_accepted(issues: list[_Issue], verdicts: dict[str, str]) -> list[_Issue]:
+    """A solution the published checker accepted, to which only A5's own checks object, is feasible for scoring in
+    this track. Unless an audit of that kind of disagreement found the checker lax (a requirement the statement
+    states and the checker does not test), the objection is A5's unestablished reading: it is recorded as a
+    non-blocking hypothesis and is never routed to an author. Corroborated objections (an objective better than
+    A5's proven optimum) already belong to the author and are kept."""
+    settled = []
+    for issue in issues:
+        if issue.accepted and issue.finding.owner == "A5" and issue.kind in ("defect", "dispute"):
+            verdict = verdicts.get(_dispute_kind(issue))
+            if verdict != "checker_lax":
+                issue = replace(issue, kind="unverified", blocking=False, finding=replace(
+                    issue.finding, confirmed=False, severity="minor",
+                    hypothesis="A5's own reading, not established: the published checker, which defines feasibility "
+                               f"for scoring, accepts this solution (audit of this disagreement: {verdict or 'none'})"))
+        settled.append(issue)
+    return settled
+
+
+def _audit_kind(problem: Problem, kit: Kit, rows: list[dict], group: list[_Issue], ctx: Context, cases) -> tuple[dict, bool]:
+    """Audit one kind of disagreement (role a5:audit) on up to 3 of its cases. A corrected verifier is adopted only
     if it agrees with the checker on the disputed solutions AND on every enumerated tiny solution; it then
-    replaces the kit's verifier (the kit object is updated in place and saved) and the report is assessed
-    again. Returns (rows, issues, audit record or None)."""
-    disputes = [i for i in issues if i.case and (i.kind == "dispute" or (
-        i.kind == "defect" and i.finding.owner == "A5" and "independent checks disagree" in i.finding.observation))]
-    if not disputes or not kit.verifier or not problem.checker or not ctx.settings.data.get("a5_audit", True):
-        return rows, issues, None
-    state = _state(ctx)
-    tag = digest(kit.verifier)
-    if tag in state.get("audited", []):
-        return rows, issues, {"verdict": "already audited", "corrected": False}
-    state.setdefault("audited", []).append(tag)
-    _save_state(ctx, state)
+    replaces the kit's verifier (the kit object is updated in place and saved). Returns (record, adopted)."""
     by_case, index = {r["case"]: r for r in rows}, _index(problem, kit, cases)
     evidence, texts = [], []
-    for issue in disputes:
+    for issue in group:
         row, case = by_case.get(issue.case), index.get(issue.case)
         if len(evidence) >= 3 or not row or not case or not row.get("solution") or not Path(row["solution"]).is_file():
             continue
@@ -1436,7 +1468,7 @@ def _resolve_disputes(problem: Problem, kit: Kit, report: Report, rows: list[dic
                          "status": row["status"], "objective": row["objective"]})
         texts.append(f"{issue.case}: {issue.finding.observation}")
     if not evidence:
-        return rows, issues, None
+        return {"verdict": "no evidence", "corrected": False}, False
     audit = _audit(problem, _spec_context(problem), ctx, kit.invariants, kit.verifier, texts, evidence,
                    source="a candidate solver under review (the checker's verdict is in the disagreement)")
     record = {"verdict": audit.get("verdict"), "requirement": audit.get("requirement"),
@@ -1444,7 +1476,7 @@ def _resolve_disputes(problem: Problem, kit: Kit, report: Report, rows: list[dic
               "corrected": False}
     code = audit.get("code")
     if audit.get("verdict") != "verifier_wrong" or not code:
-        return rows, issues, record
+        return record, False
     jobs = [(f"d:{e['name']}", e["file"], e["brute"]["solution"]) for e in evidence]
     expect = {f"d:{e['name']}": (e["status"], e["objective"]) for e in evidence}
     for case in kit.tiny:
@@ -1457,7 +1489,7 @@ def _resolve_disputes(problem: Problem, kit: Kit, report: Report, rows: list[dic
     still = [key for key, (status, objective) in expect.items() if not _agrees(verdicts.get(key), status, objective)]
     if still:
         record["why"] = f"the corrected verifier still disagrees with the checker on {still[:5]}"
-        return rows, issues, record
+        return record, False
     note = f"{record['requirement'] or 'objective/feasibility'} corrected after a review-time audit: {record['explanation'][:300]}"
     kit.verifier = code
     kit.invariants = [*kit.invariants, f"I-AUDIT [correction] {note}"]
@@ -1467,8 +1499,47 @@ def _resolve_disputes(problem: Problem, kit: Kit, report: Report, rows: list[dic
     record["corrected"] = True
     record["checked"] = len(jobs)
     ctx.log(f"A5: verifier corrected after auditing {len(evidence)} disagreement(s) with the published checker")
-    rows, issues = _assess(problem, kit, report, ctx, owner=owner, cases=cases, known=known, label=label)
-    return rows, issues, record
+    return record, True
+
+
+def _resolve_disputes(problem: Problem, kit: Kit, report: Report, rows: list[dict], issues: list[_Issue], ctx: Context,
+                      *, owner: str, cases=(), known=frozenset(), label: str = "") -> tuple[list[dict], list[_Issue], dict | None]:
+    """A disagreement between A5's verifier and the published checker found during a review (design section 4:
+    investigate it before accepting; a wrong test is corrected against its requirement and every affected
+    candidate is rerun). Each kind of disagreement (_dispute_kind) is audited once per verifier version, at most
+    AUDIT_MAX times per run; after an adopted correction the report is assessed again. Disagreements on
+    solutions the checker accepted are then settled (_settle_accepted). Returns (rows, issues, audit record or
+    None): the adopted correction if any, else the last audit, with every audit of this review under "audits"."""
+    if not kit.verifier or not problem.checker or not ctx.settings.data.get("a5_audit", True):
+        return rows, issues, None
+    state = _state(ctx)
+    done = state.setdefault("audits", {})  # "<verifier digest>|<kind>" -> verdict
+    records, adopted = [], None
+    for _ in range(AUDIT_ROUNDS):
+        tag = digest(kit.verifier)
+        fresh: dict[str, list[_Issue]] = {}
+        for issue in issues:
+            if _is_dispute(issue) and f"{tag}|{_dispute_kind(issue)}" not in done:
+                fresh.setdefault(_dispute_kind(issue), []).append(issue)
+        if not fresh or len(done) >= AUDIT_MAX:
+            break
+        kind, group = next(iter(fresh.items()))
+        record, corrected = _audit_kind(problem, kit, rows, group, ctx, cases)
+        record["kind"] = kind
+        done[f"{tag}|{kind}"] = record["verdict"]
+        _save_state(ctx, state)
+        records.append(record)
+        if corrected:
+            adopted = record
+            rows, issues = _assess(problem, kit, report, ctx, owner=owner, cases=cases, known=known, label=label)
+    tag = digest(kit.verifier)
+    verdicts = {key.split("|", 1)[1]: value for key, value in done.items() if key.startswith(tag + "|")}
+    issues = _settle_accepted(issues, verdicts)
+    if records:
+        return rows, issues, dict(adopted or records[-1]) | {"audits": records}
+    if any(_is_dispute(i) or i.accepted for i in issues):
+        return rows, issues, {"verdict": "already audited", "corrected": False}
+    return rows, issues, None
 
 
 REPRODUCE_MAX = 3  # counterexample instances run per review
