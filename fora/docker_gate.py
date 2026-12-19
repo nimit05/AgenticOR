@@ -10,7 +10,10 @@ judges the image and the package, not the solver's search), that exercise the mo
 that ran fastest natively. Each case keeps its own time limit: the solver's internal deadline is wall-clock,
 so emulation mostly slows imports and output. `verdict` applies the gate: every public case must pass; a
 sampled stress case fails the gate on a crash, memory kill, missing, invalid or infeasible output; a stress
-TIMEOUT under emulation is reported but does not block (on a native amd64 host it blocks).
+TIMEOUT under emulation is reported but does not block (on a native amd64 host it blocks). The checker
+container has the sandbox's memory cap too and, under emulation, can be killed on a large generated instance
+("Checker exited with code 137"): `recheck` then judges the solution the image produced with the published
+checker run natively, so a checker-container failure is never mistaken for a solver failure.
 
 The starter's working files (its project runs/ folder, candidate copies, workspaces) go to a scratch
 project root: a fresh folder under `keep` when given, else a temporary folder; it is removed afterwards.
@@ -20,6 +23,7 @@ solution) and keep/<case>.log (the run's output), as fora.engine keeps them.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import math
 import platform
@@ -30,6 +34,7 @@ import uuid
 from pathlib import Path
 from typing import Sequence
 
+from fora import engine
 from fora.types import (CHECKER_ERROR, CRASH, INFEASIBLE, INVALID_JSON, MEMORY, NO_OUTPUT, OK, TIMEOUT, TOO_LARGE,
                         Case, Problem, Report, RunResult)
 
@@ -154,6 +159,24 @@ def pick(cases: Sequence[Case], native: Report | None, k: int, features: dict[st
                 row.seconds if row else float(case.time_limit), case.name)
 
     return sorted(cases, key=rank)[:k]
+
+
+def recheck(report: Report, cases: Sequence[Case], *, python: str, checker: str | None) -> Report:
+    """Rows whose CHECKER failed in its container (a non-zero checker exit or a checker error) while the solver
+    wrote a solution: the published checker judges that solution natively instead."""
+    if not checker:
+        return report
+    paths = {c.name: c.path for c in cases}
+    rows = []
+    for row in report.results:
+        failed_checker = row.status == CHECKER_ERROR or (row.status == INFEASIBLE and "Checker exited with code" in row.message)
+        if failed_checker and row.solution and Path(row.solution).is_file() and row.case in paths:
+            status, message, objective = engine.check(python, checker, paths[row.case], Path(row.solution))
+            note = f" (the checker container failed: {row.message[:120]}; the published checker judged the image's solution natively)"
+            row = dataclasses.replace(row, status=status, objective=objective if status == OK else None,
+                                      message=(message + note)[:600], checked=True)
+        rows.append(row)
+    return Report(rows)
 
 
 def verdict(report: Report, *, emulated: bool | None = None) -> tuple[str, list[str], dict]:

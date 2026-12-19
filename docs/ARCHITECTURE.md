@@ -277,7 +277,10 @@ summary.
     first, then the fastest native runs). Each case keeps its time limit: on this Mac the amd64 image runs
     under emulation, so the replay judges correctness only, and a stress-case TIMEOUT under emulation is
     recorded but does not block (it does on a native amd64 host); a crash, memory kill, missing, invalid or
-    infeasible answer blocks. Cost: about (public + 2) x (limit + container start) per release, within
+    infeasible answer blocks. The checker container has the same 4 GB cap and, under emulation, was killed
+    (exit 137) on a 25,000-column hoffman1993 stress case whose solution the native checker accepted:
+    `docker_gate.recheck` judges the image's solution with the published checker natively whenever the checker
+    (not the solver) fails in its container. Cost: about (public + 2) x (limit + container start) per release, within
     `final_testing_minutes`. The other held-out cases run natively. When Docker or the images are missing, C5
     proceeds natively and records `docker: unavailable`; a replay that errors fails the gate.
 11. **C uses A2's integration check** even though the module was searched on the baseline itself, so C and

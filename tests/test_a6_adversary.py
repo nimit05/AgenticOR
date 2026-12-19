@@ -287,6 +287,23 @@ class DockerSampleTest(unittest.TestCase):
         self.assertNotIn("s1", problems[0])  # sealed names stay out of the gate text
         self.assertEqual(docker_gate.verdict(Report([self.row("p", "public", "crash")]), emulated=True)[0], "fail")
 
+    def test_recheck_judges_the_image_solution_natively_when_the_checker_container_fails(self):
+        from tests.support import algo_python
+        problem = toy_problem()
+        case = Case("s1", problem.public[0].path, 5, STRESS)
+        tmp = Path(tempfile.mkdtemp(prefix="fora-recheck-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        good, bad = tmp / "good.json", tmp / "bad.json"
+        good.write_text(json.dumps({"objective_value": 0.0, "chosen": []}))
+        bad.write_text(json.dumps({"objective_value": 1.0, "chosen": [0]}))  # objective does not match
+        rows = [RunResult("s1", STRESS, "infeasible", "Checker exited with code 137", None, 0.0, 9.0, 5, solution=str(good)),
+                RunResult("s1", STRESS, "infeasible", "Checker exited with code 137", None, 1.0, 9.0, 5, solution=str(bad)),
+                RunResult("s1", STRESS, "infeasible", "Infeasible: over capacity", None, 0.0, 9.0, 5, solution=str(good))]
+        out = docker_gate.recheck(Report(rows), [case], python=algo_python(), checker=problem.checker)
+        self.assertEqual([r.status for r in out.results], [OK, "infeasible", "infeasible"])
+        self.assertIn("judged the image's solution natively", out.results[0].message)
+        self.assertEqual(out.results[2].message, "Infeasible: over capacity")  # a real rejection is kept
+
 
 if __name__ == "__main__":
     unittest.main()

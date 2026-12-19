@@ -1203,6 +1203,7 @@ class _Run:
                                               features=self.feature_counts())
                     docker = docker_gate.replay(p, source, [*p.public, *sample], root=ctx.settings.root,
                                                 keep=ctx.run_dir / folder / "docker", log=ctx.log)
+                    docker = docker_gate.recheck(docker, [*p.public, *sample], python=ctx.python, checker=p.checker)
                     status, problems, stress = docker_gate.verdict(docker)
                     docker_info = {"status": status, "summary": self.visible(docker).summary()[:2000],
                                    "stress": stress}

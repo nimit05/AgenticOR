@@ -28,7 +28,7 @@ from fora.types import Case, Context, Problem
 
 RUNNER = Path(__file__).resolve().parent / "infra_detect.py"
 REQUIRED_KINDS = ("constraint_family", "optional_field")  # unexercised in a generated dataset -> a gap
-GENERATED = ("train", "validation", "adversarial", "stress", "final_stress")  # datasets checked for gaps
+GENERATED = ("train", "validation", "stress", "final_stress")  # datasets checked for gaps (adversarial cases are defeats, a subset by design)
 MEASURE_S = 30  # helper allowance per case (large instances take a few seconds to parse)
 
 
