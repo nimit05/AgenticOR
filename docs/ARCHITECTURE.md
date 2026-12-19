@@ -91,8 +91,8 @@ a dossier):
 
 | Consumer | What it gets | Where |
 |---|---|---|
-| A1 formulate | the whole dossier (abstracts left out of the prompt) | `a1_prompts.formulation_messages(dossier=)`; each `Method.sources` lists the dossier ids it follows, checked by `parse_formulation(sources=, require_sources=)` (unknown ids and a portfolio that cites nothing are sent back); `resources` (Q2) must say why the method fits 60 s, 2 vCPU, pure Python versus the paper's setting; `Formulation.literature` = the source + the cited entries with their status; `a1/literature.json` keeps method -> sources (id, title, DOI, status). A revision that omits `sources` keeps them |
-| A2 build / repair | the method's cited entries, the dossier methods sharing a source, name or kind (implementation notes, fit), construction ideas, preprocessing | `a2_prompts.literature_text` after the method section |
+| A1 formulate | the whole dossier, compact: one line per item, at most 6 per list, without abstracts and implementation notes (those stay in `dossier.md` and go to A2) | `a1_prompts.formulation_messages(dossier=)`; each `Method.sources` lists the dossier ids it follows, checked by `parse_formulation(sources=, require_sources=)` (unknown ids and a portfolio that cites nothing are sent back); `resources` (Q2) must say why the method fits 60 s, 2 vCPU, pure Python versus the paper's setting; `Formulation.literature` = the source + the cited entries with their status; `a1/literature.json` keeps method -> sources (id, title, DOI, status). A revision that omits `sources` keeps them |
+| A2 build / repair | the method's cited entries, the two dossier methods closest to it (name and plan words, then shared sources other than the source paper, then kind) with their implementation notes and fit, construction ideas, preprocessing | `a2_prompts.literature_text` after the method section |
 | A3 | construction, neighbourhood, repair ideas and heuristic strategies | `a3_evolution.system_message(literature=)` for the components and strategy levels (not the parameter level) |
 | A4 | inequality families, decompositions, preprocessing, bounds | `a4_research._seed_prompt` and `research_system`; the fixed validator still decides validity |
 | A5 | nothing | the checker stays independent: `section("a5")` is empty and `a5_checker.py` never reads the dossier (it sees only `Formulation.text()`, which has no dossier content) |
@@ -102,6 +102,11 @@ Competition rules: literature is used only at development time; no generated sol
 (engine sandbox, static safety rules). The benchmark dataset's reference code (`gurobi_code.py`) and
 mathematical-formulation files are not read. Nothing names a problem: the source paper is found from the
 id's author and year and the statement.
+
+Measured on the 8 portal problems (2026-12-20, 4 at once, cold cache): the source paper found for all 7
+problems whose id names one (stocksim2026 names none), 11-20 verified references each (5 unverified of 137,
+all labelled); Crossref 137 requests, arXiv 60, OpenCitations 18, no 429 and no failure; retrieval 31-88 s
+per problem, the stage 5-6 min (two model calls); 2 model calls per problem, 0 on reuse.
 
 Limits: claims about a paper's content come from abstracts (Crossref has them for INFORMS and Springer,
 rarely for Elsevier) or model knowledge, never from full texts, so "verified" means the work exists, not

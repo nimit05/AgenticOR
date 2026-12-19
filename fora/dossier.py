@@ -22,7 +22,7 @@ from pathlib import Path
 
 FOLDER = "literature"
 FILE = "dossier.json"
-CHARS = {"a1": 20000, "a2": 4000, "a3": 4000, "a4": 5000}
+CHARS = {"a1": 28000, "a2": 4000, "a3": 4000, "a4": 5000}
 
 LEGEND = ("Labels: 'verified' = the cited work exists (title and authors checked against Crossref or arXiv "
           "metadata); what it contains is taken from its abstract or from model knowledge and may be imprecise. "
@@ -161,63 +161,90 @@ def _source_text(dossier: dict) -> str:
 
 
 def for_a1(dossier: dict) -> str:
-    return _clip("\n\n".join([LEGEND, _source_text(dossier)] + _a1_parts(dossier, 0, 380)), CHARS["a1"])
+    """Everything, compact: one line per item with the fields A1 needs to choose and cite methods (the
+    implementation notes go to A2, the abstracts stay in dossier.md)."""
+    return _clip("\n\n".join([LEGEND, _source_text(dossier)] + _a1_parts(dossier, compact=True)), CHARS["a1"])
 
 
-def _a1_parts(dossier: dict, abstract: int, width: int = 4000) -> list[str]:
+# Per part: the fields shown and their width; compact (A1's prompt) and full (dossier.md).
+_COMPACT = {"variant": 320, "use": 200, "methods": (("name", "kind", "summary", "fit"), 240),
+            "ideas": 180, "inequalities": (("family", "statement", "validity"), 200),
+            "decompositions": (("name", "summary"), 220), "preprocessing": (("text",), 180),
+            "bounds": (("text",), 180), "benchmarks": 400}
+_FULL = {"variant": 4000, "use": 4000, "methods": (("name", "kind", "summary", "fit", "implementation_notes"), 4000),
+         "ideas": 4000, "inequalities": (("family", "statement", "validity", "separation"), 4000),
+         "decompositions": (("name", "summary", "fit"), 4000), "preprocessing": (("text",), 4000),
+         "bounds": (("text",), 4000), "benchmarks": 4000}
+
+
+def _a1_parts(dossier: dict, abstract: int = 0, compact: bool = False) -> list[str]:
+    w = _COMPACT if compact else _FULL
+    most = 6 if compact else None  # items per list in A1's prompt (the most promising come first)
     parts = []
     if dossier.get("variant_differences"):
         parts.append("Where the challenge differs from the published variant (follow the challenge):\n" + "\n".join(
-            f"- {d.get('text', d) if isinstance(d, dict) else d}"
+            f"- {_short(d.get('text', d) if isinstance(d, dict) else d, w['variant'])}"
             + (f" (basis: {d.get('basis')})" if isinstance(d, dict) and d.get("basis") else "")
             for d in dossier["variant_differences"]))
     entries = dossier.get("entries") or []
     if entries:
-        parts.append("Works (cite them by id):\n" + "\n".join(entry_line(e, abstract=abstract, width=width)
+        parts.append("Works (cite them by id):\n" + "\n".join(entry_line(e, abstract=abstract, width=w["use"])
                                                                 for e in entries))
     methods = dossier.get("methods") or []
     if methods:
-        parts.append("Methods from the literature:\n" + "\n".join(_items(dossier, methods, (
-            "name", "kind", "summary", "fit", "implementation_notes"), width)))
+        fields, width = w["methods"]
+        parts.append("Methods from the literature (most promising first):\n"
+                     + "\n".join(_items(dossier, methods, fields, width)))
     ideas = dossier.get("ideas") or {}
     for key, title in (("construction", "Construction"), ("neighbourhoods", "Neighbourhoods and moves"),
                        ("repair", "Repair")):
         if ideas.get(key):
-            parts.append(f"{title} ideas:\n" + "\n".join(_items(dossier, ideas[key], ("text",), width)))
-    for key, title, fields in (("inequalities", "Valid inequality families", ("family", "statement", "validity", "separation")),
-                               ("decompositions", "Decompositions", ("name", "summary", "fit")),
-                               ("preprocessing", "Preprocessing", ("text",)), ("bounds", "Bounds", ("text",))):
+            parts.append(f"{title} ideas:\n" + "\n".join(_items(dossier, ideas[key], ("text",), w["ideas"])[:most]))
+    for key, title in (("inequalities", "Valid inequality families"), ("decompositions", "Decompositions"),
+                       ("preprocessing", "Preprocessing"), ("bounds", "Bounds")):
         if dossier.get(key):
-            parts.append(f"{title}:\n" + "\n".join(_items(dossier, dossier[key], fields, width)))
+            fields, width = w[key]
+            parts.append(f"{title}:\n" + "\n".join(_items(dossier, dossier[key], fields, width)[:most]))
     bench = dossier.get("benchmarks") or {}
     if any(bench.get(k) for k in ("literature", "challenge", "implications")):
         parts.append("Benchmarks and instance sizes: " + " ".join(
-            f"{k}: {bench[k]}." for k in ("literature", "challenge", "implications") if bench.get(k)))
+            f"{k}: {_short(bench[k], w['benchmarks'])}" for k in ("literature", "challenge", "implications")
+            if bench.get(k)))
     return parts
 
 
-def for_a2(dossier: dict, method=None) -> str:
-    """Implementation notes for the method A2 builds: its cited entries and the dossier methods that share
-    a source with it or have its name or kind."""
+def _words(text: str) -> set[str]:
+    stop = {"the", "and", "with", "for", "from", "plus", "full", "model", "method", "search", "based"}
+    return {w[:-1] if len(w) > 4 and w.endswith("s") and not w.endswith("ss") else w
+            for w in re.findall(r"[a-z0-9]+", str(text or "").lower()) if len(w) > 2 and w not in stop}
+
+
+def for_a2(dossier: dict, method=None, *, top: int = 2) -> str:
+    """Implementation notes for the method A2 builds: its cited entries and the `top` dossier methods closest
+    to it (words of the name and plan in common, then shared sources other than the source paper, then the
+    same kind)."""
     srcs = [s for s in (getattr(method, "sources", None) or []) if isinstance(s, str)]
-    name = (getattr(method, "name", "") or "").lower()
-    family = (getattr(method, "family", "") or "").lower()
-    matched = []
-    for m in dossier.get("methods") or []:
+    source_id = (dossier.get("source") or {}).get("id")
+    words = _words(f"{getattr(method, 'name', '')} {getattr(method, 'plan', '')[:600]}")
+    family = set(re.findall(r"[a-z0-9]+", (getattr(method, "family", "") or "").lower()))
+    scored = []
+    for k, m in enumerate(dossier.get("methods") or []):
         if not isinstance(m, dict):
             continue
-        shares = bool(set(m.get("sources") or []) & set(srcs))
-        named = name and (name in str(m.get("name", "")).lower() or str(m.get("name", "")).lower() in name)
-        kind = family and family in re.findall(r"[a-z0-9-]+", str(m.get("kind", "")).lower())
-        if shares or named or kind:
-            matched.append(m)
+        overlap = len(words & _words(m.get("name", "")))
+        shared = len((set(m.get("sources") or []) & set(srcs)) - {source_id})
+        kind = len(family & set(re.findall(r"[a-z0-9]+", str(m.get("kind", "")).lower())))
+        if overlap or shared or kind:
+            scored.append((overlap, shared, kind, -k, m))
+    scored.sort(key=lambda s: s[:4], reverse=True)
+    matched = [s[-1] for s in scored[:top]]
     lines = []
     if srcs:
         lines.append("The method follows: " + "; ".join(
-            f"{label(dossier, s)}: {_cite(entry(dossier, s))}" for s in srcs if entry(dossier, s)))
+            f"{label(dossier, s)}: {_short(_cite(entry(dossier, s)), 160)}" for s in srcs if entry(dossier, s)))
     if matched:
-        lines.append("Implementation notes from the literature:\n" + "\n".join(_items(dossier, matched, (
-            "name", "implementation_notes", "fit"), 700)))
+        lines.append("Implementation notes from the literature (closest methods):\n" + "\n".join(_items(
+            dossier, matched, ("name", "implementation_notes", "fit"), 900)))
     ideas = dossier.get("ideas") or {}
     construction = _items(dossier, ideas.get("construction") or [], ("text",), 400)[:3]
     if construction:
@@ -282,7 +309,7 @@ def markdown(dossier: dict) -> str:
             f"{_source_text(dossier)}  ", f"Summary: {summary(dossier)}", "", LEGEND]
     if source.get("status") != "found" and source.get("candidates"):
         head += ["", "Closest records checked for the source paper: " + "; ".join(source["candidates"][:3])]
-    full = "\n".join(head) + "\n\n" + "\n\n".join(_a1_parts(dossier, 1200))
+    full = "\n".join(head) + "\n\n" + "\n\n".join(_a1_parts(dossier, abstract=1200))
     warnings = dossier.get("warnings") or []
     if warnings:
         full += "\n\n## Warnings\n" + "\n".join(f"- {w}" for w in warnings)

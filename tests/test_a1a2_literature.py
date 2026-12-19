@@ -279,11 +279,22 @@ class ConsumersTest(unittest.TestCase):
         for fragment in ("[L1 verified, source]", "[L2 UNVERIFIED, heuristic]", "paper is bounded",
                          "lifted cover", "Dantzig bound", "n up to 10000", "(no source: model knowledge, UNVERIFIED)"):
             self.assertIn(fragment, a1_text)
+        self.assertNotIn("argsort by ratio", a1_text)  # implementation notes are A2's, not in A1's compact view
+        many = dict(self.dossier, bounds=[{"text": f"bound {k}", "sources": ["L1"]} for k in range(9)])
+        compact = dossier.for_a1(many)
+        self.assertIn("bound 5", compact)
+        self.assertNotIn("bound 6", compact)  # at most 6 items per list in A1's prompt
+        self.assertIn("bound 8", dossier.markdown(many))  # the markdown keeps everything
+        self.assertIn("argsort by ratio", dossier.markdown(many))
         method = Method("greedy plus swaps", "heuristic", "plan", "a", "r", "p", "e", sources=["L1"])
         a2_text = dossier.section(self.run_dir, "a2", method=method)
         self.assertIn("argsort by ratio", a2_text)
         self.assertIn("The method follows: L1 verified", a2_text)
-        self.assertNotIn("geometric cooling", a2_text)
+        self.assertNotIn("geometric cooling", a2_text)  # an unrelated method (other name, kind and sources)
+        annealer = Method("simulated annealing", "metaheuristic", "plan", "a", "r", "p", "e", sources=["L2"])
+        self.assertIn("geometric cooling", dossier.for_a2(self.dossier, annealer, top=1))
+        swap = Method("swap local search", "local-search", "plan", "a", "r", "p", "e", sources=[])
+        self.assertIn("argsort by ratio", dossier.for_a2(self.dossier, swap, top=1))  # matched by name words
         a3_text = dossier.section(self.run_dir, "a3")
         for fragment in ("ratio order", "1-1 swap", "drop worst ratio", "annealing", "L2 UNVERIFIED"):
             self.assertIn(fragment, a3_text)
