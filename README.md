@@ -60,9 +60,14 @@ Every model call goes through an OpenAI-compatible endpoint (for example a local
 | `FORA_LLM_KEY` | API key, sent as a bearer token | none |
 | `FORA_STATE_DIR` | Where the shared token ledger `usage.jsonl` is written | `state/` |
 
-The key is read from the environment only. It is never printed, logged or written to a file.
+The key is read from the environment only. It is never printed, logged or written to a file. Models per
+role (`a1`..`a5`, `generator`), the reasoning effort, budgets and data settings are in `fora.toml`. To have
+A5 review with a different model than the authors (the design's cross-review), give `a5` a different first
+model from `a1`..`a4`; every review record notes whether author and reviewer used the same model.
 
-**Literature.** A1's literature stage needs no key: it uses Crossref, arXiv and OpenCitations with a generic
+## Literature
+
+A1's literature stage needs no key: it uses Crossref, arXiv and OpenCitations with a generic
 User-Agent (no e-mail). Set `OPENALEX_API_KEY` and/or `S2_API_KEY` (free keys) to add OpenAlex and Semantic
 Scholar, which rate-limit anonymous requests. Settings are in `fora.toml [literature]`; answers are cached
 under `state/literature/`. Build the dossiers alone (no solvers run, two model calls per problem):
@@ -70,10 +75,7 @@ under `state/literature/`. Build the dossiers alone (no solvers run, two model c
 ```sh
 starter/.venv/bin/python -m fora.agents.a1_literature                    # every problem in data/problems
 starter/.venv/bin/python -m fora.agents.a1_literature hoffman1993 --force  # rebuild one (ignore the reuse cache)
-``` Models per
-role (`a1`..`a5`, `generator`), the reasoning effort, budgets and data settings are in `fora.toml`. To have
-A5 review with a different model than the authors (the design's cross-review), give `a5` a different first
-model from `a1`..`a4`; every review record notes whether author and reviewer used the same model.
+```
 
 ## Commands
 

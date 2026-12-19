@@ -5,8 +5,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-ROLES = ("a1", "a2", "a3", "a4", "a5", "generator", "literature")
-LITERATURE = {"calls": 4, "seconds": 240, "reuse": True, "cache_days": 30}  # defaults of [literature]
+ROLES = ("a1", "a2", "a3", "a4", "a5", "generator")
 
 
 @dataclass
@@ -47,6 +46,10 @@ class Settings:
     @property
     def evolve_python(self) -> Path:
         return self.root / ".venv-evolve" / "bin" / "python"
+
+
+# Defaults of [literature] (A1's literature stage, role "literature"; added to every Settings by load()).
+LITERATURE = {"calls": 4, "seconds": 240, "reuse": True, "cache_days": 30}
 
 
 def load(path: Path | None = None, overrides: dict | None = None) -> Settings:
