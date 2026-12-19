@@ -133,6 +133,15 @@ class KnobContractTest(Base):
                                           knobs=[{"size": 1.0}])
         self.assertTrue(any("grow the main dimensions" in p for p in found))
 
+    def test_case_whose_witness_exceeds_the_solution_limit_is_dropped(self):
+        ctx = self.ctx()
+        from unittest import mock
+        with mock.patch.object(engine, "MAX_SOLUTION_BYTES", 200):
+            cases, found = instances.generate(self.problem, KNOB_GEN, ctx, kind=TRAIN, out_dir=self.tmp / "w", seed=2,
+                                              knobs=[{"size": 0.0, "density": 0.0}, {"size": 1.0, "density": 1.0}])
+        self.assertEqual(len(cases), 1)  # the larger witness no longer fits
+        self.assertTrue(any("above the 0 MB solution limit" in p for p in found))
+
     def test_scale_only_generator_gets_the_multiplier(self):
         ctx = self.ctx()
         cases, _ = instances.generate(self.problem, SCALE_ONLY, ctx, kind=STRESS, out_dir=self.tmp / "c", seed=3,

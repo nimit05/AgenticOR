@@ -180,6 +180,13 @@ def generate(problem: Problem, code: str, ctx: Context, *, kind: str, scales: li
             if status.get("deterministic") is False:
                 problems.append(f"{call}: two calls with the same seed and scale gave different output; draw all "
                                 f"randomness from random.Random(seed) or numpy.random.default_rng(seed)")
+            witness_file = staged / f"{name}.witness.json"
+            if status.get("witness") and witness_file.is_file() and witness_file.stat().st_size > engine.MAX_SOLUTION_BYTES:
+                problems.append(f"{call}: the witness is {witness_file.stat().st_size // 2**20} MB, above the "
+                                f"{engine.MAX_SOLUTION_BYTES // 2**20} MB solution limit: no valid answer fits, so the case "
+                                "is dropped; keep such instances smaller")
+                _stash(staged / f"{name}.json", out_dir / "rejected" / f"{name}.json")
+                continue
             target = out_dir / f"{name}.json"
             shutil.copyfile(staged / f"{name}.json", target)
             expected = None
