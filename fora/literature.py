@@ -16,8 +16,8 @@ service and never written to the cache or a log.
 
 Cache: every answer (including "not found") is stored under <cache_dir>/http/<service>/ keyed by the URL
 without keys, and reused for `cache_days`, so reruns and other problems do not query again.
-Pacing: one request at a time per service across all processes (a file lock under <cache_dir>/pace/), with
-the service's minimum interval between requests.
+Pacing: the service's minimum interval between request starts across all processes (a file lock under
+<cache_dir>/pace/); within one Library, one request (and its retry) at a time per service.
 Retry: one retry per request (after a 429 the Retry-After wait, capped at RETRY_S). A request that still fails
 takes its service out for the rest of this Library's life (one problem's stage). `seconds` caps the whole
 retrieval: after it, every call returns nothing.
@@ -168,31 +168,31 @@ class Library:
             pass  # the cache is an aid; never fail a search on it
 
     def _pace(self, service: str) -> None:
-        """At most one request per PAUSE_S[service] for this service, across threads and processes."""
+        """At least PAUSE_S[service] between the starts of two requests to this service, across processes
+        (file lock). The caller holds the service's thread lock."""
         interval = PAUSE_S.get(service, 1.0)
-        with self._service_locks[service]:
-            if self.cache_dir is None:
-                wait = self._last.get(service, 0.0) + interval - time.time()
-                if wait > 0:
-                    time.sleep(min(wait, max(0.0, self._remaining())))
-                self._last[service] = time.time()
-                return
-            path = self.cache_dir / "pace" / f"{service}.time"
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with path.open("a+") as f:
-                fcntl.flock(f, fcntl.LOCK_EX)  # released when the file closes
-                f.seek(0)
-                try:
-                    last = float(f.read().strip() or 0.0)
-                except ValueError:
-                    last = 0.0
-                wait = last + interval - time.time()
-                if wait > 0:
-                    time.sleep(min(wait, max(0.0, self._remaining())))
-                f.seek(0)
-                f.truncate()
-                f.write(f"{time.time():.3f}")
-                f.flush()
+        if self.cache_dir is None:
+            wait = self._last.get(service, 0.0) + interval - time.time()
+            if wait > 0:
+                time.sleep(min(wait, max(0.0, self._remaining())))
+            self._last[service] = time.time()
+            return
+        path = self.cache_dir / "pace" / f"{service}.time"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a+") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)  # released when the file closes
+            f.seek(0)
+            try:
+                last = float(f.read().strip() or 0.0)
+            except ValueError:
+                last = 0.0
+            wait = last + interval - time.time()
+            if wait > 0:
+                time.sleep(min(wait, max(0.0, self._remaining())))
+            f.seek(0)
+            f.truncate()
+            f.write(f"{time.time():.3f}")
+            f.flush()
 
     def _fetch(self, service: str, url: str, *, public_url: str | None = None, headers: dict | None = None,
                accept: str = "application/json") -> bytes | None:
@@ -201,6 +201,14 @@ class Library:
             raise _Unavailable(self._down[service])
         public_url = public_url or url
         hit, body = self._cached(service, public_url)
+        if hit:
+            self._count(service, "cache_hits")
+            return body
+        with self._service_locks[service]:  # one request (and its retry) at a time per service and Library
+            return self._request(service, url, public_url, headers, accept)
+
+    def _request(self, service: str, url: str, public_url: str, headers: dict | None, accept: str) -> bytes | None:
+        hit, body = self._cached(service, public_url)  # another thread may have fetched it meanwhile
         if hit:
             self._count(service, "cache_hits")
             return body

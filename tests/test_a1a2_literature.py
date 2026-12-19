@@ -164,8 +164,7 @@ class DossierStageTest(StageCase):
             result = lit.review(toy_problem(), self.ctx(self.stage_replies(synthesis=lit_synthesis(source=None))))
         self.assertEqual(result["source"]["status"], "not found")
         self.assertTrue(all(e["status"] == "unverified" for e in result["entries"]))
-        # one retry, then skipped (the three parallel retrieval tasks may each have one request in flight)
-        self.assertLessEqual(result["retrieval"]["services"]["crossref"]["requests"], 4)
+        self.assertEqual(result["retrieval"]["services"]["crossref"]["requests"], 2)  # one retry, then skipped
         self.assertIn("failed after one retry", result["retrieval"]["services"]["crossref"]["skipped"])
         self.assertTrue(all(m["evidence"] == "unverified" for m in result["methods"]))
 
