@@ -214,6 +214,17 @@ class AnalysisAndBuildTest(Base):
         self.assertIn(train[1].name, records)
         self.assertEqual(records[train[1].name]["knobs"]["tightness"], 1.0)
 
+    def test_loop_minutes_bound_the_rounds_and_their_model_calls(self):
+        ctx = self.ctx({"a6:adversary": [as_json({"probes": [{"size": 1.0}], "why": "x"})]},
+                       adversary=QUICK | {"minutes": 0.5})
+        spec = a6.Spec(features=[])
+        start = __import__("time").time()
+        out = a6.challenge(self.problem, ctx, spec, KNOB_GEN, engine.compose(FRAGILE), out_dir=self.tmp / "adv", seed=1)
+        self.assertLess(__import__("time").time() - start, 60)
+        self.assertEqual(ctx.budget.used.get("a6", 0), 0)  # no time for a guided round: no A6 call
+        self.assertIn("not enough time left", " ".join(out["notes"]))
+        self.assertTrue(all(r["round"] == 0 for r in out["rows"]))
+
     def test_analysis_failure_falls_back_to_schema_features(self):
         ctx = self.ctx({"a6:analysis": ["no idea", "still no idea"]})
         spec = a6.analyse(optional_problem(self.tmp / "opt"), ctx, out_dir=self.tmp / "spec")

@@ -168,12 +168,14 @@ def settings(ctx: Context) -> dict:
     return out
 
 
-def _ask(ctx: Context, role: str, messages: list[dict], parse, reasks: int = 1):
+def _ask(ctx: Context, role: str, messages: list[dict], parse, reasks: int = 1, deadline: float | None = None):
     messages = list(messages)
     error = ""
     for _ in range(reasks + 1):
+        if deadline is not None and time.time() >= deadline:
+            raise Unavailable("the adversarial loop's time is spent")
         try:
-            reply = ctx.ask(role, messages)
+            reply = ctx.ask(role, messages, **({"deadline": deadline} if deadline is not None else {}))
         except BudgetExceeded as failure:
             if ctx.budget.remaining_s() <= 0:
                 raise
@@ -437,10 +439,15 @@ def challenge(problem: Problem, ctx: Context, spec: Spec, code: str, incumbent: 
             cases_by_name[case.name] = case
         ctx.log(f"A6: adversarial round {round_index}: {len(made)} probe(s), "
                 f"{sum(1 for r in rows if r.get('round') == round_index and r['defeat'])} defeat(s)")
-        if round_index >= int(cfg["rounds"]) or time.time() >= stop:
+        if round_index >= int(cfg["rounds"]):
+            break
+        if stop - time.time() < limit + 120:  # an A6 reply plus at least one probe run must fit in the loop's time
+            notes.append(f"round {round_index + 1}: not enough time left in the loop")
             break
         try:
-            probes, revised = _next_round(problem, ctx, current, rows, int(cfg["probes"]), gap)
+            # The model call ends with the loop: a slow or hanging endpoint cannot stretch its wall clock.
+            probes, revised = _next_round(problem, ctx, current, rows, int(cfg["probes"]), gap,
+                                          deadline=stop - (limit + 30))
         except Unavailable as error:
             notes.append(f"A6 round {round_index + 1} unavailable: {str(error)[:200]}")
             break
@@ -474,7 +481,8 @@ def _public_entities(problem: Problem, ctx: Context) -> int:
     return max((r.get("entities", 0) for r in rows.values()), default=0)
 
 
-def _next_round(problem: Problem, ctx: Context, code: str, rows: list[dict], n: int, gap: float):
+def _next_round(problem: Problem, ctx: Context, code: str, rows: list[dict], n: int, gap: float,
+                deadline: float | None = None):
     shown = [{k: v for k, v in r.items() if k != "measures"} for r in rows][-24:]
     prompt = (f"{problem.spec_text()}\n## Your generator\n```python\n{code.rstrip()}\n```\n\n"
               + ROUND_TASK.format(gap=gap, table=_table(shown), n=n))
@@ -488,7 +496,7 @@ def _next_round(problem: Problem, ctx: Context, code: str, rows: list[dict], n: 
         revised = next(iter(_python_blocks(reply)), None)
         return probes, revised
 
-    return _ask(ctx, f"{ROLE}:adversary", messages, parse)
+    return _ask(ctx, f"{ROLE}:adversary", messages, parse, deadline=deadline)
 
 
 def _adopt(problem: Problem, ctx: Context, current: str, revised: str, folder: Path, seed: int) -> tuple[str, str]:
