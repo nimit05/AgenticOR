@@ -1,18 +1,19 @@
 # Settings for the five-agent workflow. Per-problem limits unless noted.
 
 [models]
-# Tried in order; later entries are fallbacks. Roles: a1..a5 and generator (synthetic instances).
+# Tried in order; later entries are fallbacks. Roles: a1..a6; generator = the legacy scale-only generator.
 a1 = ["gpt-6.3-astra", "gpt-6.2-sol"]
 a2 = ["gpt-6.3-astra", "gpt-6.2-sol"]
 a3 = ["gpt-6.3-astra", "gpt-6.2-sol"]
 a4 = ["gpt-6.3-astra", "gpt-6.2-sol"]
 a5 = ["gpt-6.3-astra", "gpt-6.2-sol"]
+a6 = ["gpt-6.3-astra", "gpt-6.2-sol"]   # adversarial instance generator (spec + run outcomes only)
 generator = ["gpt-6.3-astra", "gpt-6.2-sol"]
 reasoning = "medium"
 
 [budget]
 # Separate limits for model calls, compute time, repairs and final testing (architecture section 8).
-calls = { a1 = 10, a2 = 16, a3 = 40, a4 = 30, a5 = 24, generator = 6 }
+calls = { a1 = 10, a2 = 16, a3 = 40, a4 = 30, a5 = 24, a6 = 8, generator = 6 }
 compute_minutes = 100        # wall clock per problem, both phases
 final_testing_minutes = 15   # reserved for the release check (C5)
 repairs = 3                  # A2 repairs per build before escalating
@@ -29,13 +30,50 @@ validator_seconds = 60       # A4 cut validator, per run on known solutions
 certify_seconds = 60         # A4 exact certification, per instance
 
 [data]
-train_scales = [1.0, 1.5]        # synthetic training cases, multiples of the largest public instance
-validation_scales = [1.25]       # coordinator + A5
-stress_scales = [2.0]            # A5 held-out stress
+# Generated datasets (architecture section 7), disjoint by construction (own generator run, seed block and
+# name prefix each; content hashes checked). Each entry is one case's difficulty knobs, as LEVELS:
+#   size in [0, 1] -> 1 .. SIZE_MAX x the largest public instance (log scale; SIZE_MAX is declared by the
+#   generator: the largest realistic instance); density (choices per element), tightness (slack of binding
+#   limits: 1 = barely feasible) and hardness (decoys, near-ties, symmetry) in [0, 1], 0.5 ~ public-like;
+#   features = "all" (every optional field / constraint family active) | "none" (as in the public instances).
+# train (A6): A3/A4 search only.  validation (A6): selection at C3/C4 only, never the searches.
+train = [
+  { size = 0.0,  density = 0.5, tightness = 0.5,  hardness = 0.3, features = "all" },
+  { size = 0.35, density = 0.8, tightness = 0.8,  hardness = 0.6, features = "all" },
+  { size = 0.2,  density = 0.3, tightness = 0.95, hardness = 0.5, features = "none" },
+]
+validation = [
+  { size = 0.1,  density = 0.6, tightness = 0.6, hardness = 0.4, features = "all" },
+  { size = 0.45, density = 0.7, tightness = 0.9, hardness = 0.7, features = "all" },
+  { size = 0.25, density = 0.4, tightness = 0.7, hardness = 0.5, features = "none" },
+]
+# stress (A5's private generator): the sealed C2 set.  final_stress: a FRESH sealed set drawn for every C5
+# release check (new seeds; never C2's cases), also the source of the Docker stress sample.
+stress = [
+  { size = 0.7, density = 0.8, tightness = 0.9, hardness = 0.8, features = "all" },
+  { size = 1.0, density = 0.6, tightness = 0.7, hardness = 0.6, features = "all" },
+]
+final_stress = [
+  { size = 0.85, density = 0.7, tightness = 0.95, hardness = 0.8, features = "all" },
+  { size = 1.0,  density = 0.9, tightness = 0.8,  hardness = 0.7, features = "all" },
+]
 tiny_cases = 4                   # A5 hand-checkable cases
+
+[data.adversary]
+# A6's adversarial loop at the start of the improve phase: the incumbent runs on escalating cases (each axis
+# raised alone, then all), then A6 proposes `probes` new settings per round from the outcomes (never the code).
+# Kept defeats (failure, timeout, empty or invalid answer, or more than `gap` worse than the planted witness)
+# join TRAIN, and a fresh twin of each joins VALIDATION.
+minutes = 10         # wall clock for the loop (generation, runs, A6's rounds)
+rounds = 2           # A6-guided rounds after the fixed escalation ladder (each one a6 call)
+probes = 4           # settings per A6 round
+keep = 4             # defeating cases kept
+gap = 0.10           # "far from the witness": score against the witness objective below 1 - gap
+repairs = 2          # generator repairs (A6 calls) when the generator fails or leaves a feature unexercised
 
 [run]
 concurrency = 4      # problems at once (each case run uses 2 threads; 11 cores here)
 workers = 2          # concurrent case runs per problem
 literature = true    # A1 searches OpenAlex, Semantic Scholar and arXiv
 docker = true        # C5 replays the exact package in the official image
+docker_stress = 2    # C5 also replays this many sealed final-stress cases in Docker (0: public cases only)

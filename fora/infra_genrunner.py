@@ -4,11 +4,17 @@ Owner: INFRA agent.
 
     python infra_genrunner.py <generator.py> <jobs.json> <out_dir>
 
-jobs.json is [{"name": str, "seed": int, "scale": float}, ...]. For each job it calls generate(seed, scale)
-and writes <out_dir>/<name>.json (the instance), <name>.witness.json (when a witness is returned) and
-<name>.status.json ({"ok", "error", "seconds", "witness", "bytes", "deterministic"}) as soon as the job ends,
-so a timeout keeps the finished jobs. The first job is run twice to check that the output depends on the
-seed only. If the module itself fails to load, <out_dir>/_load.status.json holds the error.
+jobs.json is [{"name": str, "seed": int, "scale": float}, ...] (contract 1: generate(seed, scale)) or
+[{"name": str, "seed": int, "levels": {"size": level, "density": d, "tightness": t, "hardness": h,
+"features": ...}}, ...] (contract 2: generate(seed, knobs)). For contract 2 the size level in [0, 1] becomes
+the multiplier SIZE_MAX ** level (SIZE_MAX is the module's constant, clamped to [1, 1000]; default 4); a
+module whose second parameter is not named knobs/params/spec gets that multiplier as a plain scale.
+
+For each job it writes <out_dir>/<name>.json (the instance), <name>.witness.json (when a witness is
+returned) and <name>.status.json ({"ok", "error", "seconds", "witness", "bytes", "deterministic", "knobs",
+"measures", "size_max"}) as soon as the job ends, so a timeout keeps the finished jobs. The first job is run
+twice to check that the output depends on the seed only. If the module itself fails to load,
+<out_dir>/_load.status.json holds the error.
 """
 
 import json
@@ -19,6 +25,8 @@ import time
 import traceback
 
 MAX_BYTES = 64 * 1024 * 1024  # a generated instance larger than this is refused
+SIZE_MAX_DEFAULT, SIZE_MAX_CAP = 4.0, 1000.0
+AXES = ("density", "tightness", "hardness")
 
 
 def _plain(value):
@@ -43,8 +51,42 @@ def _write(path: str, text: str) -> None:
         file.write(text)
 
 
-def _run(generate, job: dict) -> tuple[str, str | None]:
-    result = generate(int(job["seed"]), float(job["scale"]))
+def _size_max(namespace: dict) -> float:
+    value = namespace.get("SIZE_MAX", SIZE_MAX_DEFAULT)
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return SIZE_MAX_DEFAULT
+    return min(SIZE_MAX_CAP, max(1.0, value)) if value == value else SIZE_MAX_DEFAULT
+
+
+def _knobs(job: dict, size_max: float) -> dict | None:
+    """Contract 2: the knobs a job asks for, with the size level turned into a multiplier."""
+    levels = job.get("levels")
+    if levels is None:
+        return None
+    level = min(1.0, max(0.0, float(levels.get("size", 0.0))))
+    knobs = {"size": round(size_max ** level, 4)}
+    for axis in AXES:
+        knobs[axis] = round(min(1.0, max(0.0, float(levels.get(axis, 0.5)))), 4)
+    features = levels.get("features", "all")
+    knobs["features"] = features if isinstance(features, (str, list)) else "all"
+    return knobs
+
+
+def _takes_knobs(generate) -> bool:
+    code = getattr(generate, "__code__", None)
+    names = code.co_varnames[:code.co_argcount] if code else ()
+    return len(names) >= 2 and names[1] in ("knobs", "params", "spec", "settings", "config")
+
+
+def _run(generate, job: dict, knobs: dict | None = None) -> tuple[str, str | None, dict | None]:
+    if knobs is None:
+        result = generate(int(job["seed"]), float(job["scale"]))
+    elif _takes_knobs(generate):
+        result = generate(int(job["seed"]), dict(knobs))
+    else:
+        result = generate(int(job["seed"]), float(knobs["size"]))
     if not isinstance(result, dict) or "instance" not in result:
         keys = f" with keys {sorted(result)[:6]}" if isinstance(result, dict) else ""
         raise TypeError(f"generate must return {{'instance': dict, 'witness': dict or None}}, got "
@@ -61,7 +103,13 @@ def _run(generate, job: dict) -> tuple[str, str | None]:
         raise ValueError(f"the output is not valid JSON ({error}); NaN and infinity are not allowed") from None
     if len(text) > MAX_BYTES:
         raise ValueError(f"the instance is {len(text) // 2**20} MB; keep it under {MAX_BYTES // 2**20} MB")
-    return text, witness_text
+    measures = result.get("measures")
+    if not isinstance(measures, dict):
+        measures = None
+    else:
+        measures = {str(k)[:40]: v for k, v in list(measures.items())[:12]
+                    if isinstance(v, (int, float, str, bool)) and not (isinstance(v, float) and v != v)}
+    return text, witness_text, measures
 
 
 def main(argv: list[str]) -> int:
@@ -70,23 +118,27 @@ def main(argv: list[str]) -> int:
         jobs = json.load(file)
     os.makedirs(out, exist_ok=True)
     try:
-        generate = runpy.run_path(generator, run_name="fora_generator")["generate"]
+        namespace = runpy.run_path(generator, run_name="fora_generator")
+        generate = namespace["generate"]
     except BaseException as error:
         _write(os.path.join(out, "_load.status.json"), json.dumps({"ok": False, "error": _error(error, generator)}))
         return 0
+    size_max = _size_max(namespace)
     for index, job in enumerate(jobs):
-        status = {"ok": False, "error": None, "seconds": None, "witness": False, "bytes": 0, "deterministic": None}
+        knobs = _knobs(job, size_max)
+        status = {"ok": False, "error": None, "seconds": None, "witness": False, "bytes": 0, "deterministic": None,
+                  "knobs": knobs, "measures": None, "size_max": size_max if knobs is not None else None}
         start = time.monotonic()
         try:
-            text, witness = _run(generate, job)
+            text, witness, measures = _run(generate, job, knobs)
             status["seconds"] = round(time.monotonic() - start, 3)
             _write(os.path.join(out, job["name"] + ".json"), text)
             if witness is not None:
                 _write(os.path.join(out, job["name"] + ".witness.json"), witness)
-            status.update(ok=True, witness=witness is not None, bytes=len(text))
+            status.update(ok=True, witness=witness is not None, bytes=len(text), measures=measures)
             if index == 0:
                 try:
-                    status["deterministic"] = _run(generate, job) == (text, witness)
+                    status["deterministic"] = _run(generate, job, knobs)[:2] == (text, witness)
                 except Exception:
                     status["deterministic"] = False
         except BaseException as error:  # report every failure, including SystemExit and MemoryError

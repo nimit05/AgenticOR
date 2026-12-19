@@ -38,7 +38,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from fora import engine, instances, llm, safety
+from fora import coverage, engine, instances, llm, safety
 from fora.problem import instance_stats
 from fora.types import (CHECKER_ERROR, CRASH, HOLD, INFEASIBLE, INVALID_JSON, MEMORY, NO_OUTPUT, OK, PASS,
                         PUBLIC, REGRESSION, REVISE, STRESS, TIMEOUT, TINY, TOO_LARGE, BudgetExceeded,
@@ -115,11 +115,22 @@ Using ONLY the specification above, write a Python module (standard library and 
 No printing, files, network or processes. Reply with one fenced python block containing the module."""
 
 STRESS_PURPOSE = (
-    "hard but feasible held-out stress instances: larger than the public ones, tighter (resources and "
-    "capacities close to binding, many competing choices, few feasible alternatives) and edge cases "
-    "(extreme value ranges, ties, optional schema fields actually used); return a feasible witness "
-    "solution whenever one can be constructed"
+    "hard but feasible held-out stress instances for the final checks: far larger than the public ones (up to "
+    "the largest realistic size), tighter (resources and capacities close to binding, many competing choices, "
+    "few feasible alternatives), every optional constraint family of the statement present and active, and "
+    "edge cases (extreme value ranges, ties); always return a planted feasible witness"
 )
+# Sealed held-out sets (architecture section 7), as knob levels for the contract-2 generator of fora.instances.
+# C2 uses STRESS; every C5 release check draws a FRESH final set (new seeds, never seen before) from FINAL.
+STRESS_KNOBS = [
+    {"size": 0.7, "density": 0.8, "tightness": 0.9, "hardness": 0.8, "features": "all"},
+    {"size": 1.0, "density": 0.6, "tightness": 0.7, "hardness": 0.6, "features": "all"},
+]
+FINAL_KNOBS = [
+    {"size": 0.85, "density": 0.7, "tightness": 0.95, "hardness": 0.8, "features": "all"},
+    {"size": 1.0, "density": 0.9, "tightness": 0.8, "hardness": 0.7, "features": "all"},
+]
+SEED_BLOCKS = {"stress": 50_000_000, "final": 60_000_000}  # disjoint from A6's blocks (fora/agents/a6_adversary.py)
 
 FORMAT = """Reply with one ```json block and nothing else:
 {{
@@ -457,8 +468,8 @@ def _compute_signatures(problem: Problem) -> list | None:
 def _fits(sig, ref) -> bool:
     """Does signature `sig` (a generated instance) fit `ref` (a public instance)? Lenient where JSON is:
     int and float are both numbers, an empty list fits any list, a map's values may sit in a small dict."""
-    if sig == ref:
-        return True
+    if sig == ref or ref == "null" or sig == "null":
+        return True  # null in a public instance marks an optional field that may be filled (schema coverage)
     numbers = ("int", "float")
     if sig in numbers and ref in numbers:
         return True
@@ -775,16 +786,30 @@ def _witness_verifier(ctx: Context, source):
     return check
 
 
+def stress_knobs(ctx: Context, key: str) -> list[dict]:
+    """Knob levels of a sealed set from fora.toml [data] (`stress` for C2, `final_stress` for C5)."""
+    default = STRESS_KNOBS if key == "stress" else FINAL_KNOBS
+    value = (ctx.settings.data or {}).get(key)
+    return [dict(k) for k in value] if isinstance(value, list) and value and isinstance(value[0], dict) else \
+        [dict(k) for k in default]
+
+
 def _generate_stress(problem: Problem, ctx: Context, seed: int, verifier) -> tuple[list[Case], str, list[str]]:
-    """A5's private generator (role a5:stress, through instances.make with its repairs) and its held-out
-    cases. make() leaves the chosen generator source in out_dir/generator.py."""
-    scales = list(ctx.settings.data.get("stress_scales", [2.0]))
-    per_scale = int(ctx.settings.data.get("stress_per_scale", 2))
+    """A5's private generator (role a5:stress, through instances.make with its repairs; knob contract) and its
+    sealed C2 set. make() leaves the chosen generator source in out_dir/generator.py. Schema features no public
+    instance exercises are listed for the generator, and a set that leaves one unexercised is repaired."""
     out = _private(ctx) / "cases"
     repairs = max(0, min(2, int(ctx.settings.budget.get("repairs", 2))))
+    schema = coverage.schema_features(problem)
+
+    def assess(cases: list[Case]) -> list[str]:
+        return coverage.gaps_for(problem, ctx, cases, [], None)
+
     try:
-        cases = instances.make(problem, ctx, role="a5:stress", purpose=STRESS_PURPOSE, kind=STRESS, scales=scales,
-                               out_dir=out, seed=seed, repairs=repairs, per_scale=per_scale,
+        cases = instances.make(problem, ctx, role="a5:stress", purpose=STRESS_PURPOSE, kind=STRESS,
+                               knobs=stress_knobs(ctx, "stress"), out_dir=out, seed=SEED_BLOCKS["stress"] + seed,
+                               repairs=repairs, features=coverage.schema_text(schema), assess=assess if schema else None,
+                               prefix="stress",
                                verifier=None if problem.checker else _witness_verifier(ctx, verifier))
     except Exception as error:  # noqa: BLE001 - GeneratorFailed, budget, model failure: no stress cases
         return [], _read_text(out / "generator.py"), [f"NO-STRESS: {type(error).__name__}: {str(error)[:500]}"]
@@ -801,6 +826,31 @@ def _read_text(path: Path) -> str:
         return Path(path).read_text()
     except OSError:
         return ""
+
+
+def final_stress(problem: Problem, kit: Kit, ctx: Context, *, attempt: int) -> list[Case]:
+    """A FRESH sealed stress set for one C5 release check: A5's private generator run on new seeds (no model
+    call), named final<attempt>-k<i>-<seed>, witnesses checked by the published checker (else A5's verifier).
+    Never the C2 set. Empty when A5 has no generator."""
+    if not kit.generator:
+        return []
+    state = _state(ctx)
+    seed = SEED_BLOCKS["final"] + int(state.get("seed", 0)) + 1000 * int(attempt)
+    folder = _private(ctx) / "final" / str(attempt)
+    try:
+        cases, problems = instances.generate(problem, kit.generator, ctx, kind=STRESS, knobs=stress_knobs(ctx, "final_stress"),
+                                             out_dir=folder, seed=seed, prefix=f"final{attempt}",
+                                             verifier=None if problem.checker else _witness_verifier(ctx, kit.verifier))
+    except Exception as error:  # noqa: BLE001 - no final set: C5 records the gap
+        cases, problems = [], [f"{type(error).__name__}: {error}"]
+    if problems:
+        _write_json(folder / "problems.json", problems)
+    taken = {c.name for c in [*kit.tiny, *kit.regression, *kit.stress]}
+    cases = [c for c in cases if c.name not in taken]
+    cases = _stress_expectations(problem, ctx, cases, kit.verifier)
+    ctx.log(f"A5: fresh final stress set {attempt}: {len(cases)} case(s), "
+            f"{sum(1 for c in cases if (c.expected or {}).get('feasible'))} with a witness")
+    return cases
 
 
 def prepare(problem: Problem, ctx: Context) -> Kit:
@@ -2042,31 +2092,49 @@ def review_release(problem: Problem, kit: Kit, candidate: Candidate, native: Rep
 # ----------------------------------------------------------------------------------------- disclose
 
 
-def disclose(problem: Problem, kit: Kit, names: list[str], ctx: Context) -> Kit:
-    """Turn disclosed stress cases into REGRESSION cases and replace each with a fresh unseen stress case
-    from A5's private generator. Returns the updated kit (saved)."""
+def _as_regression(case: Case, shared: Path) -> Case:
+    destination = shared / f"{case.name}.json"
+    shutil.copyfile(case.path, destination)
+    expected = {k: v for k, v in (case.expected or {}).items() if k != "witness"}
+    witness = _find_witness(case)
+    if witness is not None and expected.get("feasible") is True:
+        copied = shared / f"{case.name}.witness.json"
+        shutil.copyfile(witness, copied)
+        expected["witness"] = str(copied)
+    expected.setdefault("feasible", None)
+    expected.setdefault("objective", None)
+    expected["why"] = "disclosed held-out failure" + (f"; {expected['why']}" if expected.get("why") else "")
+    return Case(name=case.name, path=str(destination), time_limit=case.time_limit, kind=REGRESSION, expected=expected)
+
+
+def _disclose_pool(kit: Kit, cases: list[Case], ctx: Context) -> Kit:
+    shared = ctx.run_dir / "cases" / "regression"
+    shared.mkdir(parents=True, exist_ok=True)
+    taken = {c.name for c in kit.regression}
+    moved = [_as_regression(c, shared) for c in cases if c.name not in taken]
+    note = f"DISCLOSED final-set {', '.join(c.name for c in moved)} -> regression" if moved else ""
+    return replace(kit, regression=[*kit.regression, *moved], notes="\n".join(filter(None, [kit.notes, note])))
+
+
+def disclose(problem: Problem, kit: Kit, names: list[str], ctx: Context, *, pool=()) -> Kit:
+    """Turn disclosed stress cases into REGRESSION cases and replace each C2 case with a fresh unseen stress
+    case from A5's private generator. `pool` holds other sealed cases that may be disclosed (a C5 final set:
+    those become regression cases too, without a replacement, since every C5 draws a fresh set). Returns the
+    updated kit (saved)."""
+    pool = [c for c in pool if c.kind == STRESS and all(c.name != s.name for s in kit.stress)]
+    from_pool = [n for n in dict.fromkeys(names) if any(c.name == n for c in pool)]
     names = [n for n in dict.fromkeys(names) if any(c.name == n for c in kit.stress)]
+    if from_pool:
+        kit = _disclose_pool(kit, [c for c in pool if c.name in from_pool], ctx)
     if not names:
+        if from_pool:
+            _save_kit(ctx, kit)
+            ctx.log(f"A5: disclosed final-set cases {from_pool}")
         return kit
     shared = ctx.run_dir / "cases" / "regression"
     shared.mkdir(parents=True, exist_ok=True)
-    moved, notes = [], []
-    for case in kit.stress:
-        if case.name not in names:
-            continue
-        destination = shared / f"{case.name}.json"
-        shutil.copyfile(case.path, destination)
-        expected = {k: v for k, v in (case.expected or {}).items() if k != "witness"}
-        witness = _find_witness(case)
-        if witness is not None and expected.get("feasible") is True:
-            copied = shared / f"{case.name}.witness.json"
-            shutil.copyfile(witness, copied)
-            expected["witness"] = str(copied)
-        expected.setdefault("feasible", None)
-        expected.setdefault("objective", None)
-        expected["why"] = "disclosed held-out failure" + (f"; {expected['why']}" if expected.get("why") else "")
-        moved.append(Case(name=case.name, path=str(destination), time_limit=case.time_limit, kind=REGRESSION,
-                          expected=expected))
+    notes = []
+    moved = [_as_regression(case, shared) for case in kit.stress if case.name in names]
     remaining = [c for c in kit.stress if c.name not in names]
     fresh: list[Case] = []
     if kit.generator:
@@ -2074,11 +2142,12 @@ def disclose(problem: Problem, kit: Kit, names: list[str], ctx: Context) -> Kit:
         seed = int(state.get("next_seed", int(time.time()) % 1_000_000))
         state["next_seed"] = seed + 1000
         _save_state(ctx, state)
-        scales = list(ctx.settings.data.get("stress_scales", [2.0]))
+        levels = stress_knobs(ctx, "stress")
+        wanted = [levels[i % len(levels)] for i in range(len(names))]
         try:
             cases, problems = instances.generate(
-                problem, kit.generator, ctx, kind=STRESS, scales=scales, out_dir=_private(ctx) / "cases" / f"fresh-{seed}",
-                seed=seed, per_scale=max(1, math.ceil(len(names) / max(1, len(scales)))),
+                problem, kit.generator, ctx, kind=STRESS, knobs=wanted, out_dir=_private(ctx) / "cases" / f"fresh-{seed}",
+                seed=SEED_BLOCKS["stress"] + seed, prefix="stress",
                 verifier=None if problem.checker else _witness_verifier(ctx, kit.verifier))
         except Exception as error:  # noqa: BLE001
             cases, problems = [], [f"{type(error).__name__}: {error}"]

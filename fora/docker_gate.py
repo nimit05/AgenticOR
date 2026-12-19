@@ -4,6 +4,14 @@ Framework Python only (imports `frontieror`). Owner: INFRA agent.
 On Apple Silicon the amd64 image runs under emulation: it checks correctness (imports, crashes,
 feasibility, output format), not speed.
 
+Before a release (C5) the coordinator replays the public cases AND a small sample of the fresh sealed stress
+cases (`pick`, `[run] docker_stress`, default 2): the sample favours cases that passed natively (so the replay
+judges the image and the package, not the solver's search), that exercise the most optional features, and
+that ran fastest natively. Each case keeps its own time limit: the solver's internal deadline is wall-clock,
+so emulation mostly slows imports and output. `verdict` applies the gate: every public case must pass; a
+sampled stress case fails the gate on a crash, memory kill, missing, invalid or infeasible output; a stress
+TIMEOUT under emulation is reported but does not block (on a native amd64 host it blocks).
+
 The starter's working files (its project runs/ folder, candidate copies, workspaces) go to a scratch
 project root: a fresh folder under `keep` when given, else a temporary folder; it is removed afterwards.
 Only the image description is read from <root>/data/image/. Kept per case: keep/<case>.json (the
@@ -129,6 +137,41 @@ def convert(result, case: Case, keep: Path | None = None) -> RunResult:
                      seconds=round(float(result.wall_s), 3), limit=int(result.time_limit_s),
                      solution=str(kept) if kept else None, log=(result.log or "")[-4000:], peak_mb=None,
                      checked=bool(result.checked))
+
+
+def pick(cases: Sequence[Case], native: Report | None, k: int, features: dict[str, int] | None = None) -> list[Case]:
+    """Up to `k` sealed stress cases for the Docker replay (see the module docstring). `features` maps case
+    names to the number of optional features they exercise."""
+    if k <= 0 or not cases:
+        return []
+    rows = {r.case: r for r in (native.results if native else [])}
+    features = features or {}
+
+    def rank(case: Case):
+        row = rows.get(case.name)
+        passed = bool(row and row.ok)
+        return (not passed, not (case.expected or {}).get("feasible"), -features.get(case.name, 0),
+                row.seconds if row else float(case.time_limit), case.name)
+
+    return sorted(cases, key=rank)[:k]
+
+
+def verdict(report: Report, *, emulated: bool | None = None) -> tuple[str, list[str], dict]:
+    """("pass" | "fail", gate problems, stress summary) for a Docker replay of public + sampled stress cases."""
+    emulated = EMULATED if emulated is None else emulated
+    problems = []
+    public = [r for r in report.results if r.kind == "public"]
+    if public and not all(r.ok for r in public):
+        problems.append("public case failed in Docker: " + Report([r for r in public if not r.ok]).summary()[:400])
+    stress = [r for r in report.results if r.kind != "public"]
+    blocking = [r for r in stress if not r.ok and not (r.status == TIMEOUT and emulated)]
+    slow = [r for r in stress if r.status == TIMEOUT and emulated]
+    if blocking:
+        problems.append(f"{len(blocking)} sealed stress case(s) failed in Docker: "
+                        + "; ".join(f"{r.status}: {r.message[:160]}" for r in blocking[:3]))
+    summary = {"cases": len(stress), "ok": sum(r.ok for r in stress), "blocking": len(blocking),
+               "emulated_timeouts": len(slow)}
+    return ("fail" if problems else "pass"), problems, summary
 
 
 def _claimed(path: Path | None) -> float | None:

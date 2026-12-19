@@ -111,22 +111,24 @@ class FakeInstances:
     def __init__(self):
         self.seeds, self.roles = [], []
 
-    def write_generator(self, problem, ctx, *, role, purpose, feedback=""):
+    def write_generator(self, problem, ctx, *, role, purpose, feedback="", **_contract):
         self.roles.append(role)
         return GENERATOR
 
-    def generate(self, problem, code, ctx, *, kind, scales, out_dir, seed, per_scale=1, time_limit=None, verifier=None,
-                 timeout=None):
+    def generate(self, problem, code, ctx, *, kind, scales=None, out_dir, seed, per_scale=1, time_limit=None,
+                 verifier=None, timeout=None, knobs=None, prefix=None):
         self.seeds.append(seed)
         out_dir = Path(out_dir)
         (out_dir / "witness").mkdir(parents=True, exist_ok=True)
         cases, index = [], 0
-        for scale in scales:
-            for k in range(per_scale):
+        jobs = [(f"{prefix or kind}-k{i}", [i]) for i in range(len(knobs))] if knobs is not None else \
+            [(f"{kind}-{scale:g}", range(per_scale)) for scale in scales]
+        for stem, ks in jobs:
+            for k in ks:
                 rng = random.Random(seed + index)
                 instance = {"capacity": 900, "items": [{"id": i, "weight": rng.randint(5, 40), "value": rng.randint(1, 99)}
                                                        for i in range(120 if k == 0 else 50)]}
-                name = f"{kind}-{scale:g}-{seed + index}"
+                name = f"{stem}-{seed + index}"
                 index += 1
                 path, witness = out_dir / f"{name}.json", out_dir / "witness" / f"{name}.json"
                 path.write_text(json.dumps(instance))
