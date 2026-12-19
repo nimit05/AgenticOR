@@ -41,7 +41,7 @@ from pathlib import Path
 from fora import coverage, engine, instances, llm, safety
 from fora.problem import instance_stats
 from fora.types import (CHECKER_ERROR, CRASH, HOLD, INFEASIBLE, INVALID_JSON, MEMORY, NO_OUTPUT, OK, PASS,
-                        PUBLIC, REGRESSION, REVISE, STRESS, TIMEOUT, TINY, TOO_LARGE, BudgetExceeded,
+                        PUBLIC, REGRESSION, REVISE, STRESS, TIMEOUT, TINY, TOO_LARGE, TRAIN, VALIDATION, BudgetExceeded,
                         Candidate, Case, Context, Finding, Formulation, Kit, Problem, Report, Review, RunResult,
                         better, digest)
 
@@ -1006,11 +1006,17 @@ def _classify(r: RunResult, case: Case | None, verdict: dict | None, direction: 
 
     verdict_ok = verdict is not None and not verdict.get("error")
     value, outcome = None, r.status
+    unknown = kind in (STRESS, TRAIN, VALIDATION) and not known_feasible and not known_infeasible
     if r.status in FAIL_TO_RUN:
         if known_infeasible:
             outcome = "no output (instance infeasible by enumeration)"
             add("resource", f"{where}: {r.status} ({r.message[:160]}) on an instance A5 proved infeasible; the solver "
                             "contract still requires a clean exit with output.", severity="minor")
+        elif unknown:  # a generated case without an accepted witness: never counted as a solver defect
+            outcome = "no output (feasibility of the generated instance unknown)"
+            add("unverified", f"{where}: {r.status} ({r.message[:160]}) on a generated instance without a verified "
+                              "feasible solution.", who="A5", confirmed=False, severity="minor",
+                hypothesis="the generated instance may itself be infeasible", blocking=False)
         else:
             outcome = "defect"
             add("defect", f"{where}: {r.status}: {r.message[:220]} (limit {r.limit} s, ran {r.seconds:.1f} s, peak "

@@ -1022,7 +1022,9 @@ class _Run:
                 module) -> dict:
         direction = self.p.direction
         public_failed = [r.case for r in report.of(PUBLIC) if not r.ok]
-        missing = [r.case for r in report.results if r.status in MISSING]
+        unknown = {c.name for c in self.selection if c.kind in (TRAIN, VALIDATION, STRESS)
+                   and (c.expected or {}).get("feasible") is not True and c.name not in known_feasible}
+        missing = [r.case for r in report.results if r.status in MISSING and r.case not in unknown]  # feasibility-unknown cases never block
         known_failed = [r.case for r in report.results if not r.ok and r.case in known_feasible]
         blockers = []
         if public_failed:

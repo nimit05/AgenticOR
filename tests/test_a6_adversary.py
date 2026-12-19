@@ -238,6 +238,19 @@ class AnalysisAndBuildTest(Base):
         self.assertIsNone(a6.classify(self.problem, good, close, 0.1)["defeat"])  # within 10% of the witness
 
 
+class FeasibilityUnknownTest(Base):
+    def test_a5_never_counts_a_failure_on_an_unwitnessed_generated_case_as_a_defect(self):
+        crash = RunResult("g", STRESS, "crash", "Exited with code 1: boom", None, None, 1.0, 5)
+        unknown = Case("g", self.problem.public[0].path, 5, STRESS, expected=None)
+        _, issues = a5._classify(crash, unknown, None, "maximize", "A2", False)
+        self.assertEqual([(i.kind, i.blocking) for i in issues], [("unverified", False)])
+        self.assertEqual(a5._decide(issues), "PASS")
+        known = Case("g", self.problem.public[0].path, 5, STRESS, expected={"feasible": True})
+        _, issues = a5._classify(crash, known, None, "maximize", "A2", False)
+        self.assertEqual([i.kind for i in issues], ["defect"])
+        self.assertEqual(a5._decide(issues), "REVISE")
+
+
 class SealedSetsTest(Base):
     def test_final_stress_is_fresh_and_disjoint_from_c2(self):
         ctx = self.ctx()

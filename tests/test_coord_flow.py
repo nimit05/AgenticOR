@@ -556,6 +556,25 @@ class ImproveTests(unittest.TestCase):
         comparison = json.loads((h.ctx.run_dir / "comparison.json").read_text())
         self.assertIn("failed public cases", comparison["decisions"][0]["why"])
 
+    def test_crash_on_a_feasibility_unknown_case_does_not_block(self):
+        h = self.h
+        h.evolved = [self.h_candidate()]
+        # validation-0 has no witness and the baseline does not solve it either: feasibility unknown
+        h.outcome = lambda tag, c: ("crash", None) if c.name == "validation-0" else ((OK, 12.0) if tag == "H1" else (OK, 10.0))
+        state = coordinator.improve_phase(h.problem, h.ctx)
+        rows = {r["variant"]: r for r in json.loads((h.ctx.run_dir / "comparison.json").read_text())["rows"]}
+        self.assertEqual(rows["H"]["blockers"], [])
+        self.assertEqual(state["incumbent"]["origin"], "A3")
+        # a crash on a witnessed (known feasible) adversarial twin still blocks
+        h2 = Harness(self)
+        coordinator.baseline_phase(h2.problem, h2.ctx)
+        h2.evolved = [self.h_candidate()]
+        h2.outcome = lambda tag, c: ("crash", None) if c.name == "adv-validation-x" and tag == "H1" else (
+            (OK, 12.0) if tag == "H1" else (OK, 10.0))
+        coordinator.improve_phase(h2.problem, h2.ctx)
+        rows = {r["variant"]: r for r in json.loads((h2.ctx.run_dir / "comparison.json").read_text())["rows"]}
+        self.assertIn("missing outputs ['adv-validation-x']", "; ".join(rows["H"]["blockers"]))
+
     def test_improving_candidate_promoted_and_released(self):
         h = self.h
         h.evolved = [self.h_candidate()]
