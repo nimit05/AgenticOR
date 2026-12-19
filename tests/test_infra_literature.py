@@ -1,173 +1,247 @@
-"""fora.literature: parsing and robustness with canned service responses (offline; urlopen is mocked)."""
+"""fora.literature: services, privacy, cache, pacing, retry-then-skip and the time cap, with a fake HTTP layer
+(urlopen is replaced; nothing reaches the network)."""
 
-import email.message
-import io
 import json
+import tempfile
+import threading
+import time
 import unittest
-import urllib.error
 import urllib.parse
+from pathlib import Path
 from unittest import mock
 
 from fora import literature
-
-OPENALEX = {"results": [
-    {"id": "https://openalex.org/W1", "doi": "https://doi.org/10.1/bp", "display_name": "Using Branch-and-Price-and-Cut to Solve Origin-Destination Integer Multicommodity Flow Problems",
-     "publication_year": 2000, "cited_by_count": 420,
-     "authorships": [{"author": {"display_name": "Cynthia Barnhart"}}, {"author": {"display_name": "Christopher Hane"}},
-                     {"author": {"display_name": "Pamela Vance"}}, {"author": {"display_name": "Fourth Author"}}],
-     "primary_location": {"source": {"display_name": "Operations Research"}},
-     "abstract_inverted_index": {"We": [0], "present": [1], "a": [2, 5], "method": [3], "with": [4], "twist.": [6]}},
-    {"id": "https://openalex.org/W2", "doi": None, "display_name": "Lifted cover inequalities", "publication_year": 1998,
-     "cited_by_count": 50, "authorships": [], "primary_location": None, "abstract_inverted_index": None},
-]}
-S2 = {"total": 2, "data": [
-    {"paperId": "p1", "title": "A survey of unsplittable flow", "year": 2015, "venue": "Networks",
-     "authors": [{"name": "A. Author"}], "abstract": "x" * 2000, "url": "https://www.semanticscholar.org/p1",
-     "citationCount": 900, "externalIds": {}},
-    {"paperId": "p2", "title": "Lifted Cover Inequalities.", "year": 1998, "venue": "Math Programming",
-     "authors": [{"name": "B. Author"}], "abstract": "Covers lifted.", "url": "https://www.semanticscholar.org/p2",
-     "citationCount": 75, "externalIds": {"DOI": "10.2/lci"}},
-]}
-ARXIV = b"""<?xml version="1.0" encoding="UTF-8"?>
-<feed xmlns="http://www.w3.org/2005/Atom" xmlns:arxiv="http://arxiv.org/schemas/atom">
-  <entry>
-    <id>http://arxiv.org/abs/2101.00001v1</id>
-    <published>2021-01-01T00:00:00Z</published>
-    <title>Learning to separate
-      cover cuts</title>
-    <summary>  We learn separation routines.  </summary>
-    <author><name>C. Author</name></author>
-    <author><name>D. Author</name></author>
-  </entry>
-  <entry>
-    <id>http://arxiv.org/abs/1801.00002v2</id>
-    <published>2018-05-01T00:00:00Z</published>
-    <title>Using branch-and-price-and-cut to solve origin-destination integer multicommodity flow problems</title>
-    <summary>Preprint version.</summary>
-    <arxiv:journal_ref>Operations Research 48(2)</arxiv:journal_ref>
-    <author><name>Cynthia Barnhart</name></author>
-  </entry>
-</feed>"""
+from tests.lit_fakes import FakeNet
 
 
-class FakeNet:
-    """urlopen replacement: answers by host, records requests, can fail a service or answer 429 n times."""
-
-    def __init__(self, fail=None, limited=None):
-        self.requests = []
-        self.fail = fail or set()
-        self.limited = dict(limited or {})  # host -> how many 429 answers to give first
-
-    def __call__(self, request, timeout=None):
-        url = request.full_url
-        host = urllib.parse.urlparse(url).hostname
-        self.requests.append((host, url, dict(request.header_items()), timeout))
-        if host in self.fail:
-            raise urllib.error.URLError("unreachable")
-        if self.limited.get(host):
-            self.limited[host] -= 1
-            headers = email.message.Message()
-            headers["Retry-After"] = "0"
-            raise urllib.error.HTTPError(url, 429, "Too Many Requests", headers, io.BytesIO(b""))
-        if host == "api.openalex.org":
-            return io.BytesIO(json.dumps(OPENALEX).encode())
-        if host == "api.semanticscholar.org":
-            return io.BytesIO(json.dumps(S2).encode())
-        if host == "export.arxiv.org":
-            return io.BytesIO(ARXIV)
-        raise AssertionError(f"unexpected host {host}")
-
-
-class LiteratureTest(unittest.TestCase):
+class LibraryCase(unittest.TestCase):
     def setUp(self):
+        self.cache = Path(tempfile.mkdtemp(prefix="fora-lit-cache-"))
+        self.logs = []
         patches = [mock.patch.object(literature, "PAUSE_S", {k: 0 for k in literature.PAUSE_S}),
-                   mock.patch.object(literature, "RETRY_429_S", 0)]
+                   mock.patch.object(literature, "RETRY_S", 0)]
         for p in patches:
             p.start()
             self.addCleanup(p.stop)
-        self.logs = []
 
-    def search(self, net, queries=("unsplittable multicommodity flow",), **kw):
-        with mock.patch.object(literature.urllib.request, "urlopen", net):
-            return literature.search(list(queries), log=self.logs.append, **kw)
+    def lib(self, net, *, env=None, cache=True, **kw) -> literature.Library:
+        patcher = mock.patch.object(literature.urllib.request, "urlopen", net)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return literature.Library(self.cache if cache else None, log=self.logs.append, env=env or {}, **kw)
 
-    def test_parses_merges_and_sorts(self):
+
+class ServicesTest(LibraryCase):
+    def test_crossref_records(self):
+        rows = self.lib(FakeNet()).crossref_search("knapsack dynamic programming", 10)
+        titles = [r["title"] for r in rows]
+        self.assertNotIn("Figure 3: knapsack results", titles)  # Crossref components are not works
+        source = next(r for r in rows if r["doi"] == "10.1000/knap.1999")
+        self.assertEqual(source["abstract"], "We solve the knapsack problem by dynamic programming.")  # JATS removed
+        self.assertEqual((source["year"], source["venue"], source["citations"], source["type"]),
+                         (1998, "Operations Research", 321, "journal-article"))
+        self.assertEqual(source["authors"], ["Ann Toyman", "Bo Second"])
+        self.assertEqual(source["url"], "https://doi.org/10.1000/knap.1999")
+        self.assertEqual(set(source), {"title", "year", "venue", "authors", "abstract", "url", "doi", "citations",
+                                       "source", "type"})
+
+    def test_doi_batch(self):
         net = FakeNet()
-        results = self.search(net, per_query=4, timeout=7)
-        titles = [r["title"] for r in results]
-        self.assertEqual(len(titles), 4, titles)  # 2 + 2 + 2 minus two duplicates
-        self.assertEqual([r["citations"] for r in results], sorted([r["citations"] for r in results], reverse=True))
-        bp = next(r for r in results if r["title"].startswith("Using Branch"))
-        self.assertEqual(bp["abstract"], "We present a method with a twist.")  # rebuilt from the inverted index
-        self.assertEqual(bp["authors"][:2], ["Cynthia Barnhart", "Christopher Hane"])
-        self.assertEqual((bp["venue"], bp["year"], bp["url"], bp["source"]),
-                         ("Operations Research", 2000, "https://doi.org/10.1/bp", "openalex"))
-        lci = next(r for r in results if r["title"].lower().startswith("lifted cover"))
-        self.assertEqual(lci["citations"], 75)  # the higher count of the two services
-        self.assertEqual(lci["abstract"], "Covers lifted.")  # filled from Semantic Scholar
-        survey = next(r for r in results if "survey" in r["title"])
-        self.assertEqual(len(survey["abstract"]), literature.ABSTRACT_CHARS)
-        arxiv = next(r for r in results if r["source"] == "arxiv")
-        self.assertEqual((arxiv["title"], arxiv["year"], arxiv["venue"], arxiv["abstract"]),
-                         ("Learning to separate cover cuts", 2021, "arXiv", "We learn separation routines."))
-        self.assertEqual(arxiv["authors"], ["C. Author", "D. Author"])
-        self.assertEqual(set(results[0]), {"title", "year", "venue", "authors", "abstract", "url", "citations", "source"})
+        found = self.lib(net).crossref_dois(["https://doi.org/10.1000/KNAP.1999", "doi:10.1000/cover",
+                                             "10.9999/invented", "not a doi"])
+        self.assertEqual(set(found), {"10.1000/knap.1999", "10.1000/cover"})
+        self.assertEqual(len(net.requests), 1)  # one filter request for all DOIs
+        self.assertIn("doi%3A10.1000%2Fknap.1999%2Cdoi%3A10.1000%2Fcover", net.requests[0][1])
 
-    def test_requests_are_generic(self):
+    def test_arxiv(self):
         net = FakeNet()
-        self.search(net, per_query=3, timeout=7)
-        self.assertEqual({h for h, *_ in net.requests}, {"api.openalex.org", "api.semanticscholar.org", "export.arxiv.org"})
-        for _host, url, headers, timeout in net.requests:
-            self.assertEqual(headers.get("User-agent"), "fora-literature/0.1")
-            self.assertEqual(timeout, 7)
+        lib = self.lib(net)
+        rows = lib.arxiv_search("knapsack cover separation")
+        self.assertEqual((rows[0]["title"], rows[0]["year"], rows[0]["venue"], rows[0]["abstract"]),
+                         ("Learning to separate knapsack cover cuts", 2021, "arXiv",
+                          "We learn separation routines for knapsack covers."))
+        lib.arxiv_search("Learning to separate knapsack cover cuts", title=True)
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(net.requests[-1][1]).query)["search_query"][0]
+        self.assertEqual(query, 'ti:"learning to separate knapsack cover cuts"')
+
+    def test_citing(self):
+        rows = self.lib(FakeNet()).citing("10.1000/knap.1999", limit=2)
+        self.assertEqual([r["doi"] for r in rows], ["10.1000/citing.new", "10.1000/citing.offtopic"])  # newest
+        self.assertEqual(rows[0]["authors"], ["Gil Newman", "Hal Other"])
+        self.assertEqual((rows[0]["venue"], rows[0]["year"]), ("Informs Journal On Computing", 2024))
+
+    def test_search_merges_services(self):
+        net = FakeNet()
+        rows = self.lib(net).search(["knapsack cover", "knapsack heuristic"])
+        self.assertEqual({r["source"] for r in rows}, {"crossref", "arxiv"})
+        self.assertEqual(len({r["doi"] or r["title"] for r in rows}), len(rows))  # deduplicated
+        self.assertEqual([r["citations"] for r in rows], sorted((r["citations"] for r in rows), reverse=True))
+        self.assertEqual(self.lib(FakeNet()).search(["", "  "]), [])
+
+
+class PrivacyTest(LibraryCase):
+    def test_keyless_by_default_and_generic(self):
+        net = FakeNet()
+        lib = self.lib(net)
+        lib.search(["knapsack"])
+        lib.verify({"title": "Lifted cover inequalities for 0-1 knapsack polytopes", "authors": ["Cover"]})
+        self.assertEqual(set(net.hosts()), {"api.crossref.org", "export.arxiv.org"})
+        self.assertIn("OPENALEX_API_KEY", lib.summary()["services"]["openalex"]["skipped"])
+        for _host, url, headers, _timeout in net.requests:
+            self.assertEqual(headers.get("User-agent"), "fora-literature/0.2")
             self.assertNotIn("mailto", url)
             self.assertNotIn("@", urllib.parse.unquote(url))
-        arxiv_url = next(url for host, url, *_ in net.requests if host == "export.arxiv.org")
-        self.assertIn("all%3Aunsplittable+AND+all%3Amulticommodity+AND+all%3Aflow", arxiv_url)
-        self.assertIn("max_results=3", arxiv_url)
+            self.assertNotIn("email", url.lower())
 
-    def test_one_failing_service_does_not_fail_the_search(self):
-        results = self.search(FakeNet(fail={"api.openalex.org"}))
-        self.assertTrue(results)
-        self.assertNotIn("openalex", {r["source"] for r in results})
-        self.assertTrue(any("openalex failed" in line for line in self.logs))
-
-    def test_a_service_failing_repeatedly_is_skipped(self):
-        net = FakeNet(fail={"export.arxiv.org"})  # e.g. timing out on every request
-        results = self.search(net, queries=["q one", "q two", "q three", "q four"])
-        self.assertTrue(results)
-        self.assertEqual(sum(h == "export.arxiv.org" for h, *_ in net.requests), literature.MAX_FAILURES)
-        self.assertEqual(sum(h == "api.openalex.org" for h, *_ in net.requests), 4)
-        self.assertTrue(any("arxiv failed 2 times in a row" in line for line in self.logs))
-
-    def test_rate_limits(self):
-        net = FakeNet(limited={"api.semanticscholar.org": 1})  # one 429, then the retry succeeds
-        results = self.search(net)
-        self.assertIn("semantic_scholar", {r["source"] for r in results})
-        # still limited after the retry: skipped for the rest of the search, the others go on
-        net = FakeNet(limited={"api.semanticscholar.org": 99, "api.openalex.org": 99})
-        results = self.search(net, queries=["first query", "second query"])
-        self.assertEqual({r["source"] for r in results}, {"arxiv"})
-        self.assertEqual(sum(h == "api.semanticscholar.org" for h, *_ in net.requests), 2)
-        self.assertEqual(sum(h == "api.openalex.org" for h, *_ in net.requests), 2)
-        self.assertEqual(sum(h == "export.arxiv.org" for h, *_ in net.requests), 2)
-        self.assertEqual(sum("rate limiting" in line for line in self.logs), 2)
-
-    def test_no_queries_no_requests(self):
+    def test_keys_are_used_but_never_stored(self):
         net = FakeNet()
-        self.assertEqual(self.search(net, queries=["", "   "]), [])
-        self.assertEqual(net.requests, [])
+        lib = self.lib(net, env={"OPENALEX_API_KEY": "oa-secret-1", "S2_API_KEY": "s2-secret-2"})
+        rows = lib.search(["knapsack"])
+        self.assertTrue({"openalex", "semantic_scholar"} <= {r["source"] for r in rows})
+        oa = next(url for host, url, *_ in net.requests if host == "api.openalex.org")
+        self.assertIn("api_key=oa-secret-1", oa)
+        s2 = next(h for host, _url, h, _ in net.requests if host == "api.semanticscholar.org")
+        self.assertEqual(s2.get("X-api-key"), "s2-secret-2")
+        stored = "".join(p.read_text() for p in self.cache.rglob("*.json"))
+        self.assertNotIn("oa-secret-1", stored)
+        self.assertNotIn("s2-secret-2", stored)
+        self.assertFalse(any("secret" in line for line in self.logs))
 
-    def test_digest(self):
+
+class VerifyTest(LibraryCase):
+    def test_verify_many(self):
+        net = FakeNet()
+        lib = self.lib(net)
+        results = lib.verify_many([
+            {"title": "Knapsack problems: a survey of exact and heuristic methods", "authors": ["C. Survey"],
+             "year": 2004, "doi": "10.1000/kp.survey"},
+            {"title": "Lifted cover inequalities for 0-1 knapsack polytopes", "authors": ["Dana Cover"], "year": 1998},
+            {"title": "Lifted cover inequalities for 0-1 knapsack polytopes", "authors": ["Someone Else"], "year": 1998},
+            {"title": "Learning to separate knapsack cover cuts", "authors": ["Learner"], "year": 2021},
+            {"title": "A paper nobody wrote about knapsacks", "authors": ["Ghost"], "year": 1990,
+             "doi": "10.1000/cover"},
+        ])
+        self.assertEqual([r["status"] for r in results],
+                         ["verified", "verified", "unverified", "verified", "unverified"])
+        self.assertEqual(results[0]["via"], "crossref (DOI)")
+        self.assertEqual(results[1]["record"]["doi"], "10.1000/cover")
+        self.assertIn("authors differ", results[2]["note"])
+        self.assertIsNone(results[2]["record"])  # an unverified result does not offer a record as fact
+        self.assertEqual(results[3]["via"], "arxiv")  # not on Crossref: found on arXiv
+        self.assertIn("closest title differs", results[4]["note"])  # a real DOI with a wrong title
+
+    def test_matching_helpers(self):
+        self.assertEqual(literature.title_similarity("Solving <i>Airline</i> Crew Scheduling!",
+                                                     "solving airline crew scheduling"), 1.0)
+        self.assertGreaterEqual(literature.title_similarity(
+            "The vehicle routing problem with divisible deliveries and pickups",
+            "The vehicle routing problem with divisible deliveries and pickups: a tabu search"), 0.9)
+        self.assertEqual(literature.surname("Hoffman, K. L."), "hoffman")
+        self.assertEqual(literature.surname("Juan José Salazar González"), "gonzalez")
+        self.assertTrue(literature.authors_agree(["Salazar González"], ["Juan José Salazar-González"]))
+        self.assertTrue(literature.authors_agree(["Padberg"], ["Karla L. Hoffman", "Manfred Padberg"]))
+        self.assertIsNone(literature.authors_agree([], ["X"]))
+        self.assertEqual(literature.normalize_doi("https://dx.doi.org/10.1287/MNSC.39.6.657"), "10.1287/mnsc.39.6.657")
+        self.assertEqual(literature.normalize_doi("10.12/x y"), "")
+        claim = {"title": "Dancing links", "authors": ["Knuth"], "year": 2000}
+        self.assertEqual(literature.judge(claim, {"title": "Dancing Links", "authors": ["Donald E. Knuth"],
+                                                  "year": 2000}, "x")["status"], "verified")
+        self.assertEqual(literature.judge(claim, {"title": "Dancing Links", "authors": ["Donald E. Knuth"],
+                                                  "year": 1960}, "x")["status"], "unverified")
+        self.assertEqual(literature.keywords("Heuristics for the problems of routing"), {"heuristic", "problem",
+                                                                                         "routing"})
+
+
+class RobustnessTest(LibraryCase):
+    def test_cache(self):
+        net = FakeNet()
+        self.lib(net).crossref_search("knapsack survey")
+        self.lib(net).crossref_dois(["10.9999/none"])  # an empty answer is cached as well
+        count = len(net.requests)
+        again = self.lib(net)
+        again.crossref_search("knapsack survey")
+        again.crossref_dois(["10.9999/none"])
+        self.assertEqual(len(net.requests), count)
+        self.assertEqual(again.summary()["services"]["crossref"]["cache_hits"], 2)
+        expired = self.lib(net, cache_days=0)
+        expired.crossref_search("knapsack survey")
+        self.assertEqual(len(net.requests), count + 1)
+
+    def test_retry_then_skip(self):
+        net = FakeNet(limited={"api.crossref.org": 1})  # one 429, the retry succeeds
+        lib = self.lib(net, cache=False)
+        self.assertTrue(lib.crossref_search("knapsack survey"))
+        self.assertEqual(lib.stats["crossref"]["rate_limited"], 1)
+        net = FakeNet(fail={"api.crossref.org"})
+        lib = self.lib(net, cache=False)
+        self.assertEqual(lib.crossref_search("knapsack"), [])
+        self.assertEqual(lib.crossref_dois(["10.1000/cover"]), {})
+        self.assertEqual(net.hosts().count("api.crossref.org"), 2)  # one retry, then skipped for good
+        self.assertFalse(lib.available("crossref"))
+        self.assertTrue(any("crossref skipped" in line for line in self.logs))
+        self.assertTrue(lib.arxiv_search("knapsack cover"))  # the others go on
+
+    def test_html_challenge_page_is_a_failure(self):
+        lib = self.lib(FakeNet(html={"api.crossref.org"}), cache=False)
+        self.assertEqual(lib.crossref_search("knapsack"), [])
+        self.assertIn("HTML page", lib.stats["crossref"]["skipped"])
+
+    def test_time_cap_and_pause(self):
+        net = FakeNet()
+        lib = self.lib(net, cache=False, seconds=0.2)
+        time.sleep(0.25)
+        self.assertEqual(lib.crossref_search("knapsack"), [])
+        self.assertEqual(net.requests, [])
+        self.assertTrue(any("time cap" in line for line in self.logs))
+        lib = self.lib(net, cache=False, seconds=5)
+        lib.pause()
+        time.sleep(0.2)
+        lib.resume()
+        self.assertGreater(lib.deadline - time.time(), 4.5)  # paused time does not count
+        lib.pause()
+        lib.deadline = time.time()  # what is left when paused is restored on resume
+        lib.resume(minimum=3)
+        self.assertTrue(lib.crossref_search("knapsack"))
+        self.assertLess(lib.summary()["seconds"], 1.0)
+
+    def test_pacing_is_shared_across_libraries(self):
+        net = FakeNet()
+        stamps = []
+
+        def recording(request, timeout=None):
+            stamps.append(time.time())
+            return net(request, timeout)
+
+        with mock.patch.object(literature, "PAUSE_S", dict(literature.PAUSE_S, crossref=0.15)):
+            first = self.lib(recording)
+            second = literature.Library(self.cache, log=self.logs.append, env={})
+            threads = [threading.Thread(target=lib.crossref_search, args=(f"knapsack {k}",))
+                       for k, lib in enumerate((first, second, first, second))]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        stamps.sort()
+        self.assertEqual(len(stamps), 4)
+        self.assertGreaterEqual(min(b - a for a, b in zip(stamps, stamps[1:])), 0.14)
+        self.assertTrue((self.cache / "pace" / "crossref.time").is_file())
+
+
+class CompatibilityTest(LibraryCase):
+    def test_module_search_and_digest(self):
+        with mock.patch.object(literature.urllib.request, "urlopen", FakeNet()):
+            results = literature.search(["knapsack cover"], per_query=3, log=self.logs.append)
+        self.assertTrue(results)
         self.assertEqual(literature.digest([]), "")
-        text = literature.digest(self.search(FakeNet()), limit=2)
-        lines = text.splitlines()
-        self.assertTrue(lines[0].startswith("1. A survey of unsplittable flow (2015). A. Author; Networks; cited 900"))
-        self.assertIn("Abstract: " + "x" * 700 + "...", text)
-        self.assertTrue(any(line.startswith("2. ") for line in lines))
-        self.assertFalse(any(line.startswith("3. ") for line in lines))
+        text = literature.digest(results, limit=1)
+        self.assertTrue(text.startswith("1. "))
+        self.assertFalse(any(line.startswith("2. ") for line in text.splitlines()))
         four = literature.digest([{"title": "T", "year": None, "authors": ["a", "b", "c", "d"], "citations": 0}])
         self.assertEqual(four, "1. T (n.d.). a, b, c et al.")
+        merged = literature.merge([{"title": "A", "doi": "10.1/a", "citations": 1, "venue": ""},
+                                   {"title": "A.", "doi": "", "citations": 5, "venue": "V"}])
+        self.assertEqual((len(merged), merged[0]["citations"], merged[0]["venue"]), (1, 5, "V"))
+        self.assertEqual(json.loads(json.dumps(merged))[0]["doi"], "10.1/a")
 
 
 if __name__ == "__main__":
