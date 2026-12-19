@@ -51,7 +51,7 @@ def instance_stats(path: str, limit: int = 40) -> str:
             return
         if isinstance(value, dict):
             keys = list(value)
-            if len(keys) > 12:
+            if len(keys) > 12 and depth > 0:  # a map keyed by ids; the top level always lists its fields
                 lines.append(f"{where}: map with {len(keys)} keys like {keys[:3]}")
                 walk(value[keys[0]], f"{where}[{keys[0]!r}]", depth + 1)
             else:

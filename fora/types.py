@@ -389,6 +389,12 @@ class Budget:
                 raise BudgetExceeded(f"{base}: {limit} model calls used")
             self.used[base] = self.used.get(base, 0) + 1
 
+    def add(self, role: str, n: int) -> None:
+        """Record `n` calls already made elsewhere (e.g. inside an OpenEvolve worker)."""
+        base = role.split(":")[0]
+        with self._lock:
+            self.used[base] = self.used.get(base, 0) + max(0, int(n))
+
     def left(self, role: str) -> int:
         base = role.split(":")[0]
         limit = self.calls.get(base)

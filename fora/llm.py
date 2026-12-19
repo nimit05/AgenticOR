@@ -107,10 +107,23 @@ def chat(role: str, messages: list[dict], *, models: list[str], record: Path | N
     raise LLMError(f"{role}: no model answered: " + " | ".join(errors[-4:]))
 
 
+_FENCE = re.compile(r"^[ \t]*```[ \t]*([A-Za-z0-9_+.-]*)[ \t]*\n(.*?)^[ \t]*```[ \t]*$", re.S | re.M)
+
+
+def blocks(text: str) -> list[tuple[str, str]]:
+    """Fenced blocks of a reply in order, as (language tag lowercased, body). Fences pair up from the
+    start, so a python block followed by a json block yields both."""
+    return [(lang.lower(), body) for lang, body in _FENCE.findall(text)]
+
+
 def extract_json(text: str) -> dict:
-    """The JSON object in a reply: a ```json block, else the outermost {...}."""
-    fenced = re.findall(r"```(?:json)?\s*\n(.*?)\n```", text, re.S)
-    candidates = fenced + [text[text.find("{"): text.rfind("}") + 1]] if "{" in text else fenced
+    """The JSON object in a reply: a ```json block first, then untagged blocks, then the outermost {...}
+    of the text outside any code block."""
+    found = blocks(text)
+    candidates = [b for lang, b in found if lang == "json"] + [b for lang, b in found if lang == ""]
+    outside = _FENCE.sub("", text)
+    if "{" in outside:
+        candidates.append(outside[outside.find("{"): outside.rfind("}") + 1])
     for chunk in candidates:
         try:
             value = json.loads(chunk)
@@ -122,10 +135,21 @@ def extract_json(text: str) -> dict:
 
 
 def extract_code(text: str) -> str:
-    """The longest ```python block of a reply, else the whole reply if it parses as Python."""
-    blocks = re.findall(r"```(?:python|py)?[ \t]*\n(.*?)```", text, re.S)
-    if blocks:
-        return max(blocks, key=len).strip() + "\n"
+    """The longest ```python block of a reply (untagged blocks that parse as Python if none is tagged),
+    else the whole reply if it parses as Python."""
+    found = blocks(text)
+    tagged = [b for lang, b in found if lang in ("python", "py", "python3")]
+    if not tagged:
+        tagged = []
+        for lang, body in found:
+            if lang == "":
+                try:
+                    ast.parse(body)
+                except SyntaxError:
+                    continue
+                tagged.append(body)
+    if tagged:
+        return max(tagged, key=len).strip() + "\n"
     try:
         ast.parse(text)
     except SyntaxError as error:

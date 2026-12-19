@@ -1,0 +1,143 @@
+# FrontierOR five-agent workflow
+
+LLM agents design Python solvers for the [FrontierOR Challenge](https://frontieror-challenge.com) Main Track
+problems: each solver runs alone with 2 vCPU, 4 GB, no network and a 10, 60 or 300 second limit per instance,
+and a published checker verifies its solutions. This repository is the development workflow, not a solver:
+every solver line comes from a recorded model reply.
+
+The design is [docs/FrontierOR-Agent-Architecture.md](docs/FrontierOR-Agent-Architecture.md). How each part of
+it maps to code, and where this build deliberately differs, is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+The build contracts between modules are in [CONTRACTS.md](CONTRACTS.md).
+
+| Agent | Module | Delivers |
+|---|---|---|
+| A1 literature and formulation | `fora/agents/a1_formulation.py` | Ranked methods, requirements R1.., the mathematical model |
+| A2 systems programmer | `fora/agents/a2_programmer.py` | Runnable solver, repairs, integration of A4 modules |
+| A3 algorithm evolution | `fora/agents/a3_evolution.py` + `fora/evolve_*.py` | OpenEvolve search over the solver's EVOLVE-BLOCKs |
+| A4 OR researcher | `fora/agents/a4_research.py` + `fora/agents/cut_validator.py` | OpenEvolve search over cut separation, with a fixed validator |
+| A5 independent checker | `fora/agents/a5_checker.py` | Its own verifier, tiny and stress cases, reviews C0-C5 |
+| Coordinator | `fora/coordinator.py`, `fora/run.py` | Checkpoints, routing, budgets, incumbent, selection, release |
+
+## Setup
+
+```sh
+./setup.sh
+```
+
+`setup.sh` clones the official starter toolkit (pinned revision) into `starter/`, builds its Python 3.14
+environment (`starter/.venv`, used for the framework, the coordinator and the Docker gate) and a Python 3.12
+environment with OpenEvolve (`.venv-evolve`, used by the A3 and A4 searches). It needs `git` and
+[`uv`](https://docs.astral.sh/uv/).
+
+**Problem data.** The workflow reads `data/problems/<slug>/` (problem.json, instances/, checker/) and
+`data/image/` (the official image's metadata and requirements lock). Download them with the starter (it
+signs in through the browser and needs a team account), then copy them here:
+
+```sh
+(cd starter && uv run frontieror init)
+cp -R starter/data data
+```
+
+or copy an existing `data/` folder. `--data DIR` points a run at another folder with the same layout.
+
+**Algorithm environment.** The candidate solvers, the published checkers and A5's helper scripts run in
+`.envs/python-3.14-*/venv`, built from the image's lock by the starter toolkit. `python -m fora.run` builds
+it on its first run (needs `uv`), and reuses it afterwards.
+
+**Docker (optional).** The release check (C5) replays the exact package in the official image when Docker
+answers and the solver and checker images are present (`docker pull` the `pull` and `checker_pull` images
+named in `data/image/image.json`). Without Docker the release is checked natively and `docker.json` says
+`unavailable`. Pass `--no-docker` to skip it on purpose. On Apple Silicon the amd64 image runs under
+emulation: it checks imports, crashes, feasibility and output format, not speed.
+
+## Model access
+
+Every model call goes through an OpenAI-compatible endpoint (for example a local proxy):
+
+| Variable | Meaning | Default |
+|---|---|---|
+| `FORA_LLM_BASE` | Base URL of the chat-completions API | `http://127.0.0.1:8317/v1` |
+| `FORA_LLM_KEY` | API key, sent as a bearer token | none |
+| `FORA_STATE_DIR` | Where the shared token ledger `usage.jsonl` is written | `state/` |
+
+The key is read from the environment only. It is never printed, logged or written to a file. Models per
+role (`a1`..`a5`, `generator`), the reasoning effort, budgets and data settings are in `fora.toml`. To have
+A5 review with a different model than the authors (the design's cross-review), give `a5` a different first
+model from `a1`..`a4`; every review record notes whether author and reviewer used the same model.
+
+## Commands
+
+Run everything (pass 1: the baseline phase for every problem, concurrently; pass 2: the improve phase):
+
+```sh
+export FORA_LLM_KEY=...                        # in your shell, never in a file in the repository
+starter/.venv/bin/python -m fora.run           # all problems in data/problems
+starter/.venv/bin/python -m fora.run barnhart2000 hoffman1993 --concurrency 2
+starter/.venv/bin/python -m fora.run --phase baseline          # pass 1 only
+starter/.venv/bin/python -m fora.run --phase improve           # pass 2 on each problem's latest run
+starter/.venv/bin/python -m fora.run --no-docker --set budget.compute_minutes=60 --set budget.calls.a3=60
+```
+
+One problem, one phase (what `fora.run` starts for each problem):
+
+```sh
+starter/.venv/bin/python -m fora.coordinator barnhart2000 --phase baseline --run-id 20261219-120000
+starter/.venv/bin/python -m fora.coordinator barnhart2000 --phase improve      # latest run of the problem
+```
+
+Options shared by both: `--data DIR`, `--python ALGO_PY` (the algorithm environment's interpreter),
+`--set section.key=value` (any `fora.toml` value; the value is parsed as TOML, nested keys such as
+`budget.calls.a3=50` keep the rest of the table). `fora.run` also takes `--concurrency N` (problems at
+once, default `[run] concurrency`), `--run-id ID` and `--no-docker`.
+
+`fora.run` prints a summary table and saves `runs/summary-<time>.json`: per problem the released candidate
+(id, origin, method), its public objectives, held-out results (stress, regression, validation), the Docker
+verdict, model calls and tokens per role (from the run's `calls*.jsonl`), minutes used, the selection
+decision and any unresolved reasons.
+
+Tests (offline: a fake model, mocked agents where needed, no Docker):
+
+```sh
+starter/.venv/bin/python -m unittest discover -s tests -t . -p 'test_*.py' -v
+starter/.venv/bin/python -m unittest discover -s tests -t . -p 'test_coord*.py' -v    # coordinator only
+```
+
+## Budgets and stopping
+
+Per problem (`fora.toml [budget]`): model calls per role, `compute_minutes` of wall clock for both phases
+together (only time spent inside a phase counts, so a problem waiting for the other problems' baseline pass
+keeps its improvement time), `final_testing_minutes` reserved for the release check, `repairs` per build,
+`formulation_revisions` per C0 loop, `same_failure_limit`, search iterations, `patience` and the smallest
+quality gain that counts (`threshold`). When the deadline nears, the coordinator stops generating and
+verifies and releases the incumbent. A problem with no verified baseline is recorded as unresolved.
+
+## Run layout
+
+```
+runs/<slug>/<run id>/
+  state.json              the coordinator's state: incumbent, baseline, references, history of every decision
+  log.txt                 the coordinator's log ([slug] prefixed); baseline.out / improve.out: process output
+  calls.jsonl             every model call (role, model, messages, reply, usage)
+  formulation.json        the latest reviewed formulation
+  a1/ a2/                 A1's formulations and literature, A2's candidates; feedback-C1-<n>.json (A5's report)
+  a5_private/             A5's kit (invariants, verifier, tiny and stress cases): never shown to authors
+  reviews/C<k>-<n>.json   every review (written by A5; by the coordinator when A5 could not answer)
+  reviews/C<k>-<n>.binding.json   the coordinator's binding: subject, author, reviewer, models, formulation
+  solutions/<id>/         candidate.json, solve.py, reports and kept solutions per evaluation (C1-1, reference, ...)
+  cases/train/ cases/validation/    synthetic instances and their generators
+  evolution/ research/    the A3 and A4 searches (OpenEvolve output, certified modules)
+  comparison.json         the four-way comparison (B, H, C, HC), blockers, decisions and the reason
+  release/                solve.py, release.json, docker.json of the released version; attempts/<n>/ per C5 run
+algorithms/<slug>/solve.py   the released solver (written only by the coordinator, only on a C5 PASS)
+state/memory/*.jsonl         research memory shared across problems; state/memory_private/ (A5)
+runs/summary-<time>.json     the summary of a fora.run invocation
+```
+
+`state.json` in brief: `status` (`released`, `verified`, `unresolved`), `clock` (`budget_s`, `spent_s`,
+`deadline`), `calls_used`, `formulation` (version, C0 decision, untested assumptions carried), `kit`
+(counts and disclosed regression cases), `methods.tried`, `baseline` and `incumbent` (candidate id, origin,
+method, path, verified, released, why), `verified` (earlier incumbents, for revert), `held` (candidates on
+HOLD), `references` (the frozen baseline's objectives per case), `known` (kept solution paths), `cases`
+(train and validation), `comparison`, `release` (the last passing C5 record), `releases` (every attempt),
+`hypotheses` (A4 families kept out of the solver), `unresolved` (reasons) and `history` (every review and
+decision with its time, phase and reason).

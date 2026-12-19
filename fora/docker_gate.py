@@ -3,17 +3,54 @@ Framework Python only (imports `frontieror`). Owner: INFRA agent.
 
 On Apple Silicon the amd64 image runs under emulation: it checks correctness (imports, crashes,
 feasibility, output format), not speed.
+
+The starter's working files (its project runs/ folder, candidate copies, workspaces) go to a scratch
+project root: a fresh folder under `keep` when given, else a temporary folder; it is removed afterwards.
+Only the image description is read from <root>/data/image/. Kept per case: keep/<case>.json (the
+solution) and keep/<case>.log (the run's output), as fora.engine keeps them.
 """
 
+from __future__ import annotations
+
+import json
+import math
+import platform
+import shutil
+import subprocess
+import tempfile
+import uuid
 from pathlib import Path
 from typing import Sequence
 
-from fora.types import Case, Problem, Report
+from fora.types import (CHECKER_ERROR, CRASH, INFEASIBLE, INVALID_JSON, MEMORY, NO_OUTPUT, OK, TIMEOUT, TOO_LARGE,
+                        Case, Problem, Report, RunResult)
+
+# The starter's statuses -> ours. It has no "memory" status (an OOM kill is a crash with exit code 137)
+# and reports schema errors as "invalid_format", which we file under invalid_json.
+_STATUS = {"ok": OK, "crash": CRASH, "timeout": TIMEOUT, "no_output": NO_OUTPUT, "too_large": TOO_LARGE,
+           "invalid_json": INVALID_JSON, "invalid_format": INVALID_JSON, "infeasible": INFEASIBLE,
+           "checker_error": CHECKER_ERROR}
+EMULATED = platform.machine().lower() in ("arm64", "aarch64")
+
+
+class GateError(RuntimeError):
+    """Docker or the official image is not usable."""
 
 
 def available(root: Path) -> bool:
     """Docker answers and the official solver and checker images are present."""
-    raise NotImplementedError
+    try:
+        image = json.loads((Path(root) / "data" / "image" / "image.json").read_text())
+        refs = [image.get("pull"), image.get("checker_pull")]
+        if not all(isinstance(r, str) and r for r in refs):
+            return False
+        if subprocess.run(["docker", "version", "--format", "{{.Server.Version}}"], capture_output=True,
+                          timeout=30).returncode != 0:
+            return False
+        return all(subprocess.run(["docker", "image", "inspect", ref], capture_output=True, timeout=30).returncode == 0
+                   for ref in refs)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
 
 
 def replay(problem: Problem, source: str, cases: Sequence[Case] | None = None, *, root: Path,
@@ -22,4 +59,100 @@ def replay(problem: Problem, source: str, cases: Sequence[Case] | None = None, *
     sandbox limits, then the published checker in its image, on `cases` (default: the public cases).
     Uses frontieror.testing.Runner(docker=True) and frontieror.tools.Tools.test(..., add_data_loader=False).
     Converts each InstanceResult to a RunResult (same statuses)."""
-    raise NotImplementedError
+    from frontieror import ConfigError, EnvironmentBuildError, Instance, Project, Runner, Tools, load_image
+    from frontieror.data import Problem as OfficialProblem
+
+    cases = list(problem.public if cases is None else cases)
+    if not cases:
+        return Report([])
+    names = [c.name for c in cases]
+    if len(set(names)) != len(names):
+        raise ValueError(f"case names must be unique: {names}")
+
+    try:
+        image = load_image(Project(root=Path(root).resolve(), requirements=[], agent={}))
+    except ConfigError as error:
+        raise GateError(str(error)) from error
+
+    if keep is not None:
+        keep = Path(keep)
+        keep.mkdir(parents=True, exist_ok=True)
+        scratch = keep / f".starter-{uuid.uuid4().hex[:8]}"
+        scratch.mkdir()
+    else:
+        scratch = Path(tempfile.mkdtemp(prefix="fora-docker-"))
+    try:
+        project = Project(root=scratch, requirements=[], agent={})
+        official = OfficialProblem(
+            slug=problem.slug, name=problem.name, objective=problem.direction, description=problem.statement,
+            instance_schema=problem.instance_schema, solution_schema=problem.solution_schema,
+            solution_json_schema=problem.solution_json_schema or '{"type": "object"}',
+            instances=[Instance(c.name, Path(c.path).resolve(), int(c.time_limit)) for c in cases],
+            checker=Path(problem.checker) if problem.checker else None,
+        )
+        runner = Runner(project, image, docker=True, log=log)
+        tools = Tools(project, official, runner, log=log)
+        try:
+            outcome = tools.test(source, add_data_loader=False)
+        except (ConfigError, EnvironmentBuildError) as error:
+            raise GateError(str(error)) from error
+        by_name = {r.instance: r for r in outcome.results}
+        return Report([convert(by_name[c.name], c, keep) for c in cases])
+    finally:
+        _remove(scratch)
+
+
+def convert(result, case: Case, keep: Path | None = None) -> RunResult:
+    """One frontieror.testing.InstanceResult -> RunResult; copies the solution and log to `keep`."""
+    status = _STATUS.get(result.status, CRASH)
+    lines = [line.strip() for line in (result.message or "").splitlines() if line.strip()]
+    message = "; ".join(lines).replace(":;", ":")  # one line, as fora.engine writes them
+    if result.status == "crash" and "137" in message:
+        status = MEMORY
+    elif result.status == "invalid_format":
+        message = "Invalid solution format: " + message
+    elif result.status == "timeout" and EMULATED:
+        message += " (the amd64 image runs under emulation here, so timings are slower than the sandbox's)"
+
+    solution_file = result.solution  # output_dir/solution.json, if written
+    claimed = _claimed(solution_file)
+    kept = None
+    if keep is not None:
+        keep.mkdir(parents=True, exist_ok=True)
+        (keep / f"{case.name}.log").write_text(result.log or "")
+        if solution_file is not None:
+            kept = keep / f"{case.name}.json"
+            shutil.copyfile(solution_file, kept)
+    ok = status == OK
+    return RunResult(case=case.name, kind=case.kind, status=status, message=message,
+                     objective=result.objective if ok else None, claimed=claimed,
+                     seconds=round(float(result.wall_s), 3), limit=int(result.time_limit_s),
+                     solution=str(kept) if kept else None, log=(result.log or "")[-4000:], peak_mb=None,
+                     checked=bool(result.checked))
+
+
+def _claimed(path: Path | None) -> float | None:
+    """The objective_value the solution reports, if it is a finite number."""
+    if path is None:
+        return None
+    try:
+        value = json.loads(Path(path).read_bytes()).get("objective_value")
+    except (OSError, ValueError, AttributeError):
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return None
+    return float(value)
+
+
+def _remove(folder: Path) -> None:
+    """rmtree that also removes the read-only folders the starter's workspaces leave behind."""
+    def unlock(function, path, _error):
+        try:
+            Path(path).parent.chmod(0o755)
+            Path(path).chmod(0o755)
+            function(path)
+        except OSError:
+            pass
+
+    if folder.exists():
+        shutil.rmtree(folder, onexc=unlock)

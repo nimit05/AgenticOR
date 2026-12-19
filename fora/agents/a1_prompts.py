@@ -1,0 +1,157 @@
+"""Prompts for A1, the literature reviewer and formulation author. Generic: nothing here names a problem.
+Owner: A1A2 agent."""
+
+from __future__ import annotations
+
+import json
+
+from fora.types import Formulation, Problem, Review
+
+SYSTEM = """You are A1, the literature reviewer and formulation author of a team that builds optimization \
+solvers for the FrontierOR Challenge. For each problem the team writes a standalone Python solver that runs \
+on unseen instances in a sandbox with 2 vCPU, 4 GB of memory, no network and a hard time limit per instance \
+(10, 60 or 300 seconds). An infeasible, missing or late answer scores zero; a feasible answer is scored \
+against a hidden reference objective. Only open-source packages are available (numpy, scipy with HiGHS, \
+highspy, OR-Tools CP-SAT, networkx, pandas, pulp, pyomo).
+
+Your formulation is checked by an independent reviewer before a programmer implements it, so be exact:
+- The challenge statement and schemas are the definition. If a published paper describes a different \
+variant (splitting, integrality, capacities, timing, optional decisions, objective terms), record the \
+difference and follow the challenge.
+- Give every hard requirement an identifier: each constraint, each domain or integrality rule, the exact \
+objective (terms, signs, units, penalties, rounding) and every output rule (fields, identifiers, formats, \
+objective_value equal to the objective recomputed from the returned decisions).
+- Say whether your model is exact (same feasible set and objective as the challenge), a relaxation (admits \
+some illegal solutions) or a restriction (excludes some legal solutions, usable only as a heuristic).
+- Recommend methods the team can build and run with these resources. Hidden instances can be much larger \
+than the public ones, and the shortest time limit applies to them too.
+- Never invent citations, sections or URLs. Leave a field empty or say what is uncertain instead."""
+
+FORMAT = """Reply with one JSON object in a ```json block and nothing else. Keys (all required unless marked):
+{
+  "problem_class": "short name of the problem class",
+  "requirements": [
+    {"id": "R1", "kind": "constraint | domain | objective | output", "text": "one hard rule, in the challenge's terms"}
+  ],
+  "sets": "index sets and how they are read from the instance",
+  "parameters": "input parameters with symbols and the instance fields they come from",
+  "variables": [
+    {"name": "x[i,j]", "domain": "binary | integer >= 0 | continuous in [0, u] | ...", "meaning": "what it decides"}
+  ],
+  "objective": "the objective function with its direction, exactly as the challenge scores it",
+  "constraints": [
+    {"id": "C1", "name": "short name", "expression": "the equation or logical rule with its index range",
+     "enforces": ["R1"]}
+  ],
+  "output_reconstruction": "how to turn variable values into the solution schema, identifier conversions, and how objective_value is recomputed",
+  "model_kind": "exact | relaxation | restriction",
+  "methods": [
+    {"rank": 1, "name": "unique short name", "family": "constructive | local-search | mip | cp-sat | matheuristic | dp | exact | ...",
+     "uses_mip": false,
+     "plan": "what the programmer should build: data structures, phases, time split, fallback",
+     "applies": "Q1: does it apply to this variant? compare its assumptions with the challenge",
+     "resources": "Q2: sizes, memory and time to a first feasible solution on 2 vCPU with open-source tools at the shortest time limit, including much larger hidden instances",
+     "reproducible": "Q3: sources (paper, section or equation), missing details, proprietary or licensing concerns",
+     "experiment": "Q4: cheapest useful experiment: hypothesis, baseline, success measure and the rule for abandoning it"}
+  ],
+  "cut_families": ["known valid inequality family: statement, when it is valid, source"],
+  "variant_differences": ["paper versus challenge difference, and the challenge rule that is followed"],
+  "literature": [{"title": "...", "year": 2000, "url": "", "relevance": "what the team uses from it"}],
+  "notes": "assumptions and open questions (optional)"
+}
+Rules checked automatically:
+- requirement ids are R1, R2, ... (unique); include at least one objective and one output requirement;
+- every constraint has a unique id C1, C2, ... and lists in "enforces" the requirement ids it enforces;
+- every requirement of kind "constraint" is enforced by at least one constraint;
+- every method answers the four questions; ranks are unique integers starting at 1; names are unique;
+- "uses_mip" is true only when the solver builds an explicit LP/MIP model (a solver-built model can later \
+take cutting planes).
+Method portfolio: when the problem supports them, include (a) a fast constructive method that gives a \
+feasible solution quickly, (b) a mathematical-programming baseline (MIP or CP-SAT) and (c) a specialized \
+improvement method (local search, large-neighbourhood search, matheuristic). Rank 1 must give the \
+programmer a feasible solution early on the largest instances at the shortest time limit; prefer a \
+robust construction plus improvement over an exact model that may not finish."""
+
+
+def _stats(problem: Problem, stats: list[str]) -> str:
+    return "\n\n".join(stats) if stats else "(no public instances)"
+
+
+def plan_messages(problem: Problem, hint: str | None) -> list[dict]:
+    hint_line = (f"The problem id suggests a source paper by {hint} (a guess from the id; it may be wrong).\n"
+                 if hint else "")
+    user = (
+        f"{problem.spec_text()}\n{hint_line}\n"
+        "Before writing the formulation, plan a short literature search on scholarly search engines "
+        "(OpenAlex, Semantic Scholar, arXiv). Reply with one JSON object in a ```json block:\n"
+        '{"problem_class": "short name of the problem class",\n'
+        ' "paper": "your best guess of the source paper (authors, year, title) or an empty string",\n'
+        ' "queries": ["up to 6 short keyword queries: the source paper, the problem class with its '
+        'distinguishing features, and the most promising solution methods"]}'
+    )
+    return [{"role": "system", "content": SYSTEM}, {"role": "user", "content": user}]
+
+
+def formulation_messages(problem: Problem, stats: list[str], hint: str | None, plan: dict,
+                         literature: str, memory: str) -> list[dict]:
+    parts = [problem.spec_text()]
+    parts.append("## Public instances (structure only)\n" + _stats(problem, stats) +
+                 "\nHidden instances may be much larger: plan for at least ten times these sizes.")
+    if hint or plan.get("paper"):
+        parts.append("## Likely source\n" + "\n".join(
+            x for x in (f"From the problem id: {hint} (a guess; it may be wrong)." if hint else "",
+                        f"Planner's guess: {plan['paper']}" if plan.get("paper") else "") if x))
+    if literature:
+        parts.append("## Literature search results (titles and abstracts only; judge their relevance)\n" + literature)
+    if memory:
+        parts.append("## Research memory from earlier problems (check that the assumptions hold here before "
+                     "reusing anything; unreviewed items are hypotheses)\n" + memory)
+    parts.append("## Task\nWrite the mathematical formulation and the ranked method portfolio for this "
+                 "challenge.\n\n" + FORMAT)
+    return [{"role": "system", "content": SYSTEM}, {"role": "user", "content": "\n\n".join(parts)}]
+
+
+def current_formulation(formulation: Formulation) -> str:
+    data = formulation.to_dict()
+    for key in ("version", "author"):
+        data.pop(key, None)
+    return json.dumps(data, indent=1)
+
+
+def revision_messages(problem: Problem, formulation: Formulation, review: Review, findings: list,
+                      feedback: str) -> list[dict]:
+    lines = []
+    for number, finding in enumerate(findings, 1):
+        lines.append(
+            f"F{number} [{finding.severity}{', ' + finding.requirement if finding.requirement else ''}"
+            f"{', confirmed' if finding.confirmed else ', unconfirmed'}] observation: {finding.observation}"
+            + (f"\n   suspected cause: {finding.hypothesis}" if finding.hypothesis else "")
+            + (f"\n   retest: {finding.retest}" if finding.retest else ""))
+    max_id = max((int(r.id[1:]) for r in formulation.requirements if r.id[1:].isdigit()), default=0)
+    review_text = (
+        f"Checkpoint {review.checkpoint}, decision {review.decision}.\n"
+        + ("Findings for you:\n" + "\n".join(lines) + "\n" if lines else "No individual findings for you.\n")
+        + (f"Reviewer's action for you: {feedback}\n" if feedback else "")
+        + ("Untested assumptions: " + "; ".join(review.untested) + "\n" if review.untested else "")
+    )
+    user = (
+        f"{problem.spec_text()}\n\n## Current formulation (version {formulation.version})\n"
+        "Its constraints are shown as one text; reply with them as a list again.\n"
+        f"```json\n{current_formulation(formulation)}\n```\n\n"
+        f"## Independent review\n{review_text}\n"
+        "## Task\nAnswer every finding: either correct the model, or show exactly which constraint enforces "
+        "the requirement (cite the constraint id and the requirement id). Do not weaken a challenge rule to "
+        "settle a finding; the challenge statement decides.\n"
+        "Keep requirement ids stable: every existing id stays, with the same meaning (correct its text in "
+        f"place if it was stated wrongly); new requirements get new ids after R{max_id}.\n"
+        "Return the complete revised formulation in the format below, plus a key \"responses\": "
+        '[{"finding": "F1", "action": "changed | explained", "detail": "what changed, or which constraint '
+        'enforces it"}] with one entry per finding.\n\n' + FORMAT
+    )
+    return [{"role": "system", "content": SYSTEM}, {"role": "user", "content": user}]
+
+
+def retry_message(error: str) -> dict:
+    return {"role": "user", "content": (
+        f"Your reply could not be used: {error}\n"
+        "Reply again with the complete corrected JSON object in one ```json block, following every rule.")}

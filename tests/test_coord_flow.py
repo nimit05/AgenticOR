@@ -1,0 +1,578 @@
+"""Coordinator workflow tests with mocked agents (no model, no Docker). Owner: COORD.
+
+    starter/.venv/bin/python -m unittest discover -s tests -t . -p 'test_coord*.py' -v
+"""
+
+import json
+import re
+import shutil
+import tempfile
+import time
+import unittest
+from dataclasses import replace
+from pathlib import Path
+from unittest import mock
+
+from fora import coordinator, docker_gate, engine, instances
+from fora.agents import a1_formulation as a1
+from fora.agents import a2_programmer as a2
+from fora.agents import a3_evolution as a3
+from fora.agents import a4_research as a4
+from fora.agents import a5_checker as a5
+from fora.types import (HOLD, OK, PASS, PUBLIC, REGRESSION, REVISE, STRESS, TINY, BudgetExceeded, Candidate, Case,
+                        Finding, Formulation, Kit, Method, Report, Requirement, Review, RunResult, Strengthening)
+from tests.support import make_ctx, toy_problem
+
+BODY = "def solve(instance, time_limit_s):\n    return {'objective_value': 0.0, 'chosen': []}\n"
+
+
+def tagged(tag: str) -> str:
+    return f"# TAG:{tag}\n{BODY}"
+
+
+def method(name: str, rank: int, uses_mip: bool = False) -> Method:
+    return Method(name=name, family="mip" if uses_mip else "constructive", plan=f"build {name}", applies="yes",
+                  resources="fits", reproducible="yes", experiment="try it", uses_mip=uses_mip, rank=rank)
+
+
+def formulation(version: int = 1) -> Formulation:
+    return Formulation(version=version, author="A1", problem_class="knapsack", sets="I", parameters="w, v, C",
+                       variables="x_i in {0,1}", objective="max v.x", constraints="w.x <= C (R1)",
+                       output_reconstruction="chosen = {i: x_i = 1}",
+                       requirements=[Requirement("R1", "capacity", "constraint")], model_kind="exact",
+                       methods=[method("m1", 1), method("m2", 2, uses_mip=True)], cut_families=["cover"])
+
+
+def review(checkpoint: str, decision: str, *owners: str, evidence=None) -> Review:
+    return Review(checkpoint, decision, "subject",
+                  findings=[Finding(observation=f"{o} defect", owner=o) for o in owners],
+                  feedback={o: f"fix it, {o}" for o in owners}, evidence=evidence or {})
+
+
+class Harness:
+    """Mocks every agent and the engine. Candidate solvers carry `# TAG:<lineage>`; `outcome(tag, case)`
+    returns (status, objective) for the fake engine and `docker_ok(tag)` decides the Docker replay."""
+
+    def __init__(self, test: unittest.TestCase, overrides: dict | None = None, real_engine: bool = False):
+        self.tmp = Path(tempfile.mkdtemp(prefix="fora-coord-"))
+        test.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.problem = toy_problem()
+        self.ctx = make_ctx(None, tmp=self.tmp / "runs" / "toyknap" / "r1", overrides=overrides)
+        self.ctx.settings.root = self.tmp
+        self.ctx.memory = mock.MagicMock()
+        self.order: list[tuple] = []
+        self.reviews: dict[str, list] = {}
+        self.outcome = lambda tag, case: (OK, 10.0)
+        self.docker_ok = lambda tag: True
+        self.docker_ready = False
+        self.evaluations: list[tuple[str, list[Case]]] = []
+        self.count = 0
+        tiny_path = self.problem.public[0].path
+        self.kit = Kit(invariants=["I1: weight within capacity"], verifier="def verify(i, s):\n    return {}\n",
+                       tiny=[Case("tiny-a", tiny_path, 5, TINY, expected={"feasible": True, "objective": 10})],
+                       stress=[Case("stress-1", tiny_path, 5, STRESS), Case("stress-2", tiny_path, 5, STRESS)])
+        self.evolved: list[Candidate] = []
+        self.modules: list[Strengthening] = []
+        self.applicable = False
+        self.incompatible: set[str] = set()
+        patches = {
+            (a1, "formulate"): self.formulate, (a1, "revise"): self.revise, (a1, "next_method"): self.next_method,
+            (a2, "build"): self.build, (a2, "repair"): self.repair, (a2, "integrate"): self.integrate,
+            (a3, "evolve"): self.evolve, (a4, "applicable"): lambda c: self.applicable,
+            (a4, "research"): self.research, (a4, "certify"): self.certify,
+            (a5, "prepare"): self.prepare, (a5, "disclose"): self.disclose,
+            (instances, "make"): self.make, (docker_gate, "available"): lambda root: self.docker_ready,
+            (docker_gate, "replay"): self.replay,
+        }
+        for checkpoint, name in (("C0", "review_formulation"), ("C1", "review_first_run"), ("C2", "review_baseline"),
+                                 ("C3", "review_candidate"), ("V", "review_validity"), ("C5", "review_release")):
+            patches[(a5, name)] = self._reviewer(checkpoint, name)
+        if not real_engine:
+            patches[(engine, "evaluate")] = self.evaluate
+        for (module, name), fn in patches.items():
+            patcher = mock.patch.object(module, name, side_effect=fn)
+            self.__dict__[f"mock_{name}"] = patcher.start()
+            test.addCleanup(patcher.stop)
+
+    # --- agents
+    def formulate(self, problem, ctx):
+        self.order.append(("formulate",))
+        return formulation(1)
+
+    def revise(self, problem, f, rev, ctx):
+        self.order.append(("revise", f.version))
+        return replace(f, version=f.version + 1)
+
+    def next_method(self, f, tried):
+        rest = [m for m in sorted(f.methods, key=lambda m: m.rank) if m.name not in tried]
+        return rest[0] if rest else None
+
+    def prepare(self, problem, ctx):
+        self.order.append(("prepare",))
+        return self.kit
+
+    def disclose(self, problem, kit, names, ctx):
+        self.order.append(("disclose", tuple(names)))
+        moved = [replace(c, kind=REGRESSION) for c in kit.stress if c.name in names]
+        fresh = [Case(f"{c.name}-fresh", c.path, c.time_limit, STRESS) for c in kit.stress if c.name in names]
+        return replace(kit, stress=[c for c in kit.stress if c.name not in names] + fresh,
+                       regression=kit.regression + moved)
+
+    def build(self, problem, f, m, ctx):
+        self.count += 1
+        self.order.append(("build", m.name, f.version))
+        return Candidate(solver=tagged(f"{m.name}b{self.count}"), origin="A2", method=m.name,
+                         formulation_version=f.version, uses_mip=m.uses_mip)
+
+    def repair(self, problem, f, cand, rev, ctx, report=None):
+        self.count += 1
+        self.order.append(("repair", f.version, report))
+        tag = re.search(r"# TAG:(\S+)", cand.solver).group(1)
+        return replace(cand, solver=tagged(f"{tag}r{self.count}"), parent=cand.id, formulation_version=f.version)
+
+    def integrate(self, problem, solver, module_code, ctx):
+        self.order.append(("integrate", solver.origin))
+        if solver.origin in self.incompatible:
+            return None, "variable names differ from the module's"
+        return replace(solver, origin="A2+A4", strengthening=module_code, parent=solver.id), "compatible"
+
+    def evolve(self, problem, baseline, f, train, refs, ctx, *, out_dir, iterations, top=3):
+        self.order.append(("evolve", iterations, tuple(sorted(refs)), tuple(c.name for c in train)))
+        if isinstance(self.evolved, Exception):
+            raise self.evolved
+        return list(self.evolved)
+
+    def research(self, problem, f, baseline, train, refs, known, ctx, *, out_dir, iterations, top=2):
+        self.order.append(("research", iterations, tuple(sorted(known))))
+        return list(self.modules)
+
+    def certify(self, problem, baseline, module, cases, known, ctx):
+        self.order.append(("certify", tuple(c.name for c in cases)))
+        return replace(module, admission={f: {"status": "certified", "instances": 2} for f in module.families})
+
+    def make(self, problem, ctx, *, role, purpose, kind, scales, out_dir, seed, repairs=2):
+        self.order.append(("make", role, kind))
+        return [Case(f"{kind}-{i}", problem.public[-1].path, 5, kind) for i, _ in enumerate(scales)]
+
+    def _reviewer(self, checkpoint, name):
+        def fn(*args, **kw):
+            self.order.append((name,))
+            queue = self.reviews.get(checkpoint) or []
+            item = queue.pop(0) if queue else PASS
+            return review(checkpoint, item) if isinstance(item, str) else item
+        return fn
+
+    # --- engine and Docker
+    def evaluate(self, source, cases, *, slug, python, checker, workers=2, keep=None):
+        tag = "+".join(re.findall(r"# TAG:(\S+)", source))
+        self.evaluations.append((tag, list(cases)))
+        rows = []
+        for c in cases:
+            status, objective = self.outcome(tag, c)
+            rows.append(RunResult(case=c.name, kind=c.kind, status=status,
+                                  message="feasible" if status == OK else f"Infeasible: weight {len(c.name)} exceeds 10",
+                                  objective=objective if status == OK else None, claimed=objective, seconds=0.2,
+                                  limit=c.time_limit, solution=str(keep / f"{c.name}.json") if keep and status == OK else None,
+                                  peak_mb=40.0, checked=True))
+        return Report(rows)
+
+    def replay(self, problem, source, cases=None, *, root, keep=None, log=print):
+        tag = "+".join(re.findall(r"# TAG:(\S+)", source))
+        ok = self.docker_ok(tag)
+        return Report([RunResult(case=c.name, kind=PUBLIC, status=OK if ok else "crash",
+                                 message="feasible" if ok else "ImportError in the image", objective=10.0 if ok else None,
+                                 claimed=10.0, seconds=1.0, limit=c.time_limit) for c in (cases or problem.public)])
+
+    # --- helpers
+    def state(self) -> dict:
+        return json.loads((self.ctx.run_dir / "state.json").read_text())
+
+    def names(self) -> list[str]:
+        return [o[0] for o in self.order]
+
+    def history(self, event: str) -> list[dict]:
+        return [h for h in self.state()["history"] if h["event"] == event]
+
+    def released_source(self) -> str:
+        return (self.tmp / "algorithms" / "toyknap" / "solve.py").read_text()
+
+
+class BaselineTests(unittest.TestCase):
+    def test_happy_path_freezes_and_releases(self):
+        h = Harness(self)
+        state = coordinator.baseline_phase(h.problem, h.ctx)
+        self.assertEqual(state["status"], "released")
+        self.assertTrue(state["incumbent"]["released"])
+        self.assertEqual(state["baseline"]["id"], state["incumbent"]["id"])
+        self.assertIn("# TAG:m1b1", h.released_source())
+        self.assertTrue((h.ctx.run_dir / "release" / "release.json").is_file())
+        self.assertTrue((h.ctx.run_dir / "release" / "docker.json").is_file())
+        self.assertTrue((h.ctx.run_dir / "reviews" / "C0-1.json").is_file())
+        self.assertTrue((h.ctx.run_dir / "a1" / "feedback-C1-1.json").is_file())  # C1 report reaches A1 on PASS
+        self.assertTrue((h.ctx.run_dir / "a2" / "feedback-C1-1.json").is_file())
+        # C1: first public case + tiny; C2 adds every public and stress case
+        c1, c2 = h.evaluations[0][1], h.evaluations[1][1]
+        self.assertEqual([c.name for c in c1], [h.problem.public[0].name, "tiny-a"])
+        self.assertEqual({c.kind for c in c2}, {PUBLIC, TINY, STRESS})
+        self.assertEqual(state["clock"]["phase_started"], None)
+
+    def test_c0_revise_loop(self):
+        h = Harness(self)
+        h.reviews["C0"] = [REVISE, REVISE, PASS]
+        state = coordinator.baseline_phase(h.problem, h.ctx)
+        self.assertEqual([o for o in h.order if o[0] == "revise"], [("revise", 1), ("revise", 2)])
+        self.assertEqual(state["formulation"]["version"], 3)
+        self.assertEqual(state["formulation"]["c0"], PASS)
+        self.assertEqual(("build", "m1", 3), next(o for o in h.order if o[0] == "build"))
+
+    def test_c0_bounded_then_proceeds_with_open_points(self):
+        h = Harness(self, overrides={"budget": {"formulation_revisions": 2}})
+        h.reviews["C0"] = [REVISE, REVISE, REVISE]
+        state = coordinator.baseline_phase(h.problem, h.ctx)
+        self.assertEqual(h.names().count("revise"), 2)
+        self.assertEqual(state["formulation"]["c0"], REVISE)
+        self.assertTrue(state["formulation"]["untested"])
+        self.assertTrue(h.history("revisions exhausted"))
+        self.assertEqual(state["status"], "released")
+
+    def test_c0_hold_carries_assumption(self):
+        h = Harness(self)
+        hold = review("C0", HOLD)
+        hold.untested.append("rounding of weights")
+        h.reviews["C0"] = [hold]
+        state = coordinator.baseline_phase(h.problem, h.ctx)
+        self.assertEqual(h.names().count("revise"), 0)
+        self.assertEqual(state["formulation"]["c0"], HOLD)
+        self.assertIn("rounding of weights", state["formulation"]["untested"])
+
+    def test_c1_code_defect_goes_to_a2(self):
+        h = Harness(self)
+        h.reviews["C1"] = [review("C1", REVISE, "A2"), PASS]
+        state = coordinator.baseline_phase(h.problem, h.ctx)
+        self.assertEqual(h.names().count("repair"), 1)
+        self.assertEqual(h.names().count("revise"), 0)
+        self.assertEqual(h.names().count("build"), 1)
+        self.assertEqual(state["status"], "released")
+        self.assertIn("r2", h.released_source())  # the repaired candidate was frozen
+
+    def test_c1_model_defect_goes_to_a1_then_rebuild(self):
+        h = Harness(self)
+        h.reviews["C1"] = [review("C1", REVISE, "A1"), PASS]
+        coordinator.baseline_phase(h.problem, h.ctx)
+        names = h.names()
+        self.assertEqual(names.count("revise"), 1)
+        self.assertEqual(names.count("repair"), 0)
+        builds = [o for o in h.order if o[0] == "build"]
+        self.assertEqual(builds, [("build", "m1", 1), ("build", "m1", 2)])
+        # the corrected model is reviewed (C0) before A2 rebuilds
+        i = names.index("revise")
+        self.assertEqual(names[i + 1], "review_formulation")
+        self.assertEqual(names[i + 2], "build")
+
+    def test_c1_both_owners_model_first(self):
+        h = Harness(self)
+        h.reviews["C1"] = [review("C1", REVISE, "A1", "A2"), PASS]
+        coordinator.baseline_phase(h.problem, h.ctx)
+        names = h.names()
+        i = names.index("revise")
+        self.assertEqual(names[i:i + 3], ["revise", "review_formulation", "repair"])
+        repair = next(o for o in h.order if o[0] == "repair")
+        self.assertEqual(repair[1], 2)  # A2 repairs against the corrected formulation v2
+
+    def test_same_failure_back_to_model_then_next_method(self):
+        h = Harness(self, overrides={"budget": {"same_failure_limit": 2, "repairs": 3}})
+        first = h.problem.public[0].name
+        h.outcome = lambda tag, c: ("infeasible", None) if tag.startswith("m1") and c.name == first else (OK, 10.0)
+        h.reviews["C1"] = [review("C1", REVISE, "A2") for _ in range(4)] + [PASS]
+        state = coordinator.baseline_phase(h.problem, h.ctx)
+        builds = [o[1] for o in h.order if o[0] == "build"]
+        self.assertEqual(builds, ["m1", "m1", "m2"])  # fresh build from the reviewed model, then the next method
+        self.assertEqual(h.names().count("repair"), 2)
+        self.assertTrue(h.history("back to the reviewed model"))
+        self.assertTrue(h.history("switch"))
+        self.assertEqual(state["methods"]["tried"], ["m1", "m2"])
+        self.assertIn("# TAG:m2", h.released_source())
+
+    def test_c2_disclosed_stress_becomes_regression(self):
+        h = Harness(self)
+        h.outcome = lambda tag, c: ("timeout", None) if c.name == "stress-1" and "r" not in tag else (OK, 10.0)
+        h.reviews["C2"] = [review("C2", REVISE, "A2", evidence={"disclosed": ["stress-1"], "stress_results": "x"}), PASS]
+        state = coordinator.baseline_phase(h.problem, h.ctx)
+        self.assertIn(("disclose", ("stress-1",)), h.order)
+        repair = next(o for o in h.order if o[0] == "repair")
+        rows = repair[2].results
+        self.assertNotIn(STRESS, {r.kind for r in rows})  # undisclosed stress never reaches A2
+        self.assertIn(("stress-1", REGRESSION), {(r.case, r.kind) for r in rows})
+        self.assertNotIn("stress-2", {r.case for r in rows})
+        kit = json.loads((h.ctx.run_dir / coordinator.KIT).read_text())
+        self.assertEqual([c["name"] for c in kit["regression"]], ["stress-1"])
+        self.assertIn("stress-1-fresh", [c["name"] for c in kit["stress"]])
+        self.assertEqual(state["kit"]["regression"], ["stress-1"])
+        last_c2 = h.evaluations[-2][1] if h.evaluations[-1][0] == h.evaluations[-2][0] else h.evaluations[-1][1]
+        self.assertIn("stress-1", {c.name for c in last_c2 if c.kind == REGRESSION})
+        self.assertEqual(state["status"], "released")
+
+    def test_c2_hold_without_owner_is_held_and_unresolved(self):
+        h = Harness(self)
+        h.reviews["C2"] = [HOLD, HOLD]
+        state = coordinator.baseline_phase(h.problem, h.ctx)
+        self.assertEqual(state["status"], "unresolved")
+        self.assertEqual(len(state["held"]), 2)
+        self.assertIsNone(state["incumbent"])
+        self.assertFalse((h.tmp / "algorithms" / "toyknap" / "solve.py").exists())
+        self.assertIn("no method produced a verified baseline", state["unresolved"][0])
+
+    def test_baseline_release_failure_goes_back_to_a2(self):
+        h = Harness(self, overrides={"run": {"docker": True}})
+        h.docker_ready = True
+        h.docker_ok = lambda tag: "r" in tag  # the first build crashes in the image, the repair works
+        state = coordinator.baseline_phase(h.problem, h.ctx)
+        self.assertEqual(h.names().count("repair"), 1)
+        self.assertEqual(state["status"], "released")
+        self.assertEqual([r["passed"] for r in state["releases"]], [False, True])
+        self.assertEqual(state["release"]["docker"]["status"], "pass")
+
+    def test_budget_reserve_stops_development(self):
+        h = Harness(self)
+        h.ctx.budget.deadline = time.time() + 30  # less than final_testing_minutes: no development time
+        state = coordinator.baseline_phase(h.problem, h.ctx)
+        self.assertEqual(state["status"], "unresolved")
+        self.assertIn("budget", state["unresolved"][0])
+        self.assertEqual(h.names().count("build"), 1)
+        self.assertFalse(h.evaluations)
+
+    def test_role_budget_exhausted_during_repair(self):
+        h = Harness(self)
+        h.reviews["C1"] = [review("C1", REVISE, "A2")]
+        h.mock_repair.side_effect = BudgetExceeded("a2: 16 model calls used")
+        state = coordinator.baseline_phase(h.problem, h.ctx)
+        self.assertEqual(state["status"], "unresolved")
+        self.assertTrue(h.history("stop"))
+
+    def test_a5_records_are_kept_and_bound(self):
+        h = Harness(self)
+        folder = h.ctx.run_dir / "reviews"
+
+        def a5_writes(*args, **kw):  # like A5: reserve the next free record, write it, return the review
+            folder.mkdir(parents=True, exist_ok=True)
+            n = 1 + len([p for p in folder.glob("C1-*.json") if ".binding" not in p.name])
+            rev = review("C1", PASS)
+            rev.evidence["by"] = "A5"
+            (folder / f"C1-{n}.json").write_text(json.dumps(rev.to_dict()))
+            return rev
+
+        (folder).mkdir(parents=True)
+        (folder / "C1-1.json").write_text("")  # a record A5 reserved earlier and never finished
+        h.mock_review_first_run.side_effect = a5_writes
+        state = coordinator.baseline_phase(h.problem, h.ctx)
+        record = json.loads((folder / "C1-2.json").read_text())
+        self.assertEqual(record["evidence"], {"by": "A5"})  # A5's record, not overwritten
+        binding = json.loads((folder / "C1-2.binding.json").read_text())
+        self.assertEqual(binding["record"], "reviews/C1-2.json")
+        self.assertEqual(binding["author"], "A2")
+        self.assertTrue(binding["same_model"])  # fora.toml uses one model order for every role
+        self.assertEqual(next(e for e in state["history"] if e["stage"] == "C1")["record"], "reviews/C1-2.json")
+        self.assertEqual(state["release"]["review_record"], "reviews/C5-1.json")  # written by the coordinator
+
+    def test_review_error_becomes_hold(self):
+        h = Harness(self)
+        h.mock_review_first_run.side_effect = RuntimeError("model down")
+        state = coordinator.baseline_phase(h.problem, h.ctx)
+        c1 = json.loads((h.ctx.run_dir / "reviews" / "C1-1.json").read_text())
+        self.assertEqual(c1["decision"], HOLD)
+        self.assertEqual(state["status"], "released")  # C1 HOLD continues to C2, which passed
+
+
+class ImproveTests(unittest.TestCase):
+    def setUp(self):
+        self.h = Harness(self)
+        state = coordinator.baseline_phase(self.h.problem, self.h.ctx)
+        self.assertEqual(state["status"], "released")
+        self.base_id = state["incumbent"]["id"]
+        self.base_source = self.h.released_source()
+        self.h.order.clear()
+        self.h.evaluations.clear()
+
+    def h_candidate(self, tag="H1"):
+        return Candidate(solver=tagged(tag), origin="A3", method="m1", parent=self.base_id)
+
+    def better(self, *tags, value=12.0):
+        return lambda tag, c: (OK, value) if any(tag.startswith(t) for t in tags) else (OK, 10.0)
+
+    def test_references_and_data_separation(self):
+        h = self.h
+        h.evolved = [self.h_candidate()]
+        coordinator.improve_phase(h.problem, h.ctx)
+        self.assertIn(("make", "generator", "train"), h.order)
+        self.assertIn(("make", "generator", "validation"), h.order)
+        evolve = next(o for o in h.order if o[0] == "evolve")
+        self.assertEqual(evolve[1], 26)  # A4 not applicable: A3 gets its iterations
+        self.assertFalse(any(n.startswith("validation") for n in evolve[2] + evolve[3]))
+        self.assertFalse(any(n.startswith("stress") for n in evolve[2] + evolve[3]))
+        state = h.state()
+        self.assertIn("validation-0", state["references"])
+        compare = [cases for tag, cases in h.evaluations][1:]
+        self.assertTrue(all(STRESS not in {c.kind for c in cases} for cases in compare))
+
+    def test_rejected_candidate_never_replaces_incumbent(self):
+        h = self.h
+        h.evolved = [self.h_candidate()]
+        h.outcome = self.better("H1")
+        h.reviews["C3"] = [review("C3", REVISE, "A3")]
+        state = coordinator.improve_phase(h.problem, h.ctx)
+        self.assertEqual(state["incumbent"]["id"], self.base_id)
+        self.assertEqual(h.released_source(), self.base_source)
+        comparison = json.loads((h.ctx.run_dir / "comparison.json").read_text())
+        self.assertIsNone(comparison["winner"])
+        self.assertEqual(comparison["decisions"][0]["decision"], "rejected")
+        self.assertIn("A5 C3 REVISE", comparison["decisions"][0]["why"])
+        experiments = [c.args for c in h.ctx.memory.add.call_args_list if c.args[0] == "experiments"]
+        self.assertTrue(any(r[1].get("decision") == "rejected" for r in experiments))
+
+    def test_non_improving_candidate_is_not_reviewed(self):
+        h = self.h
+        h.evolved = [self.h_candidate()]
+        state = coordinator.improve_phase(h.problem, h.ctx)  # same objectives as the baseline
+        self.assertNotIn("review_candidate", h.names())
+        self.assertEqual(state["incumbent"]["id"], self.base_id)
+        comparison = json.loads((h.ctx.run_dir / "comparison.json").read_text())
+        self.assertIn("no reproducible gain", comparison["decisions"][0]["why"])
+
+    def test_blocked_candidate_is_not_reviewed(self):
+        h = self.h
+        h.evolved = [self.h_candidate()]
+        first = h.problem.public[0].name
+        h.outcome = lambda tag, c: ("crash", None) if tag == "H1" and c.name == first else (
+            (OK, 12.0) if tag == "H1" else (OK, 10.0))
+        state = coordinator.improve_phase(h.problem, h.ctx)
+        self.assertNotIn("review_candidate", h.names())
+        self.assertEqual(state["incumbent"]["id"], self.base_id)
+        comparison = json.loads((h.ctx.run_dir / "comparison.json").read_text())
+        self.assertIn("failed public cases", comparison["decisions"][0]["why"])
+
+    def test_improving_candidate_promoted_and_released(self):
+        h = self.h
+        h.evolved = [self.h_candidate()]
+        h.outcome = self.better("H1")
+        state = coordinator.improve_phase(h.problem, h.ctx)
+        self.assertEqual(state["incumbent"]["origin"], "A3")
+        self.assertTrue(state["incumbent"]["released"])
+        self.assertEqual(state["verified"][-1]["id"], self.base_id)
+        self.assertIn("# TAG:H1", h.released_source())
+        self.assertEqual(state["status"], "released")
+        self.assertTrue((h.ctx.run_dir / "reviews" / "C3-1.json").is_file())
+
+    def test_four_way_with_admitted_module_and_incompatible_hc(self):
+        h = self.h
+        h.applicable = True
+        h.evolved = [self.h_candidate()]
+        h.modules = [Strengthening(code="# TAG:cuts\ndef separate(instance, point, round_index):\n    return []\n",
+                                   families=["cover"], arguments={"cover": "standard cover argument"})]
+        h.incompatible = {"A3"}
+        h.outcome = self.better("m1b1+cuts", value=11.0)
+        state = coordinator.improve_phase(h.problem, h.ctx)
+        comparison = json.loads((h.ctx.run_dir / "comparison.json").read_text())
+        rows = {r["variant"]: r for r in comparison["rows"]}
+        self.assertEqual(set(rows), {"B", "H", "C", "HC"})
+        self.assertIsNone(rows["C"]["skipped"])
+        self.assertIn("incompatible", rows["HC"]["skipped"])
+        self.assertIn("variable names differ", rows["HC"]["skipped"])
+        self.assertEqual(comparison["winner"], state["incumbent"]["id"])
+        self.assertEqual(state["incumbent"]["origin"], "A2+A4")
+        self.assertTrue((h.ctx.run_dir / "reviews" / "C4-1.json").is_file())  # C4: it carries an A4 module
+        research = next(o for o in h.order if o[0] == "research")
+        self.assertFalse(any(n.startswith("validation") for n in research[2]))
+
+    def test_open_family_needs_a5_proof(self):
+        h = self.h
+        h.applicable = True
+        h.modules = [Strengthening(code="# TAG:cuts\ndef separate(instance, point, round_index):\n    return []\n",
+                                   families=["cover"], arguments={"cover": "a sketch"})]
+        h.mock_certify.side_effect = lambda p, b, m, cases, known, ctx: replace(
+            m, admission={"cover": {"status": "open"}})
+        h.reviews["V"] = [HOLD]
+        h.outcome = self.better("m1b1+cuts")
+        state = coordinator.improve_phase(h.problem, h.ctx)
+        self.assertIn("review_validity", h.names())
+        self.assertEqual(state["hypotheses"][0]["families"], {"cover": "open"})
+        comparison = json.loads((h.ctx.run_dir / "comparison.json").read_text())
+        rows = {r["variant"]: r for r in comparison["rows"]}
+        self.assertEqual(rows["C"]["skipped"], "no admitted A4 module")
+        self.assertEqual(state["incumbent"]["id"], self.base_id)
+        maths = [c.args[1] for c in h.ctx.memory.add.call_args_list if c.args[0] == "mathematics"]
+        self.assertTrue(maths and maths[0]["conjecture"])
+
+    def test_release_reverts_on_docker_failure(self):
+        h = self.h
+        h.ctx.settings.run["docker"] = True
+        h.docker_ready = True
+        h.docker_ok = lambda tag: not tag.startswith("H1")
+        h.evolved = [self.h_candidate()]
+        h.outcome = self.better("H1")
+        state = coordinator.improve_phase(h.problem, h.ctx)
+        self.assertEqual(state["incumbent"]["id"], self.base_id)
+        self.assertTrue(state["incumbent"]["released"])
+        self.assertEqual(h.released_source(), self.base_source)
+        self.assertTrue(h.history("reverted"))
+        self.assertFalse(state["releases"][-1]["passed"])
+        self.assertEqual(state["releases"][-1]["docker"]["status"], "fail")
+        self.assertEqual(state["verified"], [])
+
+    def test_budget_exhaustion_stops_generation_and_keeps_incumbent(self):
+        h = self.h
+        h.ctx.budget.deadline = time.time() + 60  # inside the C5 reserve
+        state = coordinator.improve_phase(h.problem, h.ctx)
+        self.assertNotIn("evolve", h.names())
+        self.assertNotIn("make", h.names())
+        self.assertTrue(h.history("stop"))
+        self.assertEqual(state["incumbent"]["id"], self.base_id)
+        self.assertTrue(state["incumbent"]["released"])
+        self.assertEqual(state["status"], "released")
+
+    def test_search_budget_error_is_recorded_and_incumbent_kept(self):
+        h = self.h
+        h.evolved = BudgetExceeded("a3: 40 model calls used")
+        state = coordinator.improve_phase(h.problem, h.ctx)
+        self.assertTrue(any(e["stage"] == "A3" and e["event"] == "budget" for e in state["history"]))
+        self.assertEqual(state["incumbent"]["id"], self.base_id)
+        comparison = json.loads((h.ctx.run_dir / "comparison.json").read_text())
+        self.assertIn("A3 found no candidate", {r["variant"]: r for r in comparison["rows"]}["H"]["skipped"])
+
+    def test_no_baseline_is_unresolved(self):
+        h = Harness(self)
+        state = coordinator.improve_phase(h.problem, h.ctx)
+        self.assertEqual(state["status"], "unresolved")
+        self.assertIn("no verified baseline to improve", state["unresolved"])
+
+
+class RealEngineTest(unittest.TestCase):
+    """The baseline phase with the real evaluation engine on the toy fixture (agents mocked)."""
+
+    SOLVER = (
+        "# TAG:greedy\n"
+        "def solve(instance, time_limit_s):\n"
+        "    items = sorted(instance['items'], key=lambda it: -it['value'] / max(it['weight'], 1))\n"
+        "    room, chosen, value = instance['capacity'], [], 0\n"
+        "    for it in items:\n"
+        "        if it['weight'] <= room:\n"
+        "            room -= it['weight']\n"
+        "            chosen.append(it['id'])\n"
+        "            value += it['value']\n"
+        "    return {'objective_value': float(value), 'chosen': chosen}\n"
+    )
+
+    def test_baseline_with_real_engine(self):
+        h = Harness(self, real_engine=True)
+        h.mock_build.side_effect = lambda p, f, m, ctx: Candidate(solver=self.SOLVER, origin="A2", method=m.name)
+        h.kit = replace(h.kit, stress=[replace(c, time_limit=5) for c in h.kit.stress])
+        state = coordinator.baseline_phase(h.problem, h.ctx)
+        self.assertEqual(state["status"], "released", state["history"][-3:])
+        self.assertEqual(set(state["release"]["public"]), {c.name for c in h.problem.public})
+        self.assertTrue(all(isinstance(v, float) for v in state["release"]["public"].values()))
+        self.assertEqual(state["release"]["stress"], {"ok": 2, "total": 2})
+        kept = h.ctx.run_dir / "solutions" / state["incumbent"]["id"] / "C1-1"
+        self.assertTrue(any(kept.glob("*.json")))
+
+
+if __name__ == "__main__":
+    unittest.main()
