@@ -5,8 +5,13 @@ Interprets the problem, compares published approaches (slug hints the source pap
 the four questions per method, and writes the initial mathematical model with an identifier for every
 hard requirement. Consults research memory at the start of a new problem. Owns the original formulation.
 
-Model calls (all charged to role "a1"):
-  a1:plan       only when literature search or memory is in use: problem class, paper guess, queries
+Literature: with [run] literature on, formulate() first runs the literature stage
+(fora/agents/a1_literature.py, role "literature") and writes from its dossier; every method then lists the
+dossier ids it follows (Method.sources, checked against the dossier) and its "resources" answer says why it
+fits the 60 s, 2-core, pure-Python setting. Without a dossier A1 works from its own knowledge.
+
+Model calls (charged to role "a1"):
+  a1:plan       only without a dossier and with memory in use: the problem class for the memory lookup
   a1:formulate  the formulation JSON (a1_prompts.FORMAT); an unusable reply is sent back with the error
   a1:revise     the revised formulation JSON plus "responses" (one per finding)
 Each JSON reply gets at most FORMAT_RETRIES further attempts.
@@ -17,13 +22,14 @@ from __future__ import annotations
 import re
 from typing import Any, Callable
 
-from fora import literature
+from fora import dossier as dossiers
+from fora.agents import a1_literature as literature_stage
 from fora.agents import a1_prompts as prompts
+from fora.agents.a1_literature import paper_hint
 from fora.agents.a1_text import json_block, public_stats
-from fora.types import Context, Formulation, Method, Problem, Requirement, Review
+from fora.types import BudgetExceeded, Context, Formulation, Method, Problem, Requirement, Review
 
 FORMAT_RETRIES = 2  # further attempts after an unusable JSON reply
-MAX_QUERIES = 6
 REQUIREMENT_KINDS = ("constraint", "domain", "objective", "output")
 MODEL_KINDS = ("exact", "relaxation", "restriction")
 METHOD_ANSWERS = ("plan", "applies", "resources", "reproducible", "experiment")
@@ -34,12 +40,6 @@ class FormulationError(ValueError):
 
 
 # ------------------------------------------------------------------------------------------- helpers
-
-
-def paper_hint(slug: str) -> str | None:
-    """'smith1999' -> 'Smith 1999', 'lee2019_abc' -> 'Lee 2019'; None when the id has no name+year."""
-    match = re.match(r"([a-z]+?)[_-]?((?:19|20)\d\d)(?![0-9])", slug.lower())
-    return f"{match.group(1).capitalize()} {match.group(2)}" if match else None
 
 
 def _ask_json(ctx: Context, role: str, messages: list[dict], parse: Callable[[dict], Any]) -> Any:
@@ -163,7 +163,27 @@ def _constraints(data: dict, requirements: list[Requirement]) -> str:
     return "\n".join(lines)
 
 
-def _methods(data: dict) -> list[Method]:
+def _sources(row: dict, name: str, known: list[str] | None) -> list[str]:
+    value = row.get("sources", [])
+    if value is None:
+        value = []
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+        raise ValueError(f'method "{name}": "sources" must be a list of dossier ids like "L1"')
+    ids = list(dict.fromkeys(v.strip().upper() for v in value if v.strip()))
+    if known is not None:
+        unknown = [v for v in ids if v not in known]
+        if unknown:
+            raise ValueError(f'method "{name}" cites unknown dossier ids {unknown}; cite ids from the literature '
+                             f'dossier ({", ".join(known[:12])}{", ..." if len(known) > 12 else ""}) or use [] for '
+                             "the team's own design")
+    return ids
+
+
+def _methods(data: dict, known: list[str] | None = None, require: bool = False) -> list[Method]:
+    """`known`: the dossier ids sources may cite (None: no dossier, ids are not checked); `require`: at
+    least one method must cite the dossier."""
     rows = data.get("methods")
     if not isinstance(rows, list) or not rows:
         raise ValueError('"methods" must be a non-empty list')
@@ -184,7 +204,10 @@ def _methods(data: dict) -> list[Method]:
             raise ValueError(f'method "{name}": "uses_mip" must be true or false')
         answers = {key: _text(row, key, f'method "{name}": ') for key in METHOD_ANSWERS}
         out.append(Method(name=name, family=_text(row, "family", f'method "{name}": ').lower(),
-                          uses_mip=uses_mip, rank=rank, **answers))
+                          uses_mip=uses_mip, rank=rank, sources=_sources(row, name, known), **answers))
+    if require and known and not any(m.sources for m in out):
+        raise ValueError('no method cites the literature dossier: list in each method\'s "sources" the dossier '
+                         "ids (L1, L2, ...) it follows")
     out.sort(key=lambda m: m.rank)
     if out[0].rank != 1:
         raise ValueError("no method has rank 1 (the method A2 builds first)")
@@ -214,8 +237,11 @@ def _literature(data: dict) -> list[dict]:
 
 
 def parse_formulation(data: dict, *, version: int, author: str = "A1",
-                      previous: Formulation | None = None) -> Formulation:
-    """Validate a formulation JSON object (prompts.FORMAT) strictly; ValueError names the first defect."""
+                      previous: Formulation | None = None, sources: list[str] | None = None,
+                      require_sources: bool = False) -> Formulation:
+    """Validate a formulation JSON object (prompts.FORMAT) strictly; ValueError names the first defect.
+    `sources`: dossier ids that methods may cite (None: not checked); `require_sources`: at least one method
+    must cite one."""
     if not isinstance(data, dict):
         raise ValueError("the reply must be one JSON object")
     requirements = _requirements(data, previous)
@@ -231,7 +257,8 @@ def parse_formulation(data: dict, *, version: int, author: str = "A1",
         sets=_text(data, "sets"), parameters=_text(data, "parameters"), variables=_variables(data),
         objective=_text(data, "objective"), constraints=_constraints(data, requirements),
         output_reconstruction=_text(data, "output_reconstruction"), requirements=requirements,
-        model_kind=model_kind, methods=_methods(data), cut_families=_strings(data, "cut_families"),
+        model_kind=model_kind, methods=_methods(data, sources, require_sources),
+        cut_families=_strings(data, "cut_families"),
         variant_differences=_strings(data, "variant_differences"), literature=cited,
         notes=_text(data, "notes", required=False),
     )
@@ -253,27 +280,22 @@ def _plan(problem: Problem, hint: str | None, ctx: Context) -> dict:
             "queries": [q.strip() for q in queries if isinstance(q, str) and q.strip()]}
 
 
-def _queries(problem: Problem, plan: dict, hint: str | None) -> list[str]:
-    queries = []
-    if hint:
-        queries.append(f"{hint} {problem.name}")
-    queries += plan.get("queries") or []
-    if plan.get("problem_class"):
-        queries.append(plan["problem_class"])
-    queries.append(problem.name)
-    unique = []
-    for q in queries:
-        if q.lower() not in {u.lower() for u in unique}:
-            unique.append(q)
-    return unique[:MAX_QUERIES]
-
-
-def _search(queries: list[str], ctx: Context) -> list[dict]:
+def _dossier(problem: Problem, ctx: Context) -> dict | None:
+    """The literature stage's dossier (built, resumed or reused); None when it is off or fails."""
+    if not ctx.settings.run.get("literature", False):
+        return None
     try:
-        return list(literature.search(queries, log=ctx.log))
-    except Exception as error:  # the search is optional: a failing service never fails A1
-        ctx.log(f"a1: literature search failed ({type(error).__name__}: {str(error)[:160]})")
-        return []
+        return literature_stage.review(problem, ctx)
+    except BudgetExceeded:  # the review returns None for its own call budget; this is the wall clock
+        raise
+    except Exception as error:  # noqa: BLE001 - the dossier is an aid
+        ctx.log(f"a1: literature stage failed ({type(error).__name__}: {str(error)[:160]})")
+        return None
+
+
+def _traceability(formulation: Formulation, dossier: dict | None) -> dict:
+    """Method -> the dossier entries it cites (id, title, DOI, verification status)."""
+    return {m.name: dossiers.cited(dossier, m.sources) for m in formulation.methods}
 
 
 def _recall(problem: Problem, plan: dict, ctx: Context) -> str:
@@ -293,7 +315,7 @@ def _remember(problem: Problem, formulation: Formulation, ctx: Context, extra: d
         return
     summary = f"{problem.name}: {formulation.problem_class}"
     try:
-        if extra is not None:
+        if extra is not None and not extra.get("dossier"):  # with a dossier the literature stage wrote it
             ctx.memory.add("literature", {
                 "summary": summary, "problem_class": formulation.problem_class,
                 "paper_hint": extra.get("hint"), "queries": extra.get("queries", []),
@@ -314,36 +336,40 @@ def _remember(problem: Problem, formulation: Formulation, ctx: Context, extra: d
 
 
 def formulate(problem: Problem, ctx: Context) -> Formulation:
-    """Literature search (fora.literature, if ctx.settings.run["literature"]) + model knowledge +
+    """Literature dossier (the literature stage, if ctx.settings.run["literature"]) + model knowledge +
     ctx.memory.digest(...) -> Formulation v1 (author "A1"): requirements R1.., sets, parameters, variables
     with domains, objective, constraints tagged with requirement ids, output reconstruction, model_kind,
     a ranked method portfolio (a fast constructive method, a mathematical-programming baseline and a
     specialized improvement method when the problem supports them; rank 1 = can give A2 a feasible
-    solution early), known valid inequality families, variant differences, literature list.
+    solution early; each citing the dossier ids it follows), known valid inequality families, variant
+    differences, literature list (the dossier entries the methods cite, with their verification status).
     Saves a1/formulation-v1.json and a1/literature.json; stores literature/mathematics records in memory."""
     hint = paper_hint(problem.slug)
-    search = bool(ctx.settings.run.get("literature", False))
-    plan = _plan(problem, hint, ctx) if (search or ctx.memory is not None) else {}
-    queries = _queries(problem, plan, hint) if search else []
-    results = _search(queries, ctx) if queries else []
-    digest = ""
-    if results:
-        try:
-            digest = literature.digest(results)
-        except Exception as error:
-            ctx.log(f"a1: literature digest failed ({type(error).__name__})")
+    dossier = _dossier(problem, ctx)
+    known = dossiers.ids(dossier) if dossier else None
+    plan = {"problem_class": dossier.get("problem_class", "")} if dossier else (
+        _plan(problem, hint, ctx) if ctx.memory is not None else {})
+    if dossier and (dossier.get("source") or {}).get("status") == "found":
+        plan["paper"] = (f"{dossier['source'].get('title')} ({dossier['source'].get('year')}), "
+                         f"doi:{dossier['source'].get('doi')} - verified, {dossier['source'].get('id')}")
     recalled = _recall(problem, plan, ctx)
 
-    messages = prompts.formulation_messages(problem, public_stats(problem), hint, plan, digest, recalled)
+    lit_text = dossiers.for_a1(dossier) if dossier else ""
+    messages = prompts.formulation_messages(problem, public_stats(problem), hint, plan, "", recalled,
+                                            dossier=lit_text)
     formulation = _ask_json(ctx, "a1:formulate", messages,
-                            lambda data: parse_formulation(data, version=1, author="A1"))
-    if not formulation.literature and results:
-        formulation.literature = [{"title": r.get("title", ""), "year": r.get("year"), "url": r.get("url", ""),
-                                   "relevance": "search result (not assessed)"} for r in results[:5]]
-    ctx.save("a1/literature.json", {"paper_hint": hint, "plan": plan, "queries": queries, "results": results,
+                            lambda data: parse_formulation(data, version=1, author="A1", sources=known,
+                                                           require_sources=bool(known)))
+    if dossier:
+        cited_ids = [(dossier.get("source") or {}).get("id")] + [s for m in formulation.methods for s in m.sources]
+        formulation.literature = dossiers.cited(dossier, list(dict.fromkeys(i for i in cited_ids if i)))
+    ctx.save("a1/literature.json", {"paper_hint": hint, "plan": plan,
+                                    "dossier": dossiers.summary(dossier) if dossier else None,
+                                    "dossier_path": str(dossiers.path(ctx.run_dir)) if dossier else None,
+                                    "methods": _traceability(formulation, dossier),
                                     "cited": formulation.literature, "memory": recalled})
     ctx.save("a1/formulation-v1.json", formulation.to_dict())
-    _remember(problem, formulation, ctx, {"hint": hint, "queries": queries})
+    _remember(problem, formulation, ctx, {"hint": hint, "queries": [], "dossier": bool(dossier)})
     ctx.log(f"A1: formulation v1 ({formulation.model_kind}, {len(formulation.requirements)} requirements, "
             f"methods {[m.name for m in formulation.methods]})")
     return formulation
@@ -358,8 +384,17 @@ def revise(problem: Problem, formulation: Formulation, review: Review, ctx: Cont
     version = formulation.version + 1
     labels = [f"F{k}" for k in range(1, len(findings) + 1)]
 
+    dossier = dossiers.load(ctx.run_dir)
+    known = dossiers.ids(dossier) if dossier else None
+
     def parse(data: dict) -> Formulation:
-        revised = parse_formulation(data, version=version, author="A1", previous=formulation)
+        revised = parse_formulation(data, version=version, author="A1", previous=formulation, sources=known)
+        before = {m.name: m.sources for m in formulation.methods}
+        given = {str(r.get("name", "")).strip() for r in data.get("methods") or []
+                 if isinstance(r, dict) and "sources" in r}
+        for method in revised.methods:  # a revision that leaves "sources" out keeps the earlier citations
+            if method.name not in given and before.get(method.name):
+                method.sources = list(before[method.name])
         responses = data.get("responses", [])
         if not isinstance(responses, list) or not all(isinstance(r, dict) for r in responses):
             raise ValueError('"responses" must be a list of {"finding", "action", "detail"} objects')

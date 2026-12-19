@@ -38,8 +38,8 @@ Stdlib-only modules must also import under `.venv-evolve/bin/python`.
 | Owner | Files |
 |---|---|
 | lead (done) | `fora/types.py`, `fora/config.py`, `fora/llm.py`, `fora/engine.py`, `fora/problem.py`, `fora.toml`, `tests/support.py`, `tests/fixtures/` |
-| INFRA | `fora/safety.py`, `fora/memory.py`, `fora/literature.py`, `fora/docker_gate.py`, `fora/instances.py`, `tests/test_infra_*.py` |
-| A1A2 | `fora/agents/a1_formulation.py`, `fora/agents/a2_programmer.py`, `tests/test_a1a2_*.py` |
+| INFRA | `fora/safety.py`, `fora/memory.py`, `fora/literature.py`, `fora/dossier.py`, `fora/docker_gate.py`, `fora/instances.py`, `tests/test_infra_*.py` |
+| A1A2 | `fora/agents/a1_formulation.py`, `fora/agents/a1_literature.py`, `fora/agents/a2_programmer.py`, `tests/test_a1a2_*.py` |
 | A5 | `fora/agents/a5_checker.py` (+ any `fora/agents/a5_*.py` helper scripts), `tests/test_a5_*.py` |
 | SEARCH | `fora/agents/a3_evolution.py`, `fora/agents/a4_research.py`, `fora/evolve_worker.py`, `fora/agents/cut_validator.py`, `tests/test_search_*.py` |
 | COORD | `fora/coordinator.py`, `fora/run.py`, `docs/ARCHITECTURE.md`, `README.md`, `tests/test_coord_*.py` |
@@ -55,7 +55,8 @@ helpers and optional keyword arguments.
   `Requirement`, `Method`, `Candidate` (`id` = hash of solver + strengthening), `Finding`, `Review`
   (PASS/REVISE/HOLD), `Kit` (A5), `Strengthening` (A4), `Budget`, `BudgetExceeded`, `Context`.
 - `ctx.ask(role, messages)` is the only way agents call a model: charges `ctx.budget`, uses the role's
-  model list from `fora.toml`, records the call in `<run>/calls.jsonl`. Roles: `a1`..`a5`, `generator`;
+  model list from `fora.toml`, records the call in `<run>/calls.jsonl`. Roles: `a1`..`a5`, `generator`,
+  `literature` (A1's literature stage; `[literature]` section, defaults to A1's models);
   sub-roles like `a5:verifier` count against `a5`.
 - `fora.llm`: `extract_json(text)`, `extract_code(text)`, `set_responder(fn)`; `chat(...)` for the
   OpenEvolve workers (they have no Context; record to the job's calls file).
@@ -63,6 +64,9 @@ helpers and optional keyword arguments.
   `evaluate(source, cases, slug=, python=, checker=, workers=, keep=)` → `Report` (kept solutions under
   `keep/<case>.json` when `keep` is given); `run_helper(python, script, args, timeout=)` for scripts run in
   the algorithm environment; `check(python, checker, instance, solution)` → (status, message, objective).
+- `fora.dossier`: `section(run_dir, "a1"|"a2"|"a3"|"a4", method=)` → the literature dossier's prompt section
+  for that author ("" without a dossier; never for A5); `Method.sources` lists the dossier ids (L1, ...) a
+  method follows.
 - `fora.problem`: `load(dir)`, `load_all(data_dir, slugs)`, `instance_stats(path)` (structural summary
   for prompts; never send raw instance data).
 - `fora.config.load()` → `Settings` (`models(role)`, `reasoning`, `budget`, `data`, `run`, paths).
@@ -121,11 +125,12 @@ failure disclosed for repair becomes a `regression` case and A5 replaces it with
 ## Run layout
 
 ```
-runs/<slug>/<run id>/        state.json, calls.jsonl, a1/, a2/, a5_private/, reviews/C<k>-<n>.json,
+runs/<slug>/<run id>/        state.json, calls.jsonl, literature/ (dossier), a1/, a2/, a5_private/, reviews/C<k>-<n>.json,
                              cases/, solutions/<candidate id>/, evolution/, research/, comparison.json,
                              release/ (solve.py, docker.json, release.json)
 algorithms/<slug>/solve.py   the released solver (composed source)
 state/memory/*.jsonl         shared research memory; state/memory_private/ (A5); state/usage.jsonl (tokens)
+state/literature/            literature HTTP cache, pacing files, reusable dossiers
 ```
 
 ## Process model

@@ -18,7 +18,7 @@ import dataclasses
 import json
 from pathlib import Path
 
-from fora import engine, safety
+from fora import dossier, engine, safety
 from fora.agents import a2_prompts as prompts
 from fora.agents import a2_static as static
 from fora.agents.a1_text import code_block, json_block, public_stats
@@ -201,7 +201,8 @@ def build(problem: Problem, formulation: Formulation, method: Method, ctx: Conte
     invalid output are A2's own to repair (up to settings.budget["repairs"]); an infeasible verdict is
     left for A5's first-run review. Candidate.origin "A2", .mapping requirement -> component, .uses_mip,
     .exports_model, .formulation_version. Saves a2/candidate-<id>.json."""
-    messages = prompts.build_messages(problem, formulation, method, public_stats(problem))
+    messages = prompts.build_messages(problem, formulation, method, public_stats(problem),
+                                      dossier.section(ctx.run_dir, "a2", method=method))
     return _develop(problem, formulation, method, ctx, messages, role="a2:build", origin="A2",
                     needs_mip=method.uses_mip)
 
@@ -211,7 +212,8 @@ def repair(problem: Problem, formulation: Formulation, candidate: Candidate, rev
     """Fix the implementation per A5's feedback for A2 (raw decisions, variable domains, decoding,
     serialization, deadline). Returns a new runnable candidate (parent = candidate.id)."""
     method = _method_of(formulation, candidate)
-    messages = prompts.repair_messages(problem, formulation, method, candidate, review, report, public_stats(problem))
+    messages = prompts.repair_messages(problem, formulation, method, candidate, review, report, public_stats(problem),
+                                       dossier.section(ctx.run_dir, "a2", method=method))
     return _develop(problem, formulation, method, ctx, messages, role="a2:repair",
                     origin=candidate.origin if candidate.strengthening else "A2", parent=candidate.id,
                     strengthening=candidate.strengthening, previous=candidate.solver, needs_mip=method.uses_mip)

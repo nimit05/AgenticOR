@@ -193,6 +193,7 @@ class Method:
     experiment: str  # Q4: hypothesis, baseline, success measure, abandon rule
     uses_mip: bool = False
     rank: int = 0  # 1 = build first
+    sources: list[str] = field(default_factory=list)  # literature dossier ids it follows (L1, ...); [] = own design
 
 
 @dataclass

@@ -22,7 +22,7 @@ import ast
 import json
 from pathlib import Path
 
-from fora import engine, evolve_eval, evolve_run, evolve_store, llm, safety
+from fora import dossier, engine, evolve_eval, evolve_run, evolve_store, llm, safety
 from fora.types import BudgetExceeded, Candidate, Case, Context, Formulation, Problem, Strengthening
 
 VALIDATOR = Path(__file__).resolve().with_name("cut_validator.py")
@@ -126,12 +126,20 @@ SEED_SYSTEM = (
     "by every integer-feasible solution of the exported model.")
 
 
-def _seed_prompt(problem: Problem, formulation: Formulation, baseline: Candidate) -> str:
+def literature_text(literature: str) -> str:
+    """The dossier's inequality families, decompositions, preprocessing and bounds (fora.dossier.for_a4)."""
+    return ("# From the literature dossier (families, decompositions, preprocessing, bounds)\n"
+            "Validity still has to hold for THIS model: the fixed validator decides, whatever a source says.\n"
+            + literature + "\n\n") if literature else ""
+
+
+def _seed_prompt(problem: Problem, formulation: Formulation, baseline: Candidate, literature: str = "") -> str:
     families = "\n".join(f"- {f}" for f in formulation.cut_families) or (
         "- (none listed: use well-established families that apply to the exported model's constraints)")
     return (
         f"{_clip(problem.spec_text(), SPEC_CHARS)}\n\n# Formulation\n{_clip(formulation.text(), FORMULATION_CHARS)}\n\n"
         f"# Known valid-inequality families (from the formulation)\n{families}\n\n"
+        + literature_text(literature) +
         "# The solver (fixed)\nIt exports its model with export_model(instance) and maps solutions with "
         "to_variables(instance, solution). After each LP solve of its root loop it calls "
         "separate(instance, point, round_index) and adds the returned cuts as rows.\n"
@@ -218,7 +226,8 @@ def seed_module(problem: Problem, formulation: Formulation, baseline: Candidate,
         items = _exact_items(list(problem.public) or pool)
     seconds = float(ctx.settings.budget.get("validator_seconds", 60))
     messages = [{"role": "system", "content": SEED_SYSTEM},
-                {"role": "user", "content": _seed_prompt(problem, formulation, baseline)}]
+                {"role": "user", "content": _seed_prompt(problem, formulation, baseline,
+                                                         dossier.section(ctx.run_dir, "a4"))}]
     folder = ctx.run_dir / "research" / "seed"
     for attempt in range(max(1, attempts)):
         try:
@@ -257,7 +266,8 @@ def seed_module(problem: Problem, formulation: Formulation, baseline: Candidate,
 # ------------------------------------------------------------------------------------------------ research
 
 
-def research_system(problem: Problem, formulation: Formulation, baseline: Candidate, seed: Strengthening) -> str:
+def research_system(problem: Problem, formulation: Formulation, baseline: Candidate, seed: Strengthening,
+                    literature: str = "") -> str:
     arguments = "\n".join(f"- {f}: {seed.arguments.get(f, '')}" for f in seed.families)
     return (
         "You are A4, the operations-research researcher. You evolve a cut-separation module for a fixed "
@@ -278,6 +288,7 @@ def research_system(problem: Problem, formulation: Formulation, baseline: Candid
         "numpy only; no I/O.\n\nReply format: a short explanation, then one or more SEARCH/REPLACE blocks "
         "exactly as described in the task; each SEARCH part must match the current module exactly.\n\n"
         f"# Families and validity arguments\n{arguments}\n\n"
+        + literature_text(literature) +
         f"# The solver's model interface (fixed)\n```python\n{_clip(model_interface(baseline.solver), 12000)}\n```\n\n"
         f"# Problem\n{_clip(problem.spec_text(), SPEC_CHARS)}\n\n# Formulation (fixed)\n"
         f"{_clip(formulation.text(), FORMULATION_CHARS)}\n")
@@ -325,7 +336,8 @@ def research(problem: Problem, formulation: Formulation, baseline: Candidate, tr
         "validate": items, "validate_certify": exact, "validator": str(VALIDATOR),
         "validator_seconds": validator_seconds,
         "phases": [{"name": "separation", "share": 1.0, "when": "always",
-                    "system": research_system(problem, formulation, baseline, seed)}],
+                    "system": research_system(problem, formulation, baseline, seed,
+                                              dossier.section(ctx.run_dir, "a4"))}],
         "iterations": int(iterations), "patience": int(budget.get("patience", 6)),
         "threshold": float(budget.get("threshold", 0.0)),
         "models": ctx.settings.models("a4"), "reasoning": ctx.settings.reasoning,

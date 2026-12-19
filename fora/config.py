@@ -5,7 +5,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-ROLES = ("a1", "a2", "a3", "a4", "a5", "generator")
+ROLES = ("a1", "a2", "a3", "a4", "a5", "generator", "literature")
+LITERATURE = {"calls": 4, "seconds": 240, "reuse": True, "cache_days": 30}  # defaults of [literature]
 
 
 @dataclass
@@ -39,6 +40,11 @@ class Settings:
         return self.root / "algorithms"
 
     @property
+    def literature(self) -> dict:
+        """[literature]: A1's literature stage (models, calls, seconds, reuse, cache_days)."""
+        return dict(LITERATURE) | dict(self.extra.get("literature") or {})
+
+    @property
     def evolve_python(self) -> Path:
         return self.root / ".venv-evolve" / "bin" / "python"
 
@@ -49,7 +55,14 @@ def load(path: Path | None = None, overrides: dict | None = None) -> Settings:
         raw.setdefault(section, {}).update(values)
     models = dict(raw["models"])
     reasoning = models.pop("reasoning", None)
+    # The literature stage has its own section; without one it uses A1's models and the default call budget.
+    literature = dict(raw.get("literature") or {})
+    models.setdefault("literature", list(literature.get("models") or models.get("a1") or []))
+    budget = dict(raw.get("budget", {}))
+    budget["calls"] = dict(budget.get("calls") or {})
+    budget["calls"].setdefault("literature", int(literature.get("calls", LITERATURE["calls"])))
     missing = [r for r in ROLES if r not in models]
     if missing:
         raise ValueError(f"fora.toml [models] lacks {missing}")
-    return Settings(models, reasoning, raw.get("budget", {}), raw.get("data", {}), raw.get("run", {}))
+    return Settings(models, reasoning, budget, raw.get("data", {}), raw.get("run", {}),
+                    extra={"literature": literature})

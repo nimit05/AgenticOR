@@ -10,6 +10,16 @@ a5 = ["gpt-6.3-astra", "gpt-6.2-sol"]
 generator = ["gpt-6.3-astra", "gpt-6.2-sol"]
 reasoning = "medium"
 
+[literature]
+# A1's literature stage (fora/agents/a1_literature.py): a cited dossier per problem before A1 formulates.
+# On with [run] literature. Retrieval needs no key (Crossref, arXiv, OpenCitations); OpenAlex and Semantic
+# Scholar are added only when OPENALEX_API_KEY / S2_API_KEY are set in the environment.
+models = ["gpt-6.3-astra", "gpt-6.2-sol"]   # role "literature"
+calls = 4          # model calls per problem: plan + synthesis, one format retry each
+seconds = 240      # wall-clock cap on retrieval per problem; a failing service is skipped after one retry
+reuse = true       # reuse a dossier built for the same statement (state/literature/dossiers/): no new calls
+cache_days = 30    # HTTP answers cached under state/literature/http/
+
 [budget]
 # Separate limits for model calls, compute time, repairs and final testing (architecture section 8).
 calls = { a1 = 10, a2 = 16, a3 = 40, a4 = 30, a5 = 24, generator = 6 }
@@ -37,5 +47,5 @@ tiny_cases = 4                   # A5 hand-checkable cases
 [run]
 concurrency = 4      # problems at once (each case run uses 2 threads; 11 cores here)
 workers = 2          # concurrent case runs per problem
-literature = true    # A1 searches OpenAlex, Semantic Scholar and arXiv
+literature = true    # A1's literature stage builds the dossier (settings in [literature])
 docker = true        # C5 replays the exact package in the official image

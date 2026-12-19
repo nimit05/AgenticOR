@@ -11,7 +11,7 @@ The build contracts between modules are in [CONTRACTS.md](CONTRACTS.md).
 
 | Agent | Module | Delivers |
 |---|---|---|
-| A1 literature and formulation | `fora/agents/a1_formulation.py` | Ranked methods, requirements R1.., the mathematical model |
+| A1 literature and formulation | `fora/agents/a1_literature.py`, `fora/agents/a1_formulation.py` | Literature dossier, ranked methods citing it, requirements R1.., the mathematical model |
 | A2 systems programmer | `fora/agents/a2_programmer.py` | Runnable solver, repairs, integration of A4 modules |
 | A3 algorithm evolution | `fora/agents/a3_evolution.py` + `fora/evolve_*.py` | OpenEvolve search over the solver's EVOLVE-BLOCKs |
 | A4 OR researcher | `fora/agents/a4_research.py` + `fora/agents/cut_validator.py` | OpenEvolve search over cut separation, with a fixed validator |
@@ -60,7 +60,17 @@ Every model call goes through an OpenAI-compatible endpoint (for example a local
 | `FORA_LLM_KEY` | API key, sent as a bearer token | none |
 | `FORA_STATE_DIR` | Where the shared token ledger `usage.jsonl` is written | `state/` |
 
-The key is read from the environment only. It is never printed, logged or written to a file. Models per
+The key is read from the environment only. It is never printed, logged or written to a file.
+
+**Literature.** A1's literature stage needs no key: it uses Crossref, arXiv and OpenCitations with a generic
+User-Agent (no e-mail). Set `OPENALEX_API_KEY` and/or `S2_API_KEY` (free keys) to add OpenAlex and Semantic
+Scholar, which rate-limit anonymous requests. Settings are in `fora.toml [literature]`; answers are cached
+under `state/literature/`. Build the dossiers alone (no solvers run, two model calls per problem):
+
+```sh
+starter/.venv/bin/python -m fora.agents.a1_literature                    # every problem in data/problems
+starter/.venv/bin/python -m fora.agents.a1_literature hoffman1993 --force  # rebuild one (ignore the reuse cache)
+``` Models per
 role (`a1`..`a5`, `generator`), the reasoning effort, budgets and data settings are in `fora.toml`. To have
 A5 review with a different model than the authors (the design's cross-review), give `a5` a different first
 model from `a1`..`a4`; every review record notes whether author and reviewer used the same model.
@@ -122,7 +132,8 @@ runs/<slug>/<run id>/
   log.txt                 the coordinator's log ([slug] prefixed); baseline.out / improve.out: process output
   calls.jsonl             every model call (role, model, messages, reply, usage)
   formulation.json        the latest reviewed formulation
-  a1/ a2/                 A1's formulations and literature, A2's candidates; feedback-C1-<n>.json (A5's report)
+  literature/             A1's literature dossier: dossier.json, dossier.md, retrieval.json (records and checks)
+  a1/ a2/                 A1's formulations and method sources, A2's candidates; feedback-C1-<n>.json (A5's report)
   a5_private/             A5's kit (invariants, verifier, tiny and stress cases): never shown to authors
   reviews/C<k>-<n>.json   every review (written by A5; by the coordinator when A5 could not answer)
   reviews/C<k>-<n>.binding.json   the coordinator's binding: subject, author, reviewer, models, formulation
@@ -133,6 +144,7 @@ runs/<slug>/<run id>/
   release/                solve.py, release.json, docker.json of the released version; attempts/<n>/ per C5 run
 algorithms/<slug>/solve.py   the released solver (written only by the coordinator, only on a C5 PASS)
 state/memory/*.jsonl         research memory shared across problems; state/memory_private/ (A5)
+state/literature/            HTTP answer cache, pacing files and reusable dossiers (dossiers/<slug>-<hash>.json)
 runs/summary-<time>.json     the summary of a fora.run invocation
 ```
 

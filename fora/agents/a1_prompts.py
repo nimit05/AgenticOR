@@ -50,9 +50,10 @@ FORMAT = """Reply with one JSON object in a ```json block and nothing else. Keys
      "uses_mip": false,
      "plan": "what the programmer should build: data structures, phases, time split, fallback",
      "applies": "Q1: does it apply to this variant? compare its assumptions with the challenge",
-     "resources": "Q2: sizes, memory and time to a first feasible solution on 2 vCPU with open-source tools at the shortest time limit, including much larger hidden instances",
+     "resources": "Q2: why it fits this setting: pure Python with open-source solvers on 2 vCPU and 4 GB at the shortest time limit (often 60 s), including much larger hidden instances; sizes, memory and time to a first feasible solution; what changes from the paper's setting (hardware, commercial solver, hours of CPU)",
      "reproducible": "Q3: sources (paper, section or equation), missing details, proprietary or licensing concerns",
-     "experiment": "Q4: cheapest useful experiment: hypothesis, baseline, success measure and the rule for abandoning it"}
+     "experiment": "Q4: cheapest useful experiment: hypothesis, baseline, success measure and the rule for abandoning it",
+     "sources": ["ids of the literature dossier entries this method follows, e.g. L1, L3; [] for the team's own design"]}
   ],
   "cut_families": ["known valid inequality family: statement, when it is valid, source"],
   "variant_differences": ["paper versus challenge difference, and the challenge rule that is followed"],
@@ -65,7 +66,9 @@ Rules checked automatically:
 - every requirement of kind "constraint" is enforced by at least one constraint;
 - every method answers the four questions; ranks are unique integers starting at 1; names are unique;
 - "uses_mip" is true only when the solver builds an explicit LP/MIP model (a solver-built model can later \
-take cutting planes).
+take cutting planes);
+- when a literature dossier is given, "sources" may only name its ids (L1, L2, ...) and at least one method \
+cites it; an UNVERIFIED entry is a hypothesis: never rely on it alone for a hard requirement.
 Method portfolio: when the problem supports them, include (a) a fast constructive method that gives a \
 feasible solution quickly, (b) a mathematical-programming baseline (MIP or CP-SAT) and (c) a specialized \
 improvement method (local search, large-neighbourhood search, matheuristic). Rank 1 must give the \
@@ -93,7 +96,7 @@ def plan_messages(problem: Problem, hint: str | None) -> list[dict]:
 
 
 def formulation_messages(problem: Problem, stats: list[str], hint: str | None, plan: dict,
-                         literature: str, memory: str) -> list[dict]:
+                         literature: str, memory: str, dossier: str = "") -> list[dict]:
     parts = [problem.spec_text()]
     parts.append("## Public instances (structure only)\n" + _stats(problem, stats) +
                  "\nHidden instances may be much larger: plan for at least ten times these sizes.")
@@ -101,6 +104,11 @@ def formulation_messages(problem: Problem, stats: list[str], hint: str | None, p
         parts.append("## Likely source\n" + "\n".join(
             x for x in (f"From the problem id: {hint} (a guess; it may be wrong)." if hint else "",
                         f"Planner's guess: {plan['paper']}" if plan.get("paper") else "") if x))
+    if dossier:
+        parts.append("## Literature dossier (ids L1, L2, ...; cite them in each method's \"sources\")\n" + dossier
+                     + "\nUse it to choose and rank methods: say in \"resources\" why each method fits this setting "
+                     "and in \"reproducible\" what it takes from its sources; take cut_families from the verified "
+                     "entries where they apply, and record the variant differences.")
     if literature:
         parts.append("## Literature search results (titles and abstracts only; judge their relevance)\n" + literature)
     if memory:

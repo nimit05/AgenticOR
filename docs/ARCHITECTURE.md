@@ -23,7 +23,7 @@ private stress generator, and cross-model review is a configuration choice (see 
 
 | Role | Module | Main deliverable in code |
 |---|---|---|
-| A1 literature reviewer and formulation author | `fora/agents/a1_formulation.py` (+ `a1_prompts.py`, `a1_text.py`, `fora/literature.py`) | `Formulation` with requirement ids, ranked `Method`s answering the four questions, cut families, variant differences |
+| A1 literature reviewer and formulation author | `fora/agents/a1_formulation.py` (+ `a1_prompts.py`, `a1_text.py`), literature stage `fora/agents/a1_literature.py` (+ `fora/literature.py`, `fora/dossier.py`) | Literature dossier (cited, verified or labelled), `Formulation` with requirement ids, ranked `Method`s answering the four questions and citing the dossier, cut families, variant differences |
 | A2 systems programmer | `fora/agents/a2_programmer.py` (+ `a2_prompts.py`, `a2_static.py`, `a2_integration_check.py`) | Runnable `Candidate` (requirement-to-code `mapping`, feasible fallback), `repair`, `integrate` |
 | A3 algorithm evolution | `fora/agents/a3_evolution.py`, `fora/evolve_worker.py`, `fora/evolve_*.py` | Candidates better than the baseline on training |
 | A4 OR researcher | `fora/agents/a4_research.py`, `fora/agents/cut_validator.py` | `Strengthening` modules (`separate()`), validity arguments, admission per family |
@@ -39,7 +39,7 @@ code changes outside the searches; A4 owns its modules and their arguments.
 | Design step (track flowchart, "inside each track") | Code |
 |---|---|
 | Freeze the problem, limits and incumbent | `build_context` (problem, settings, budget, deadline from `state.json` clock), `_Run` (state, kit, reviewed formulation) |
-| A1 proposes a formulation; A5 records independent expectations (in parallel) | `_Run._baseline_body` step 1: `a1.formulate` and `a5.prepare` in two threads; A5 sees only `Problem.spec_text()` |
+| A1 proposes a formulation; A5 records independent expectations (in parallel) | `_Run._baseline_body` step 1: `a1.formulate` (literature stage first, then the formulation) and `a5.prepare` in two threads; A5 sees only `Problem.spec_text()` |
 | C0 · A5 accepts the formulation? Revise -> A1 | `_Run.c0` (bounded by `formulation_revisions`) |
 | A2 builds a runnable solver | `_Run.build` -> `a2.build` for the rank-1 method (`a1.next_method`) |
 | C1 · first run; model defect -> A1, code defect -> A2 | `_Run.develop`, stage C1: first public case + tiny + regression, `a5.review_first_run`, routing by owner |
@@ -65,6 +65,47 @@ seeds and checkpoints. Each problem has its own run folder.
 | A2: requirement-to-code mapping, I/O outside the evolvable parts, time reserve, fallback | `Candidate.mapping`; generated-solver contract in CONTRACTS.md (EVOLVE-BLOCKs, deadline rule, never raises) |
 | Tool table (HiGHS, CP-SAT, root separation, graph search) | A1/A2 prompts; `uses_mip` solvers export `export_model`/`to_variables` and call `separate()` at the root |
 | A6 generation and difficulty | `fora/instances.py` (structure checked against the public instances, witnesses checked); A5's stress generator (deviation 2) |
+
+### A1's literature stage (the dossier)
+
+The design asks A1 to "use the cited paper, follow-up research and relevant open-source projects to identify
+methods" and to link "the paper, section or equation" (Q3). Before this stage existed, OpenAlex and Semantic
+Scholar answered 429 to every anonymous request, arXiv rarely holds the OR journal papers the problems come
+from, and the run of 2026-12-20 found 0-10 off-target abstracts per problem, never the source paper; nothing
+downstream used them. The stage replaces that search.
+
+| Part | Code | Choice and reason |
+|---|---|---|
+| Retrieval | `fora/literature.py` (`Library`) | **Crossref** (keyless; INFORMS, Elsevier, Springer, Wiley metadata, some abstracts): identifies the source paper and checks citations, DOIs in batches of 20 per request. **arXiv** (keyless, 3 s apart per its terms): preprints, title checks. **OpenCitations** (keyless): works citing the source paper, i.e. the follow-up research, with titles from OpenCitations Meta. **OpenAlex** / **Semantic Scholar** only with `OPENALEX_API_KEY` / `S2_API_KEY` (their anonymous quota answers 429). Not used: DBLP (serves an anti-bot challenge page to scripts), Unpaywall (needs an e-mail), DataCite (slow, mostly datasets), the FrontierOR white paper's bibliography (it cites only barnhart2000 among the portal problems, so it cannot map slugs; the slug is mapped generically by `paper_hint`: author + year) |
+| Privacy | `literature.USER_AGENT`, `_fetch` | generic User-Agent `fora-literature/0.2`, no mailto or e-mail anywhere, only queries about the public problem; keys sent only to their own service, stripped from cache keys and files, never logged |
+| Cache | `<state>/literature/http/<service>/` | every answer, including "not found", reused for `[literature] cache_days`; reruns and other problems re-query nothing |
+| Pacing | `<state>/literature/pace/<service>.time` (file lock) | one request at a time per service across all coordinator processes, Crossref about 1/s (its public-pool header says 1 per second), arXiv 3 s |
+| Failures | `_fetch` | one retry per request (a 429 waits Retry-After, capped at 5 s), then the service is skipped for the rest of that problem's stage; 400/404 are "not found", not failures; an HTML page instead of JSON is a failure. `[literature] seconds` caps retrieval per problem (the clock is paused during the synthesis call) |
+| Stage | `fora/agents/a1_literature.py` (`review`, `build`; CLI `python -m fora.agents.a1_literature [slugs]`) | role `literature`, own models and call budget (`[literature]` in `fora.toml`, default 4 calls: plan + synthesis, one format retry each). Plan: problem class, the source-paper guess, up to 14 works the model knows, 6 topic queries. Retrieval (three parallel tasks): the source paper (the guess checked, else a Crossref search by the id's author within +-1 year; accepted only with that author and a year within 2), the named works checked, topic searches (kept if they share two content words with the problem), works citing the source (top 10 by relevance). Synthesis: from at most 40 numbered records with abstracts where available. Works it adds are checked too |
+| Verification | `literature.judge`, `verify_many` | verified = title similarity >= 0.85 and an author surname in common (without authors: similarity >= 0.92 and the year within 2); a year more than 2 apart refutes. Checked by DOI first, then a Crossref citation search, arXiv title search, then the keyed services. An unverified work keeps no DOI (an invented DOI is never repeated as real) |
+| Dossier | `fora/dossier.py` | `<run>/literature/dossier.json` + `dossier.md` (+ `retrieval.json` with every record and check). Entries L1.. (the source first) with status, how verified, role, contribution and its basis (abstract / model knowledge / title only); the source block (DOI or why not found); variant differences (follow the challenge); methods with `fit` (10-300 s, 2 vCPU, pure Python) and implementation notes; construction, neighbourhood and repair ideas; inequality families; decompositions; preprocessing; bounds; benchmark sizes. Every item keeps its sources; an item without a verified source is labelled UNVERIFIED. Record ids the model writes in free text are rewritten to dossier ids |
+| Reuse and memory | `review` | resumes from the run folder; reuses `<state>/literature/dossiers/<slug>-<statement hash>.json` when `[literature] reuse` (no new calls); new dossiers add one `literature` record (works with status, methods, families, variant assumptions) to research memory |
+
+How the dossier is used, through one helper (`dossier.section(run_dir, consumer)`, never raises, "" without
+a dossier):
+
+| Consumer | What it gets | Where |
+|---|---|---|
+| A1 formulate | the whole dossier (abstracts left out of the prompt) | `a1_prompts.formulation_messages(dossier=)`; each `Method.sources` lists the dossier ids it follows, checked by `parse_formulation(sources=, require_sources=)` (unknown ids and a portfolio that cites nothing are sent back); `resources` (Q2) must say why the method fits 60 s, 2 vCPU, pure Python versus the paper's setting; `Formulation.literature` = the source + the cited entries with their status; `a1/literature.json` keeps method -> sources (id, title, DOI, status). A revision that omits `sources` keeps them |
+| A2 build / repair | the method's cited entries, the dossier methods sharing a source, name or kind (implementation notes, fit), construction ideas, preprocessing | `a2_prompts.literature_text` after the method section |
+| A3 | construction, neighbourhood, repair ideas and heuristic strategies | `a3_evolution.system_message(literature=)` for the components and strategy levels (not the parameter level) |
+| A4 | inequality families, decompositions, preprocessing, bounds | `a4_research._seed_prompt` and `research_system`; the fixed validator still decides validity |
+| A5 | nothing | the checker stays independent: `section("a5")` is empty and `a5_checker.py` never reads the dossier (it sees only `Formulation.text()`, which has no dossier content) |
+| Coordinator | a history event `A1 literature` with the summary | `_Run._baseline_body` |
+
+Competition rules: literature is used only at development time; no generated solver can reach the network
+(engine sandbox, static safety rules). The benchmark dataset's reference code (`gurobi_code.py`) and
+mathematical-formulation files are not read. Nothing names a problem: the source paper is found from the
+id's author and year and the statement.
+
+Limits: claims about a paper's content come from abstracts (Crossref has them for INFORMS and Springer,
+rarely for Elsevier) or model knowledge, never from full texts, so "verified" means the work exists, not
+that the claim is right; the labels say so in every prompt.
 
 ## Section 4 · Independent checking
 
@@ -149,7 +190,7 @@ Data separation as enforced by the coordinator:
 | First-run report to A1 and A2 even on PASS | `_Run.route_feedback` |
 | Finding-owner table | C1/C2 routing above (A1, A2, both); A3/A4 rejections are recorded with the reason (`comparison.json`, memory `experiments`) |
 | Minimum review record | `reviews/C<k>-<n>.json` (A5's Review: findings with observation, hypothesis, witness, owner, severity, retest; evidence) + `C<k>-<n>.binding.json` |
-| Memory: literature, algorithms, mathematics, failures, experiments | A1 writes literature and mathematics; the coordinator writes `experiments` (baseline freeze, every promotion, rejection, release and revert with its reason), `failures` (confirmed findings with a witness), `mathematics` (admitted families; excluded ones flagged as conjectures) |
+| Memory: literature, algorithms, mathematics, failures, experiments | A1's literature stage writes literature (one record per dossier), A1 mathematics; the coordinator writes `experiments` (baseline freeze, every promotion, rejection, release and revert with its reason), `failures` (confirmed findings with a witness), `mathematics` (admitted families; excluded ones flagged as conjectures) |
 | One budget per problem; reserve for validation, stress and Docker replay | `Budget(calls, deadline)`; `state.clock` spans both phases; development stops `final_testing_minutes` before the deadline (`_Run.dev_deadline`); the search window also leaves room for the four-way comparison and the decisions (`_Run.searches`); `_Run.need` checks the time before each evaluation stage |
 | Redirect A4's allocation when it cannot help | `a4.applicable` false -> A3 |
 | Repeated failure | `same_failure_limit` -> back to the reviewed model -> next method; incumbent preserved |

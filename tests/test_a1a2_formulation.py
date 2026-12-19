@@ -60,37 +60,45 @@ class FormulateTest(unittest.TestCase):
             a1.formulate(toy_problem(), ctx)
 
     def test_literature_and_memory(self):
-        plan = {"problem_class": "knapsack", "paper": "", "queries": ["0-1 knapsack exact algorithms",
-                                                                      "knapsack cover inequalities"]}
-        fake = Script({"a1:plan": [as_json(plan)], "a1": [as_json(formulation_json(literature=[]))]})
+        """With literature on, A1 writes from the literature stage's dossier (no a1:plan call) and still
+        consults memory; the stage's own tests are in test_a1a2_literature."""
+        dossier = {"version": 1, "problem": "toyknap", "problem_class": "knapsack",
+                   "source": {"status": "not found"}, "variant_differences": [],
+                   "entries": [{"id": "L1", "title": "Dynamic programming for knapsack", "year": 1999,
+                                "doi": "10.1/k", "status": "verified", "role": "exact", "contribution": "DP"}],
+                   "methods": [], "ideas": {}, "inequalities": [], "decompositions": [], "preprocessing": [],
+                   "bounds": [], "benchmarks": {}}
+        methods = json.loads(json.dumps(FORMULATION["methods"]))
+        methods[0]["sources"] = ["L1"]
+        fake = Script({"a1": [as_json(formulation_json(methods=methods))]})
         ctx = make_ctx(fake, overrides={"run": {"literature": True}})
         ctx.memory = FakeMemory()
-        results = [{"title": "Dynamic programming for knapsack", "year": 1999, "url": "https://example.org/k",
-                    "abstract": "...", "citations": 10, "source": "openalex"}]
-        with mock.patch("fora.literature.search", return_value=results) as search, \
-                mock.patch("fora.literature.digest", return_value="1. Dynamic programming for knapsack (1999)"):
+        with mock.patch("fora.agents.a1_literature.review", return_value=dossier) as review:
             formulation = a1.formulate(toy_problem(), ctx)
 
-        queries = search.call_args.args[0]
-        self.assertLessEqual(len(queries), a1.MAX_QUERIES)
-        self.assertIn("0-1 knapsack exact algorithms", queries)
+        review.assert_called_once()
+        self.assertEqual([r[0] for r in fake.requests], ["a1:formulate"])
         self.assertEqual(ctx.memory.digests[0][1], "toyknap")  # excludes the current problem
-        prompt = last_user(fake.requests[1])
-        self.assertIn("Dynamic programming for knapsack (1999)", prompt)
+        self.assertIn("knapsack", ctx.memory.digests[0][0])  # the dossier's problem class
+        prompt = last_user(fake.requests[0])
+        self.assertIn("[L1 verified, exact] Dynamic programming for knapsack (1999)", prompt)
         self.assertIn("bin packing: assignment model", prompt)
         kinds = {kind: record for kind, record, _ in ctx.memory.added}
-        self.assertEqual(set(kinds), {"literature", "mathematics"})
+        self.assertEqual(set(kinds), {"mathematics"})  # the literature record is the stage's
         self.assertEqual(kinds["mathematics"]["status"], "unreviewed")
         self.assertEqual(formulation.literature[0]["title"], "Dynamic programming for knapsack")
         saved = json.loads((ctx.run_dir / "a1" / "literature.json").read_text())
-        self.assertEqual(saved["queries"], queries)
+        self.assertEqual(saved["methods"]["mip-cuts"][0]["id"], "L1")
 
     def test_failing_services_do_not_fail_a1(self):
         fake = Script({"a1:plan": ["no plan today"], "a1": [as_json(FORMULATION)]})
         ctx = make_ctx(fake, overrides={"run": {"literature": True}})
-        with mock.patch("fora.literature.search", side_effect=OSError("offline")):
+        with mock.patch("fora.agents.a1_literature.review", side_effect=OSError("offline")):
             formulation = a1.formulate(toy_problem(), ctx)
         self.assertEqual(formulation.version, 1)
+        with mock.patch("fora.agents.a1_literature.review", return_value=None):  # the stage gave up
+            llm.set_responder(Script({"a1": [as_json(FORMULATION)]}))
+            self.assertEqual(a1.formulate(toy_problem(), ctx).version, 1)
 
 
 class ValidationTest(unittest.TestCase):

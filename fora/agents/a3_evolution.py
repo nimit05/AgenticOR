@@ -19,7 +19,7 @@ program exactly, edits outside the EVOLVE-BLOCKs are reverted):
 
 from pathlib import Path
 
-from fora import evolve_run, evolve_store, safety
+from fora import dossier, evolve_run, evolve_store, safety
 from fora.types import Candidate, Case, Context, Formulation, Problem
 
 SPEC_CHARS = 8000
@@ -85,8 +85,18 @@ def contract_text(mip: bool) -> str:
     return text
 
 
+LITERATURE_PHASES = ("components", "strategy")  # levels that get the dossier's algorithmic ideas
+
+
+def literature_text(literature: str) -> str:
+    """The dossier's algorithmic ideas (fora.dossier.for_a3) as a prompt section."""
+    return ("# Ideas from the literature (construction, neighbourhoods, repair, strategies)\n"
+            "Candidates for your edits; test one idea per reply and keep what the fitness confirms.\n"
+            + literature + "\n\n") if literature else ""
+
+
 def system_message(problem: Problem, formulation: Formulation, baseline: Candidate, cases: list[Case],
-                   level: str, index: int) -> str:
+                   level: str, index: int, literature: str = "") -> str:
     return (
         "You are A3, the algorithm-evolution agent of an operations-research team. You improve a Python "
         "solver for the optimization problem below by editing only its EVOLVE-BLOCKs. The mathematical "
@@ -103,7 +113,8 @@ def system_message(problem: Problem, formulation: Formulation, baseline: Candida
         "the task; each SEARCH part must match the current program exactly (whitespace included).\n\n"
         f"# Problem\n{_clip(problem.spec_text(), SPEC_CHARS)}\n\n"
         f"# Formulation (fixed)\n{_clip(formulation.text(), FORMULATION_CHARS)}\n\n"
-        f"# Training cases\n{_case_summary(cases)}\n"
+        + literature_text(literature)
+        + f"# Training cases\n{_case_summary(cases)}\n"
     )
 
 
@@ -118,6 +129,7 @@ def build_job(problem: Problem, baseline: Candidate, formulation: Formulation, t
     budget = ctx.settings.budget
     cases = sorted(train, key=lambda c: (Path(c.path).stat().st_size, c.name))
     workers = max(1, int(ctx.workers))
+    ideas = dossier.section(ctx.run_dir, "a3")
     return {
         "mode": "solver", "role": "a3", "slug": problem.slug, "direction": problem.direction,
         "python": ctx.python, "checker": problem.checker,
@@ -125,7 +137,8 @@ def build_job(problem: Problem, baseline: Candidate, formulation: Formulation, t
         "workers": workers, "parallel": max(1, int(budget.get("evolve_parallel", 2))),
         "seed_program": baseline.solver, "fixed_strengthening": baseline.strengthening,
         "phases": [{"name": name, "share": share, "when": when,
-                    "system": system_message(problem, formulation, baseline, cases, text, i)}
+                    "system": system_message(problem, formulation, baseline, cases, text, i,
+                                             ideas if name in LITERATURE_PHASES else "")}
                    for i, (name, share, when, text) in enumerate(PHASES)],
         "iterations": int(iterations), "patience": int(budget.get("patience", 6)),
         "threshold": float(budget.get("threshold", 0.0)),

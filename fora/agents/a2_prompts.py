@@ -131,20 +131,28 @@ def method_text(method: Method) -> str:
     return (f"## Method to implement: {method.name} (rank {method.rank}, family {method.family}"
             f"{', builds an explicit MIP' if method.uses_mip else ''})\n"
             f"Plan: {method.plan}\nApplies: {method.applies}\nResources: {method.resources}\n"
-            f"Sources: {method.reproducible}\nExperiment: {method.experiment}")
+            f"Sources: {method.reproducible}\nExperiment: {method.experiment}"
+            + (f"\nLiterature dossier ids: {', '.join(method.sources)}" if getattr(method, "sources", None) else ""))
+
+
+def literature_text(literature: str) -> str:
+    """The dossier's implementation notes for this method (fora.dossier.for_a2), as a prompt section."""
+    return ("## Implementation notes from the literature (for the method above)\n" + literature) if literature else ""
 
 
 def contract(method: Method) -> str:
     return CONTRACT + ("\n\n" + MIP_EXTENSION if method.uses_mip else "")
 
 
-def _context(problem: Problem, formulation: Formulation, method: Method, stats: list[str]) -> list[str]:
+def _context(problem: Problem, formulation: Formulation, method: Method, stats: list[str],
+             literature: str = "") -> list[str]:
     return [_spec(problem, stats), "## Reviewed formulation\n" + formulation.text(), method_text(method),
-            contract(method), _checker(problem)]
+            literature_text(literature), contract(method), _checker(problem)]
 
 
-def build_messages(problem: Problem, formulation: Formulation, method: Method, stats: list[str]) -> list[dict]:
-    parts = _context(problem, formulation, method, stats)
+def build_messages(problem: Problem, formulation: Formulation, method: Method, stats: list[str],
+                   literature: str = "") -> list[dict]:
+    parts = _context(problem, formulation, method, stats, literature)
     parts.append("## Task\nImplement the method above as a complete solver that follows the contract. Start "
                  "with a fast feasible construction, then improve it with the method in the remaining time.\n\n"
                  + REPLY)
@@ -168,8 +176,8 @@ def report_text(report: Report | None) -> str:
 
 
 def repair_messages(problem: Problem, formulation: Formulation, method: Method, candidate: Candidate,
-                    review: Review, report: Report | None, stats: list[str]) -> list[dict]:
-    parts = _context(problem, formulation, method, stats)
+                    review: Review, report: Report | None, stats: list[str], literature: str = "") -> list[dict]:
+    parts = _context(problem, formulation, method, stats, literature)
     parts.append("## Current solver (candidate " + candidate.id + ")\n```python\n" + candidate.solver.rstrip()
                  + "\n```\nIts requirement mapping: " + (str(candidate.mapping) if candidate.mapping else "(none)"))
     lines = []

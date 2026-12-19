@@ -53,7 +53,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 
-from fora import config, docker_gate, engine, instances
+from fora import config, docker_gate, dossier, engine, instances
 from fora import problem as problem_loader
 from fora.agents import a1_formulation as a1
 from fora.agents import a2_programmer as a2
@@ -482,6 +482,9 @@ class _Run:
             self.event("A5", "kit", why=f"{len(kit.tiny)} tiny, {len(kit.stress)} stress, {len(kit.invariants)} invariants")
         # 2. C0
         if self.reviewed is None:
+            found = dossier.load(ctx.run_dir)  # A1's literature stage runs inside a1.formulate
+            if found is not None:
+                self.event("A1", "literature", why=dossier.summary(found))
             self.event("A1", "formulation", why=f"v{formulation.version}: {len(formulation.requirements)} requirements, "
                        f"{len(formulation.methods)} methods")
             formulation, review = self.c0(formulation)
