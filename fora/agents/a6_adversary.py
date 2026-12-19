@@ -112,11 +112,18 @@ witness. Only cases with an accepted witness count.
 
 {table}
 
+A case solved in a small fraction of the time limit at exactly the witness objective ("too easy") says nothing
+about difficulty: the planted solution is probably forced or obvious (unique feasible completion, witness =
+cheapest choice per element, an integral relaxation). Bigger files alone rarely help; change the STRUCTURE.
+
 Propose up to {n} new knob settings most likely to defeat the solver. Knobs are LEVELS: size in [0, 1] maps to
 1 .. SIZE_MAX times the largest public instance on a log scale; density, tightness and hardness are in [0, 1];
 features is "all" or "none". Escalate the axes that hurt it and combine them; avoid settings that only repeat
 an outcome you already saw. You may also return a revised generator that adds a NEW difficulty mechanism the
-current one lacks (same contract: SIZE_MAX, generate(seed, knobs), a planted witness for every case).
+current one lacks (same contract: SIZE_MAX, generate(seed, knobs), a planted witness for every case), for
+example: several competing planted solutions with different costs; cheap decoy options that are locally
+attractive but cannot be completed feasibly or break a side constraint; no forced decisions; side constraints
+(optional families) that cut off the cheapest solutions; costs that do not reveal the witness.
 
 Reply with one ```json block:
 {{"probes": [{{"size": 0.9, "density": 1.0, "tightness": 1.0, "hardness": 0.8, "features": "all"}}],
@@ -354,9 +361,19 @@ def _table(rows: list[dict]) -> str:
             f"| {i} | {r.get('axis', '')} | {lv.get('size', '?')} ({k.get('size', '?')}x) | {lv.get('density', '?')} | "
             f"{lv.get('tightness', '?')} | {lv.get('hardness', '?')} | {lv.get('features', '')} | "
             f"{r.get('ratio', '?')} | {r.get('witness_objective')} | {r['status']} | {r.get('objective')} | "
-            f"{r.get('score')} | {r.get('seconds')}/{r.get('limit')} | {r.get('defeat') or ('no witness' if not r['witness'] else 'held')}"
+            f"{r.get('score')} | {r.get('seconds')}/{r.get('limit')} | {_outcome(r)}"
             + (f": {r['message'][:80]}" if r.get("message") and r["status"] != OK else "") + " |")
     return "\n".join(lines)
+
+
+def _outcome(row: dict) -> str:
+    if row.get("defeat"):
+        return row["defeat"]
+    if not row.get("witness"):
+        return "no witness (not counted)"
+    if row.get("status") == OK and (row.get("score") or 0) >= 0.999 and (row.get("seconds") or 0) < 0.1 * (row.get("limit") or 1):
+        return "too easy: witness objective reached quickly"
+    return "held"
 
 
 def _probe_levels(items) -> list[tuple[str, dict]]:

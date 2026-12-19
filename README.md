@@ -15,7 +15,8 @@ The build contracts between modules are in [CONTRACTS.md](CONTRACTS.md).
 | A2 systems programmer | `fora/agents/a2_programmer.py` | Runnable solver, repairs, integration of A4 modules |
 | A3 algorithm evolution | `fora/agents/a3_evolution.py` + `fora/evolve_*.py` | OpenEvolve search over the solver's EVOLVE-BLOCKs |
 | A4 OR researcher | `fora/agents/a4_research.py` + `fora/agents/cut_validator.py` | OpenEvolve search over cut separation, with a fixed validator |
-| A5 independent checker | `fora/agents/a5_checker.py` | Its own verifier, tiny and stress cases, reviews C0-C5 |
+| A5 independent checker | `fora/agents/a5_checker.py` | Its own verifier, tiny cases, sealed C2 stress and a fresh C5 stress set per release, reviews C0-C5 |
+| A6 adversarial generator | `fora/agents/a6_adversary.py` + `fora/instances.py`, `fora/coverage.py` | Feature list from the statement and schema, a knob-based generator (size, density, tightness, hardness), TRAIN and VALIDATION with planted witnesses, cases that defeat the incumbent, `coverage.json` |
 | Coordinator | `fora/coordinator.py`, `fora/run.py` | Checkpoints, routing, budgets, incumbent, selection, release |
 
 ## Setup
@@ -61,7 +62,8 @@ Every model call goes through an OpenAI-compatible endpoint (for example a local
 | `FORA_STATE_DIR` | Where the shared token ledger `usage.jsonl` is written | `state/` |
 
 The key is read from the environment only. It is never printed, logged or written to a file. Models per
-role (`a1`..`a5`, `generator`), the reasoning effort, budgets and data settings are in `fora.toml`. To have
+role (`a1`..`a6`, `generator`), the reasoning effort, budgets and data settings are in `fora.toml` (the
+datasets' difficulty knobs in `[data]`, the adversarial loop's bounds in `[data.adversary]`). To have
 A5 review with a different model than the authors (the design's cross-review), give `a5` a different first
 model from `a1`..`a4`; every review record notes whether author and reviewer used the same model.
 
@@ -95,6 +97,13 @@ once, default `[run] concurrency`), `--run-id ID` and `--no-docker`.
 verdict, model calls and tokens per role (from the run's `calls*.jsonl`), minutes used, the selection
 decision and any unresolved reasons.
 
+A6's datasets for one problem on their own (analysis, generator, TRAIN and VALIDATION, coverage report; with
+`--incumbent`, the adversarial loop against that solver, which is run but never shown to A6):
+
+```sh
+starter/.venv/bin/python -m fora.agents.a6_adversary hoffman1993 --incumbent algorithms/hoffman1993/solve.py
+```
+
 Tests (offline: a fake model, mocked agents where needed, no Docker):
 
 ```sh
@@ -127,7 +136,9 @@ runs/<slug>/<run id>/
   reviews/C<k>-<n>.json   every review (written by A5; by the coordinator when A5 could not answer)
   reviews/C<k>-<n>.binding.json   the coordinator's binding: subject, author, reviewer, models, formulation
   solutions/<id>/         candidate.json, solve.py, reports and kept solutions per evaluation (C1-1, reference, ...)
-  cases/train/ cases/validation/    synthetic instances and their generators
+  cases/train/ cases/validation/    A6's instances, witnesses, generator and records.json (knobs, measures)
+  cases/a6/               A6's feature list (spec.json) and detector; cases/adversarial/: probes, outcomes, kept defeats
+  coverage.json           features exercised per dataset, scale reached, witness rate, coverage gaps (counts only)
   evolution/ research/    the A3 and A4 searches (OpenEvolve output, certified modules)
   comparison.json         the four-way comparison (B, H, C, HC), blockers, decisions and the reason
   release/                solve.py, release.json, docker.json of the released version; attempts/<n>/ per C5 run
@@ -141,6 +152,7 @@ runs/summary-<time>.json     the summary of a fora.run invocation
 (counts and disclosed regression cases), `methods.tried`, `baseline` and `incumbent` (candidate id, origin,
 method, path, verified, released, why), `verified` (earlier incumbents, for revert), `held` (candidates on
 HOLD), `references` (the frozen baseline's objectives per case), `known` (kept solution paths), `cases`
-(train and validation), `comparison`, `release` (the last passing C5 record), `releases` (every attempt),
+(train and validation), `datasets` (every dataset's maker, purpose, cases and content hashes: train,
+validation, adversarial, stress_c2, stress_c5 per release attempt), `coverage` (summary and gaps), `comparison`, `release` (the last passing C5 record), `releases` (every attempt),
 `hypotheses` (A4 families kept out of the solver), `unresolved` (reasons) and `history` (every review and
 decision with its time, phase and reason).

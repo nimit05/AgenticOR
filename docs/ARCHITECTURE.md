@@ -5,8 +5,9 @@ This maps every section, checkpoint and table of the design
 lists where this build deliberately differs. The module contracts are in [../CONTRACTS.md](../CONTRACTS.md).
 
 The design describes **two parallel tracks** (O and G) with **six agents** each. This build runs **one
-track with five agents**: A6's job is split between the coordinator's synthetic-instance generator and A5's
-private stress generator, and cross-model review is a configuration choice (see deviations 1 and 2).
+track with six agents**: A6 is a separate role (`fora/agents/a6_adversary.py`, its own models and call budget)
+that writes the TRAIN and VALIDATION generators and challenges the incumbent; A5 keeps its own private
+generator for the sealed stress sets; cross-model review is a configuration choice (see deviations 1 and 2).
 
 ## Components
 
@@ -16,6 +17,7 @@ private stress generator, and cross-model review is a configuration choice (see 
 | Evaluation engine (isolated runs, fixed checks, measurements; tests and scoring outside the search space) | `fora/engine.py` (`compose`, `evaluate`, `check`, `run_helper`), `fora/docker_gate.py` (official image replay) |
 | Research memory | `fora/memory.py` (`state/memory/*.jsonl`, A5's `state/memory_private/`) |
 | Static rules for generated code | `fora/safety.py` |
+| Generated instances and their coverage | `fora/instances.py` (generator contracts, witnesses checked by the published checker), `fora/infra_genrunner.py` (runs generators in the algorithm environment), `fora/coverage.py` + `fora/infra_detect.py` (schema features, measurements, `coverage.json`) |
 | Shared records | `fora/types.py` (`Formulation`, `Candidate`, `Review`, `Kit`, `Strengthening`, `Report`, `Budget`, `Context`) |
 | Model access and call records | `fora/llm.py`, `Context.ask` (charges the budget, records `calls.jsonl`) |
 
@@ -28,7 +30,7 @@ private stress generator, and cross-model review is a configuration choice (see 
 | A3 algorithm evolution | `fora/agents/a3_evolution.py`, `fora/evolve_worker.py`, `fora/evolve_*.py` | Candidates better than the baseline on training |
 | A4 OR researcher | `fora/agents/a4_research.py`, `fora/agents/cut_validator.py` | `Strengthening` modules (`separate()`), validity arguments, admission per family |
 | A5 independent checker | `fora/agents/a5_checker.py` (+ `a5_runner.py`) | `Kit` (invariants, verifier, tiny and stress cases), `Review`s at C0-C5, `disclose` |
-| A6 adversarial generator | not a separate agent: `fora/instances.py` (coordinator, role `generator`) and A5's private generator | TRAIN, VALIDATION and STRESS cases (deviation 2) |
+| A6 adversarial generator | `fora/agents/a6_adversary.py` (role `a6`; `fora/instances.py`, `fora/coverage.py`) | Feature list + detector, a knob-based generator, TRAIN and VALIDATION cases with planted witnesses, the adversarial loop's defeating cases, `coverage.json` |
 
 Ownership rules: A5 never edits a solver (it returns `Review`s); only `_Run.promote` / `_Run._release` in
 the coordinator change the incumbent or write `algorithms/<slug>/solve.py`; A2 is the only author of solver
@@ -45,7 +47,7 @@ code changes outside the searches; A4 owns its modules and their arguments.
 | C1 · first run; model defect -> A1, code defect -> A2 | `_Run.develop`, stage C1: first public case + tiny + regression, `a5.review_first_run`, routing by owner |
 | C2 · baseline passes reviewed tests? Repair -> A2 | `_Run.develop`, stage C2: public + tiny + regression + stress, `a5.review_baseline`, `a5.disclose` |
 | Freeze the reviewed baseline | `_Run.freeze` (state `baseline` = `incumbent`), then an early C5 release |
-| A6 builds training cases; A5 verifies them | `_Run.synthetic` -> `instances.make(role="generator")` for TRAIN and VALIDATION (witnesses checked by the published checker inside `fora.instances`) |
+| A6 builds training cases; A5 verifies them | `_Run.synthetic` -> `a6.build`: analysis, generator, TRAIN and VALIDATION, then `a6.challenge` against the incumbent; witnesses checked by the published checker inside `fora.instances`; datasets checked disjoint (`_disjoint`) and recorded; `coverage.json` (deviation 2) |
 | A3 evolves the method; A4 explores mathematics when useful | `_Run.searches`: `a3.evolve` and `a4.research` in two threads from the same frozen baseline; A4 only if `a4.applicable`, else A3 gets A4's iterations and calls |
 | C3 · A5 reviews proposed changes; A2 integrates; C4 | `_Run.admit` (certify, `a5.review_validity` per open family), `_Run.integrate` (`a2.integrate`), `_Run.choose` (`a5.review_candidate`, C3 or C4) |
 | Compare B, H, C and HC | `_Run.compare`, `_Run.measure` -> `comparison.json` |
@@ -64,13 +66,83 @@ seeds and checkpoints. Each problem has its own run folder.
 | Method portfolio ranked so A2 gets a feasible solution early | `Formulation.methods` (rank 1 first); the coordinator tries them in rank order (`_Run.next_method`) |
 | A2: requirement-to-code mapping, I/O outside the evolvable parts, time reserve, fallback | `Candidate.mapping`; generated-solver contract in CONTRACTS.md (EVOLVE-BLOCKs, deadline rule, never raises) |
 | Tool table (HiGHS, CP-SAT, root separation, graph search) | A1/A2 prompts; `uses_mip` solvers export `export_model`/`to_variables` and call `separate()` at the root |
-| A6 generation and difficulty | `fora/instances.py` (structure checked against the public instances, witnesses checked); A5's stress generator (deviation 2) |
+| A6 generation and difficulty | See "A6 and the datasets" below |
+
+## A6 and the datasets
+
+**Inputs.** A6 receives `Problem.spec_text()` (statement, instance and solution schemas, limits), the structure
+of the public instances (`instances._profile`, never raw data) and, in its adversarial rounds, a table of run
+outcomes of the incumbent (status, objective, witness objective, score, seconds, the checker's one-line
+message). It never sees A1's formulation, A2's or A3's code, or the sealed stress sets.
+
+**Features (schema coverage).** Two sources, both from the specification:
+
+| Source | How | Ids |
+|---|---|---|
+| Schema (framework, no model) | `coverage.schema_features`: a field of `instance_schema` that is null, empty, absent or always false in every public instance (an optional field or constraint family the examples never use), or a boolean always true | `S1`, `S2`, ... |
+| Statement (A6, role `a6:analysis`) | constraint families (optional ones first), optional fields, structural variations, value ranges, edge cases; A6 also writes `detect(instance) -> {id: bool}` | `F1` ... `F14` |
+
+For hoffman1993 the schema pass alone finds `has_base_constraints` (always false) and `base_constraints`
+(always null); nothing in `fora/` names a problem.
+
+**Generator contract 2** (`fora/instances.py`): the module declares `SIZE_MAX` (the largest realistic size it
+supports, as a multiple of the largest public instance) and `generate(seed, knobs)` with four independent axes
+and the features:
+
+| Knob | Meaning | Range |
+|---|---|---|
+| `size` | main dimensions as a multiple of the largest public instance | callers give a level in [0, 1]; the runner maps it to `SIZE_MAX ** level` |
+| `density` | alternatives per element (choices per element, nonzeros, arcs per node) | [0, 1], 0.5 public-like |
+| `tightness` | slack of binding limits against the planted witness; 1 = barely feasible | [0, 1] |
+| `hardness` | decoys, near-ties, symmetry, scarce feasible completions | [0, 1] |
+| `features` | `"all"` (every optional feature active), `"none"` (as the public instances), or ids | |
+
+The generator plants a witness for every case; the published checker (A5's verifier without one) must accept
+it, else the case is **feasibility-unknown**: it is never counted as a defeat or a solver defect (A5 records an
+infeasible answer there as an unverified, non-blocking hypothesis). Every case's knobs, the generator's own
+`measures`, bytes and witness are recorded in `records.json` beside the cases. A generator that returns no
+witness, ignores `size`, or leaves a required feature unexercised gets a repair (`instances.make(assess=...)`,
+up to `[data.adversary] repairs`). Contract 1 (`generate(seed, scale)`) still runs (a generator whose second
+parameter is not `knobs` receives the size multiplier as `scale`).
+
+**Datasets** (`fora.toml [data]`, all knob levels), disjoint by construction and by check:
+
+| Dataset | Made by | Seed block, names | Used by |
+|---|---|---|---|
+| TRAIN | A6 generator | 10,000,000 + run seed, `train-k<i>-<seed>`; adversarial defeats `adv-train-*` | A3/A4 searches, the reference run |
+| VALIDATION | the same A6 generator | 20,000,000 + run seed, `validation-k<i>-<seed>`; twins of the defeats `adv-validation-*` (40,000,000 block) | selection (comparison, C3/C4), never the searches |
+| C2 stress | A5's private generator (role `a5:stress`, contract 2) | 50,000,000 + A5's seed, `stress-k<i>-<seed>` | C2 only (sealed) |
+| C5 final stress | A5's private generator, **fresh for every C5 attempt** (no model call) | 60,000,000 + A5's seed + 1000 x attempt, `final<attempt>-k<i>-<seed>` | that C5 only (sealed), and its Docker sample |
+
+The coordinator drops any generated case whose name or content hash repeats another dataset (`_disjoint`) and
+records each dataset in `state.json` `datasets` (maker, purpose, case names, content hashes, witness count; the
+adversarial loop's probes, kept defeats, minutes and calls; every C5 final set). `coverage.json` (rewritten at
+the start of the improve phase and at every C5) reports per dataset the cases, witness rate, size range
+relative to the largest public instance (entities), largest dimensions, knob ranges and how many cases exercise
+each feature, plus **gaps**: a required constraint family or optional field that a generated dataset (train,
+validation, stress, final stress) never exercises. It holds counts only, so sealed names stay out of it; the
+per-case measurements are kept in `a5_private/coverage-rows.json`.
+
+**Adversarial loop** (`a6.challenge`, start of the improve phase, `[data.adversary]`):
+
+1. Ladder (no model call): each axis raised on its own from a common base (size level 0.6 and 1.0; density,
+   tightness, hardness 1.0 at size 0.4), then all together, every optional feature active.
+2. The incumbent's exact package runs on each probe with the public time limit (engine, never shown to A6).
+3. A probe with a witness **defeats** the incumbent when it fails (crash, memory, invalid or infeasible), times
+   out, answers with empty decisions, or scores below `1 - gap` against the witness objective.
+4. Up to `rounds` A6 rounds (one `a6:adversary` call each): A6 reads the outcome table and proposes `probes`
+   new settings, optionally a revised generator (adopted only if it passes the safety filter and produces a
+   witnessed case).
+5. Up to `keep` defeats (failures before gaps, at most half per axis) join TRAIN; a fresh twin of each (same
+   knobs, new seed) joins VALIDATION, so selection is measured on unseen cases of the same difficulty.
+
+Bounds: `minutes` (default 10) of wall clock, `rounds` A6 calls, and A6's call budget (`[budget] calls.a6`).
 
 ## Section 4 · Independent checking
 
 | Design item | Code |
 |---|---|
-| A5 starts from the problem only, before seeing A1's model or A2's code | `a5.prepare(problem, ctx)` runs in parallel with `a1.formulate`; the kit is frozen in `a5_private/coordinator-kit.json` |
+| A5 starts from the problem only, before seeing A1's model or A2's code | `a5.prepare(problem, ctx)` runs in parallel with `a1.formulate`; the kit is frozen in `a5_private/coordinator-kit.json`. Its private stress generator follows contract 2 and is given the schema features; its tiny cases may fill optional fields that are null in the public instances (`a5._fits`) |
 | Independent objective and invariants; run the published checker too | A5's verifier (`a5.verify`); the engine always runs the published checker |
 | Checks disagree: investigate before accepting; a wrong test is corrected against its requirement | The checker judges A5's enumerated tiny solutions with the verifier's recomputed `objective_value` (decisions, not brute-force arithmetic); a brute force whose objective still disagrees with checker and verifier gets one repair (`a5._fix_tiny`). Disagreements are audited at prepare time on those solutions, and again in any review whose evidence shows a verifier-vs-checker disagreement (`a5._resolve_disputes`, role `a5:audit`): each kind of disagreement (its form plus the invariant ids A5's verifier cites, `a5._dispute_kind`) is audited once per verifier version, at most 4 audits per run. A corrected verifier is adopted only if it agrees with the checker on the disputed solutions and on every enumerated tiny solution; the kit is updated (`I-AUDIT` invariant, notes) and the evidence reassessed. The verifier compares numbers with a 1e-6 relative tolerance and reads an omitted entry of an id-to-quantity map as zero unless the statement requires every entry. **Deviation:** the published checker defines feasibility for scoring in the Main track, so a solution it accepts, to which only A5's own checks object, blocks nothing and is routed to no author unless an audit of that kind found the checker lax (a stated requirement it does not test); otherwise the objection is recorded as an unconfirmed A5 hypothesis (`a5._settle_accepted`). A checker rejection still always blocks |
 | Revise means a reproducible defect | A critique finding about the candidate that the run evidence does not show must carry a counterexample `instance`; `a5._reproduce` runs the candidate, the checker, A5's verifier and A5's enumeration on it. A reproduced failure confirms the finding and becomes a permanent `regression` case (`_Run.keep_witnesses`); an unreproduced one is recorded as a hypothesis (`untested`) and cannot make the decision REVISE |
@@ -88,7 +160,7 @@ Checkpoint table:
 | C2 | C1 passed, or a repair of a C2 failure | PASS: freeze, release. REVISE (or HOLD with an A1/A2 finding): routing below. HOLD without an owner: candidate held, next method. `evidence["disclosed"]` -> `a5.disclose` |
 | C3 | the proposed winner of the comparison without an A4 module | PASS and gain > `threshold`: promote. Otherwise rejected (recorded), next eligible candidate |
 | C4 | each A4 family left `open` by certification; a proposed winner with an A4 module | Family PASS -> `proved`; otherwise the module stays a hypothesis. Winner: as C3 |
-| C5 | every release (the baseline early, then each promoted winner) | PASS + gate (public natively, Docker replay, dependencies): write the release. Otherwise: baseline -> back to A2; promoted winner -> revert to the last verified version |
+| C5 | every release (the baseline early, then each promoted winner) | A fresh sealed final stress set is drawn (`a5.final_stress`). PASS + gate (public natively, Docker replay of the public cases and of a sample of the final set, dependencies): write the release. Otherwise: baseline -> back to A2 (failed final-set cases disclosed as regression cases); promoted winner -> revert to the last verified version |
 
 C1/C2 routing (`_Run.develop`), from the owners of the review's confirmed findings (`_Run.owners`; not the
 feedback keys, since A5 writes feedback for both A1 and A2 at every C1):
@@ -137,10 +209,11 @@ Data separation as enforced by the coordinator:
 |---|---|---|
 | Public instances | portal | everyone, via the engine |
 | Tiny cases | A5 | evaluations at C1, C2, references, comparison |
-| TRAIN | `instances.make` in the coordinator's context | A3 and A4 (with references and known solutions for public + train only) |
-| VALIDATION | `instances.make` in the coordinator's context | the reference run, the comparison and A5's C3/C4 evidence; never A3/A4 (`search_refs`, `known_visible` exclude them) |
-| STRESS | A5's private generator | C2 and C5 runs and A5's reviews only; `_Run.visible` strips them from every report given to A2; stress results never enter memory or prompts (findings naming them go to A5's private memory) |
-| REGRESSION | `a5.disclose` of failed stress cases | everyone; part of C1, C2, the comparison and C5 |
+| TRAIN | A6 (`a6.build`), incl. adversarial defeats | A3 and A4 (with references and known solutions for public + train only) |
+| VALIDATION | A6 (`a6.build`), incl. the defeats' fresh twins | the reference run, the comparison and A5's C3/C4 evidence; never A3/A4 (`search_refs`, `known_visible` exclude them) |
+| STRESS (C2) | A5's private generator | C2 runs and A5's C2 reviews only; `_Run.visible` strips them from every report given to A2; stress results never enter memory or prompts (findings naming them go to A5's private memory) |
+| STRESS (C5 final) | A5's private generator, fresh per C5 attempt | that C5's native run, Docker sample and review only; never C2's cases |
+| REGRESSION | `a5.disclose` of failed stress or final-set cases | everyone; part of C1, C2, the comparison and C5 |
 
 ## Section 8 · Feedback, memory, stopping
 
@@ -162,7 +235,7 @@ Data separation as enforced by the coordinator:
 |---|---|
 | Algorithms produced by the workflow | solver text only from model replies; `engine.compose` concatenates fixed hooks and loader |
 | Sandbox: no network, 2 vCPU, 4 GB, per-instance limit | `engine.run_case` (thread caps, memory rlimit and peak measurement, kill at the limit), `docker_gate.replay` at C5 |
-| A public failure zeroes the problem | C5 gate: every public case natively and in Docker must pass before a release |
+| A public failure zeroes the problem | C5 gate: every public case natively and in Docker must pass before a release; a Docker sample of the fresh sealed final set must not crash or answer infeasibly either |
 | Stage 2 checkers private | A5's independent verifier and tests stay in the loop even with a published checker |
 
 ## Section 10 · Pilots
@@ -177,12 +250,17 @@ summary.
    incumbent. Cross-model review is configured, not enforced: `fora.toml [models]` lists one model order
    for every role, so author and reviewer share a model unless `a5` is changed; each review record carries
    `same_model` so this stays visible. A review by the authoring model is not rejected.
-2. **No separate A6.** Training and validation cases come from `fora.instances` in the coordinator's
-   context (role `generator`); held-out stress cases from A5's private generator. There is no adversarial
-   loop that searches for instances defeating the current baseline, and C2 has no "weak tests -> A6" branch.
-   Fresh stress cases replace disclosed ones (`a5.disclose`).
-3. **Training cases after the baseline.** TRAIN and VALIDATION are generated at the start of the improve
-   phase, not concurrently with the baseline; C2 relies on public, tiny, regression and stress cases.
+2. **A6, within limits.** A6 is a separate role, but: (a) A5 does not review A6's generator or families
+   (each case's feasibility rests on its planted witness and the published checker; coverage and difficulty
+   are measured, not reviewed); (b) VALIDATION comes from the same A6 generator as TRAIN, on other seeds and
+   knobs (distributional independence comes from A5's own generator for the sealed sets); (c) the adversarial
+   loop runs once per improve phase against the incumbent, not per candidate; (d) its defeats become TRAIN and
+   VALIDATION evidence, not blocking REGRESSION cases (a regression case the incumbent fails would block every
+   challenger that also fails it; see the decisions in the report); (e) C2 has no "weak tests -> A6" branch;
+   (f) the generator role `generator` (contract 1) is kept only for compatibility.
+3. **Training cases after the baseline.** TRAIN, VALIDATION and the adversarial loop run at the start of the
+   improve phase (the loop needs a verified incumbent), not concurrently with the baseline; C2 relies on
+   public, tiny, regression and A5's sealed stress cases.
 4. **Validation suite by the coordinator alone.** No cross-checking of validation cases by two A5 contexts.
 5. **C3 for the proposed winner only.** A5 reviews the candidate the selection proposes (then the next
    eligible one if rejected), not every A3 child; "surprising results" are not detected separately. Rejected
@@ -194,8 +272,14 @@ summary.
 8. **Time accounting.** Only time spent inside a phase counts against `compute_minutes`, so the wait
    between the two passes of `fora.run` does not eat a problem's improvement time.
 9. **Memory is written as events happen** (there is no "both tracks closed" moment in one track).
-10. **Docker replay covers the public cases** (held-out cases run natively). When Docker or the images are
-    missing, C5 proceeds natively and records `docker: unavailable`; a replay that errors fails the gate.
+10. **Docker replay covers the public cases and a sample of the fresh final stress set** (`[run]
+    docker_stress`, default 2 cases; `docker_gate.pick`: cases that passed natively, most optional features
+    first, then the fastest native runs). Each case keeps its time limit: on this Mac the amd64 image runs
+    under emulation, so the replay judges correctness only, and a stress-case TIMEOUT under emulation is
+    recorded but does not block (it does on a native amd64 host); a crash, memory kill, missing, invalid or
+    infeasible answer blocks. Cost: about (public + 2) x (limit + container start) per release, within
+    `final_testing_minutes`. The other held-out cases run natively. When Docker or the images are missing, C5
+    proceeds natively and records `docker: unavailable`; a replay that errors fails the gate.
 11. **C uses A2's integration check** even though the module was searched on the baseline itself, so C and
     HC go through the same compatibility check; HC is skipped when A3 found nothing.
 12. **Fast-agreement rule not implemented** (design section 8: ask A6 for contrasting cases when both

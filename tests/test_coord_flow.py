@@ -66,6 +66,8 @@ class Harness:
         self.reviews: dict[str, list] = {}
         self.outcome = lambda tag, case: (OK, 10.0)
         self.docker_ok = lambda tag: True
+        self.docker_stress_ok = lambda tag: True
+        self.replayed: list[list[str]] = []
         self.docker_ready = False
         self.evaluations: list[tuple[str, list[Case]]] = []
         self.count = 0
@@ -208,10 +210,15 @@ class Harness:
 
     def replay(self, problem, source, cases=None, *, root, keep=None, log=print):
         tag = "+".join(re.findall(r"# TAG:(\S+)", source))
-        ok = self.docker_ok(tag)
-        return Report([RunResult(case=c.name, kind=PUBLIC, status=OK if ok else "crash",
-                                 message="feasible" if ok else "ImportError in the image", objective=10.0 if ok else None,
-                                 claimed=10.0, seconds=1.0, limit=c.time_limit) for c in (cases or problem.public)])
+        cases = list(cases or problem.public)
+        self.replayed.append([c.name for c in cases])
+        rows = []
+        for c in cases:
+            ok = self.docker_ok(tag) if c.kind == PUBLIC else self.docker_stress_ok(tag)
+            rows.append(RunResult(case=c.name, kind=c.kind, status=OK if ok else "crash",
+                                  message="feasible" if ok else "ImportError in the image", objective=10.0 if ok else None,
+                                  claimed=10.0, seconds=1.0, limit=c.time_limit))
+        return Report(rows)
 
     # --- helpers
     def state(self) -> dict:
@@ -245,6 +252,24 @@ class BaselineTests(unittest.TestCase):
         self.assertEqual([c.name for c in c1], [h.problem.public[0].name, "tiny-a"])
         self.assertEqual({c.kind for c in c2}, {PUBLIC, TINY, STRESS})
         self.assertEqual(state["clock"]["phase_started"], None)
+
+    def test_release_replays_a_fresh_stress_sample_in_docker(self):
+        h = Harness(self, overrides={"run": {"docker": True, "docker_stress": 1}})
+        h.docker_ready = True
+        h.docker_stress_ok = lambda tag: "r" in tag  # the first build crashes on the sealed sample in the image
+        state = coordinator.baseline_phase(h.problem, h.ctx)
+        first, second = h.replayed[0], h.replayed[1]
+        self.assertEqual(first[:len(h.problem.public)], [c.name for c in h.problem.public])
+        self.assertEqual(len(first), len(h.problem.public) + 1)
+        self.assertTrue(first[-1].startswith("final1-") and second[-1].startswith("final2-"))  # fresh per attempt
+        self.assertFalse(state["releases"][0]["passed"])
+        self.assertIn("sealed stress case", state["releases"][0]["why"])
+        self.assertNotIn(first[-1], state["releases"][0]["why"])  # the sealed name stays out of the record
+        self.assertEqual(state["status"], "released")  # A2's repair passes the next C5
+        self.assertEqual(state["release"]["docker"]["stress"]["cases"], 1)
+        c5 = [cases for tag, cases in h.evaluations if any(c.name.startswith("final") for c in cases)]
+        self.assertTrue(c5 and all(not {"stress-1", "stress-2"} & {c.name for c in cases} for cases in c5))
+        self.assertEqual([e["attempt"] for e in state["datasets"]["stress_c5"]], [1, 2])
 
     def test_c0_revise_loop(self):
         h = Harness(self)

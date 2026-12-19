@@ -1199,7 +1199,8 @@ class _Run:
                 docker_info = {"status": "unavailable", "message": f"{type(error).__name__}: {error}"}
             if ready:
                 try:
-                    sample = docker_gate.pick(final, native, int(ctx.settings.run.get("docker_stress", 2)))
+                    sample = docker_gate.pick(final, native, int(ctx.settings.run.get("docker_stress", 2)),
+                                              features=self.feature_counts())
                     docker = docker_gate.replay(p, source, [*p.public, *sample], root=ctx.settings.root,
                                                 keep=ctx.run_dir / folder / "docker", log=ctx.log)
                     status, problems, stress = docker_gate.verdict(docker)
@@ -1274,6 +1275,15 @@ class _Run:
         return record | {"review_obj": replace(review, findings=findings, feedback=feedback,
                                                decision=PASS if passed else REVISE),
                          "report_obj": self.visible(Report(native.results + (docker.results if docker else [])))}
+
+    def feature_counts(self) -> dict[str, int]:
+        """Case name -> number of features it exercises (from the coverage measurements)."""
+        try:
+            rows = json.loads((self.ctx.run_dir / "a5_private" / "coverage-rows.json").read_text())
+        except (OSError, ValueError):
+            return {}
+        return {name: sum(bool(v) for v in (row.get("schema") or {}).values())
+                + sum(bool(v) for v in (row.get("detected") or {}).values()) for name, row in rows.items()}
 
     def final_stress(self, kit: Kit, attempt: int) -> list[Case]:
         """A5's fresh sealed set for this C5 (recorded in state "datasets"; coverage updated)."""

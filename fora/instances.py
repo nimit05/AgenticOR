@@ -395,8 +395,11 @@ its own, with the others held fixed:
   instances, 1 = barely feasible: set limits at, or just beyond, the witness's own usage (and lower bounds just
   below it) so that few alternatives remain feasible.
 - knobs["hardness"] (0 to 1): structural difficulty at the same size, density and tightness. 0 = an obvious
-  greedy rule finds a good solution; 1 = adversarial: cheap-looking decoy options that lead to dead ends or
-  infeasibility, many near-equal costs, symmetric alternatives, few feasible completions, weak relaxations.
+  greedy rule finds a good solution; 1 = adversarial: the planted witness must NOT be easy to find. No forced
+  decisions (every element keeps several options); several competing feasible solutions with different costs;
+  cheap-looking decoy options that are locally attractive but cannot be completed feasibly or break a side
+  constraint; many near-equal costs and symmetric alternatives; costs that do not reveal the witness (it is not
+  simply the cheapest option per element); weak LP relaxations.
 - knobs["features"]: "all" (exercise every optional feature listed above and every optional constraint family
   the statement allows, with those constraints ACTIVE: present, non-trivial and close to binding as tightness
   says), "none" (leave the optional parts absent or off, as in the public instances), or a list of feature ids
@@ -420,7 +423,9 @@ Requirements:
    instance is feasible at every knob setting, including tightness 1 and every feature. Return it as `witness`:
    a dict in the solution schema whose objective_value is recomputed exactly from its decisions. The official
    checker verifies it; an instance without an accepted witness counts as feasibility-unknown and is of little
-   use. Never return a witness that might be infeasible.
+   use. Never return a witness that might be infeasible. Hide it: shuffle the order of elements and options
+   (renumbering ids consistently, in the instance and the witness) so that neither its position in the lists
+   nor its ids reveal it, and do not make it the cheapest choice for every element.
 4. Measures. `measures` is a small dict of numbers describing the realized difficulty, for example
    {{"choices_per_element": 12.5, "slack": 0.03, "forced_fraction": 0.1, "active_constraints": 4}}.
 5. Determinism. All randomness comes from random.Random(seed) and/or numpy.random.default_rng(seed): the same
