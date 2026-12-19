@@ -137,6 +137,11 @@ per-case measurements are kept in `a5_private/coverage-rows.json`.
    knobs, new seed) joins VALIDATION, so selection is measured on unseen cases of the same difficulty.
 
 Bounds: `minutes` (default 10) of wall clock, `rounds` A6 calls, and A6's call budget (`[budget] calls.a6`).
+A round starts only when an A6 reply plus one probe run still fits, and the A6 call's deadline is the loop's
+own (a hanging endpoint cannot stretch it). Probe outcomes measured while the host was suspended (wall-clock
+minus monotonic time over the round's runs above 2 s: solvers read the wall clock, the engine's timers are
+monotonic) are recorded as suspect and never counted as defeats. A generated case whose witness exceeds the
+16 MB solution limit is dropped (no valid answer fits).
 
 ## Section 4 · Independent checking
 
