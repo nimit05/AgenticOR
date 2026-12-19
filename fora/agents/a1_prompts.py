@@ -85,8 +85,8 @@ def plan_messages(problem: Problem, hint: str | None) -> list[dict]:
                  if hint else "")
     user = (
         f"{problem.spec_text()}\n{hint_line}\n"
-        "Before writing the formulation, plan a short literature search on scholarly search engines "
-        "(OpenAlex, Semantic Scholar, arXiv). Reply with one JSON object in a ```json block:\n"
+        "Before writing the formulation, name the problem class and its likely source (used to look up "
+        "research memory from earlier problems). Reply with one JSON object in a ```json block:\n"
         '{"problem_class": "short name of the problem class",\n'
         ' "paper": "your best guess of the source paper (authors, year, title) or an empty string",\n'
         ' "queries": ["up to 6 short keyword queries: the source paper, the problem class with its '

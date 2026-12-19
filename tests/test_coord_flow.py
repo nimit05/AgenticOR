@@ -216,6 +216,23 @@ class BaselineTests(unittest.TestCase):
         self.assertEqual({c.kind for c in c2}, {PUBLIC, TINY, STRESS})
         self.assertEqual(state["clock"]["phase_started"], None)
 
+    def test_literature_stage_is_recorded(self):
+        from fora import dossier
+
+        h = Harness(self)
+        plain = h.formulate
+
+        def formulate(problem, ctx):  # A1's literature stage writes its dossier before the formulation
+            dossier.save(ctx.run_dir, {"entries": [{"id": "L1", "title": "T", "status": "verified"}],
+                                       "source": {"status": "found", "id": "L1", "doi": "10.1/x"}})
+            return plain(problem, ctx)
+
+        h.mock_formulate.side_effect = formulate
+        state = coordinator.baseline_phase(h.problem, h.ctx)
+        events = [e for e in state["history"] if e["stage"] == "A1" and e["event"] == "literature"]
+        self.assertEqual(len(events), 1)
+        self.assertIn("source paper found: 10.1/x; 1/1 references verified", events[0]["why"])
+
     def test_c0_revise_loop(self):
         h = Harness(self)
         h.reviews["C0"] = [REVISE, REVISE, PASS]
