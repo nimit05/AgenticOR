@@ -1,0 +1,36 @@
+# Settings for the five-agent workflow. Per-problem limits unless noted.
+
+[models]
+# Tried in order; later entries are fallbacks. Roles: a1..a5 and generator (synthetic instances).
+a1 = ["gpt-6.3-astra", "gpt-6.2-sol"]
+a2 = ["gpt-6.3-astra", "gpt-6.2-sol"]
+a3 = ["gpt-6.3-astra", "gpt-6.2-sol"]
+a4 = ["gpt-6.3-astra", "gpt-6.2-sol"]
+a5 = ["gpt-6.3-astra", "gpt-6.2-sol"]
+generator = ["gpt-6.3-astra", "gpt-6.2-sol"]
+reasoning = "medium"
+
+[budget]
+# Separate limits for model calls, compute time, repairs and final testing (architecture section 8).
+calls = { a1 = 10, a2 = 16, a3 = 40, a4 = 30, a5 = 16, generator = 6 }
+compute_minutes = 100        # wall clock per problem, both phases
+final_testing_minutes = 15   # reserved for the release check (C5)
+repairs = 3                  # A2 repairs per build before escalating
+formulation_revisions = 2    # C0 revise loop
+same_failure_limit = 2       # the same failure repeated -> back to the reviewed model / next method
+evolution_iterations = 16    # A3
+research_iterations = 10     # A4
+patience = 6                 # children without a real gain before a search pauses
+threshold = 2e-4             # smallest quality gain that counts
+
+[data]
+train_scales = [1.0, 1.5]        # synthetic training cases, multiples of the largest public instance
+validation_scales = [1.25]       # coordinator + A5
+stress_scales = [2.0]            # A5 held-out stress
+tiny_cases = 4                   # A5 hand-checkable cases
+
+[run]
+concurrency = 4      # problems at once (each case run uses 2 threads; 11 cores here)
+workers = 2          # concurrent case runs per problem
+literature = true    # A1 searches OpenAlex, Semantic Scholar and arXiv
+docker = true        # C5 replays the exact package in the official image

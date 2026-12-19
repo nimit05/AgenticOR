@@ -1,0 +1,2 @@
+[{"id": "t1", "name": "tiny_instance", "file": "tiny_instance.json", "time_limit_s": 5},
+ {"id": "t2", "name": "large_instance_1", "file": "large_instance_1.json", "time_limit_s": 5}]

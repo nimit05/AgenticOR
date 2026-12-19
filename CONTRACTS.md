@@ -1,0 +1,136 @@
+# Build contracts: five-agent architecture (branch `five-agent-architecture`)
+
+The design is `docs/FrontierOR-Agent-Architecture.md`. Read it in full first. This file fixes how the
+pieces fit, so that several people can build them in parallel. Where this file is silent, follow the
+design document.
+
+## Ground rules
+
+1. **Built from scratch.** Do not read, copy or import anything from `/Users/garvitsihag/frontierOR/AgenticOR`
+   (its `main`, its `multi-agent-pipeline` work, its runs). You may read the official starter toolkit
+   (`starter/`), OpenEvolve's source (`.venv-evolve/lib/python3.12/site-packages/openevolve/`) and the
+   published problem data (`data/`).
+2. **General, never per problem.** No code, prompt or setting may name or special-case a problem slug.
+   Everything must work for unseen problems (Stage 1 has ~40, Stage 2 new ones without published checkers).
+3. **Generated algorithm code is never hand-edited.** Every solver line comes from a recorded model reply.
+   Fixed framework text (the hooks and loader in `fora/engine.py`) is concatenated mechanically.
+4. **Secrets.** The model key is read from `FORA_LLM_KEY`. Never print it, log it or write it to a file.
+5. **Own your files.** Edit only the files assigned to you below (plus new files you create under your
+   own prefix and your tests). If a shared contract must change, do not edit it: say so in your final
+   report. Do not `git commit`; the lead commits.
+6. **Offline tests only.** Unit tests use the fake model (`llm.set_responder`, `tests/support.Script`).
+   No live model calls, no Docker in unit tests (Docker gate tests may skip when Docker is missing).
+   Keep test time limits small (2-5 s).
+
+## Environments
+
+| Name | Interpreter | Runs | May import |
+|---|---|---|---|
+| Framework | `starter/.venv/bin/python` (3.14) | coordinator, A1, A2, A5, instances, docker gate, run CLI | all of `fora`, `frontieror` (starter toolkit) |
+| Evolve | `.venv-evolve/bin/python` (3.12) | `python -m fora.evolve_worker job.json` (A3, A4 OpenEvolve) | `openevolve`, and only the standard-library modules `fora.types`, `fora.engine`, `fora.llm`, `fora.safety`, `fora.evolve_worker` |
+| Algorithm | `ctx.python` = `.envs/python-3.14-*/venv/bin/python` | candidate `solve.py`, published checkers, A5 verifier and brute force, generators, `cut_validator.py` | numpy, scipy, pandas, networkx, ortools, pulp, highspy, pyomo |
+
+Run tests from the worktree root: `starter/.venv/bin/python -m unittest discover -s tests -t . -p 'test_<x>*.py' -v`.
+Stdlib-only modules must also import under `.venv-evolve/bin/python`.
+
+## Module ownership
+
+| Owner | Files |
+|---|---|
+| lead (done) | `fora/types.py`, `fora/config.py`, `fora/llm.py`, `fora/engine.py`, `fora/problem.py`, `fora.toml`, `tests/support.py`, `tests/fixtures/` |
+| INFRA | `fora/safety.py`, `fora/memory.py`, `fora/literature.py`, `fora/docker_gate.py`, `fora/instances.py`, `tests/test_infra_*.py` |
+| A1A2 | `fora/agents/a1_formulation.py`, `fora/agents/a2_programmer.py`, `tests/test_a1a2_*.py` |
+| A5 | `fora/agents/a5_checker.py` (+ any `fora/agents/a5_*.py` helper scripts), `tests/test_a5_*.py` |
+| SEARCH | `fora/agents/a3_evolution.py`, `fora/agents/a4_research.py`, `fora/evolve_worker.py`, `fora/agents/cut_validator.py`, `tests/test_search_*.py` |
+| COORD | `fora/coordinator.py`, `fora/run.py`, `docs/ARCHITECTURE.md`, `README.md`, `tests/test_coord_*.py` |
+
+The stub of every module states its signatures and behaviour. Keep the signatures. You may add private
+helpers and optional keyword arguments.
+
+## Shared API (already implemented)
+
+- `fora.types`: `Case` (kinds `public | tiny | train | validation | stress | regression`), `Problem`
+  (`spec_text()` is all a fresh agent may know), `RunResult`/`Report` (statuses, `quality(direction, refs)`
+  = mean official score with failures 0, `time_share()`), `score()` (official eq. 1), `Formulation`,
+  `Requirement`, `Method`, `Candidate` (`id` = hash of solver + strengthening), `Finding`, `Review`
+  (PASS/REVISE/HOLD), `Kit` (A5), `Strengthening` (A4), `Budget`, `BudgetExceeded`, `Context`.
+- `ctx.ask(role, messages)` is the only way agents call a model: charges `ctx.budget`, uses the role's
+  model list from `fora.toml`, records the call in `<run>/calls.jsonl`. Roles: `a1`..`a5`, `generator`;
+  sub-roles like `a5:verifier` count against `a5`.
+- `fora.llm`: `extract_json(text)`, `extract_code(text)`, `set_responder(fn)`; `chat(...)` for the
+  OpenEvolve workers (they have no Context; record to the job's calls file).
+- `fora.engine`: `compose(solver, strengthening=None)` → exact `solve.py` text;
+  `evaluate(source, cases, slug=, python=, checker=, workers=, keep=)` → `Report` (kept solutions under
+  `keep/<case>.json` when `keep` is given); `run_helper(python, script, args, timeout=)` for scripts run in
+  the algorithm environment; `check(python, checker, instance, solution)` → (status, message, objective).
+- `fora.problem`: `load(dir)`, `load_all(data_dir, slugs)`, `instance_stats(path)` (structural summary
+  for prompts; never send raw instance data).
+- `fora.config.load()` → `Settings` (`models(role)`, `reasoning`, `budget`, `data`, `run`, paths).
+
+## Generated solver contract (A2 writes it; A3 must preserve it)
+
+A solver body is Python source that:
+
+- defines `solve(instance: dict, time_limit_s: int) -> dict` returning the solution-schema object with a
+  numeric `objective_value` recomputed from the returned decisions (the checker rejects a mismatch);
+- has no `__main__` block, CLI, file or network access (the fixed loader is appended by `engine.compose`);
+- keeps one monotonic deadline from the start of `solve`: finish by `time_limit_s - max(3, 0.15 * time_limit_s)`
+  (imports and output count), returns the best feasible solution found so far, and never raises: every
+  phase is guarded and a feasible fallback is kept throughout;
+- limits solver threads to 2 (HiGHS `threads`, CP-SAT `num_workers`);
+- does not import both `highspy` and `ortools` (the pinned Linux wheels cannot be loaded together in the
+  official image; `scipy.optimize.milp` uses its own bundled HiGHS and is fine with either);
+- marks the parts worth evolving with `# EVOLVE-BLOCK-START` / `# EVOLVE-BLOCK-END` (one or more blocks).
+  Input parsing, output reconstruction, feasibility validation and objective recomputation stay OUTSIDE
+  the blocks.
+
+**MIP-based solvers** (`Method.uses_mip`) must also define, so that A4 and A5 can work with the model:
+
+- `VARIABLES: str`, the variable families and their naming, e.g. `"x[k,a]: commodity k uses arc a"`;
+- `export_model(instance) -> dict`, the same MIP the solver builds, without cuts:
+  `{"sense": "minimize"|"maximize", "objective": {name: coef}, "constant": float,
+    "variables": {name: [lb, ub, "C"|"I"]}, "constraints": [[{name: coef}, lo, hi], ...]}`
+  (`lb`/`ub`/`lo`/`hi` may be `null` for infinite);
+- `to_variables(instance, solution) -> {name: value}`, mapping a solution-schema object to model values;
+- a root cutting-plane loop: after solving the LP relaxation, for `r` in a few rounds call
+  `cuts = separate(instance, point, r)` with `point = {name: lp value}`, add every returned cut as a row,
+  re-solve, stop when no cuts are returned or the round's time share is used, then solve the MIP in the
+  remaining time. `separate` is defined by the engine's default hooks (returns `[]`) and may be replaced
+  by an A4 module; the solver must not define it and must ignore exceptions raised by it.
+
+**Cut format**: `(coefs: dict[str, float], sense: "<=" | ">=" | "==", rhs: float, family: str)`.
+
+An **A4 strengthening module** defines only `separate(instance, point, round_index)` (plus private
+helpers), with its evolvable logic inside EVOLVE-BLOCKs, and is appended after the solver by
+`engine.compose(solver, strengthening)`.
+
+## Data separation (design section 7)
+
+| Kind | Made by | Seen by |
+|---|---|---|
+| `public` | portal | everyone, via the evaluator |
+| `tiny` | A5 (with `expected`) | A5 designs; results shared as regression evidence |
+| `train` | coordinator via `fora.instances` (role `generator`) | A3 and A4 searches |
+| `validation` | coordinator via `fora.instances` | coordinator and A5 only (selection), never the searches |
+| `stress` | A5 via its private generator | A5 and the coordinator's gates only; never prompts, never shared memory |
+| `regression` | disclosed failures | everyone |
+
+Fixed references for comparisons are the frozen baseline's objectives on each case (set at C2). A held-out
+failure disclosed for repair becomes a `regression` case and A5 replaces it with a fresh `stress` case.
+
+## Run layout
+
+```
+runs/<slug>/<run id>/        state.json, calls.jsonl, a1/, a2/, a5_private/, reviews/C<k>-<n>.json,
+                             cases/, solutions/<candidate id>/, evolution/, research/, comparison.json,
+                             release/ (solve.py, docker.json, release.json)
+algorithms/<slug>/solve.py   the released solver (composed source)
+state/memory/*.jsonl         shared research memory; state/memory_private/ (A5); state/usage.jsonl (tokens)
+```
+
+## Process model
+
+`fora.run` starts one `python -m fora.coordinator <slug> --phase ...` process per problem (concurrency from
+`fora.toml`). The coordinator calls agent functions in-process (threads for the parallel steps). A3 and A4
+each start their own `.venv-evolve` subprocess (`fora.evolve_worker`) with its own output folder,
+population, seeds and checkpoints, and wait for it with a timeout from `ctx.budget.remaining_s()`.

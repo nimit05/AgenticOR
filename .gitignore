@@ -1,0 +1,12 @@
+# Environments and downloads (rebuilt by setup.sh)
+/starter/
+/.envs/
+/.venv-evolve/
+/data/
+# Runtime output
+/runs/
+/state/
+/algorithms/
+__pycache__/
+*.pyc
+.env*

@@ -1,0 +1,6 @@
+{"slug": "toyknap", "name": "Toy 0/1 knapsack (test fixture)", "objective": "maximize",
+ "description": "Choose a subset of items with total weight at most the capacity. Maximize the total value of the chosen items.",
+ "instance_schema": "{\"capacity\": \"<int> knapsack capacity\", \"items\": [{\"id\": \"<int> item id\", \"weight\": \"<int> weight\", \"value\": \"<int> value\"}]}",
+ "solution_schema": "{\"objective_value\": \"<float> total value of chosen items\", \"chosen\": \"<list[int]> ids of chosen items\"}",
+ "solution_json_schema": "{\"type\": \"object\", \"required\": [\"objective_value\", \"chosen\"]}",
+ "checker": "checker/feasibility_check.py"}

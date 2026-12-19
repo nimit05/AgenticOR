@@ -1,0 +1,256 @@
+"""Evaluation engine: run a candidate solve.py on cases the way the sandbox does, check it with the
+published checker, and record measurements. Standard library only (the OpenEvolve workers on Python 3.12
+import it too). Owner: lead.
+
+Native runs approximate the official sandbox (2 vCPU, 4 GB, no network, time limit per instance):
+thread counts are capped through the environment, memory is limited with an rlimit where the OS honours
+it and peak memory is measured, and a run still going at its time limit is killed and scores 0. The
+release check (C5) replays the exact package in the official Docker image (fora.docker_gate).
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Sequence
+
+from fora.types import (CHECKER_ERROR, CRASH, INFEASIBLE, INVALID_JSON, MEMORY, NO_OUTPUT, OK, TIMEOUT,
+                        TOO_LARGE, Case, Report, RunResult)
+
+MEMORY_MB = 4096
+MAX_SOLUTION_BYTES = 16 * 1024 * 1024
+CHECKER_TIMEOUT_S = 120
+LOG_TAIL = 4000
+MAX_VIOLATIONS, MAX_VIOLATION_CHARS = 20, 200
+
+# Hooks every composed program starts with. A strengthening module appended after the solver overrides
+# them (Python resolves module globals at call time).
+DEFAULT_HOOKS = '''def separate(instance, point, round_index):
+    """Default A4 hook: no cuts. An admitted strengthening module, appended after the solver, replaces it."""
+    return []
+
+'''
+
+# The fixed command-line wrapper, the same for every problem: official sandbox invocation
+#   python solve.py --problem <slug> --instance <path> --output <path> --time-limit <seconds>
+LOADER = '''
+
+if __name__ == "__main__":
+    import argparse as _argparse
+    import json as _json
+
+    def _plain(value):
+        if hasattr(value, "tolist"):  # numpy arrays and scalars
+            return value.tolist()
+        raise TypeError(f"{type(value).__name__} is not JSON serializable")
+
+    _parser = _argparse.ArgumentParser()
+    for _name in ("--problem", "--instance", "--output", "--time-limit"):
+        _parser.add_argument(_name, required=True)
+    _args = _parser.parse_args()
+    with open(_args.instance) as _file:
+        _instance = _json.load(_file)
+    _solution = solve(_instance, int(_args.time_limit))
+    with open(_args.output, "w") as _file:
+        _json.dump(_solution, _file, default=_plain, allow_nan=False)
+'''
+
+
+def compose(solver: str, strengthening: str | None = None) -> str:
+    """The exact solve.py: default hooks, solver body, optional A4 module, fixed loader."""
+    parts = [DEFAULT_HOOKS, solver.rstrip(), "\n"]
+    if strengthening:
+        parts += ["\n\n", strengthening.rstrip(), "\n"]
+    return "".join(parts) + LOADER
+
+
+def _limits() -> None:  # runs in the child before exec
+    try:
+        import resource
+
+        limit = MEMORY_MB * 1024 * 1024
+        resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+    except (ImportError, ValueError, OSError):
+        pass
+
+
+def _peak_mb(rusage) -> float:
+    # ru_maxrss is bytes on macOS, KiB on Linux
+    return rusage.ru_maxrss / (1024 * 1024) if sys.platform == "darwin" else rusage.ru_maxrss / 1024
+
+
+def _tail(path: Path) -> str:
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return ""
+    return data[-LOG_TAIL:].decode(errors="replace")
+
+
+def _last_line(text: str) -> str:
+    return next((line.strip() for line in reversed(text.strip().splitlines()) if line.strip()), "")
+
+
+def run_process(command: list[str], *, cwd: Path, env: dict, limit: float, log: Path) -> dict:
+    """Run until exit or `limit` seconds (then kill the process group). Returns code, signal, seconds,
+    timed_out, peak_mb."""
+    with log.open("wb") as out:
+        start = time.monotonic()
+        process = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=out,
+                                   stderr=subprocess.STDOUT, start_new_session=True, preexec_fn=_limits)
+        timed_out = threading.Event()
+
+        def kill():
+            timed_out.set()
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+
+        timer = threading.Timer(limit, kill)
+        timer.start()
+        try:
+            _, status, rusage = os.wait4(process.pid, 0)
+        finally:
+            timer.cancel()
+            process.returncode = 0  # reaped by wait4; keep Popen from waiting again
+        seconds = time.monotonic() - start
+        try:
+            os.killpg(process.pid, signal.SIGKILL)  # stray children
+        except (ProcessLookupError, PermissionError):
+            pass
+    code = os.waitstatus_to_exitcode(status)
+    return {"code": code if code >= 0 else None, "signal": -code if code < 0 else None, "seconds": seconds,
+            "timed_out": timed_out.is_set() or seconds >= limit, "peak_mb": _peak_mb(rusage)}
+
+
+def candidate_env(python: str, slug: str, limit: int, home: Path) -> dict:
+    return {
+        "PATH": f"{Path(python).parent}:/usr/bin:/bin", "HOME": str(home), "TMPDIR": str(home),
+        "LANG": "C.UTF-8", "PYTHONUNBUFFERED": "1", "PYTHONDONTWRITEBYTECODE": "1", "PYTHONHASHSEED": "0",
+        "OMP_NUM_THREADS": "2", "OPENBLAS_NUM_THREADS": "2", "MKL_NUM_THREADS": "2",
+        "VECLIB_MAXIMUM_THREADS": "2", "NUMEXPR_NUM_THREADS": "2",
+        "SANDBOX_PROBLEM": slug, "SANDBOX_TIMEOUT_S": str(limit),
+    }
+
+
+def check(python: str, checker: str, instance: str, solution: Path) -> tuple[str, str, float | None]:
+    """Run the published checker as the sandbox does. Returns (status, message, objective)."""
+    with tempfile.TemporaryDirectory(prefix="fora-check-") as scratch:
+        root = Path(scratch)
+        (root / "in").mkdir()
+        (root / "out").mkdir()
+        shutil.copyfile(instance, root / "in" / "instance.json")
+        shutil.copyfile(solution, root / "in" / "solution.json")
+        command = [python, str(Path(checker).resolve()), "--instance_path", "in/instance.json",
+                   "--solution_path", "in/solution.json", "--result_path", "out/result.json"]
+        try:
+            done = subprocess.run(command, cwd=root, capture_output=True, text=True, errors="replace",
+                                  timeout=CHECKER_TIMEOUT_S,
+                                  env={"HOME": str(root), "LANG": "C.UTF-8", "PYTHONDONTWRITEBYTECODE": "1"})
+        except subprocess.TimeoutExpired:
+            return CHECKER_ERROR, f"The checker did not finish within {CHECKER_TIMEOUT_S} s.", None
+        if done.returncode != 0:
+            last = _last_line(done.stdout + done.stderr)
+            return INFEASIBLE, f"Checker exited with code {done.returncode}" + (f": {last[:200]}" if last else ""), None
+        try:
+            result = json.loads((root / "out" / "result.json").read_text())
+        except (OSError, ValueError):
+            return CHECKER_ERROR, "The checker wrote no readable result.", None
+    if not result.get("feasible"):
+        violations = [str(v)[:MAX_VIOLATION_CHARS] for v in (result.get("violations") or [])][:MAX_VIOLATIONS]
+        return INFEASIBLE, "Infeasible: " + ("; ".join(violations) or "no violations listed"), None
+    value = result.get("computed_objective_value")
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return CHECKER_ERROR, "The checker returned no numeric objective.", None
+    return OK, "feasible", float(value)
+
+
+def run_case(program: Path, case: Case, *, slug: str, python: str, checker: str | None,
+             keep: Path | None = None) -> RunResult:
+    """Run one case. `program` is a composed solve.py on disk."""
+    with tempfile.TemporaryDirectory(prefix="fora-run-") as scratch:
+        root = Path(scratch)
+        algorithm, out, home = root / "algorithm", root / "out", root / "home"
+        for folder in (algorithm, out, home):
+            folder.mkdir()
+        shutil.copyfile(program, algorithm / "solve.py")
+        output, log = out / "solution.json", root / "log.txt"
+        command = [python, "solve.py", "--problem", slug, "--instance", str(Path(case.path).resolve()),
+                   "--output", str(output), "--time-limit", str(case.time_limit)]
+        run = run_process(command, cwd=algorithm, env=candidate_env(python, slug, case.time_limit, home),
+                          limit=case.time_limit, log=log)
+        tail = _tail(log)
+        kept = None
+        if keep is not None:
+            keep.mkdir(parents=True, exist_ok=True)
+            (keep / f"{case.name}.log").write_text(tail)
+            if output.is_file():
+                kept = keep / f"{case.name}.json"
+                shutil.copyfile(output, kept)
+        base = dict(case=case.name, kind=case.kind, seconds=round(run["seconds"], 3), limit=case.time_limit,
+                    solution=str(kept) if kept else None, log=tail, peak_mb=round(run["peak_mb"], 1))
+
+        def result(status, message, objective=None, claimed=None, checked=False):
+            return RunResult(status=status, message=message, objective=objective, claimed=claimed,
+                             checked=checked, **base)
+
+        if run["timed_out"]:
+            return result(TIMEOUT, f"Time limit exceeded ({case.time_limit} s)")
+        if run["peak_mb"] > MEMORY_MB:
+            return result(MEMORY, f"Out of memory (limit {MEMORY_MB} MB, peak {run['peak_mb']:.0f} MB)")
+        if run["signal"]:
+            return result(CRASH, f"Killed by signal {run['signal']}" + (f": {_last_line(tail)[:200]}" if tail else ""))
+        if run["code"]:
+            return result(CRASH, f"Exited with code {run['code']}" + (f": {_last_line(tail)[:200]}" if tail else ""))
+        if not output.is_file():
+            return result(NO_OUTPUT, "The algorithm wrote no solution file")
+        if output.stat().st_size > MAX_SOLUTION_BYTES:
+            return result(TOO_LARGE, "The solution file exceeds 16 MB")
+        try:
+            solution = json.loads(output.read_bytes())
+        except ValueError:
+            return result(INVALID_JSON, "The solution is not valid JSON")
+        if not isinstance(solution, dict):
+            return result(INVALID_JSON, "The solution is not a JSON object")
+        claimed = solution.get("objective_value")
+        if isinstance(claimed, bool) or not isinstance(claimed, (int, float)) or not math.isfinite(claimed):
+            return result(INVALID_JSON, "No numeric objective_value")
+        claimed = float(claimed)
+        if not checker:
+            return result(OK, "no published checker: objective as reported", claimed, claimed)
+        status, message, objective = check(python, checker, case.path, output)
+        return result(status, message, objective, claimed, checked=True)
+
+
+def evaluate(source: str, cases: Sequence[Case], *, slug: str, python: str, checker: str | None,
+             workers: int = 2, keep: Path | None = None) -> Report:
+    """Run a composed solve.py text on every case (up to `workers` at once). Results follow case order."""
+    with tempfile.TemporaryDirectory(prefix="fora-prog-") as scratch:
+        program = Path(scratch) / "solve.py"
+        program.write_text(source)
+        with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+            futures = [pool.submit(run_case, program, c, slug=slug, python=python, checker=checker, keep=keep)
+                       for c in cases]
+            return Report([f.result() for f in futures])
+
+
+def run_helper(python: str, script: Path, args: list[str], *, timeout: float, cwd: Path | None = None) -> dict:
+    """Run a framework helper script (A5 verifier, A4 cut validator, generators) in the algorithm
+    environment, with the same thread and memory caps. Returns code, seconds, timed_out, output (tail)."""
+    with tempfile.TemporaryDirectory(prefix="fora-helper-") as scratch:
+        root = Path(scratch)
+        log = root / "log.txt"
+        env = candidate_env(python, "helper", int(timeout), root)
+        run = run_process([python, str(script), *map(str, args)], cwd=cwd or root, env=env, limit=timeout, log=log)
+        return run | {"output": _tail(log)}
