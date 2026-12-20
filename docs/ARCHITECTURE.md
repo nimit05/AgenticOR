@@ -392,7 +392,25 @@ decision and why, and calls and tokens per model. `fora.run --tracks` prints and
 `runs/summary-<time>-tracks.json` (per problem and track: status, finalist, head-to-head quality, cross
 review, calls, tokens; calls and tokens per model).
 
-**Cost** (measured, see the toy run below and the single-track runs of 2026-12-20): COST_PLACEHOLDER
+**Cost.** Each track spends what a single-track run spends, so two tracks cost about twice as much, split
+evenly between the two providers: Opus is the author of one track and the A5 of the other.
+
+| Measured on 2026-12-20 | Calls | Tokens |
+|---|---|---|
+| Single track, default `[budget]`, 8 portal problems (GPT only, before A6 and the literature stage) | 28 per problem (A3 17, A5 7, A1 2, generator 2, A2 1) | 0.76 M per problem (A3 0.64 M) |
+| Two tracks, toyknap (small caps; A3 search skipped for lack of time, literature off) | 25: Opus 12, GPT 13 | Opus 128 k, GPT 99 k |
+| Two tracks, hoffman1993 (small caps; one opus-author retry after a too-small A1 cap; A3 2 GPT calls) | 29: Opus 13, GPT 16 | Opus 217 k, GPT 186 k |
+| Cross step (hoffman1993: 2 finalists, 3 shared cases, Docker off) | 2: one X5 critique per finalist | 32 k; 36 s |
+| A3 with Opus inside OpenEvolve (toyknap, 2 iterations) | 2 | 26 k |
+
+Claude counted 1.3 to 2.3 times the prompt tokens GPT counted for the same A5 prompts, and Opus answered
+faster (A5: 136 s against 224 s for the same six calls on toyknap). Estimate for one portal problem with the
+default `[budget]` and both tracks: about 33 calls per track (the single-track profile plus about 2
+literature and 3 to 5 A6 calls), so about 68 to 70 calls per problem, 34 or so per provider; about 0.8 M GPT
+tokens and 1.1 to 1.6 M Claude tokens, 2.0 to 2.4 M in all; the cross step adds 2 to 4 calls. The call caps
+bound it at 2 x 138 + 2 x 6 = 288 calls. The eight portal problems would take about 270 Opus calls and 9 to 13 M
+Claude tokens. Wall clock per problem is unchanged (the tracks run in parallel), but each problem needs twice
+the CPU, so the same `--concurrency` finishes about half as many problems at a time.
 
 ## Deliberate deviations
 
