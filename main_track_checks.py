@@ -56,6 +56,34 @@ ACCOUNT = {
 
 
 class WeeklyBudgetTests(unittest.TestCase):
+    def test_december_ten_more_points_preserve_overshoot_and_expire(self):
+        self.clock.return_value = budget.DEC22_RESET - 3600
+        path = self.root / "codex-weekly.json"
+        saved = {
+            "account": "user",
+            "reset": budget.DEC22_RESET,
+            "start": 4,
+            "peak": 40,
+            "extra_points": 25,
+            "overlap": {"base": 22, "peak": 18},
+        }
+        path.write_text(json.dumps(saved))
+        self.meter.return_value = ("user", 17, budget.DEC27_RESET)
+        self.assertEqual(budget._snapshot(), (40, 39, budget.DEC22_RESET))
+        for _ in range(2):
+            self.assertEqual(
+                budget._snapshot(extra_points=35), (40, 49, budget.DEC22_RESET)
+            )
+        self.assertEqual(json.loads(path.read_bytes()), saved | {"extra_points": 35})
+        with self.assertRaises(budget.BudgetStop):
+            budget._snapshot(extra_points=45)
+        self.meter.return_value = ("user", 27, budget.DEC27_RESET)
+        with self.assertRaisesRegex(budget.BudgetStop, "49%"), budget.guard(self.url):
+            self.fail("Request passed the extended cutoff")
+        self.clock.return_value = budget.DEC22_RESET + 1
+        self.assertEqual(budget._snapshot(), (27, 10, budget.DEC27_RESET))
+        self.assertEqual(json.loads(path.read_bytes())["extra_points"], 0)
+
     def test_december_fifteen_point_increase_expires_without_transferring(self):
         self.clock.return_value = budget.DEC22_RESET - 3600
         path = self.root / "codex-weekly.json"
