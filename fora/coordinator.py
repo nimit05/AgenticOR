@@ -4106,7 +4106,8 @@ def recorded_authors(settings, key: dict, sha: str) -> dict:
     """Who wrote these exact bytes, recovered from the registry's record of them: the models that actually answered
     the author roles, as stated by every review binding kept with the record (author_models_used of a binding bound to
     these bytes or to the recorded candidate), else by the author calls of the run that made them (when its call
-    record is still readable). {"models": [...], "sources": [...]}; no models: authorship cannot be established."""
+    record is still readable), else by the authorship provenance recorded at import (registry.authorship: an
+    archive's own call records). {"models": [...], "sources": [...]}; no models: authorship cannot be established."""
     record = registry.record(settings, key, sha) or {}
     info = record.get("info") or {}
     candidate = info.get("candidate")
@@ -4139,6 +4140,11 @@ def recorded_authors(settings, key: dict, sha: str) -> dict:
         if used:
             sources.append(f"author calls of run {info['run']}")
             models += used
+    if not models:  # authorship provenance recorded when the bytes were imported (fora.registry.authorship)
+        known = registry.authorship(settings, key, sha)
+        if known.get("models"):
+            sources.append("authorship recorded at import: " + "; ".join(known.get("sources") or []))
+            models += [m for m in known["models"] if m not in models]
     return {"models": models, "sources": sources}
 
 

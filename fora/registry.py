@@ -405,7 +405,8 @@ def _freeze(folder: Path) -> None:
 
 
 def save_record(settings, key: dict, data: bytes, *, info: dict, evidence: dict | None = None,
-                reviews: list | None = None, parent: dict | None = None, defects: list | None = None) -> dict:
+                reviews: list | None = None, parent: dict | None = None, defects: list | None = None,
+                worktree: str | Path | None = None) -> dict:
     """Store the exact bytes and their evidence as an immutable record (no eligibility change). The same bytes
     recorded again keep the first record; the new information is attached as a new file."""
     sha = sha256(data)
@@ -414,7 +415,8 @@ def save_record(settings, key: dict, data: bytes, *, info: dict, evidence: dict 
         existing = record(settings, key, sha)
         if existing is not None:
             solver_bytes(settings, key, sha)
-            same = (existing.get("info") == json.loads(json.dumps(info, default=str))
+            plain = {k: v for k, v in json.loads(json.dumps(info, default=str)).items() if k != "authorship"}
+            same = ({k: v for k, v in (existing.get("info") or {}).items() if k != "authorship"} == plain
                     and set(evidence or {}) <= set(existing.get("evidence") or [])
                     and list(existing.get("defects") or []) == json.loads(json.dumps(list(defects or []), default=str)))
             if not same:  # a repeated migration of the same version adds nothing
@@ -435,7 +437,8 @@ def save_record(settings, key: dict, data: bytes, *, info: dict, evidence: dict 
                     (tmp / "reviews").mkdir(exist_ok=True)
                     shutil.copyfile(item, tmp / "reviews" / item.name)
                     copied.append(item.name)
-        entry = {"sha256": sha, "key": key, "key_id": key_id(key), "time": _now(), "worktree": str(settings.root),
+        entry = {"sha256": sha, "key": key, "key_id": key_id(key), "time": _now(),
+                 "worktree": str(worktree or settings.root),  # the worktree whose runs/ made the bytes
                  "info": info, "evidence": stored["evidence"], "parent": stored["parent"], "reviews": copied,
                  "defects": list(defects or [])}
         _write_json(tmp / "record.json", entry)
@@ -572,7 +575,7 @@ def _failed_hashes(folder: Path) -> set[str]:
 
 
 def _add_regression(folder: Path, witnesses: list, *, failed_by: str | None = None, why: str = "",
-                    actor: str = "") -> dict:
+                    actor: str = "", checker: str | None = None) -> dict:
     """Copy witness cases (fora.types.Case or dicts) into the key's regression suite, one row per CANONICAL input
     (a renamed or key-reordered copy of a known input adds nothing; its name is kept as an alias). `failed_by`: the
     exact hash whose confirmed failure these cases witness (recorded on the row, also for inputs already present).
@@ -607,7 +610,7 @@ def _add_regression(folder: Path, witnesses: list, *, failed_by: str | None = No
             row = {"name": name, "path": str(target), "time_limit": int(row_in.get("time_limit") or 60),
                    "kind": "regression", "reference": None, "expected": expected or None,
                    "source": row_in.get("name"), "content": sha256(raw), "canonical": identity,
-                   "loose": digest[1] if digest else None, "checker": meta.get("checker"),
+                   "loose": digest[1] if digest else None, "checker": meta.get("checker") or checker,
                    "verified": meta.get("verified"), "origin": meta.get("origin"), "aliases": [],
                    "failed_by": [], "added": _now(), "actor": actor or None}
             index.append(row)
@@ -636,7 +639,8 @@ def _add_regression(folder: Path, witnesses: list, *, failed_by: str | None = No
 
 def regression_suite(settings, key: dict) -> dict:
     """The key's regression suite as {"cases": [fora.types.Case], "missing": [{"name", "why"}], "size": rows}:
-    every row whose input (and, when it names one, feasible solution) is readable becomes a Case; the others are
+    every row whose input (and, when it names one, feasible solution) is readable becomes a Case (its limit, and in
+    `expected` the feasible solution, its objective and the checker version); the others are
     listed in "missing" so a caller can HOLD instead of silently running fewer cases (issue 07)."""
     from fora.types import Case
 
@@ -655,6 +659,8 @@ def regression_suite(settings, key: dict) -> dict:
                 missing.append({"name": r.get("name"), "why": f"feasible solution missing: {expected['witness']}"})
                 continue
             expected["witness"] = str(witness)
+        if expected is not None and r.get("checker"):
+            expected.setdefault("checker", r["checker"])  # the checker version its feasible solution was judged by
         cases.append(Case(name=r["name"], path=str(path), time_limit=int(r["time_limit"]), kind="regression",
                           expected=expected))
     return {"cases": cases, "missing": missing, "size": len(rows)}
@@ -690,7 +696,8 @@ def add_regressions(settings, key: dict, witnesses: list, *, failed_by: str | No
     folder = home(settings, key)
     with locked(settings, key):
         data = _eligibility(folder)
-        result = _add_regression(folder, list(witnesses or []), failed_by=failed_by, why=why, actor=actor)
+        result = _add_regression(folder, list(witnesses or []), failed_by=failed_by, why=why, actor=actor,
+                                 checker=key.get("checker"))
         if result["added"]:
             _save_eligibility(folder, data, key)
         if result["added"] or result["noted"]:
@@ -795,6 +802,94 @@ def rollback(settings, key: dict, sha: str, *, expected: str, recheck: dict, why
     return view(settings, key)
 
 
+# ------------------------------------------------------------------------------------------ authorship
+
+AUTHOR_ROLES = ("a1", "literature", "a2", "a3", "a4", "a6", "generator")  # fora's author roles (fora.tracks)
+REVIEW_WORDS = ("review", "audit", "checker", "a5", "verif")  # roles that judge rather than write, in any call record
+
+
+def _family(model: str) -> str:
+    from fora import config
+
+    return config.family(model)
+
+
+def _authorship(models: list[str], sources: list[str]) -> dict:
+    models = list(dict.fromkeys(m for m in models if m))
+    return {"models": models, "families": sorted({_family(m) for m in models}), "sources": sources,
+            "status": "known" if models else "unknown"}
+
+
+def authorship_from_bindings(paths, sha: str, candidate: str | None) -> dict:
+    """The author models a set of review bindings state for these exact bytes (author_models_used of a binding bound
+    to them, or to the recorded candidate when the binding names no artifact)."""
+    models, sources = [], []
+    for path in paths or []:
+        path = Path(path)
+        binding = _read_json(path, None)
+        if not isinstance(binding, dict):
+            continue
+        bound = binding.get("artifact_sha256")
+        if (bound and bound != sha) or (not bound and candidate and binding.get("subject") != candidate):
+            continue
+        used = [str(m) for m in binding.get("author_models_used") or [] if m]
+        if used:
+            models += used
+            sources.append(f"review binding {path.name}")
+    return _authorship(models, sources)
+
+
+def authorship_from_run(run_dir: Path | None) -> dict:
+    """The models that answered the author roles in a fora run's call records (fora.tracks.models_used)."""
+    if not run_dir or not Path(run_dir).is_dir():
+        return _authorship([], [])
+    from fora import tracks
+
+    try:
+        used = tracks.models_used(Path(run_dir), AUTHOR_ROLES)
+    except Exception:  # noqa: BLE001 - an unreadable call record establishes nothing
+        used = []
+    return _authorship(used, [f"author calls of run {run_dir}"] if used else [])
+
+
+def authorship_from_calls(path: Path | None) -> dict:
+    """The models of every non-reviewing role in a call record of another workflow (JSON lines with "role" and
+    "model"), e.g. the design folder an archive's manifest names as a solver's source."""
+    models = []
+    try:
+        lines = Path(path).read_text().splitlines() if path else []
+    except OSError:
+        lines = []
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        role = str(row.get("role") or "").lower()
+        model = row.get("answered") or row.get("model")
+        if model and not any(word in role for word in REVIEW_WORDS):
+            models.append(str(model))
+    return _authorship(models, [f"author calls in {path}"] if models else [])
+
+
+def authorship(settings, key: dict, sha: str) -> dict:
+    """Authorship provenance recorded at import (record info "authorship", else the latest "authorship" attachment):
+    {"models", "families", "sources", "status"}; status "unknown" when nothing established it. The release review
+    (issue 01) asks the model family opposite these authors and holds when they are unknown."""
+    entry = record(settings, key, sha) or {}
+    found = (entry.get("info") or {}).get("authorship")
+    if not found:
+        files = sorted((record_dir(settings, key, sha) / "attachments").glob("*-authorship.json"))
+        found = _read_json(files[-1], None) if files else None
+    return found if isinstance(found, dict) else _authorship([], [])
+
+
+def _ensure_authorship(settings, key: dict, sha: str, found: dict) -> None:
+    """Attach authorship provenance to a record that holds none yet (records are immutable: an attachment)."""
+    if found.get("status") == "known" and authorship(settings, key, sha).get("status") != "known":
+        attach(settings, key, sha, "authorship", found)
+
+
 # ------------------------------------------------------------------------------------------ archived candidates
 
 
@@ -837,6 +932,7 @@ def import_candidate(settings, key: dict, data: bytes, *, provenance: dict, evid
             status = ("incumbent" if elig["incumbent"] == sha else "suspended" if sha in elig["suspended"]
                       else "eligible" if sha in elig["eligible"] else (cands.get(sha) or {}).get("status") or "recorded")
             fresh = _note_provenance(folder, sha, provenance)
+        _ensure_authorship(settings, key, sha, provenance.get("authorship") or {})
         if not fresh and status in (AWAITING, QUALIFIED) and str((cands.get(sha) or {}).get("why")) \
                 == f"imported from {provenance.get('source')}":
             return {"sha256": sha, "disposition": "imported", "status": status}  # the same import, repeated
@@ -844,8 +940,10 @@ def import_candidate(settings, key: dict, data: bytes, *, provenance: dict, evid
     info = {"origin": provenance.get("origin") or "archive", "candidate": provenance.get("candidate"),
             "method": provenance.get("method"), "run": provenance.get("run"), "imported_as": "awaiting qualification",
             "source": provenance.get("source"), "label": provenance.get("label"),
-            "editable": bool(parent and "candidate.json" in parent), "flags": list(provenance.get("flags") or [])}
-    save_record(settings, key, data, info=info, evidence=evidence, reviews=reviews, parent=parent)
+            "editable": bool(parent and "candidate.json" in parent), "flags": list(provenance.get("flags") or []),
+            "authorship": provenance.get("authorship") or _authorship([], [])}
+    save_record(settings, key, data, info=info, evidence=evidence, reviews=reviews, parent=parent,
+                worktree=provenance.get("worktree_root"))
     with locked(settings, key):
         cands = _candidates(folder)
         if sha not in cands:
@@ -1202,6 +1300,7 @@ def import_ledger(settings, source: Path, *, problems: dict, runs_dir: Path | No
     report = {"source": str(source), "registry": str(location(settings)), "mode": "awaiting" if awaiting else "migration",
               "problems": {}}
     label = worktree or str(source)
+    root = Path(runs_dir).parent if runs_dir else source.parent.parent  # the source worktree (its runs/ made the bytes)
     for ledger_path in sorted(source.glob("*/ledger.json")):
         slug = ledger_path.parent.name
         problem = problems.get(slug)
@@ -1246,18 +1345,24 @@ def import_ledger(settings, source: Path, *, problems: dict, runs_dir: Path | No
                 if _read_json(c5, {}).get("sha256") == sha:
                     evidence["release.json"] = c5
             failing = sorted({n for d in defects for n in (d.get("failing") or [])})
+            bindings = [version_dir / name for name in entry.get("reviews") or [] if name.endswith(".binding.json")]
+            authors = authorship_from_bindings(bindings, sha, entry.get("candidate"))
+            if authors["status"] != "known" and runs_dir and entry.get("run"):
+                authors = authorship_from_run(Path(runs_dir) / entry["run"])
             if awaiting:
                 row = _import_awaiting_version(settings, key, problem, data, entry, where=where, label=label,
                                                evidence=evidence, reviews=reviews, runs_dir=runs_dir, defects=defects,
-                                               failing=failing, python=python, worktree=worktree)
+                                               failing=failing, python=python, worktree=worktree, authors=authors,
+                                               root=root)
                 rows.append(row)
                 continue
             info = {k: entry.get(k) for k in ("origin", "candidate", "method", "parent", "run", "phase", "why",
                                               "head_to_head", "scores")} | {
                 "imported_from": str(ledger_path), "ledger_version": entry["version"],
-                "ledger_status": entry.get("status"), "worktree": worktree}
+                "ledger_status": entry.get("status"), "worktree": worktree, "authorship": authors}
             save_record(settings, key, data, info=info, evidence=evidence, reviews=reviews, parent=parent,
-                        defects=defects)
+                        defects=defects, worktree=root)
+            _ensure_authorship(settings, key, sha, authors)
             status = entry.get("status")
             restored = None
             if failing:
@@ -1296,7 +1401,7 @@ def import_ledger(settings, source: Path, *, problems: dict, runs_dir: Path | No
                              actor="migration")
                 outcome = "eligible"
             row = {"version": entry["version"], "sha256": sha, "status": status, "outcome": outcome,
-                   "defects": len(defects), "parent": sorted(parent)}
+                   "defects": len(defects), "parent": sorted(parent), "authors": authors["families"] or "unknown"}
             if restored is not None:
                 row["regression"] = restored
             rows.append(row)
@@ -1315,7 +1420,7 @@ def import_ledger(settings, source: Path, *, problems: dict, runs_dir: Path | No
 
 def _import_awaiting_version(settings, key: dict, problem, data: bytes, entry: dict, *, where: str, label: str,
                              evidence: dict, reviews: list, runs_dir: Path | None, defects: list, failing: list,
-                             python: str | None, worktree: str | None) -> dict:
+                             python: str | None, worktree: str | None, authors: dict, root: Path | None) -> dict:
     sha = entry["sha256"]
     parent = _editable(runs_dir, entry.get("run"), entry.get("candidate"), sha)
     flags = _flags(entry)
@@ -1324,12 +1429,14 @@ def _import_awaiting_version(settings, key: dict, problem, data: bytes, entry: d
     prov = {"source": where, "label": label, "kind": "ledger", "worktree": worktree, "origin": entry.get("origin"),
             "candidate": entry.get("candidate"), "method": entry.get("method"), "run": entry.get("run"),
             "ledger_version": entry.get("version"), "ledger_status": entry.get("status"),
-            "ledger_why": str(entry.get("why") or "")[:300], "flags": flags}
+            "ledger_why": str(entry.get("why") or "")[:300], "flags": flags, "authorship": authors,
+            "worktree_root": str(root) if root else None}
     result = import_candidate(settings, key, data, provenance=prov, evidence=evidence, reviews=reviews,
                               parent=parent or None)
     row = {"version": entry["version"], "sha256": sha, "status": entry.get("status"),
            "outcome": ("awaiting qualification" if result["disposition"] == "imported"
-                       else f"duplicate ({result['status']})"), "editable": bool(parent), "flags": flags}
+                       else f"duplicate ({result['status']})"), "editable": bool(parent), "flags": flags,
+           "authors": authors["families"] or "unknown"}
     reason = None
     if entry.get("status") == "rolled_back" or defects:
         if failing:
@@ -1346,7 +1453,8 @@ def _import_awaiting_version(settings, key: dict, problem, data: bytes, entry: d
     _inventory_note(settings, {"source": where, "label": label, "problem": key["problem"], "sha256": sha,
                                "disposition": ("imported (awaiting qualification)" if result["disposition"] == "imported"
                                                else f"duplicate of a recorded {result['status']} hash"),
-                               "reason": reason or "; ".join(flags) or None, "key_id": key_id(key)})
+                               "reason": reason or "; ".join(flags) or None, "key_id": key_id(key),
+                               "authors": authors["families"] or "unknown"})
     return row
 
 
@@ -1370,6 +1478,26 @@ def _manifest(path: Path | None) -> dict[str, str]:
             slug = Path(target).parent.name if target.endswith("solve.py") else target
             out[slug] = parts[0]
     return out
+
+
+def _manifest_sources(path: Path | None) -> dict[str, str]:
+    """slug -> the source folder a manifest.json names for each solver ({"solvers": {slug: {"source"}}})."""
+    data = _read_json(path, None) if path else None
+    rows = (data or {}).get("solvers") if isinstance(data, dict) else None
+    return {slug: str(row.get("source")) for slug, row in (rows or {}).items() if isinstance(row, dict) and row.get("source")}
+
+
+def _archive_authorship(archive: Path, source: str | None) -> dict:
+    """Authorship from an archive's own records: the call record (calls.jsonl) of the folder its manifest names as
+    the solver's source, looked up beside the archive and up to three folders above it. Unknown otherwise."""
+    if not source:
+        return _authorship([], [])
+    for base in [Path(archive), *list(Path(archive).parents)[:3]]:
+        folder = base / source
+        folder = folder.parent if folder.suffix else folder
+        if (folder / "calls.jsonl").is_file():
+            return authorship_from_calls(folder / "calls.jsonl")
+    return _authorship([], [])
 
 
 def _spec_check(problem, archive: Path, slug: str) -> str | None:
@@ -1401,6 +1529,7 @@ def import_package(settings, folder: Path, *, problems: dict, label: str, manife
     manifest = Path(manifest) if manifest else next((p for p in (folder / "manifest.json", folder / "MANIFEST.txt")
                                                      if p.is_file()), None)
     listed = _manifest(manifest)
+    sources = _manifest_sources(manifest)
     rows = []
     files = {p.parent.name: p for p in sorted((folder / "algorithms").glob("*/solve.py"))}
     for slug in sorted(set(files) | set(listed)):
@@ -1423,15 +1552,17 @@ def import_package(settings, folder: Path, *, problems: dict, label: str, manife
             rows.append(_inventory_note(settings, base | {"disposition": "excluded",
                                                           "reason": "not listed in the archive's manifest"}))
             continue
-        rows.append(_import_file(settings, problems.get(slug), slug, data, base=base, archive=folder))
+        rows.append(_import_file(settings, problems.get(slug), slug, data, base=base, archive=folder,
+                                 authors=_archive_authorship(folder, sources.get(slug))))
     log(f"{label}: " + "; ".join(f"{r['problem']} {str(r.get('sha256'))[:12]} -> {r['disposition']}" for r in rows))
     return rows
 
 
 def _import_file(settings, problem, slug: str, data: bytes, *, base: dict, archive: Path | None = None,
-                 exclude: str | None = None) -> dict:
+                 exclude: str | None = None, authors: dict | None = None) -> dict:
     sha = sha256(data)
-    base = dict(base) | {"sha256": sha}
+    authors = authors or _authorship([], [])
+    base = dict(base) | {"sha256": sha, "authors": authors["families"] or "unknown"}
     if exclude:
         return _inventory_note(settings, base | {"disposition": "excluded", "reason": exclude})
     if problem is None:
@@ -1442,12 +1573,14 @@ def _import_file(settings, problem, slug: str, data: bytes, *, base: dict, archi
         return _inventory_note(settings, base | {"disposition": "excluded", "reason": f"incompatible: {clash}"})
     key = key_of(problem, settings)
     prov = {"source": base["source"], "label": base.get("label"), "kind": "archive", "origin": "archive",
-            "manifest": base.get("manifest"),
+            "manifest": base.get("manifest"), "authorship": authors,
             "flags": ["no editable source (archived bytes only): a replay control after qualification",
-                      "no fora review or C5 record on file"]}
+                      "no fora review or C5 record on file"]
+            + ([] if authors["status"] == "known" else ["authorship unknown: a release review would HOLD"])}
     result = import_candidate(settings, key, data, provenance=prov)
     disposition = ("imported (awaiting qualification)" if result["disposition"] == "imported"
                    else f"duplicate of a recorded {result['status']} hash")
+    base["authors"] = authorship(settings, key, sha).get("families") or base["authors"]
     return _inventory_note(settings, base | {"disposition": disposition, "key_id": key_id(key),
                                              "reason": None if result["disposition"] == "imported" else
                                              "the registry already holds these exact bytes"})

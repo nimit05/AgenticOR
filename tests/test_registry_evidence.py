@@ -129,6 +129,25 @@ class RestoredRegressionTests(unittest.TestCase):
         self.assertEqual(len(registry.regression_rows(self.settings, self.key)), 2)
         self.assertEqual(registry.view(self.settings, self.key)["generation"], generation)
 
+    def test_restored_cases_reach_the_one_required_regression_list_with_their_expected_results(self):
+        """Issue 07's interface: C5 builds its required list from the registry API; restored cases carry the feasible
+        solution, its objective, the checker version and the limit, and a missing file holds instead of shrinking."""
+        from fora import coordinator
+
+        self.migrate()
+        cases, record = coordinator.required_regressions(self.problem, self.settings, [])
+        self.assertEqual((len(cases), record["problems"]), (2, []))
+        for case in cases:
+            self.assertTrue(case.expected["feasible"] and Path(case.expected["witness"]).is_file())
+            self.assertEqual(case.expected["checker"], registry.checker_digest(self.problem))
+            self.assertIsInstance(case.expected["witness_objective"], float)
+            self.assertEqual(case.time_limit, 5)
+        Path(cases[0].expected["witness"]).chmod(0o644)
+        Path(cases[0].expected["witness"]).unlink()
+        suite = registry.regression_suite(self.settings, self.key)
+        self.assertEqual(len(suite["missing"]), 1)
+        self.assertTrue(coordinator.required_regressions(self.problem, self.settings, [])[1]["problems"])
+
     def test_hashes_suspended_by_the_old_migration_are_backfilled_and_stale_packages_invalidated(self):
         # what the 20 December migration left: v2 recorded and suspended, zero regression cases
         registry.import_ledger(self.settings, self.source, problems={"toyknap": self.problem}, log=lambda m: None)
@@ -319,6 +338,34 @@ class ArchivedCandidateTests(unittest.TestCase):
         self.assertEqual(row["disposition"], "excluded")
         self.assertIn("differ from the manifest", row["reason"])
 
+    def test_archive_authorship_comes_from_its_own_records_or_stays_unknown(self):
+        from fora import coordinator
+
+        archive = self.root / "team" / "runs" / "entry"
+        known, unknown = engine.compose(GREEDY + "\n# designed\n"), engine.compose(GREEDY + "\n# no record\n")
+        for slug, text in (("toyknap", known), ("toyknap2", unknown)):
+            (archive / "algorithms" / slug).mkdir(parents=True)
+            (archive / "algorithms" / slug / "solve.py").write_text(text)
+        design = self.root / "team" / "runs" / "toyknap" / "design" / "1"
+        design.mkdir(parents=True)
+        (design / "design.json").write_text("{}")
+        (design / "calls.jsonl").write_text("\n".join(json.dumps(r) for r in (
+            {"role": "implementer:primary", "model": "gpt-6.3-astra"}, {"role": "reviewer", "model": "claude-opus-5-5"})))
+        (archive / "manifest.json").write_text(json.dumps({"solvers": {
+            "toyknap": {"sha256": release.sha256(known), "source": "runs/toyknap/design/1/design.json"},
+            "toyknap2": {"sha256": release.sha256(unknown)}}}))
+        rows = {r["problem"]: r for r in registry.import_package(self.settings, archive, problems=self.problems,
+                                                                 label="submission 2", log=lambda m: None)}
+        self.assertEqual((rows["toyknap"]["authors"], rows["toyknap2"]["authors"]), (["gpt"], "unknown"))
+        found = registry.authorship(self.settings, self.key, release.sha256(known))
+        self.assertEqual((found["models"], found["status"]), (["gpt-6.3-astra"], "known"))  # the reviewer is no author
+        self.assertEqual(coordinator.recorded_authors(self.settings, self.key, release.sha256(known))["models"],
+                         ["gpt-6.3-astra"])
+        key2 = registry.key_of(self.problems["toyknap2"], self.settings)
+        self.assertEqual(coordinator.recorded_authors(self.settings, key2, release.sha256(unknown))["models"], [])
+        self.assertIn("authorship unknown", " ".join(registry.record(self.settings, key2, release.sha256(unknown))
+                                                    ["info"]["flags"]))
+
     def test_a_qualified_version_enters_the_comparison_exactly_once(self):
         self.import_it()
         sha = release.sha256(self.archived)
@@ -366,6 +413,8 @@ class ArchivedCandidateTests(unittest.TestCase):
         for cid, solver in (("c9", body), ("c8", "print('something else')")):
             (run / cid).mkdir(parents=True)
             (run / cid / "candidate.json").write_text(json.dumps(Candidate(solver=solver, origin="A2").to_dict()))
+        (run.parent / "calls.jsonl").write_text(json.dumps({"time": 1.0, "role": "a2", "model": "gpt-6.3-astra",
+                                                             "answered": "gpt-6.3-astra"}) + "\n")
         before = registry.view(self.settings, self.key)
         report = registry.import_ledger(self.settings, self.root / "other-worktree" / "state" / "releases",
                                         problems=self.problems, runs_dir=self.root / "other-worktree" / "runs",
@@ -380,6 +429,13 @@ class ArchivedCandidateTests(unittest.TestCase):
         self.assertEqual(sorted(view["awaiting"]), sorted([release.sha256(text), release.sha256("print('no source')\n")]))
         record = registry.record(self.settings, self.key, release.sha256("print('no source')\n"))
         self.assertEqual(record["parent"], [])
+        # issue 01: authorship provenance from the source worktree's run, readable by the release review
+        from fora import coordinator
+
+        self.assertEqual(rows["v1"]["authors"], ["gpt"])
+        self.assertEqual(record["worktree"], str(self.root / "other-worktree"))
+        found = coordinator.recorded_authors(self.settings, self.key, release.sha256(text))
+        self.assertEqual(found["models"], ["gpt-6.3-astra"])
 
 
 class SharedExposureTests(unittest.TestCase):
