@@ -14,7 +14,7 @@ and is recorded in Candidate.metrics["gate"]. A candidate that still fails the g
 fallback (C1 then runs the same cases and A5 routes the failure).
 
 Model calls (all charged to role "a2"): a2:build (first version), a2:repair (answer to A5), a2:fix (A2's
-own follow-up after a reply that could not run). A reply is one ```python block (the whole solver) and one
+own follow-up after a reply that could not run), a2:migrate (a legacy release without editable source, paired runs). A reply is one ```python block (the whole solver) and one
 ```json block {"mapping": {requirement id: component}, "notes": str}. Generated code is only extracted
 and checked, never edited. integrate() makes no model call.
 """
@@ -271,6 +271,20 @@ def repair(problem: Problem, formulation: Formulation, candidate: Candidate, rev
                     origin=candidate.origin if candidate.strengthening else "A2", parent=candidate.id,
                     strengthening=candidate.strengthening, previous=candidate.solver, needs_mip=method.uses_mip,
                     gate=list(gate))
+
+
+def migrate(problem: Problem, formulation: Formulation, legacy: str, sha256: str, ctx: Context, *,
+            method: Method | None = None, gate: list[Case] | tuple = ()) -> Candidate:
+    """A legacy released solve.py without editable source (amendment section 2): A2 writes a NEW candidate that keeps
+    its algorithm under the current contract (role a2:migrate; the harness's hooks and loader are appended by
+    engine.compose, never twice). Checked like build() (runnable, gate). Candidate.origin "A2 (migration)", parent =
+    the legacy sha256[:12]."""
+    method = method or Method(name="incumbent (migrated)", family="", rank=0, plan="Keep the legacy program's algorithm.",
+                              applies="", resources="", reproducible="", experiment="")
+    messages = prompts.migration_messages(problem, formulation, method, legacy, sha256, public_stats(problem),
+                                          dossier.section(ctx.run_dir, "a2", method=method), gate=gate)
+    return _develop(problem, formulation, method, ctx, messages, role="a2:migrate", origin="A2 (migration)",
+                    parent=sha256[:12], previous=legacy, needs_mip=method.uses_mip, gate=list(gate))
 
 
 def integrate(problem: Problem, solver: Candidate, strengthening: str, ctx: Context) -> tuple[Candidate | None, str]:

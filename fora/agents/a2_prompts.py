@@ -262,6 +262,22 @@ def repair_messages(problem: Problem, formulation: Formulation, method: Method, 
     return [{"role": "system", "content": SYSTEM}, {"role": "user", "content": "\n\n".join(p for p in parts if p)}]
 
 
+def migration_messages(problem: Problem, formulation: Formulation, method: Method, legacy: str, sha256: str,
+                       stats: list[str], literature: str = "", gate=()) -> list[dict]:
+    """A2 migrates a legacy released solve.py (no editable source on record) into a solver body under the current
+    contract: the same algorithm, without the fixed hooks and loader the harness appends itself."""
+    parts = _context(problem, formulation, method, stats, literature, gate)
+    parts.append(f"## Legacy released program (sha256 {sha256[:12]}; no editable source was kept)\n```python\n"
+                 + legacy.rstrip() + "\n```")
+    parts.append("## Task\nMigrate this program into a solver that follows the contract. Keep its algorithm and "
+                 "parameters; remove the command-line wrapper (`if __name__ == \"__main__\":` block) and the default "
+                 "`separate` hook, which the harness appends itself (never write a second loader); mark the parts "
+                 "worth evolving with EVOLVE-BLOCKs; fix only what the contract requires (deadline, feasibility first, "
+                 "threads, imports). The result is a NEW candidate: it is reviewed and compared like any other.\n\n"
+                 + REPLY)
+    return [{"role": "system", "content": SYSTEM}, {"role": "user", "content": "\n\n".join(p for p in parts if p)}]
+
+
 def failure_message(result: RunResult) -> str:
     text = (f'The solver did not run correctly on the public case "{result.case}" (time limit {result.limit} s).\n'
             f"status: {result.status}\nmessage: {result.message}\n"

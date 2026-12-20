@@ -413,6 +413,9 @@ def main(argv=None) -> None:
     parser.add_argument("--set", action="append", default=[], metavar="SECTION.KEY=VALUE")
     parser.add_argument("--tracks", action="store_true",
                         help="run every fora.toml [tracks] track per problem, then the cross-track step (fora/tracks.py)")
+    parser.add_argument("--paired", action="store_true",
+                        help="a paired run (amendment section 2, fora/paired.py): both [paired] tracks improve the "
+                             "pinned incumbent copy and a fresh solver; one common comparison; C5 on the one winner")
     args = parser.parse_args(argv)
 
     sets = list(args.set) + (["run.docker=false"] if args.no_docker else [])
@@ -431,6 +434,15 @@ def main(argv=None) -> None:
         raise SystemExit("No algorithm environment: download the image (frontieror init) or pass --python")
     phases = ["baseline", "improve"] if args.phase == "all" else [args.phase]
     stamp = time.strftime("%Y%m%d-%H%M%S")
+    if args.paired:
+        from fora import paired
+
+        if phases != ["baseline", "improve"]:
+            raise SystemExit("--paired runs both phases of both tracks, then the common comparison (no --phase)")
+        paired.run_all(slugs, root=root, settings=settings, python=python, data=args.data, sets=sets,
+                       concurrency=args.concurrency or int(settings.run.get("concurrency", 4)), stamp=stamp,
+                       run_id=args.run_id)
+        return
     if args.tracks or settings.tracks.get("enabled"):
         from fora import tracks
 

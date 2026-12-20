@@ -81,16 +81,55 @@ if __name__ == "__main__":
 
 SOLVE_CALL = "        solution = solve(instance, int(args.time_limit))"  # the loader's call (seeded() rewrites it)
 
+# Loaders of earlier builds. A released solve.py keeps the loader it was composed with: releases made before
+# commit 78ce7e5 end with "legacy-1" (it bound module globals). Recovery of an incumbent (fora.paired) recomposes
+# its editable source with each loader until the pinned bytes are reproduced; a new candidate always gets LOADER.
+# Never append a loader to a composed source: a source that already has one is never a solver body.
+LEGACY_LOADERS = {"legacy-1": '''
 
-def compose(solver: str, strengthening: str | None = None, *, seed: int | None = None) -> str:
+if __name__ == "__main__":
+    import argparse as _argparse
+    import json as _json
+
+    def _plain(value):
+        if hasattr(value, "tolist"):  # numpy arrays and scalars
+            return value.tolist()
+        raise TypeError(f"{type(value).__name__} is not JSON serializable")
+
+    _parser = _argparse.ArgumentParser()
+    for _name in ("--problem", "--instance", "--output", "--time-limit"):
+        _parser.add_argument(_name, required=True)
+    _args = _parser.parse_args()
+    with open(_args.instance) as _file:
+        _instance = _json.load(_file)
+    _solution = solve(_instance, int(_args.time_limit))
+    with open(_args.output, "w") as _file:
+        _json.dump(_solution, _file, default=_plain, allow_nan=False)
+'''}
+LOADERS = {"current": LOADER, **LEGACY_LOADERS}
+MAIN_GUARD = 'if __name__ == "__main__":'
+
+
+def compose(solver: str, strengthening: str | None = None, *, seed: int | None = None, loader: str = "current") -> str:
     """The exact solve.py: default hooks, solver body, optional A4 module, fixed loader.
 
     `seed` (evaluation only, never released): for a solver whose solve() takes a `seed` parameter, the
-    loader passes seed=<seed>, so repeated runs can differ by seed (fora.selection's variability reruns)."""
+    loader passes seed=<seed>, so repeated runs can differ by seed (fora.selection's variability reruns).
+    `loader` (recovery only): an earlier loader version of LOADERS, to reproduce the bytes of an old release."""
     parts = [DEFAULT_HOOKS, solver.rstrip(), "\n"]
     if strengthening:
         parts += ["\n\n", strengthening.rstrip(), "\n"]
-    return seeded("".join(parts) + LOADER, seed)
+    return seeded("".join(parts) + LOADERS[loader], seed)
+
+
+def has_loader(text: str) -> bool:
+    """A composed source (or anything with a __main__ block): never a solver body, never composed again."""
+    return MAIN_GUARD in (text or "")
+
+
+def loader_of(source: str) -> str | None:
+    """Which loader version a composed source ends with (None: none of LOADERS)."""
+    return next((name for name, text in LOADERS.items() if source.endswith(text)), None)
 
 
 def seeded(source: str, seed: int | None) -> str:

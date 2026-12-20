@@ -96,8 +96,9 @@ def _answered(run_dir: Path) -> list[tuple[float, str, str]]:
                     except ValueError:
                         continue
                     if isinstance(row, dict) and "error" not in row and row.get("model"):
+                        # the id the endpoint says answered (an alias or a server-side fallback shows here)
                         kept.append((float(row.get("time") or 0.0), str(row.get("role") or "").split(":")[0],
-                                     str(row["model"])))
+                                     str(row.get("answered") or row["model"])))
                 _scanned[key] = (done + end, kept)
         rows += kept
     return rows

@@ -78,6 +78,7 @@ from fora.agents import a1_formulation as a1
 from fora.agents import a2_programmer as a2
 from fora.agents import a3_evolution as a3
 from fora.agents import a4_research as a4
+from fora.agents import a5_audit
 from fora.agents import a5_checker as a5
 from fora.agents import a6_adversary as a6
 from fora.types import (ADV_VALIDATION, CHECKER_ERROR, CRASH, HOLD, INVALID_JSON, MEMORY, NO_OUTPUT, PASS, PUBLIC,
@@ -177,6 +178,11 @@ class _Run:
             self.st.setdefault(key, value)
         self.b = ctx.settings.budget
         self.reserve = 60.0 * float(self.b.get("final_testing_minutes", 0))
+        at = (ctx.settings.run or {}).get("deadline_at")
+        if at:  # a paired run's track ends by the problem's one declared budget (fora.paired)
+            if ctx.budget.deadline is None or ctx.budget.deadline > float(at):
+                ctx.budget.deadline = float(at)
+            self.st.setdefault("clock", {})["deadline_at"] = float(at)
         self.full = ctx.budget.deadline  # the problem's deadline (None in tests: no wall-clock limit)
         self.lock = threading.Lock()
         self.kit = self._load_kit()
@@ -196,6 +202,8 @@ class _Run:
         self.measured: dict[str, float] = {}  # case -> the frozen baseline's seconds in the reference run
         self._suite_store: suites.Store | None = None
         self.final_problem = ""  # why the last C5 final suite was rejected or is short (a hold reason)
+        self.pin = self._load_pin()  # a paired run's pinned incumbent (fora.paired; {} otherwise)
+        self.lines: dict = {}  # a paired run's starting points (paired_parents)
 
     # ----------------------------------------------------------------- records
 
@@ -351,6 +359,51 @@ class _Run:
     def track(self) -> str | None:
         return getattr(self.ctx.settings, "track", None)
 
+    # ----------------------------------------------------------------- paired runs (amendment section 2, P1·4)
+
+    @property
+    def paired_mode(self) -> bool:
+        """A track of a paired run (fora.paired): two starting points, development-only comparisons inside the
+        track, C5 deferred to the one winner of the common comparison."""
+        return bool((self.ctx.settings.run or {}).get("paired"))
+
+    def _load_pin(self) -> dict:
+        path = (self.ctx.settings.run or {}).get("paired")
+        if not path:
+            return {}
+        try:
+            return json.loads(Path(str(path)).read_text())
+        except (OSError, ValueError) as error:
+            self.ctx.log(f"paired: the pin {path} is unreadable ({type(error).__name__}); no incumbent copy")
+            return {"error": f"unreadable pin: {error}"}
+
+    def independence(self, binding: dict) -> str | None:
+        """Why a review in a paired run is NOT an independent review (None: it is): no reviewer model answered
+        (the review is missing), a model outside the pinned pair answered (another pairing is another
+        experiment, never a silent fallback), or the reviewer shares the authors' model family (self-review
+        through an alias or a fallback), or the reviewer is not the track's pinned A5 model."""
+        pair = ((self.pin.get("experiment") or {}).get("pair")
+                or config.paired_pair(self.ctx.settings.paired))
+        reviewer = list(binding.get("reviewer_models_used") or [])
+        authors = list(binding.get("author_models_used") or [])
+        if not reviewer:
+            return "no reviewer model answered: the independent review is missing"
+        allowed = list(pair.values())
+        outside = sorted({m for m in reviewer + authors if not any(m == a or m.startswith(a + "-") for a in allowed)})
+        if outside:
+            return (f"model(s) {outside} outside the pinned pair {allowed} answered: another model or pairing is a "
+                    "separate experiment, never a fallback inside this one")
+        configured = [m for r in tracks.author_roles(str(binding.get("author") or "A2"))
+                      for m in self._models(r)][:1]
+        a_fam = {config.family(m) for m in (authors or configured)}
+        r_fam = {config.family(m) for m in reviewer}
+        if r_fam & a_fam:
+            return f"self-review: the reviewer ({reviewer}) shares the model family of the authors ({authors or configured})"
+        expected = {config.family(m) for m in self._models("a5")}
+        if r_fam - expected:
+            return f"the reviewer answered with {reviewer}, not the track's pinned A5 model {self._models('a5')}"
+        return None
+
     def register(self, cases: list[Case], role: str | None = None) -> None:
         """Record an unscored dataset's inputs in the suite store (overlap checks). Advisory: never fatal."""
         try:
@@ -469,11 +522,12 @@ class _Run:
             self.ctx.log(f"suites: exposure record failed: {type(error).__name__}: {error}")
 
     def review(self, checkpoint: str, fn, /, *args, subject: str, author: str, version: int | None = None,
-               **kw) -> Review:
+               artifact: Candidate | None = None, **kw) -> Review:
         """Call an A5 review (retried once on an error; a review that cannot be obtained is a HOLD) and land the
         decision in the history. A5 writes the shareable record reviews/C<k>-<n>.json itself (next free n); the
         coordinator adds the binding beside it (C<k>-<n>.binding.json) and writes the record itself only when
-        A5 wrote none."""
+        A5 wrote none. `artifact`: the candidate reviewed (its composed SHA-256 and parent join the binding). In a
+        paired run a PASS that is not an independent review (self.independence) becomes HOLD."""
         folder = self.ctx.run_dir / "reviews"
         before = set(self._records(folder, checkpoint))
         started = time.time()
@@ -510,9 +564,21 @@ class _Run:
                    "formulation_version": version if version is not None else (self.reviewed.version if self.reviewed else None),
                    "phase": self.st.get("phase"), "time": _now()}
         binding |= tracks.binding_models(self.ctx.settings, self.ctx.run_dir, author, since=started)  # real models
+        if artifact is not None:
+            binding |= {"artifact_sha256": self.sha_of(artifact), "parent": artifact.parent, "origin": artifact.origin}
         if binding["track"] and binding["same_model"] and review.decision == PASS:
             review = tracks.reject_same_model(review, binding)  # inside a track a same-model PASS cannot approve
             binding |= {"decision": review.decision, "same_model_rejected": True}
+        if self.paired_mode:
+            why = self.independence(binding)
+            binding |= {"independent": why is None, "experiment": (self.pin.get("experiment") or {}).get("id")}
+            if why:
+                binding["not_independent"] = why
+            if why and review.decision == PASS:  # missing independent review: the candidate holds
+                review = replace(review, decision=HOLD, findings=[*review.findings, Finding(
+                    observation=f"Not an independent review in a paired run: {why}.", owner="A5", severity="major",
+                    confirmed=True)])
+                binding["decision"] = HOLD
         record.with_name(record.stem + ".binding.json").write_text(json.dumps(binding, indent=2))
         self.event(checkpoint, "review", decision=review.decision, subject=subject, record=name,
                    owners=sorted({f.owner for f in review.findings if f.confirmed}), untested=review.untested[:10])
@@ -640,6 +706,8 @@ class _Run:
             inc = self.st.get("incumbent") or {}
             self.st["status"] = ("released" if inc.get("released") and inc.get("published", True)
                                  else "verified" if inc else "unresolved")
+            if self.paired_mode and self.st.get("phase") == "improve":
+                self.st["status"] = "closed"  # the track's shortlist is final (state "paired")
         self.save()
 
     def baseline_phase(self) -> dict:
@@ -856,7 +924,7 @@ class _Run:
                 self.need("C1", self.estimate(cases))
                 report = self.evaluate(cand, cases, f"C1-{self.st['counters'].get('C1', 0) + 1}")
                 review = self.review("C1", a5.review_first_run, self.p, self.kit, self.reviewed, cand, report, self.ctx,
-                                     cases=gate, subject=cand.id, author=cand.origin if repair else "A2")
+                                     cases=gate, subject=cand.id, author=cand.origin if repair else "A2", artifact=cand)
                 review = self.enforce_blocking(review, report)
                 self.route_feedback(review, "C1")
                 if review.decision in (PASS, HOLD):
@@ -869,7 +937,7 @@ class _Run:
                 self.need("C2", self.estimate(cases))
                 report = self.evaluate(cand, cases, f"C2-{self.st['counters'].get('C2', 0) + 1}")
                 review = self.review("C2", a5.review_baseline, self.p, self.kit, self.reviewed, cand, report, self.ctx,
-                                     cases=gate, subject=cand.id, author=cand.origin if repair else "A2")
+                                     cases=gate, subject=cand.id, author=cand.origin if repair else "A2", artifact=cand)
                 review = self.enforce_blocking(review, report)
                 disclosed = [n for n in (review.evidence.get("disclosed") or []) if isinstance(n, str)]
                 if disclosed:
@@ -955,7 +1023,7 @@ class _Run:
 
     def freeze(self, cand: Candidate, review: Review, why: str | None = None) -> None:
         previous = self.st.get("incumbent")
-        entry = self.entry(cand, verified=True, released=False, checkpoint="C2",
+        entry = self.entry(cand, verified=True, released=False, checkpoint="C2", review_record=self.last_record,
                            untested=review.untested[:10], why=why or "C2 PASS: frozen baseline")
         self.st["baseline"] = entry
         self.st["incumbent"] = entry
@@ -975,21 +1043,28 @@ class _Run:
     def improve_phase(self) -> dict:
         self.begin("improve")
         try:
-            if not self.st.get("incumbent"):
+            if not self.st.get("incumbent") and not (self.paired_mode and self.pin.get("sha256")):
                 self.unresolved("no verified baseline to improve")
+                if self.paired_mode:
+                    self.close_track()
                 return self.st
             if self.kit is None:
                 self.kit = Kit(invariants=[], verifier="", tiny=[], stress=[], notes="no kit recorded")
             self.dev_deadline()
             try:
-                self._improve_body()
+                if self.paired_mode:
+                    self._paired_body()
+                else:
+                    self._improve_body()
             except BudgetExceeded as error:
                 self.event("budget", "stop", why=f"{error}; verifying the incumbent")
             except Exception as error:
                 self.event("error", "exception", why=f"{type(error).__name__}: {error}",
                            trace=traceback.format_exc()[-3000:])
             inc = self.st.get("incumbent")
-            if inc and not inc.get("released") and not self.release_tried(inc["id"]):
+            if self.paired_mode:
+                self.close_track()
+            elif inc and not inc.get("released") and not self.release_tried(inc["id"]):
                 self.release(grace=True)  # the last verified version has no passing release yet
             return self.st
         finally:
@@ -1042,6 +1117,519 @@ class _Run:
         # 11. Release of a new incumbent; revert on failure.
         if winner is not None:
             self.promote(winner)
+
+    # ----------------------------------------------------------------- paired run: two starting points (P1·4)
+
+    LINES = ("incumbent", "fresh")  # the starting points of a paired run's track, in their order of work
+
+    def _paired_body(self) -> None:
+        """A paired run's track (amendment section 2): improve TWO starting points, the incumbent copy (recovered
+        from the pinned registry incumbent, or migrated by A2) and the fresh solver (this track's own C0-C2
+        baseline, built without seeing the incumbent). A6 probes both; A3/A4 evolve each compatible parent in its
+        own folders; B/H/C/HC are compared within each parent on DEVELOPMENT cases only; A5 checks each nominee
+        (C3/C4). At most one reviewed candidate per starting point is nominated. The validation suites stay sealed:
+        they open once, in the common comparison after both tracks close (fora.paired.finalize)."""
+        rec = self.st.setdefault("paired", {})
+        rec.update({"experiment": (self.pin.get("experiment") or {}).get("id"),
+                    "pin": {k: self.pin.get(k) for k in ("sha256", "editable", "loader", "qualified", "version")},
+                    "lines": dict(rec.get("lines") or {}), "started": _now()})
+        self.save()
+        self.need("paired lines", 60)
+        self.test_audit()
+        self.lines = lines = self.paired_parents()
+        self.record_lines(lines)
+        self.probe_parents(lines)  # A6: TRAIN made in the baseline phase, then its adversarial loop per starting solver
+        self.block_defeats()
+        fresh = lines["fresh"]
+        if fresh.get("parent") is not None:  # the track's own baseline: the failure-driven repair (C5 deferred)
+            before = fresh["parent"]
+            repaired = self.repair_failures(before)
+            if repaired.id != before.id:
+                fresh.update(parent=repaired, review_record=(self.st.get("baseline") or {}).get("review_record"),
+                             why=f"{fresh['why']}; repaired after blocking failures: {before.id} -> {repaired.id}")
+            elif any(r.get("incumbent") == before.id and r.get("outcome") == "unresolved" for r in self.st.get("repairs") or []):
+                fresh.update(parent=None, why=f"{fresh['why']}; fails blocking regression cases and the repair is unresolved")
+        self.check_incumbent_line(lines["incumbent"])
+        active = [tag for tag in self.LINES if lines[tag].get("parent") is not None]
+        rec["active"] = active
+        self.record_lines(lines)
+        for k, tag in enumerate(active):
+            try:
+                self.develop_line(tag, lines[tag], lines_left=len(active) - k)
+            except BudgetExceeded as error:
+                lines[tag]["stopped"] = str(error)[:300]
+                self.event("paired", "line stopped", why=f"{tag}: {error}")
+            self.record_lines(lines)
+
+    def record_lines(self, lines: dict) -> None:
+        """The lines in state "paired" (candidates by entry, never by object)."""
+        out = {}
+        for tag, line in lines.items():
+            row = {k: v for k, v in line.items() if k not in ("parent", "formulation")}
+            parent = line.get("parent")
+            if parent is not None:
+                row["parent"] = self.entry(parent, sha256=self.sha_of(parent))
+            if line.get("formulation") is not None:
+                row["formulation"] = f"pinned formulation v{line['formulation'].version}"
+            out[tag] = row
+        with self.lock:
+            self.st.setdefault("paired", {})["lines"] = out
+        self.save()
+
+    def pinned_source(self) -> str | None:
+        """The pinned incumbent's exact bytes, checked against the pin (None when absent or changed)."""
+        path = self.pin.get("path")
+        if not self.pin.get("sha256") or not path or not Path(path).is_file():
+            return None
+        data = Path(path).read_bytes()
+        return data.decode() if releases.sha256(data) == self.pin["sha256"] else None
+
+    def paired_parents(self) -> dict:
+        """The track's two starting points: {"incumbent": {...}, "fresh": {...}}, each with "parent" (a Candidate or
+        None) and "why". The incumbent copy is the pin's editable source when its assembly reproduces the pinned bytes
+        (the original is never modified); a legacy release without editable source is a replay control only, unless
+        A2 migrates it into a NEW candidate (C2 like a baseline). With no eligible incumbent the track develops its
+        fresh solver only (the first run)."""
+        lines = {tag: {"tag": tag, "parent": None, "why": ""} for tag in self.LINES}
+        base = self.st.get("baseline")
+        fresh = lines["fresh"]
+        if base:
+            fresh.update(parent=self.candidate(base), review_record=base.get("review_record"),
+                         why="this track's A1/A2 baseline, built through C0-C2 without seeing the incumbent")
+        else:
+            fresh["why"] = "no verified fresh baseline in this track: " + ("; ".join(self.st.get("unresolved") or []) or "none")
+        inc = lines["incumbent"]
+        pin = self.pin
+        if not pin.get("sha256"):
+            inc["why"] = pin.get("why") or "no eligible incumbent in the registry: fresh development only (a first run)"
+            return lines
+        pinned = self.pinned_source()
+        if pinned is None:
+            inc["why"] = "the pinned copy is missing or its bytes no longer match the pinned SHA-256"
+            return lines
+        if pin.get("editable"):
+            try:
+                cand = Candidate.from_dict(json.loads(Path(pin["candidate"]).read_text()))
+                text = engine.compose(cand.solver, cand.strengthening, loader=pin.get("loader") or "current")
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                inc["why"] = f"the pinned editable source is unreadable ({type(error).__name__}): replay control only"
+                return lines
+            if releases.sha256(text) != pin["sha256"]:
+                inc["why"] = "the recovered source does not reproduce the pinned bytes: replay control only"
+                return lines
+            formulation = None
+            if pin.get("formulation") and Path(pin["formulation"]).is_file():
+                try:
+                    formulation = Formulation.from_dict(json.loads(Path(pin["formulation"]).read_text()))
+                except (OSError, ValueError, TypeError):
+                    formulation = None
+            inc.update(parent=cand, formulation=formulation, loader=pin.get("loader"),
+                       why=f"the pinned incumbent {pin['sha256'][:12]}: its candidate, reviewed formulation"
+                           + (" and A4 module" if cand.strengthening else "")
+                           + f" reproduce the pinned bytes with the {pin.get('loader')} loader")
+            return lines
+        mode = self.ctx.settings.paired.get("migrate", True)
+        if not mode or self.reviewed is None or self.kit is None:
+            inc["why"] = ("no editable source: the pinned bytes serve as the replay control only"
+                          + ("" if mode else " (migration off)"))
+            return lines
+        cand, record, why = self.migrate_incumbent(pinned, pin["sha256"])
+        if cand is None:
+            inc["why"] = f"no editable source; A2's migration did not pass C2 ({why}): replay control only"
+        else:
+            inc.update(parent=cand, review_record=record, migrated=True,
+                       why=f"no editable source: A2 migrated the pinned bytes into {cand.id}, which passed C2")
+        return lines
+
+    def migrate_incumbent(self, legacy: str, sha: str) -> tuple[Candidate | None, str | None, str]:
+        """A2's migration of a legacy release into a NEW candidate, then C2 (A5's baseline review on public, tiny,
+        regression, stress and gate cases). Returns (candidate, its C2 record, why)."""
+        try:
+            cand = a2.migrate(self.p, self.reviewed, legacy, sha, self.ctx, gate=self.gate_cases())
+        except BudgetExceeded:
+            raise
+        except Exception as error:  # noqa: BLE001
+            self.event("A2", "migration failed", why=f"{type(error).__name__}: {str(error)[:300]}")
+            return None, None, f"{type(error).__name__}: {str(error)[:200]}"
+        self.store(cand)
+        self.event("A2", "migrated", why=f"legacy {sha[:12]} -> {cand.id}")
+        gate = self.gate_cases()
+        cases = [*self.p.public, *self.kit.tiny, *self.kit.regression, *self.kit.stress, *gate]
+        self.need("C2 (migration)", self.estimate(cases))
+        report = self.evaluate(cand, cases, f"C2-{self.st['counters'].get('C2', 0) + 1}")
+        review = self.review("C2", a5.review_baseline, self.p, self.kit, self.reviewed, cand, report, self.ctx,
+                             cases=gate, subject=cand.id, author="A2", artifact=cand)
+        review = self.enforce_blocking(review, report)
+        disclosed = [n for n in (review.evidence.get("disclosed") or []) if isinstance(n, str)]
+        if disclosed:
+            self.disclose(disclosed)
+        if review.decision != PASS:
+            return None, None, f"C2 {review.decision}"
+        return cand, self.last_record, "C2 PASS"
+
+    def probe_parents(self, lines: dict) -> list[Case]:
+        """A6 probes both starting solvers on training cases (amendment section 2): its TRAIN set (made in the
+        baseline phase for A2's gate) is reused; the adversarial loop runs against each parent's composed source in
+        turn, and against the pinned bytes when they are a replay control only (never shown to A6). Kept defeats
+        and twins are TRAIN; feasibility defeats become blocking regression cases (block_defeats). Returns TRAIN."""
+        sources = [(tag, engine.compose(line["parent"].solver, line["parent"].strengthening))
+                   for tag, line in lines.items() if line.get("parent") is not None]
+        pinned = self.pinned_source()
+        if pinned is not None and lines["incumbent"].get("parent") is None:
+            sources.append(("control", pinned))
+        stored = self.st.get("cases") or {}
+        existing = {"train": [Case.from_dict(c) for c in stored.get(TRAIN, [])]} if stored.get(TRAIN) else None
+        train = list(existing["train"]) if existing else []
+        merged: dict = {"train": [], "twins": [], "validation": [], "rows": [], "minutes": 0.0, "calls": 0, "per_parent": {}}
+        if not sources:
+            return self.record_datasets(train, merged)
+        try:
+            first_tag, first = sources[0]
+            built = a6.build(self.p, self.ctx, out_dir=self.ctx.run_dir / "cases", seed=self._a6_seed(), incumbent=first,
+                             **({"existing": existing} if existing else {}))
+            results = {first_tag: built["adversarial"]}
+            for k, (tag, source) in enumerate(sources[1:], 1):
+                results[tag] = a6.challenge(self.p, self.ctx, built["spec"], built["generator"], source,
+                                            out_dir=self.ctx.run_dir / "cases" / f"adversarial-{tag}",
+                                            seed=self._a6_seed() + 7919 * k)
+        except BudgetExceeded as error:
+            if self.out_of_time():
+                raise
+            self.event("cases", "A6 skipped", why=str(error))
+            return self.record_datasets(train, merged)
+        except Exception as error:  # noqa: BLE001
+            self.event("cases", "A6 failed", why=f"{type(error).__name__}: {str(error)[:300]}")
+            return self.record_datasets(train, merged)
+        for tag, adversarial in results.items():
+            merged["train"] += list(adversarial.get("train") or [])
+            merged["twins"] += self._twins(adversarial)
+            merged["rows"] += list(adversarial.get("rows") or [])
+            merged["minutes"] = round(merged["minutes"] + float(adversarial.get("minutes") or 0.0), 2)
+            merged["calls"] += int(adversarial.get("calls") or 0)
+            merged["per_parent"][tag] = {"probes": len(adversarial.get("rows") or []),
+                                         "defeats": [c.name for c in adversarial.get("train") or []]}
+        train = self.a6_cases(built | {"adversarial": merged})
+        self.event("A6", "probed both starting solvers", why="; ".join(
+            f"{tag}: {len(v['defeats'])} defeat(s) of {v['probes']} probe(s)" for tag, v in merged["per_parent"].items()))
+        kept = self.record_datasets(train, merged)
+        self.st.setdefault("datasets", {}).setdefault("adversarial", {})["per_parent"] = merged["per_parent"]
+        self.save()
+        return kept
+
+    def check_incumbent_line(self, line: dict) -> None:
+        """The pinned bytes and the incumbent copy on every known-feasible blocking regression case: a confirmed
+        feasibility failure of the pinned bytes suspends them (the no-incumbent rule then applies in the common
+        comparison); a failing copy is not evolved."""
+        if not self.pin.get("sha256") or self.kit is None:
+            return
+        cases = [c for c in self.kit.regression if feasibility.known_feasible(c)]
+        pinned = self.pinned_source()
+        if not cases or pinned is None:
+            return
+        self.need("incumbent check", self.estimate(cases))
+        report = engine.evaluate(pinned, cases, slug=self.p.slug, python=self.ctx.python, checker=self.p.checker,
+                                 workers=self.ctx.workers, keep=self.ctx.run_dir / "pinned" / "check")
+        failing = self.blocking_failures(report)
+        line["control_check"] = {"cases": len(cases), "failing": failing}
+        if failing:
+            self.suspend_hash(self.pin["sha256"], f"confirmed feasibility failure of the pinned incumbent on blocking "
+                              f"regression cases {failing}", witnesses=[c for c in cases if c.name in failing],
+                              candidate=self.pin.get("candidate_id"))
+            line["control_suspended"] = True
+        parent = line.get("parent")
+        if parent is not None:
+            fails = self.blocking_failures(self.evaluate(parent, cases, "incumbent-line-check"))
+            if fails:
+                line.update(parent=None, why=f"{line['why']}; the incumbent copy fails blocking regression cases "
+                                             f"{fails}: not evolved")
+
+    def nominate_reserve(self, cases: list[Case]) -> float:
+        """Time a line's development comparison needs: B, `finalists` A3 candidates, C and HC on the development
+        cases (with the sealed C2 set), then the nominee reviews."""
+        sealed = list(self.kit.stress) if self.policy.sealed and self.kit else []
+        return (3 + self.policy.finalists) * self.expect([*cases, *sealed]) + 60.0 * float(
+            self.ctx.settings.paired.get("nominate_minutes", 8)) / 2
+
+    def develop_line(self, tag: str, line: dict, *, lines_left: int) -> None:
+        """One starting point: its references on development cases, A3/A4 from the parent (its own folders,
+        populations and seeds; this line's share of the window, iterations and calls, unused shares passing to the
+        next line), A4's admission, and the development comparison that nominates at most one reviewed candidate."""
+        p, kit, ctx = self.p, self.kit, self.ctx
+        parent = line["parent"]
+        formulation = line.get("formulation") or self.reviewed
+        if formulation is None:
+            line["why"] = f"{line['why']}; no reviewed formulation to evolve from"
+            return
+        saved, self.reviewed = self.reviewed, formulation
+        try:
+            stored = self.st.get("cases") or {}
+            train = [Case.from_dict(c) for c in stored.get(TRAIN, [])]
+            dev = [*p.public, *train, *kit.tiny, *kit.regression]
+            self.need(f"references ({tag})", self.estimate(dev))
+            report = self.evaluate(parent, dev, f"reference-{tag}")
+            refs = report.objectives()
+            self.measured = {r.case: r.seconds for r in report.results if r.ok}
+            known = {r.case: [r.solution] for r in report.results if r.ok and r.solution}
+            line["default"] = self.default_nominee(tag, line, parent)
+            self.record_lines(self.lines)
+            search = [*p.public, *train]
+            names = {c.name for c in search}
+            reserve = self.nominate_reserve(dev)
+            left = ctx.budget.remaining_s()
+            window = (left - lines_left * reserve) / max(1, lines_left) if left != float("inf") else None
+            b, budget = self.b, ctx.budget
+            iterations = (max(1, int(b.get("evolution_iterations", 16)) // 2 if len(self.st["paired"].get("active") or []) > 1
+                              else int(b.get("evolution_iterations", 16))),
+                          max(1, int(b.get("research_iterations", 10)) // 2 if len(self.st["paired"].get("active") or []) > 1
+                              else int(b.get("research_iterations", 10))))
+            caps = {r: budget.calls.get(r) for r in ("a3", "a4")}
+            used = {r: budget.used.get(r, 0) for r in caps}
+            share = {r: (cap - used[r]) // max(1, lines_left) if cap is not None else None for r, cap in caps.items()}
+            for r, value in share.items():
+                if value is not None:
+                    budget.calls[r] = used[r] + max(0, value)
+            try:
+                evolved, modules = self.searches(parent, search, {k: v for k, v in refs.items() if k in names},
+                                                 {k: v for k, v in known.items() if k in {c.name for c in dev}}, dev,
+                                                 tag=tag, reserve=reserve, window=window, iterations=iterations)
+            finally:
+                moved = {r: budget.calls.get(r, 0) - (used[r] + max(0, share[r])) for r in caps if share[r] is not None}
+                for r, cap in caps.items():
+                    if cap is not None:
+                        budget.calls[r] = cap + moved.get(r, 0)
+                line["budget"] = {"window_s": None if window is None else round(window, 1), "reserve_s": round(reserve, 1),
+                                  "iterations": {"a3": iterations[0], "a4": iterations[1]},
+                                  "calls_share": share, "calls_used": {r: budget.used.get(r, 0) - used[r] for r in caps},
+                                  "reassigned": {r: v for r, v in moved.items() if v}}
+            module = self.admit(parent, modules, known, folder=f"research/{tag}") if modules else None
+            nominee = self.nominate(tag, line, parent, evolved, module, refs, dev)
+            if nominee is not None:
+                line["nominee"] = nominee
+            elif line.get("default"):
+                line["nominee"] = line["default"]
+        finally:
+            self.reviewed = saved
+
+    def default_nominee(self, tag: str, line: dict, parent: Candidate) -> dict | None:
+        """The unchanged parent, when it already carries an independent review in this run (the fresh baseline's C2;
+        a migrated copy's C2). The incumbent copy that reproduces the pinned bytes IS the control: no nominee."""
+        sha = self.sha_of(parent)
+        if sha == self.pin.get("sha256"):
+            return None
+        record = line.get("review_record")
+        if not record:
+            return None
+        return self.nominee_entry(tag, "B", parent, record, development=None,
+                                  why="the unchanged starting point (no development improvement nominated)")
+
+    def nominee_entry(self, tag: str, variant: str, cand: Candidate, record: str, *, development: dict | None,
+                      why: str, module: str | None = None) -> dict:
+        binding = self.ctx.run_dir / record
+        binding = binding.with_name(binding.stem + ".binding.json")
+        try:
+            bound = json.loads(binding.read_text())
+        except (OSError, ValueError):
+            bound = {}
+        return self.entry(cand, line=tag, variant=variant, sha256=self.sha_of(cand), review_record=record,
+                          review={k: bound.get(k) for k in ("checkpoint", "decision", "reviewer_models_used",
+                                                            "author_models_used", "same_model", "same_family",
+                                                            "independent", "not_independent", "artifact_sha256")},
+                          development=development, module=module, why=why, track=self.track,
+                          experiment=(self.pin.get("experiment") or {}).get("id"))
+
+    def dev_score(self, report: Report, refs: dict, names: set[str]) -> float:
+        """Mean official score on the parent's development cases (public and TRAIN) against the parent's own
+        objectives: a development screen only (weight 0 in any promotion)."""
+        rows = [r for r in report.results if r.case in names and selection.measured(r)]
+        if not rows:
+            return 0.0
+        return round(sum(selection.case_score(r, refs.get(r.case), self.p.direction) for r in rows) / len(rows), 6)
+
+    def nominate(self, tag: str, line: dict, parent: Candidate, evolved: list[Candidate], module, refs: dict,
+                 dev: list[Case]) -> dict | None:
+        """B/H/C/HC of one parent on DEVELOPMENT cases (public, TRAIN, tiny, regression; the sealed C2 set as a gate),
+        never a validation case. Gates first (fora.selection.gates); then the development score against the parent's
+        objectives; a variant must beat B by more than min_gain. The best (then the next) gets A5's C3/C4 review; the
+        first PASS is the line's nominee. Every skipped, blocked, rejected or unchosen variant keeps its reason."""
+        policy, direction, kit = self.policy, self.p.direction, self.kit
+        variants: list[tuple[str, Candidate | None, str | None]] = [("B", parent, None)]
+        hs = list(evolved)[:policy.finalists]
+        variants.append(("H", hs[0] if hs else None, None if hs else "A3 found no candidate better than the parent on training"))
+        variants += [(f"H{k + 2}", cand, None) for k, cand in enumerate(hs[1:])]
+        dropped = [c.id for c in list(evolved)[policy.finalists:]]
+        if module is None:
+            why = "no admitted A4 module" if a4_applicable_safe(parent) else "A4 not applicable to the parent"
+            variants += [("C", None, why), ("HC", None, why)]
+        else:
+            c, why = self.integrate(parent, module)
+            variants.append(("C", c, None if c else f"incompatible: {why}"))
+            if not hs:
+                variants.append(("HC", None, "no A3 candidate to combine"))
+            else:
+                hc, why = self.integrate(hs[0], module)
+                variants.append(("HC", hc, None if hc else f"incompatible: {why}"))
+        sealed_cases = list(kit.stress) if policy.sealed and kit else []
+        sealed = {c.name for c in sealed_cases}
+        full = [*dev, *sealed_cases]
+        known_feasible = set(refs) | {c.name for c in dev if c.kind == REGRESSION and (c.expected or {}).get("feasible") is not False} \
+            | {c.name for c in full if c.kind in (TINY, STRESS) and (c.expected or {}).get("feasible") is True}
+        names = {c.name for c in dev if c.kind in (PUBLIC, TRAIN)}
+        allowed = ({parent.strengthening.strip()} if parent.strengthening else set()) | (
+            {module.code.strip()} if module is not None and module.admitted() else set())
+        rows, reports, seen = [], {}, {}
+        for name, cand, skipped in variants:
+            if cand is None:
+                rows.append({"variant": name, "candidate": None, "skipped": skipped})
+                continue
+            if cand.id in seen:
+                rows.append({"variant": name, "candidate": cand.id, "skipped": f"same solver as {seen[cand.id]}"})
+                continue
+            seen[cand.id] = name
+            try:
+                self.need(f"development comparison {tag} {name}", self.expect(full))
+            except BudgetExceeded as error:
+                rows.append({"variant": name, "candidate": cand.id, "skipped": f"no time: {error}"})
+                continue
+            report = self.evaluate(cand, full, f"dev-{tag}-{name}")
+            reports[name] = (cand, report)
+            blockers = selection.gates([report], full, known_feasible=known_feasible, sealed=sealed, policy=policy,
+                                       direction=direction)
+            if cand.strengthening and cand.strengthening.strip() not in allowed:
+                blockers.append("invalid or unverified cuts: the strengthening is neither the parent's reviewed module "
+                                "nor this line's admitted one")
+            prof = selection.profile([report], full, selection.plan(full, policy), direction, policy)
+            rows.append({"variant": name, "candidate": cand.id, "origin": cand.origin, "skipped": None,
+                         "sha256": self.sha_of(cand), "score": self.dev_score(report, refs, names),
+                         "margin": prof["margin"], "failures": prof["failures"], "blockers": blockers})
+        base = next((r for r in rows if r["variant"] == "B" and not r["skipped"]), None)
+        line["variants"] = [dict(r) for r in rows]
+        if dropped:
+            line["variants"].append({"variant": "H*", "skipped": f"{len(dropped)} more A3 candidate(s) beyond the "
+                                                                 f"{policy.finalists} best on training: {dropped[:6]}"})
+        if base is None:
+            line["why"] = f"{line['why']}; the parent itself could not be measured"
+            return None
+        qualified = sorted((r for r in rows if not r["skipped"] and r["variant"] != "B" and not r["blockers"]
+                            and r["score"] - base["score"] > policy.min_gain),
+                           key=lambda r: (-r["score"], -r["margin"]))
+        for r in rows:
+            if not r["skipped"] and r["variant"] != "B" and r not in qualified:
+                r["decision"] = ("blocked: " + "; ".join(r["blockers"]) if r["blockers"] else
+                                 f"development score {r['score']} not above the parent's {base['score']} by more than "
+                                 f"{policy.min_gain}")
+        if base["blockers"]:
+            line["why"] = f"{line['why']}; the parent itself fails a development gate: {'; '.join(base['blockers'])}"
+            line["default"] = None
+        nominee = None
+        base_report = reports["B"][1]
+        for row in qualified[:2]:
+            cand, report = reports[row["variant"]]
+            checkpoint = "C4" if cand.strengthening and cand.strengthening != parent.strengthening else "C3"
+            development = {"score": row["score"], "parent_score": base["score"], "gain": round(row["score"] - base["score"], 6),
+                           "margin": row["margin"], "cases": len(dev)}
+            evidence = {"candidate": report.to_dict(), "incumbent": base_report.to_dict(),
+                        "table": [{k: v for k, v in r.items() if k != "sha256"} for r in rows],
+                        "references": {k: v for k, v in refs.items() if k in names}, "proposed": row["variant"],
+                        "threshold": policy.min_gain, "outcome": "development comparison (no validation case)",
+                        "incumbent_id": parent.id, "judgement": f"development score {row['score']} vs the parent's "
+                                                                f"{base['score']}",
+                        "admission": module.admission if cand.strengthening and module else None}
+            try:
+                review = self.review(checkpoint, a5.review_candidate, self.p, kit, parent, cand, evidence, self.ctx,
+                                     checkpoint=checkpoint, formulation=self.reviewed, cases=dev, subject=cand.id,
+                                     author=cand.origin, artifact=cand)
+            except BudgetExceeded as error:
+                row["decision"] = f"unreviewed: {error}"
+                break
+            if review.decision == PASS:
+                row["decision"] = f"nominated: A5 {checkpoint} PASS"
+                nominee = self.nominee_entry(tag, row["variant"], cand, self.last_record, development=development,
+                                             module=f"research/{tag}" if cand.strengthening and module else None,
+                                             why=f"{row['variant']} of the {tag} parent: development score {row['score']} "
+                                                 f"vs {base['score']}; A5 {checkpoint} PASS")
+                self.remember("experiments", {"event": "nomination", "candidate": cand.id, "variant": row["variant"],
+                                              "origin": cand.origin, "parent": parent.id, "decision": "nominated",
+                                              "reason": nominee["why"]})
+                break
+            row["decision"] = f"rejected: A5 {checkpoint} {review.decision}: " + "; ".join(
+                f.observation[:160] for f in review.findings[:2])
+        for r in qualified:
+            r.setdefault("decision", "not reviewed: ranked below the nominee" if nominee else "not reviewed")
+        if nominee is None and not base["blockers"] and line.get("default") is None and base["sha256"] != self.pin.get("sha256") \
+                and tag == "incumbent":
+            # the incumbent copy under the current loader (a loader migration): a new artifact, so a new review
+            try:
+                review = self.review("C3", a5.review_candidate, self.p, kit, parent, parent,
+                                     {"candidate": base_report.to_dict(), "incumbent": None,
+                                      "table": [{k: v for k, v in r.items() if k != "sha256"} for r in rows],
+                                      "proposed": "B", "outcome": "development comparison (no validation case)",
+                                      "judgement": "the incumbent copy recomposed with the current loader "
+                                                   f"(pinned bytes use {line.get('loader')})"},
+                                     self.ctx, checkpoint="C3", formulation=self.reviewed, cases=dev, subject=parent.id,
+                                     author=parent.origin or "A2", artifact=parent)
+                if review.decision == PASS:
+                    nominee = self.nominee_entry(tag, "B", parent, self.last_record, development={
+                        "score": base["score"], "parent_score": base["score"], "gain": 0.0, "margin": base["margin"],
+                        "cases": len(dev)}, why=f"the incumbent copy with the current loader; A5 C3 PASS")
+            except BudgetExceeded as error:
+                line["why"] = f"{line['why']}; no review of the recomposed copy: {error}"
+        line["variants"] = [dict(r) for r in rows] + [v for v in line["variants"] if v.get("variant") == "H*"]
+        self.event("paired", "nominee" if nominee else "no new nominee",
+                   why=f"{tag}: " + (nominee["why"] if nominee else "; ".join(
+                       f"{r['variant']}: {r.get('skipped') or r.get('decision') or 'parent'}" for r in rows))[:900])
+        return nominee
+
+    def test_audit(self) -> None:
+        """The opposite-model audit of A5's test logic (fora.agents.a5_audit): once per track, in a fresh context of
+        the model opposite A5 (role "audit"). Recorded in state "paired" "audit" with its binding; [paired] audit
+        decides what a confirmed defect or a missing audit does to the track's nominees (fora.paired.finalize)."""
+        rec = self.st.setdefault("paired", {})
+        mode = str(self.ctx.settings.paired.get("audit", "hold")).lower()
+        if mode == "off" or rec.get("audit"):
+            return
+        kit = self.kit
+        if kit is None or not (kit.verifier or kit.tiny):
+            rec["audit"] = {"decision": a5_audit.UNAVAILABLE, "why": "A5 has no tests to audit", "mode": mode}
+            self.save()
+            return
+        started = time.time()
+        try:
+            result = a5_audit.audit(self.p, kit, self.ctx, out_dir=self.ctx.run_dir / "audit")
+        except BudgetExceeded:
+            raise
+        except Exception as error:  # noqa: BLE001
+            result = {"decision": a5_audit.UNAVAILABLE, "error": f"{type(error).__name__}: {str(error)[:300]}"}
+        auditor = tracks.models_used(self.ctx.run_dir, ["audit"], since=started)
+        checker = tracks.models_used(self.ctx.run_dir, ["a5"]) or self._models("a5")[:1]
+        independent = bool(auditor) and not ({config.family(m) for m in auditor} & {config.family(m) for m in checker})
+        decision = result.get("decision")
+        if decision != a5_audit.UNAVAILABLE and not independent:
+            decision = a5_audit.UNAVAILABLE
+        folder = self.ctx.run_dir / "reviews"
+        record = self._reserve(folder, "AUDIT")
+        record.write_text(json.dumps(result, indent=2, default=str))
+        binding = {"checkpoint": "AUDIT", "record": str(record.relative_to(self.ctx.run_dir)), "decision": decision,
+                   "subject": "A5's tests (invariants, verifier, tiny cases)", "author": "A5", "reviewer": "auditor",
+                   "reviewer_models_used": auditor, "author_models_used": checker, "independent": independent,
+                   "same_family": not independent and bool(auditor), "track": self.track, "time": _now()}
+        record.with_name(record.stem + ".binding.json").write_text(json.dumps(binding, indent=2))
+        rec["audit"] = {"decision": decision, "mode": mode, "record": binding["record"], "auditor": auditor,
+                        "a5": checker, "independent": independent, "confirmed": len(result.get("confirmed") or []),
+                        "hypotheses": len(result.get("hypotheses") or []), "error": result.get("error")}
+        self.event("audit", "A5's tests audited", why=f"{decision} by {auditor or 'nobody'}: "
+                   f"{rec['audit']['confirmed']} confirmed, {rec['audit']['hypotheses']} hypothesis(es)")
+
+    def close_track(self) -> None:
+        """The track's shortlist is final: at most one reviewed nominee per starting point, recorded with its review
+        binding and development evidence. Nothing here opens a validation suite."""
+        rec = self.st.setdefault("paired", {})
+        lines = rec.get("lines") or {}
+        rec["nominees"] = [line["nominee"] for tag in self.LINES if (line := lines.get(tag)) and line.get("nominee")]
+        rec["closed"] = _now()
+        rec["calls_used"] = dict(self.ctx.budget.used)
+        rec["calls_declared"] = dict(self.ctx.budget.calls)
+        self.event("paired", "track closed", why=f"{len(rec['nominees'])} nominee(s): "
+                   + ", ".join(f"{n['line']}/{n['variant']} {n['id']}" for n in rec["nominees"]))
 
     def synthetic(self, incumbent: Candidate) -> list[Case]:
         """A6: TRAIN (A2-A4 diagnostics) plus the adversarial loop against the incumbent (its source is run by the
@@ -1490,7 +2078,7 @@ class _Run:
                                           "reason": f"A3 change fails {failing_names}; the cases are A3 training evidence"})
         previous = {"baseline": self.st.get("baseline"), "incumbent": self.st.get("incumbent")}
         released = lambda: (self.st.get("incumbent") or {}).get("id") != previous["incumbent"]["id"] and \
-            bool((self.st.get("incumbent") or {}).get("released")) and \
+            bool((self.st.get("incumbent") or {}).get("released") or (self.st.get("incumbent") or {}).get("deferred")) and \
             (self.st.get("incumbent") or {}).get("published") is not False  # noqa: E731  (kept out: lost the release head-to-head)
         method = next((m for m in (self.reviewed.methods if self.reviewed else []) if m.name == start.method), None) or \
             Method(name=start.method or "incumbent", family="", plan="", applies="", resources="", reproducible="",
@@ -1574,15 +2162,21 @@ class _Run:
         return [suites.Store.case_of(row) for row in rows[-1]["cases"]] if rows else []
 
     def searches(self, base: Candidate, cases: list[Case], refs: dict, known: dict,
-                 selection: list[Case]) -> tuple[list[Candidate], list]:
+                 selection: list[Case], *, tag: str = "", reserve: float | None = None, window: float | None = None,
+                 iterations: tuple[int, int] | None = None) -> tuple[list[Candidate], list]:
+        """A3 and A4 from the same frozen parent in two threads. A paired run calls it once per starting point
+        (`tag`: its own evolution/<tag>/ and research/<tag>/ folders, populations and seeds), with that line's
+        `reserve` (its development comparison), its share of the window and of the iterations."""
         ctx, b = self.ctx, self.b
+        evolution_dir = ctx.run_dir / "evolution" / tag if tag else ctx.run_dir / "evolution"
+        research_dir = ctx.run_dir / "research" / tag if tag else ctx.run_dir / "research"
         try:
             applicable = bool(a4.applicable(base))
         except Exception as error:
             applicable = False
             self.ctx.log(f"a4.applicable failed: {type(error).__name__}: {error}")
-        iterations3 = int(b.get("evolution_iterations", 16))
-        iterations4 = int(b.get("research_iterations", 10))
+        iterations3 = int(b.get("evolution_iterations", 16)) if iterations is None else int(iterations[0])
+        iterations4 = int(b.get("research_iterations", 10)) if iterations is None else int(iterations[1])
         if not applicable:
             iterations3 += iterations4
             budget = ctx.budget  # the searches have not started: no concurrent charges yet
@@ -1592,20 +2186,22 @@ class _Run:
                 budget.calls["a4"] = budget.used.get("a4", 0)
             self.event("A4", "not applicable", why=f"no MIP model export / cut hook; A3 gets {iterations3} iterations")
         # Leave room for the progressive comparison (screen, full runs, reruns) and the decisions afterwards.
-        reserve = self.compare_reserve(selection)
-        window = ctx.budget.remaining_s() - reserve
+        reserve = self.compare_reserve(selection) if reserve is None else float(reserve)
+        whole = ctx.budget.remaining_s() - reserve
+        window = whole if window is None else min(float(window), whole)
         if window < SEARCH_MIN_S:
-            self.event("search", "skipped", why=f"{max(window, 0):.0f} s for searches after reserving the comparison")
+            self.event("search", "skipped", why=f"{max(window, 0):.0f} s for searches after reserving the comparison"
+                       + (f" ({tag})" if tag else ""))
             return [], []
         dev = ctx.budget.deadline
         if dev is not None:
-            ctx.budget.deadline = dev - reserve
+            ctx.budget.deadline = min(dev - reserve, time.time() + window)
         evolved, modules = [], []
         try:
             with ThreadPoolExecutor(max_workers=2) as pool:
-                f3 = pool.submit(self.a3_rounds, base, cases, refs, iterations3, window)
+                f3 = pool.submit(self.a3_rounds, base, cases, refs, iterations3, window, folder=evolution_dir, tag=tag)
                 f4 = pool.submit(a4.research, self.p, self.reviewed, base, cases, refs, known, ctx,
-                                 out_dir=ctx.run_dir / "research", iterations=iterations4) if applicable else None
+                                 out_dir=research_dir, iterations=iterations4) if applicable else None
                 for name, future in (("A3", f3), ("A4", f4)):
                     if future is None:
                         continue
@@ -1625,7 +2221,8 @@ class _Run:
             ctx.budget.deadline = dev
         for cand in evolved:
             self.store(cand)
-        self.event("search", "done", why=f"A3 {len(evolved)} candidates, A4 {len(modules)} modules")
+        self.event("search", "done", why=f"A3 {len(evolved)} candidates, A4 {len(modules)} modules"
+                   + (f" from the {tag} parent" if tag else ""))
         return evolved, modules
 
     def compare_reserve(self, cases: list[Case]) -> float:
@@ -1639,14 +2236,16 @@ class _Run:
         return ((1 + policy.max_challengers) * (self.expect(screen) if screen else 0)
                 + (1 + policy.finalists) * full + DECISION_ALLOWANCE_S)
 
-    def a3_rounds(self, base: Candidate, cases: list[Case], refs: dict, iterations: int, window: float) -> list[Candidate]:
+    def a3_rounds(self, base: Candidate, cases: list[Case], refs: dict, iterations: int, window: float, *,
+                  folder: Path | None = None, tag: str = "") -> list[Candidate]:
         """A3's search, then the plateau decision on its unused budget (fora.plateau): restart from the best
         program with a new seed, restart on harder TRAIN cases, or stop (spare time to selection). Every
         decision is recorded. Returns every round's candidates, the latest round first."""
         ctx = self.ctx
-        found = list(a3.evolve(self.p, base, self.reviewed, cases, refs, ctx, out_dir=ctx.run_dir / "evolution",
+        root = Path(folder) if folder is not None else ctx.run_dir / "evolution"
+        found = list(a3.evolve(self.p, base, self.reviewed, cases, refs, ctx, out_dir=root,
                                iterations=iterations) or [])
-        out, restarts, harder = ctx.run_dir / "evolution", 0, 0
+        out, restarts, harder = root, 0, 0
         cases, refs = list(cases), dict(refs)
         while True:
             info = plateau.assess(evolve_store.read_json(out / "result.json"))
@@ -1658,6 +2257,7 @@ class _Run:
             with self.lock:
                 self.st.setdefault("search_decisions", []).append(
                     {"time": _now(), "search": "A3", "round": restarts, "folder": str(out.relative_to(ctx.run_dir)),
+                     "line": tag or None,
                      "facts": {k: info[k] for k in ("status", "stop", "levels", "seed", "best", "flat", "evaluated",
                                                     "screened_out", "children", "calls")}} | decision)
             self.event("A3", f"plateau decision: {decision['action']}", why=decision["why"])
@@ -1670,7 +2270,7 @@ class _Run:
             if decision["action"] == "harder":
                 harder += 1
                 try:
-                    made, more = self.harder_cases(harder, base)
+                    made, more = self.harder_cases(harder, base, tag=tag)
                 except BudgetExceeded as error:
                     self.event("A3", "plateau decision: stop", why=f"no time for harder cases: {error}")
                     return found
@@ -1678,7 +2278,7 @@ class _Run:
                     self.event("A3", "plateau decision: stop", why="no harder training case could be made")
                     return found
                 cases, refs = cases + made, refs | more
-            out = ctx.run_dir / "evolution" / f"restart-{restarts}"
+            out = root / f"restart-{restarts}"
             try:
                 new = list(a3.evolve(self.p, seed, self.reviewed, cases, refs, ctx, out_dir=out,
                                      iterations=int(decision["iterations"]), seed_offset=restarts,
@@ -1697,17 +2297,18 @@ class _Run:
                 return path.read_text()
         return None
 
-    def harder_cases(self, k: int, base: Candidate) -> tuple[list[Case], dict]:
+    def harder_cases(self, k: int, base: Candidate, *, tag: str = "") -> tuple[list[Case], dict]:
         """Harder TRAIN cases from A6's generator (no model call; [plateau] harder knobs), disjoint from every
         other dataset, with the frozen baseline's objectives as their references. Search only."""
         code = self.generator_code()
         if code is None:
             return [], {}
         knobs = list(selection.section(self.ctx.settings, "plateau").get("harder") or HARDER)
-        seed = int(digest(f"{self.p.slug}/{self.ctx.run_dir.name}"), 16) % 1_000_000
+        seed = int(digest(f"{self.p.slug}/{self.ctx.run_dir.name}/{tag}"), 16) % 1_000_000
+        label = f"train-hard{k}" + (f"-{tag}" if tag else "")
         made, problems = instances.generate(self.p, code, self.ctx, kind=TRAIN, knobs=knobs,
-                                            out_dir=self.ctx.run_dir / "cases" / f"train-hard{k}",
-                                            seed=a6.SEEDS["train"] + 500_000 * k + seed, prefix=f"train-hard{k}")
+                                            out_dir=self.ctx.run_dir / "cases" / label,
+                                            seed=a6.SEEDS["train"] + 500_000 * k + seed, prefix=label)
         stored = self.st.get("cases") or {}
         others = [*self.p.public, *self.kit.tiny, *self.kit.regression, *self.kit.stress,
                   *[Case.from_dict(c) for kind in (TRAIN, VALIDATION) for c in stored.get(kind, [])]]
@@ -1726,13 +2327,13 @@ class _Run:
             cases = self.st.setdefault("cases", {})
             cases[TRAIN] = list(cases.get(TRAIN, [])) + [c.to_dict() for c in made]
             datasets = self.st.setdefault("datasets", {})
-            datasets[f"train_hard{k}"] = _dataset("A6 generator (no model call)",
+            datasets[label.replace("-", "_")] = _dataset("A6 generator (no model call)",
                                                   "harder A3 training cases after a flat search", made)
         self.event("A6", "harder training cases", why=f"{len(made)} case(s) {[c.name for c in made]}, "
                    f"{len(refs)} with a baseline objective" + (f"; generator problems: {problems[:2]}" if problems else ""))
         return made, refs
 
-    def admit(self, base: Candidate, modules: list, known: dict):
+    def admit(self, base: Candidate, modules: list, known: dict, *, folder: str = "research"):
         """Certify A4's modules (best first) on small cases; A5 reviews the proof of each family left open.
         Only a module whose every family is certified or proved enters the comparison."""
         small = [self.p.public[0], *self.kit.tiny]
@@ -1757,14 +2358,14 @@ class _Run:
                         module.admission[family] = {**module.admission.get(family, {}), "status": "proved",
                                                     "review": self.last_record}
             statuses = {f: module.admission.get(f, {}).get("status", "open") for f in module.families}
-            self.ctx.save(f"research/module-{index + 1}.json", module.to_dict())
+            self.ctx.save(f"{folder}/module-{index + 1}.json", module.to_dict())
             if module.admitted():
                 self.event("A4", "admitted", why=f"module {index + 1}: {statuses}")
                 for family in module.families:
                     self.remember("mathematics", {"family": family, "argument": module.arguments.get(family, ""),
                                                   "status": statuses[family], "conjecture": False})
                 return module
-            hypothesis = {"module": f"research/module-{index + 1}.json", "families": statuses,
+            hypothesis = {"module": f"{folder}/module-{index + 1}.json", "families": statuses,
                           "why": "not every family certified or proved; kept outside the verified solver"}
             self.st["hypotheses"].append(hypothesis)
             self.event("A4", "excluded", why=f"module {index + 1}: {statuses}")
@@ -2011,7 +2612,7 @@ class _Run:
             try:
                 review = self.review(checkpoint, a5.review_candidate, self.p, self.kit, incumbent, cand, evidence,
                                      self.ctx, checkpoint=checkpoint, formulation=self.reviewed, cases=self.selection,
-                                     subject=cand.id, author=cand.origin)
+                                     subject=cand.id, author=cand.origin, artifact=cand)
             except BudgetExceeded as error:
                 decisions.append({"variant": row["variant"], "candidate": cand.id, "decision": "unreviewed",
                                   "why": f"no review within budget: {error}"})
@@ -2087,6 +2688,14 @@ class _Run:
         inc = self.st.get("incumbent")
         if not inc:
             return {"passed": False, "why": "no incumbent"}
+        if self.paired_mode and not self.ctx.settings.run.get("paired_final"):  # C5: only the paired run's one winner
+            if not inc.get("deferred"):
+                inc["deferred"] = True
+                self.event("C5", "deferred", why=f"{inc['id']}: a paired run's C5 verifies only the one winner of the "
+                           "common comparison, after both tracks close")
+                self.save()
+            return {"passed": True, "deferred": True, "outcome": "deferred", "candidate": inc["id"],
+                    "why": "C5 deferred to the paired run's single winner"}
         self.release_deadline(grace=grace)
         try:
             return self._release(inc)
@@ -2652,6 +3261,8 @@ def build_context(slug: str, phase: str, *, run_id: str | None = None, data: str
     clock["budget_s"] = 60.0 * float(settings.budget.get("compute_minutes", 100))
     clock.setdefault("spent_s", 0.0)
     deadline = time.time() + max(0.0, clock["budget_s"] - float(clock["spent_s"] or 0.0))
+    if settings.run.get("deadline_at"):  # a paired run's track: the problem's one declared budget (fora.paired)
+        deadline = min(deadline, float(settings.run["deadline_at"]))
     clock["deadline"] = round(deadline, 3)
     budget = Budget(dict(settings.budget.get("calls", {})), deadline)
     budget.used = {k: int(v) for k, v in (state.get("calls_used") or {}).items()}

@@ -199,3 +199,27 @@ checker = ["gpt-6.3-astra", "gpt-6.2-sol"]
 [tracks.gpt-author]
 authors = ["gpt-6.3-astra", "gpt-6.2-sol"]
 checker = ["claude-opus-5-5"]
+
+[paired]
+# PAIRED RUN (amendment section 2, rollout P1·4; fora/paired.py): `python -m fora.run --paired [SLUG ...]`.
+# Two model tracks, each improving TWO starting points: a copy of the registry's eligible incumbent (bytes and
+# SHA-256 pinned at run start; the original is never modified) and a fresh solver that A1/A2 build through C0-C2
+# without seeing the incumbent. A6 probes both; A3/A4 evolve each compatible parent; B/H/C/HC are compared within
+# each parent on DEVELOPMENT cases; A5 checks the nominee (C3/C4). Each track nominates at most one reviewed
+# candidate per starting point; the unchanged incumbent joins once as the control. Both tracks close before the
+# common validation opens: one fora.selection comparison on suites frozen before search, C5 on the one winner,
+# publication through the registry. With no eligible incumbent both starting points are fresh development.
+opus = "claude-opus-5-5"   # authors track opus-author (A1-A4, A6, audit), A5 of gpt-author
+gpt = "gpt-6.3-astra"      # THE GPT model of the pair (gpt-6.3-sol has no route on the proxy): authors gpt-author,
+                           # A5 of opus-author. No fallback list: an unavailable model leaves its reviews missing
+                           # (candidates held). Another model or pairing is another experiment (a new experiment id).
+tracks = { opus-author = "opus", gpt-author = "gpt" }
+compute_minutes = 200      # ONE wall-clock budget per problem: both tracks (in parallel) and both starting points
+final_minutes = 20         # at least this is reserved before search for the common comparison, its repeats and C5
+                           # with Docker replay (more when the estimate from the problem's limits is larger)
+nominate_minutes = 8       # reserved in each track for its development comparisons and nominee reviews
+calls_per_track = 1.0      # each track's model calls = this x [budget] calls (one declaration for the problem)
+migrate = true             # a legacy solve.py without editable source: A2 may migrate it into a new candidate
+audit = "hold"             # the opposite-model audit of A5's test logic: "hold" (a confirmed defect or a missing
+                           # audit holds the track's nominees), "record" (recorded only) or "off"
+audit_calls = 2            # model calls of the audit per track (role "audit")
