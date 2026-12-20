@@ -20,6 +20,7 @@ PUBLIC = "public"  # official public instances: compatibility, feasibility, repe
 TINY = "tiny"  # A5's hand-checkable cases with expected outcomes
 TRAIN = "train"  # synthetic training cases: feedback for A3 and A4
 VALIDATION = "validation"  # synthetic: compare shortlisted candidates (coordinator and A5)
+ADV_VALIDATION = "adversarial_validation"  # A5's independently built hard cases with verified witnesses: 30% of the promotion score (amendment section 3)
 STRESS = "stress"  # A5's held-out stress cases: never shown to search or shared memory
 REGRESSION = "regression"  # disclosed failures kept as permanent tests
 KINDS = (PUBLIC, TINY, TRAIN, VALIDATION, STRESS, REGRESSION)
