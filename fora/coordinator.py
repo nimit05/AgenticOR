@@ -1416,7 +1416,7 @@ class _Run:
                 f.observation[:160] for f in review.findings[:3])])[:1000],
         }
         if passed:  # C5 passed: the ledger decides whether it replaces the published version
-            record.update(self.publish(cand, source, record, folder=folder, final=final))
+            record.update(self.publish(cand, source, record, folder=folder, final=final, native=native))
             passed, gate = record["passed"], list(record["gate"])
         self.st["releases"].append({k: record.get(k) for k in ("attempt", "time", "phase", "candidate", "origin",
                                                                "passed", "review", "gate", "docker", "why",
@@ -1455,7 +1455,8 @@ class _Run:
 
     # ----------------------------------------------------------------- release ledger (fora.release)
 
-    def publish(self, cand: Candidate, source: str, record: dict, *, folder: Path, final: list[Case]) -> dict:
+    def publish(self, cand: Candidate, source: str, record: dict, *, folder: Path, final: list[Case],
+                native: Report | None = None) -> dict:
         """A version that passed C5 enters the problem's release ledger. It replaces the published version only
         after winning a head-to-head against it on the same evidence: the comparison of this run when the
         published version was its anchor, else a release contest now (self.contest). The submitted file is
@@ -1484,7 +1485,7 @@ class _Run:
                     h2h = {"against": published["version"], "decision": "won", "accept": True, "why": self.winner_why,
                            "evidence": "comparison.json (the published version was the anchor)"}
                 else:
-                    h2h = self.contest(published, cand, source, final, folder=folder)
+                    h2h = self.contest(published, cand, source, final, folder=folder, native=native)
                 evidence["head_to_head.json"] = h2h
                 if not h2h["accept"]:
                     entry = releases.keep_out(settings, slug, source, info=info | {
@@ -1524,7 +1525,8 @@ class _Run:
         return out | {"passed": False, "published": False, "rolled_back_to": back["version"], "why": problem,
                       "gate": list(record["gate"]) + [problem]}
 
-    def contest(self, published: dict, cand: Candidate, source: str, final: list[Case], *, folder: Path) -> dict:
+    def contest(self, published: dict, cand: Candidate, source: str, final: list[Case], *, folder: Path,
+                native: Report | None = None) -> dict:
         """Head-to-head of a verified version with the published one (another run's, or adopted) on the same
         evidence: public, tiny, regression, this run's validation cases, the sealed C2 set and this C5's final
         set, at full limits, with the same reruns. The published version is the anchor (fora.selection.judge)."""
@@ -1537,8 +1539,15 @@ class _Run:
         subset = selection.repeat_subset(cases, policy)
         repeats = policy.repeats if subset else 0
         base = {"against": published["version"], "accept": False, "decision": "lost"}
+        # Expected time: the new version's C5 run times where measured (x1.5), else the limit; both contenders.
+        seen = {r.case: r.seconds for r in (native.results if native else []) if r.measured}
+
+        def expect(rows: list[Case]) -> float:
+            return sum(min(c.time_limit, 1.5 * seen[c.name]) + 5 if c.name in seen else c.time_limit + 5
+                       for c in rows) / max(1, self.ctx.workers) + 15
+
         try:
-            self.need("release head-to-head", 2 * (self.estimate(cases) + repeats * self.estimate(subset)))
+            self.need("release head-to-head", 2 * (expect(cases) + repeats * expect(subset)))
         except BudgetExceeded as error:
             return base | {"why": f"no time for the head-to-head ({error}); the published version stays"}
         texts = {"published": releases.source(self.ctx.settings, self.p.slug, published["version"]), "new": source}
