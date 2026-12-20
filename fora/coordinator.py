@@ -511,9 +511,7 @@ class _Run:
         if scored:
             try:
                 validation = self.validation_cases(purpose="the fallback ranking (decision 3)")
-            except BudgetExceeded:
-                raise
-            except Exception as error:  # noqa: BLE001 - criterion 3 is then unmeasured
+            except Exception as error:  # noqa: BLE001 - criterion 3 is then unmeasured (time or generator)
                 self.ctx.log(f"fallback: no validation suites: {type(error).__name__}: {error}")
         cases = self.labelled([*self.p.public, *regression, *validation])
         return cases, {c.name for c in validation}
@@ -679,8 +677,7 @@ class _Run:
         record = {"tier": best["tier"], "sha256": best["sha256"], "name": best["name"], "source": best.get("source"),
                   "candidate": best.get("candidate"), "unresolved": best["unresolved"], "why": why, "time": _now(),
                   "ranking": [{k: r.get(k) for k in ("name", "sha256", "tier", "public_native", "public_docker",
-                                                    "public_failed", "blocking_count", "Q", "source")} for r in ranked[:8]],
-                  "pool": self.pool_signature()}
+                                                    "public_failed", "blocking_count", "Q", "source")} for r in ranked[:8]]}
         if cand is not None:
             record["entry"] = self.entry(cand, source=best.get("source"))
         if self.shared:
@@ -699,6 +696,7 @@ class _Run:
                 record["registry"] = True
             except Exception as error:  # noqa: BLE001 - recorded; the run's state keeps the choice
                 record["registry_error"] = f"{type(error).__name__}: {error}"
+        record["pool"] = self.pool_signature()  # after the record is saved: unchanged until a new solver appears
         self.st["fallback"] = record
         loud = "LAST RESORT (fails a public case)" if best["tier"] == fallbacks.LAST_RESORT else "FALLBACK"
         self.event("fallback", best["tier"], why=f"{loud}: {best['name']} ({best.get('source')}) "

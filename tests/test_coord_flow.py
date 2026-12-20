@@ -470,6 +470,7 @@ class BaselineTests(unittest.TestCase):
         self.assertEqual((designated["sha256"], designated["tier"]), (chosen["sha256"], "fallback"))
         self.assertTrue(designated["unresolved"])  # e.g. no Docker replay of its public cases
         self.assertEqual(state["decisions"][-1]["kind"], "fallback")
+        self.assertIsNone(coordinator._Run(h.problem, h.ctx).needs_solver())  # nothing new: no second ranking
 
     def test_baseline_release_failure_goes_back_to_a2(self):
         h = Harness(self, overrides={"run": {"docker": True}})
