@@ -60,7 +60,13 @@ helpers and optional keyword arguments.
   `literature` (A1's literature stage; `[literature]` section, defaults to A1's models);
   sub-roles like `a5:verifier` count against `a5`.
 - `fora.llm`: `extract_json(text)`, `extract_code(text)`, `set_responder(fn)`; `chat(...)` for the
-  OpenEvolve workers (they have no Context; record to the job's calls file).
+  OpenEvolve workers (they have no Context; record to the job's calls file). Every answered call records
+  `answered` (the model id the endpoint says answered: an alias or a server-side fallback shows there); a test
+  responder may return `(text, usage)` with `usage["answered_model"]`. Role `audit` (paired runs) is the
+  opposite-model audit of A5's tests (`fora.agents.a5_audit`).
+- `fora.engine.compose(solver, strengthening, loader=)`: `loader` only to reproduce an old release
+  (`engine.LOADERS`: "current", "legacy-1" before commit 78ce7e5); `has_loader(text)`: a source with a
+  `__main__` block is never a solver body and is never composed again.
 - `fora.engine`: `compose(solver, strengthening=None)` → exact `solve.py` text;
   `evaluate(source, cases, slug=, python=, checker=, workers=, keep=)` → `Report` (kept solutions under
   `keep/<case>.json` when `keep` is given); `run_helper(python, script, args, timeout=)` for scripts run in
@@ -174,6 +180,9 @@ Only `validation` (70%) and `adversarial_validation` (30%) cases are scored, aga
 runs/<slug>/<run id>/        state.json, calls.jsonl, literature/ (dossier), a1/, a2/, a5_private/, reviews/C<k>-<n>.json,
                              cases/, solutions/<candidate id>/, evolution/, research/, comparison.json,
                              release/ (solve.py, docker.json, release.json)
+runs/<slug>/<run id>/        a paired run (fora.paired): pin.json, budget.json (both read-only), pinned/ (the incumbent's
+                             exact bytes, candidate and formulation), <track>/ (one coordinator run per track; reviews/AUDIT-<n>
+                             is the audit of A5's tests), final/ (paired.json, the common comparison, C5 of the one winner)
 algorithms/<slug>/solve.py   the released solver (composed source)
 state/memory/*.jsonl         shared research memory; state/memory_private/ (A5); state/usage.jsonl (tokens)
 state/literature/            literature HTTP cache, pacing files, reusable dossiers

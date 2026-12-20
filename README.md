@@ -160,6 +160,20 @@ Track definitions, the cross reviewer (`other-track` or `opposite`) and the cros
 `fora.toml [tracks]`. Each track spends the whole `[budget]`, so a two-track run costs about twice a single
 one in calls and tokens, half of them on Claude.
 
+Paired runs (amendment section 2, rollout P1·4; `fora.toml [paired]`): the same two tracks, each improving TWO
+starting solvers, a copy of the registry's eligible incumbent (bytes and SHA-256 pinned at run start) and a fresh
+solver built without seeing it. One GPT model is pinned for the pair (Astra 6.3; no fallback list); every review must
+be by the other model family. Both tracks close before one common comparison (fora.selection) on the suites their A5
+froze before search; C5 runs on the one winner; the registry publishes it (record:
+`runs/<slug>/<run id>/final/paired.json`; details in
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#paired-runs-amendment-p14-forapairedpy)):
+
+```sh
+starter/.venv/bin/python -m fora.run --paired hoffman1993                 # pin, budget, both tracks, finalize
+starter/.venv/bin/python -m fora.paired finalize hoffman1993 --run-id ID  # the common comparison again
+starter/.venv/bin/python -m fora.paired show hoffman1993 --run-id ID      # the paired record
+```
+
 A6's datasets for one problem on their own (analysis, generator, TRAIN, coverage report; with
 `--incumbent`, the adversarial loop against that solver, which is run but never shown to A6):
 

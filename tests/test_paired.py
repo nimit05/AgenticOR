@@ -342,6 +342,9 @@ class PairedAcceptanceTests(unittest.TestCase):
         self.assertEqual(record["decision"]["released"], "O/fresh")
         key = registry.key_of(h.problem, h.base)
         self.assertEqual(registry.view(h.base, key)["incumbent"], record["decision"]["sha256"])
+        stored = registry.record(h.base, key, record["decision"]["sha256"])
+        self.assertTrue(any(r.startswith("O-fresh-C3-") for r in stored["reviews"]))  # the nominee's review travels
+        self.assertTrue(any(r.startswith("C5-") for r in stored["reviews"]))
         # the original incumbent was never modified: the pinned copy and the registry record keep their bytes
         self.assertEqual(releases.sha256((h.run_dir / "pinned" / "solve.py").read_bytes()), pinned_sha)
         self.assertEqual(releases.sha256(registry.solver_bytes(h.base, key, pinned_sha)), pinned_sha)
