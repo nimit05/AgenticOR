@@ -113,7 +113,8 @@ starter/.venv/bin/python -m fora.coordinator barnhart2000 --phase improve      #
 Options shared by both: `--data DIR`, `--python ALGO_PY` (the algorithm environment's interpreter),
 `--set section.key=value` (any `fora.toml` value; the value is parsed as TOML, nested keys such as
 `budget.calls.a3=50` keep the rest of the table). `fora.run` also takes `--concurrency N` (problems at
-once, default `[run] concurrency`), `--run-id ID` and `--no-docker`.
+once, default `[run] concurrency`; with `--tracks` or `--paired` it counts (problem, track) jobs, and a problem
+starts only when all its tracks can start together), `--run-id ID` and `--no-docker`.
 
 `fora.run` prints a summary table and saves `runs/summary-<time>.json` (`-2`, `-3`, ... when another
 invocation started in the same second; run folders are reserved the same way): per problem the released
@@ -222,6 +223,12 @@ ahead of the monotonic clock by more than 2 s) are repeated, at most twice, and 
 Model calls stop at the deadline too. As a last resort `fora.run` kills a coordinator phase that is still
 running 15 minutes after its unspent budget plus the release reserve (with every process it started and the
 Docker containers working on its run folder) and records the kill in its `state.json`; the other problems go on.
+Ctrl+C (SIGINT, or SIGTERM) stops the whole `fora.run`: every running coordinator is killed the same way, nothing
+further is launched (no next phase, rescue phase, cross step or paired finalize), each stopped run is marked
+`interrupted` in its `state.json`, and `fora.run` exits with code 130. An interrupted problem gets no automatic
+rescue (the user stopped it); `python -m fora.coordinator SLUG --phase rescue --run-id ID` runs the guaranteed chain
+on a single-track run. A paired run's single budget starts when that problem's tracks start, not at launch, so
+problems waiting for a slot keep their whole window.
 
 ## Run layout
 

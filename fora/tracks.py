@@ -52,7 +52,6 @@ from __future__ import annotations
 import argparse
 import json
 import re
-import subprocess
 import sys
 import threading
 import time
@@ -716,30 +715,9 @@ def _run_cross_process(slug: str, run_id: str, *, root: Path, python: str, data:
         command += ["--data", data]
     for item in sets:
         command += ["--set", item]
-    out.parent.mkdir(parents=True, exist_ok=True)
-    prefix = f"[{slug}]"
-    with out.open("a") as saved, subprocess.Popen(command, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                                  text=True, errors="replace", bufsize=1, start_new_session=True,
-                                                  env=dict(__import__("os").environ, PYTHONUNBUFFERED="1")) as process:
-        timer = threading.Timer(timeout, lambda: runner._kill_coordinator(process, out.parent))
-        timer.daemon = True
-        timer.start()
-        with runner._live_lock:
-            runner._live[process.pid] = (process, out.parent)
-        try:
-            assert process.stdout is not None
-            for line in process.stdout:
-                line = line.rstrip("\n")
-                shown = line if line.startswith(prefix) else f"{prefix} {line}"
-                runner._say(shown)
-                saved.write(shown + "\n")
-                saved.flush()
-            code = process.wait()
-        finally:
-            timer.cancel()
-            with runner._live_lock:
-                runner._live.pop(process.pid, None)
-    runner._say(f"{prefix} cross step exited with code {code}")
+    code, how = runner.launch(command, root=root, out=out, prefix=f"[{slug}]", what="cross step", timeout=timeout)
+    runner._say(f"[{slug}] cross step exited with code {code}"
+                + {"watchdog": " (killed by the watchdog)", "interrupt": " (fora.run was interrupted)"}.get(how, ""))
     return code
 
 
