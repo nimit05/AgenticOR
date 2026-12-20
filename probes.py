@@ -12,6 +12,7 @@ from frontieror.run import Workspace, run_docker
 
 from policy import Rejected, VerificationUnavailable, digest, executable, model_source
 
+STRESS_TARGET_CAP = 15000
 SPLITS = {
     "train": ("tiny", "random", "boundary", "medium", "adversarial", "stress"),
     "select": ("random", "adversarial", "stress"),
@@ -231,7 +232,10 @@ def build_cases(problem, image, folder, seed, ids, reply):
             )
         path = directory / "instance.json"
         save(path, item)
-        case = Instance(name, path, min(10, limit) if split == "train" else limit)
+        # Keep quick feedback for small examples. At stress scale a 10s
+        # cutoff can discard a valid solver before the published deadline.
+        quick = split == "train" and sizes[name] < STRESS_TARGET_CAP
+        case = Instance(name, path, min(10, limit) if quick else limit)
         official(problem, image, directory, case, data["witness"], True)
         official(problem, image, directory, case, data["invalid"], False)
         cases[split].append(case)
@@ -247,7 +251,9 @@ def build_cases(problem, image, folder, seed, ids, reply):
                 minimum = max(64, sizes["synthetic-train-tiny"] + 1)
             if scalable and kind == "stress":
                 minimum = max(
-                    512, min(width, 15000), sizes["synthetic-train-medium"] + 1
+                    512,
+                    min(width, STRESS_TARGET_CAP),
+                    sizes["synthetic-train-medium"] + 1,
                 )
             request = {
                 "seed": rng.getrandbits(63),

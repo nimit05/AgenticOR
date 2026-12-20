@@ -48,13 +48,15 @@ Replace the bracketed IDs with the numeric directory names. Resuming rechecks se
 
 ### Recover a failed finalist
 
-The default benchmark stops when a finalist fails a blind or regression check. Within an authorized account allowance, `--recover` permits one fresh search per failed problem. It can be used with `--all` or `--resume`. To pause after checking one problem, add `--until` and its slug.
+The default benchmark stops on a failed problem. Within an authorized account allowance, `--recover` permits one fresh search per problem after an unsuccessful candidate search or a failed blind or regression check. It can be used with `--all` or `--resume`. To pause after checking one problem, add `--until` and its slug.
 
 ```sh
 sh mac-docker.sh --benchmark --resume <id> --recover --until <slug>
 ```
 
 Recovery records the spent calls, failure class and original job in `runs/<slug>/recovery.json` inside the benchmark. The original calls remain charged. One new search can use at most `max_calls` additional requests. This never changes the weekly meter. A fresh plan, generator, validator and candidates must pass the entire pipeline. The failed source cannot win again. No blind measurements or regression inputs enter the prompts. A second failure, incomplete checks, validator disagreement or an account stop blocks further automatic recovery. A paused or incomplete run cannot produce a release.
+
+For development, add `--keep-going` to a full benchmark or resume command to evaluate independent problems after a solver failure or a problem's local call limit. This can spend metered requests on the remaining problems. The benchmark records unresolved problems under `failed` in `report.json`, exits unsuccessfully if any remain and blocks release. Account limits, model outages, missing checks and changed inputs still stop the run. A resume rechecks completed receipts and skips their generation. The option has no effect on ZIP verification.
 
 ## Replay a saved ZIP on this Mac
 
@@ -104,7 +106,7 @@ The default `controller = "adaptive"` uses the same settings and prompts for eve
 | `seeds` and `iterations` | Initial independent approaches followed by adaptive proposal slots. Failed designs leave later slots available for recovery. |
 | `patience` | Stop after this many consecutive slots without a training gain once the proposed families have been explored. |
 | `repairs` | Maximum additional attempts per artifact or proposal. |
-| `shortlist` | Number of training leaders to compare alongside the first feasible design, deduplicated. |
+| `shortlist` | Training leaders to compare alongside the first feasible design. At a quality tie on the cutoff, also keep the fastest candidate from each unrepresented approach. |
 
 The [earlier eight-problem evaluation](docs/harness-evaluation.md) and [Crew calibration](docs/crew-tuning.md) describe the previous workflow. A comparison of controller quality needs repeated runs on matched instances with the same model budget. Each independent benchmark draws new synthetic cases. Comparing raw objectives across different cases would misstate the result.
 

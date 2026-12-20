@@ -17,8 +17,11 @@ from frontieror.tools import Tools
 from adaptive import (
     SOURCE_RULES,
     ModelUnavailable,
+    NoFinalist,
+    ProblemLimit,
     Study,
     check_construction,
+    construction_test,
     diagnosis,
     scale_notes,
     scoring_notes,
@@ -29,6 +32,7 @@ from incumbents import choose, comparison_cases, measure
 from policy import (
     MODULES,
     Rejected,
+    TrainingFailure,
     VerificationUnavailable,
     context_hash,
     digest,
@@ -359,7 +363,9 @@ def repair_prompt(goal, reply, error):
     )
 
 
-def shortlist(population, training, direction, size=DEFAULT_SHORTLIST):
+def shortlist(
+    population, training, direction, size=DEFAULT_SHORTLIST, *, families=None
+):
     """Keep the baseline first and include each of the top training IDs once."""
     if type(size) is not int or size < 1:
         raise Rejected("Shortlist size must be a positive integer")
@@ -369,10 +375,22 @@ def shortlist(population, training, direction, size=DEFAULT_SHORTLIST):
         raise Rejected("Missing training results for a candidate")
     baseline = next(iter(population))
     reference = training[baseline]
-    order = sorted(
-        population, key=lambda k: rank(training[k], reference, direction), reverse=True
-    )
-    return list(dict.fromkeys([baseline, *order[:size]]))
+    scores = {k: rank(training[k], reference, direction) for k in population}
+    order = sorted(population, key=scores.get, reverse=True)
+    keys = list(dict.fromkeys([baseline, *order[:size]]))
+    # A speed tie-break on easy instances must not eliminate an entire
+    # equally scoring strategy before the harder paired comparison.
+    if families is not None and len(order) > size:
+        represented = {families[k] for k in keys}
+        cutoff = scores[order[size - 1]][0]
+        for k in order[size:]:
+            if scores[k][0] < cutoff - 1e-9:
+                break
+            family = families[k]
+            if family not in represented:
+                keys.append(k)
+                represented.add(family)
+    return keys
 
 
 def selection_winner(selection, direction):
@@ -498,11 +516,18 @@ def search(
         trial = Tools(Project(folder / label, [], {}), subset, runner)
         if study:
             study.check_inputs(subset.instances)
-        report = trial.test(code)
+        report = (
+            trial.test(construction_test(code), add_data_loader=False)
+            if split == "construction"
+            else trial.test(code)
+        )
         if study:
             study.check_inputs(subset.instances)
         rows = verified_results(
-            subset, report, feedback=split == "train", specialized=not study
+            subset,
+            report,
+            feedback=split in ("construction", "train"),
+            specialized=not study,
         )
         if study:
             study.validator.verify(folder / label / "independent", subset, report)
@@ -562,7 +587,11 @@ def search(
                     history or tools.project.runs_dir, {problem.slug: executable(code)}
                 ):
                     raise Rejected("Known portal failure for this solver")
-                rows = evaluate(code, "train", f"train-{index}")
+                if study:
+                    stage = "construction"
+                    event[stage] = evaluate(code, stage, f"construction-{index}")
+                stage = "train"
+                rows = evaluate(code, stage, f"train-{index}")
                 event["training"] = rows
             except VerificationUnavailable as error:
                 event["verification_error"] = str(error)
@@ -572,6 +601,13 @@ def search(
                 event["diagnosis"] = diagnosis(error)
                 prompt = repair_prompt(goal, reply, error)
                 if study:
+                    if isinstance(error, TrainingFailure):
+                        event["training_failures"] = study.remember_failures(
+                            error.failures, stage, family
+                        )
+                        prompt += "\nFailed checks by stage: " + json.dumps(
+                            event["training_failures"]
+                        )
                     prompt += "\nFocus this repair on " + event["diagnosis"] + "."
                 parent_hash = event.get("source_sha256")
             else:
@@ -613,17 +649,31 @@ def search(
         filename = (
             "budget-stop.json" if isinstance(error, BudgetStop) else "model-stop.json"
         )
-        write_json(folder / filename, {"reason": str(error)})
+        stop = {"reason": str(error)}
+        if isinstance(error, ProblemLimit):
+            stop["scope"] = "problem"
+        write_json(folder / filename, stop)
         if not population:
             raise
     if not population:
+        if study:
+            raise CandidateFailure("training", "No feasible agent-generated seed")
         raise Rejected("No feasible agent-generated seed")
 
     if study:
-        keys = shortlist(population, training, direction, settings["shortlist"])
-        code = study.select(
-            {k: population[k]["code"] for k in keys}, incumbent, evaluate
+        keys = shortlist(
+            population,
+            training,
+            direction,
+            settings["shortlist"],
+            families={k: p["family"] for k, p in population.items()},
         )
+        try:
+            code = study.select(
+                {k: population[k]["code"] for k in keys}, incumbent, evaluate
+            )
+        except NoFinalist as exc:
+            raise CandidateFailure("selection", exc) from exc
     else:
         winner = select_candidate(
             population,

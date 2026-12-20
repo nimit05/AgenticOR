@@ -186,6 +186,7 @@ def benchmark_project(root, run):
     summary = json.loads((folder / "report.json").read_bytes())
     if (
         summary.get("passed") is not True
+        or summary.get("failed")
         or summary.get("scope") != "all"
         or summary.get("pilot") is not False
         or not summary.get("requested")

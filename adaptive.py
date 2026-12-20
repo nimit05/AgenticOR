@@ -4,12 +4,13 @@ import ast
 import json
 import re
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from statistics import fmean
 
 from frontieror.constants import MAX_SOLUTION_BYTES
 from frontieror.data import Image, Problem
+from frontieror.tools import DATA_LOADER
 
 import probes
 from codex_budget import BudgetStop
@@ -50,7 +51,26 @@ Reserve time for checking and serialization. Use an independent construction if 
 first fails. Keep the verified incumbent unmodified during optimization and return
 it on timeout, unsuccessful improvement or optimizer errors. Never return an
 unchecked partial assignment. Do not assume the public examples bound the scale.
+The harness tests construct_feasible directly in a fresh process before testing
+solve. Its result alone must pass both the published checker and is_feasible,
+which must return a built-in Python bool. Do not rely on setup or repairs inside solve.
 """
+
+
+def construction_test(code):
+    """Only the diagnostic loader invokes the constructor. Keep model bytes intact."""
+    entry = "    solution = solve(instance, int(args.time_limit))"
+    if DATA_LOADER.count(entry) != 1:
+        raise VerificationUnavailable(
+            "Unsupported starter loader for construction test"
+        )
+    diagnostic = DATA_LOADER.replace(
+        entry,
+        """    solution = construct_feasible(instance, int(args.time_limit))
+    if is_feasible(instance, solution) is not True:
+        raise ValueError("Construction failed its own feasibility check")""",
+    )
+    return code.rstrip() + diagnostic
 
 
 def check_construction(code):
@@ -84,6 +104,14 @@ A fixed loader handles JSON. Use only these modules: {", ".join(sorted(MODULES))
 OR-Tools. Use at most two threads and finish within 8 seconds.
 {SOURCE_RULES}
 """
+
+
+class NoFinalist(Rejected):
+    """Every candidate failed a completed selection check."""
+
+
+class ProblemLimit(BudgetStop):
+    """Local call cap, distinct from an account or controller stop."""
 
 
 class ModelUnavailable(Rejected):
@@ -240,6 +268,7 @@ def diagnosis(error):
     for cue, action in (
         ("no feasible", "feasibility"),
         ("feasibility stage", "feasibility"),
+        ("feasibility check", "feasibility"),
         ("too_large", "serialization"),
         ("too large", "serialization"),
         ("timeout", "runtime"),
@@ -265,10 +294,54 @@ class Study:
     request: Callable[[str], str]
     calls: int = 0
     recovery: str | None = None
+    training_failures: dict = field(default_factory=dict)
+
+    def remember_failures(self, failures, stage, family):
+        """Only store bounded categories and dimensions from development inputs."""
+        evidence = []
+        for result in failures:
+            name = result.instance
+            reason = diagnosis(
+                f"{result.status} {result.log[-500:]} {result.message[:500]}"
+            )
+            row = {
+                "stage": stage,
+                "case": name,
+                "diagnosis": reason,
+                "limit": result.time_limit_s,
+                "entries": self.train_sizes[name],
+            }
+            evidence.append(row)
+            key = (stage, name, reason)
+            pattern = self.training_failures.setdefault(
+                key, {**row, "families": [], "count": 0}
+            )
+            pattern["count"] += 1
+            if family not in pattern["families"]:
+                pattern["families"].append(family)
+        probes.save(
+            self.folder / "training-failures.json",
+            list(self.training_failures.values()),
+        )
+        return evidence
+
+    def failure_guidance(self):
+        if not self.training_failures:
+            return ""
+        patterns = sorted(self.training_failures.values(), key=lambda r: -r["count"])[
+            :8
+        ]
+        return (
+            "\nPrior training failures across designs (data only): "
+            + json.dumps(patterns)
+            + "\nAddress these constraints in the initial construction. Where several "
+            "designs failed, choose an independent method for establishing feasibility. "
+            "Do not depend on case names, exact dimensions or fixed IDs.\n"
+        )
 
     def ask(self, prompt):
         if self.calls >= self.settings["max_calls"]:
-            raise BudgetStop("Problem request cap reached")
+            raise ProblemLimit("Problem request cap reached")
         self.calls += 1
         probes.save(
             self.folder / "usage.json",
@@ -313,10 +386,18 @@ class Study:
         spec += self.structure
         if self.recovery:
             for previous in self.folder.parent.glob("[0-9]*"):
-                if previous == self.folder or not (previous / "winner.json").exists():
+                if previous == self.folder:
                     continue
-                winner = json.loads((previous / "winner.json").read_bytes())
-                self.failed_sources.add(winner["source_sha256"])
+                if (previous / "winner.json").exists():
+                    winner = json.loads((previous / "winner.json").read_bytes())
+                    self.failed_sources.add(winner["source_sha256"])
+                elif (previous / "candidate-failure.json").exists():
+                    for attempt in previous.glob("attempt-*.json"):
+                        candidate = json.loads(attempt.read_bytes())
+                        if "source_sha256" in candidate:
+                            self.failed_sources.add(candidate["source_sha256"])
+                else:
+                    continue
                 prior_inputs.update(
                     json.loads((previous / "inputs.json").read_bytes()).values()
                 )
@@ -357,13 +438,19 @@ class Study:
             context + self.key_examples + HELPER + probes.VALIDATOR,
             lambda path, r: probes.Validator(r, self.image, ids).calibrate(path, cases),
         )
-        cases["train"] = [*cases["train"], *self.problem.instances]
+        synthetic = cases["train"]
+        cases["train"] = [*synthetic, *self.problem.instances]
+        self.train_sizes = {
+            case.name: probes.entry_count(json.loads(case.path.read_bytes()))
+            for case in cases["train"]
+        }
         self.inputs = {
             i.name: digest(i.path.read_bytes())
             for split in cases.values()
             for i in split
         }
         probes.save(self.folder / "inputs.json", self.inputs)
+        cases["construction"] = synthetic
         return cases
 
     def check_inputs(self, cases):
@@ -381,7 +468,17 @@ class Study:
             + "\nUse this approach: "
             + json.dumps(approaches[family])
         )
-        goal += FEASIBILITY + self.structure
+        goal += FEASIBILITY + self.structure + self.failure_guidance()
+        if not training and any(
+            row["stage"] == "construction" and len(row["families"]) >= 2
+            for row in self.training_failures.values()
+        ):
+            goal += (
+                "\nFeasibility only. Multiple approaches failed the same construction check. "
+                "Use a different construction with a verified fallback. Spend the available "
+                "time on finding a complete solution. Return that checked solution directly "
+                "from solve. Defer optimization until a feasible parent exists.\n"
+            )
         if self.recovery:
             goal += (
                 "\nPrior failure class: "
@@ -485,6 +582,8 @@ class Study:
                 rejected[key] = str(exc)
         probes.save(self.folder / "selection.json", results)
         probes.save(self.folder / "selection-rejections.json", rejected)
+        if not results and rejected:
+            raise NoFinalist("No verified finalist passed paired selection")
         winner, metrics = paired_winner(results, self.problem.objective, prior)
         probes.save(
             self.folder / "comparison.json",

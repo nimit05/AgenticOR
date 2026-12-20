@@ -14,6 +14,7 @@ from frontieror.data import download_data, load_image
 from frontieror.tools import Tools
 
 import harness
+from adaptive import ProblemLimit
 from docker_replay import docker_runner, previous_failures
 from policy import Rejected, context_hash, digest
 from release import benchmark_folder, checked_source
@@ -25,9 +26,20 @@ def checkpoint(path, summary):
     temp.replace(path)
 
 
-def benchmark(root, slug=None, *, pilot=False, resume=None, recover=False, until=None):
-    if (recover or until) and (slug or pilot):
-        raise Rejected("Recovery and checkpoints require a full benchmark")
+def benchmark(
+    root,
+    slug=None,
+    *,
+    pilot=False,
+    resume=None,
+    recover=False,
+    until=None,
+    keep_going=False,
+):
+    if (recover or until or keep_going) and (slug or pilot):
+        raise Rejected(
+            "Recovery, checkpoints and continued evaluation require a full benchmark"
+        )
     if resume is not None and (pilot or slug):
         raise Rejected("Resume only a full benchmark")
     if pilot and not slug:
@@ -55,7 +67,17 @@ def benchmark(root, slug=None, *, pilot=False, resume=None, recover=False, until
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise Rejected("Benchmark already running") from None
-        run(root, base, settings, slug, pilot, resume is not None, recover, until)
+        run(
+            root,
+            base,
+            settings,
+            slug,
+            pilot,
+            resume is not None,
+            recover,
+            until,
+            keep_going,
+        )
 
 
 def used_calls(tools):
@@ -137,15 +159,27 @@ def allowance(tools, settings):
     return before + cap, data["category"]
 
 
+def request_stopped(job, keep_going):
+    if (job / "model-stop.json").exists():
+        return True
+    stop = job / "budget-stop.json"
+    return stop.exists() and (
+        not keep_going or json.loads(stop.read_bytes()).get("scope") != "problem"
+    )
+
+
 def generate(tools, p, settings, pinned, history, recover):
     while True:
         cap, category = allowance(tools, settings)
         failure = previous_failure(tools)
         if failure:
             if not recover or category is not None:
-                raise Rejected(
-                    "Candidate failed. A fresh, bounded recovery is required or already spent."
+                error = harness.CandidateFailure(
+                    failure["stage"],
+                    "Candidate failed. A fresh, bounded recovery is required or already spent.",
                 )
+                error.category = failure["category"]
+                raise error
             checkpoint(
                 tools.runs_dir / "recovery.json",
                 {
@@ -158,7 +192,9 @@ def generate(tools, p, settings, pinned, history, recover):
             print("Starting independent recovery", p.slug, category, flush=True)
         remaining = cap - used_calls(tools)
         if remaining < 4:
-            raise Rejected("Insufficient remaining requests to restart this problem")
+            raise ProblemLimit(
+                "Insufficient remaining requests to restart this problem"
+            )
         try:
             harness.find_algorithm(
                 p,
@@ -171,6 +207,8 @@ def generate(tools, p, settings, pinned, history, recover):
             return
         except harness.CandidateFailure as exc:
             job = max((tools.runs_dir / "generation").glob("[0-9]*"))
+            if request_stopped(job, keep_going=True):
+                raise Rejected("Request stop recorded during failed search") from exc
             checkpoint(
                 job / "candidate-failure.json",
                 {
@@ -185,7 +223,17 @@ def generate(tools, p, settings, pinned, history, recover):
                 raise
 
 
-def run(root, base, settings, slug, pilot, resume, recover=False, until=None):
+def run(
+    root,
+    base,
+    settings,
+    slug,
+    pilot,
+    resume,
+    recover=False,
+    until=None,
+    keep_going=False,
+):
     print("Benchmark", base, flush=True)
     project = Project(base, [], {})
     path = base / "report.json"
@@ -233,6 +281,12 @@ def run(root, base, settings, slug, pilot, resume, recover=False, until=None):
         summary["completed"] = prior["completed"]
         if not summary["completed"].keys() <= set(summary["requested"]):
             raise Rejected("Unexpected completed problem")
+    summary["failed"] = prior.get("failed", {}) if resume else {}
+    if (
+        not summary["failed"].keys()
+        <= set(summary["requested"]) - summary["completed"].keys()
+    ):
+        raise Rejected("Inconsistent failed problem records")
     checkpoint(path, summary)
     for p in problems:
         tools = Tools(project, p, runner, print)
@@ -242,7 +296,20 @@ def run(root, base, settings, slug, pilot, resume, recover=False, until=None):
             checkpoint(path, summary)
             if tools.algorithm_folder.exists():
                 raise Rejected("Unrecorded algorithm in isolated benchmark")
-            generate(tools, p, settings, pinned, root.runs_dir, recover)
+            try:
+                generate(tools, p, settings, pinned, root.runs_dir, recover)
+            except (harness.CandidateFailure, ProblemLimit) as exc:
+                summary["failed"][p.slug] = (
+                    {"stage": exc.stage, "category": exc.category}
+                    if isinstance(exc, harness.CandidateFailure)
+                    else {"stage": "requests", "category": "problem cap"}
+                )
+                summary.pop("active", None)
+                checkpoint(path, summary)
+                if not keep_going or p.slug == until:
+                    raise
+                print("Unresolved", p.slug, summary["failed"][p.slug], flush=True)
+                continue
         source = checked_source(project, p, image)
         if previous_failures(root.runs_dir, {p.slug: source}):
             raise Rejected("Prior portal failure")
@@ -263,13 +330,19 @@ def run(root, base, settings, slug, pilot, resume, recover=False, until=None):
                 return
             continue
         summary["completed"][p.slug] = record
+        summary["failed"].pop(p.slug, None)
+        summary.pop("active", None)
         checkpoint(path, summary)
         if p.slug == until and len(summary["completed"]) < len(problems):
             print("Stopped at verified checkpoint", p.slug, flush=True)
             return
-        if (job / "budget-stop.json").exists() or (job / "model-stop.json").exists():
+        if request_stopped(job, keep_going):
             raise Rejected("Request stop recorded. No additional problem will start.")
     summary.pop("active", None)
+    if summary["failed"] or len(summary["completed"]) != len(problems):
+        raise Rejected(
+            "Benchmark incomplete. Unresolved problems: " + ", ".join(summary["failed"])
+        )
     summary["passed"] = True
     checkpoint(path, summary)
     print("Completed", path)
@@ -288,6 +361,11 @@ if __name__ == "__main__":
         help="Allow one new search after a confirmed failed finalist",
     )
     parser.add_argument("--until", help="Pause after verifying this problem")
+    parser.add_argument(
+        "--keep-going",
+        action="store_true",
+        help="Development only. Continue other problems after a confirmed solver failure or local call cap.",
+    )
     args = parser.parse_args()
     root = load_project()
     load_env(root.root)
@@ -298,4 +376,5 @@ if __name__ == "__main__":
         resume=args.resume,
         recover=args.recover,
         until=args.until,
+        keep_going=args.keep_going,
     )

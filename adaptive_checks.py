@@ -65,6 +65,10 @@ def solve(instance, time_limit_s):
         return answer
     raise ValueError("Invalid")"""
 BEST = FIRST.replace(" - 1", "")
+# solve can recover a correct answer even though its initial construction is invalid.
+BROKEN = FIRST.replace(" - 1", " + 1").replace(
+    'raise ValueError("Invalid")', "return {'x':0, 'objective_value':0}"
+)
 FIXTURES = [json.dumps(PLAN), GENERATOR, VALIDATOR, FIRST, BEST]
 CHECKER = """
 import json,sys
@@ -113,10 +117,17 @@ def smoke():
     tools = Tools(project, problem, runner, print)
     with (
         patch.dict(os.environ, ENV),
-        patch("harness.ask", side_effect=FIXTURES),
+        patch("harness.ask", side_effect=[*FIXTURES[:3], BROKEN, FIRST, BEST]),
         patch("harness.parent_for", side_effect=AssertionError),
     ):
-        harness.find_algorithm(problem, tools, BUDGET)
+        harness.find_algorithm(problem, tools, BUDGET | {"seeds": 3})
+    (attempt,) = directory.rglob("attempt-0.json")
+    event = json.loads(attempt.read_bytes())
+    if "training" in event or not any(
+        f["stage"] == "construction" and f["diagnosis"] == "feasibility"
+        for f in event.get("training_failures", [])
+    ):
+        raise RuntimeError("Broken constructor escaped independent evaluation")
     if checked_source(project, problem, runner.image) != executable(BEST):
         raise RuntimeError("Failed to promote the stronger toy candidate")
     print(
@@ -151,7 +162,7 @@ class AdaptiveTests(unittest.TestCase):
 
     def run_candidate(self, algorithm, problem, instance, keep):
         self.cases.append(instance.name)
-        value = 1 if (algorithm / "solve.py").read_bytes() == executable(FIRST) else 2
+        value = 1 if (algorithm / "solve.py").read_text().startswith(FIRST) else 2
         keep.mkdir(parents=True)
         probes.save(keep / "solution.json", {"x": value, "objective_value": value})
         return InstanceResult(
@@ -197,7 +208,7 @@ class AdaptiveTests(unittest.TestCase):
         self.assertEqual(self.generate(), executable(BEST))
         self.assertEqual(self.checker.call_count, 22)
         for kind in ("medium", "adversarial", "stress"):
-            self.assertEqual(self.cases.count("synthetic-train-" + kind), 2)
+            self.assertEqual(self.cases.count("synthetic-train-" + kind), 4)
         self.assertEqual(self.ask.call_count, 5)
         self.sample.assert_not_called()
         self.assertEqual(self.cases.count("synthetic-select-stress"), 4)
@@ -269,6 +280,25 @@ class AdaptiveTests(unittest.TestCase):
                 signatures.add(signature)
         self.assertGreater(sizes["large-pairs"], 100000)
         self.assertGreater(sizes["rare-link"], 27000)
+
+    def test_only_small_development_inputs_get_a_short_deadline(self):
+        def large(folder, code, payload, image):
+            answer = self.helper(folder, code, payload, image)
+            if code == GENERATOR and payload["kind"] == "stress":
+                answer["instance"]["items"] = list(range(probes.STRESS_TARGET_CAP))
+            return answer
+
+        self.helpers.side_effect = large
+        problem = replace(
+            self.p, instances=[replace(self.p.instances[0], time_limit_s=60)]
+        )
+        splits = probes.build_cases(
+            problem, self.image, self.root, 42, ["C1"], GENERATOR
+        )
+        limits = {i.name: i.time_limit_s for cases in splits.values() for i in cases}
+        self.assertEqual(limits["synthetic-train-stress"], 60)
+        self.assertEqual(limits["synthetic-train-tiny"], 10)
+        self.assertEqual(limits["synthetic-blind-boundary"], 60)
 
     def test_recovery_runs_new_search_once_and_preserves_evidence(self):
         def fail_once(algorithm, problem, instance, keep):
@@ -401,6 +431,117 @@ class AdaptiveTests(unittest.TestCase):
         with self.assertRaisesRegex(VerificationUnavailable, "repeated"):
             benchmark.generate(self.tools, self.p, BUDGET, self.runner, self.root, True)
         self.assertFalse(self.tools.algorithm_folder.exists())
+
+    def test_eight_problem_development_queue_and_recovery(self):
+        root = Project(
+            self.root,
+            [],
+            {"entry": "harness:find_algorithm", "controller": "adaptive", **BUDGET},
+        )
+        problems = [replace(self.p, slug=f"toy-{i}") for i in range(8)]
+
+        def fail_one(algorithm, problem, instance, keep):
+            result = self.run_candidate(algorithm, problem, instance, keep)
+            if problem.slug == "toy-4" and instance.name == "held-out":
+                return replace(result, status="crash", log="No feasible assignment")
+            return result
+
+        self.runner.run.side_effect = fail_one
+        self.ask.side_effect = FIXTURES * 8
+        with (
+            patch.dict(os.environ, FRONTIEROR_MODEL_KEY="fixture-key"),
+            patch.object(benchmark, "download_data", return_value=problems),
+            patch.object(benchmark, "load_image", return_value=self.image),
+            patch.object(benchmark, "docker_runner", return_value=(self.runner, {})),
+            patch(
+                "harness.regression_cases",
+                return_value=[replace(self.p.instances[0], name="held-out")],
+            ),
+        ):
+            with self.assertRaises(harness.CandidateFailure):
+                benchmark.benchmark(root)
+            (run,) = (root.runs_dir / "benchmarks").iterdir()
+            report = run / "report.json"
+            self.assertEqual(len(json.loads(report.read_bytes())["completed"]), 4)
+            with self.assertRaisesRegex(Rejected, "incomplete"):
+                benchmark.benchmark(root, resume=run.name, keep_going=True)
+            summary = json.loads(report.read_bytes())
+            self.assertFalse(summary["passed"])
+            self.assertNotIn("active", summary)
+            self.assertEqual(len(summary["completed"]), 7)
+            self.assertEqual(
+                summary["failed"],
+                {"toy-4": {"stage": "regression", "category": "feasibility"}},
+            )
+            self.assertEqual(self.ask.call_count, 40)
+            with self.assertRaises(Rejected):
+                release.benchmark_project(root, run.name)
+            self.runner.run.side_effect = self.run_candidate
+            self.ask.side_effect = [*FIXTURES[:4], BEST + "\n# independent retry"]
+            with patch("harness.secrets.randbits", return_value=2026):
+                benchmark.benchmark(root, resume=run.name, recover=True)
+            _, completed = release.benchmark_project(root, run.name)
+            self.assertEqual(len(completed), 8)
+            self.assertEqual(self.ask.call_count, 45)
+            self.assertEqual(json.loads(report.read_bytes())["failed"], {})
+
+    def test_development_queue_stops_on_global_errors(self):
+        problems = [self.p, replace(self.p, slug="should-not-start")]
+        for error in (
+            VerificationUnavailable("checker"),
+            harness.BudgetStop("account"),
+            adaptive.ModelUnavailable("transport"),
+        ):
+            with (
+                self.subTest(error=error),
+                patch.object(benchmark, "download_data", return_value=problems),
+                patch.object(benchmark, "load_image", return_value=self.image),
+                patch.object(
+                    benchmark, "docker_runner", return_value=(self.runner, {})
+                ),
+                patch.object(benchmark, "generate", side_effect=error) as generate,
+                self.assertRaises(type(error)),
+            ):
+                benchmark.run(
+                    self.project, self.root, BUDGET, None, False, False, keep_going=True
+                )
+            self.assertEqual(generate.call_count, 1)
+
+    def test_partial_search_continues_only_for_a_local_cap(self):
+        problems = [self.p, replace(self.p, slug="next")]
+        with (
+            patch.object(benchmark, "download_data", return_value=problems),
+            patch.object(benchmark, "load_image", return_value=self.image),
+            patch.object(benchmark, "docker_runner", return_value=(self.runner, {})),
+        ):
+            self.ask.side_effect = [*FIXTURES[:4], harness.BudgetStop("account")]
+            account = self.root / "account"
+            account.mkdir()
+            with self.assertRaisesRegex(Rejected, "Request stop recorded"):
+                benchmark.run(
+                    self.project, account, BUDGET, None, False, False, keep_going=True
+                )
+            self.assertEqual(self.ask.call_count, 5)
+            report = json.loads((account / "report.json").read_bytes())
+            self.assertEqual(list(report["completed"]), [self.p.slug])
+            self.assertFalse(report["passed"])
+            local = self.root / "local"
+            local.mkdir()
+            self.ask.side_effect = FIXTURES[:4] * 2
+            benchmark.run(
+                self.project,
+                local,
+                BUDGET | {"max_calls": 4},
+                None,
+                False,
+                False,
+                keep_going=True,
+            )
+            report = json.loads((local / "report.json").read_bytes())
+            self.assertTrue(report["passed"])
+            self.assertEqual(self.ask.call_count, 13)
+            for entry in report["completed"].values():
+                self.assertEqual(entry["usage"], {"calls": 4, "cap": 4})
 
     def test_isolated_benchmark_and_review_share_only_verified_outputs(self):
         root = Project(
@@ -753,6 +894,78 @@ class AdaptiveTests(unittest.TestCase):
         self.runner.run.side_effect = fail
         self.assertEqual(self.generate(seeds=1, repairs=1), executable(BEST))
         self.assertIn("feasibility", self.ask.call_args.args[1])
+
+    def test_shortlist_preserves_only_distinct_tied_families(self):
+        families = dict(zip("abcdefg", [0, 1, 0, 2, 2, 3, 4]))
+        training = {
+            k: {
+                "case": {"objective": 11 if k == "g" else 10, "limit": 10, "seconds": i}
+            }
+            for i, k in enumerate(families)
+        }
+        self.assertEqual(
+            harness.shortlist(families, training, "minimize", 3, families=families),
+            list("abcdf"),
+        )
+        self.assertEqual(
+            harness.shortlist(families, training, "minimize", 3), list("abc")
+        )
+
+    def test_construction_failures_change_future_designs_without_log_leakage(self):
+        def fail(algorithm, problem, instance, keep):
+            r = self.run_candidate(algorithm, problem, instance, keep)
+            if r.objective == 1:
+                if instance.name.endswith("stress"):
+                    return replace(
+                        r, status="crash", log="PRIVATE-LOG No feasible assignment"
+                    )
+                if instance.name.endswith("random"):
+                    return replace(r, wall_s=r.time_limit_s + 0.1)
+            return r
+
+        self.runner.run.side_effect = fail
+        self.ask.side_effect = [
+            *FIXTURES[:4],
+            FIRST + "\n# repair",
+            FIRST + "\n# second",
+            FIRST + "\n# retry",
+            BEST,
+        ]
+        self.assertEqual(self.generate(seeds=3, repairs=1), executable(BEST))
+        repair = self.ask.call_args_list[4].args[1]
+        self.assertIn("PRIVATE-LOG", repair)
+        self.assertIn("time budget", repair)
+        self.assertIn("synthetic-train-stress", repair)
+        self.assertIn("synthetic-train-random", repair)
+        last = self.ask.call_args.args[1]
+        self.assertIn("Feasibility only", last)
+        self.assertNotIn("PRIVATE-LOG", last)
+        self.assertNotIn("synthetic-blind", last)
+        self.assertNotIn("synthetic-select", last)
+        self.assertEqual(self.cases.count("public"), 2)
+        (evidence,) = self.root.rglob("training-failures.json")
+        records = json.loads(evidence.read_bytes())
+        self.assertEqual({r["diagnosis"] for r in records}, {"feasibility", "runtime"})
+        self.assertTrue(
+            all(r["families"] == [0, 1] and r["count"] == 4 for r in records)
+        )
+
+    def test_docker_failure_blocks_repair_across_entire_batch(self):
+        def fail(algorithm, problem, instance, keep):
+            r = self.run_candidate(algorithm, problem, instance, keep)
+            return replace(
+                r,
+                status="crash",
+                message="Exited with code 125"
+                if instance.name.endswith("stress")
+                else "Exited with code 1",
+            )
+
+        self.runner.run.side_effect = fail
+        with self.assertRaises(VerificationUnavailable):
+            self.generate(repairs=1)
+        self.assertEqual(self.ask.call_count, 4)
+        self.assertFalse(list(self.root.rglob("training-failures.json")))
 
 
 if __name__ == "__main__":
