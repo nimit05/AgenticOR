@@ -27,9 +27,23 @@ SHA-256:
                                                            eligible, with its tier and unresolved failures
     <registry>/<slug>/<key id>/history.jsonl               every publish / eligible / suspend / rollback event
     <registry>/<slug>/<key id>/regression/                 witnesses of confirmed failures (cases.json + files):
-                                                           every rollback target is rechecked against them
+                                                           every rollback target is rechecked against them. One
+                                                           row per CANONICAL input (fora.suites.hashes: key order,
+                                                           file name and integral floats ignored), with the
+                                                           checker version, the published checker's verdict on
+                                                           the feasible solution, the origin and `failed_by` (the
+                                                           exact hashes with a recorded failure on it)
+    <registry>/<slug>/<key id>/candidates.json             MUTABLE, under the key's lock: archived solvers
+                                                           AWAITING QUALIFICATION and QUALIFIED ones (issue 03);
+                                                           never eligible through import
+    <registry>/<slug>/<key id>/provenance.json             MUTABLE: every archive, submission and ledger a hash
+                                                           was found in (retrospective; never read by a ranker)
+    <registry>/<slug>/exposure/<spec id>/exposure.json     evaluator-only exposure records of the problem
+                                                           specification, shared by every worktree (fora.suites)
     <registry>/packages.json                               staged submission packages (fora.submission) and
                                                            their validity
+    <registry>/inventory.json                              every archived hash seen by an import and its
+                                                           disposition (imported awaiting, duplicate, excluded)
 
 Eligibility is separate from release history: a record stays forever; a SUSPENDED hash never becomes eligible
 again (a failed repair cannot restore it; the same bytes would fail the same witness). The FALLBACK tier only makes
@@ -38,15 +52,40 @@ is designated `fallback` (it passes every public case) or `last-resort` (it does
 listed; it is never eligible, never ranked as an incumbent, and a publication or rollback supersedes it. Publication is atomic:
 it names the eligibility token (generation and incumbent) its comparison saw and fails with Conflict when anything
 changed meanwhile (a concurrent update requires a new comparison). A rollback names a recheck of the target
-against the current regression suite.
+against the current regression suite. A hash with a recorded failure on a current regression case (`failed_by`) is
+never published, made eligible, rolled back to or qualified, whatever a later recheck says.
+
+Archived solvers (issue 03) enter as candidates AWAITING QUALIFICATION (import_candidate): exact bytes and
+provenance, no eligibility change, no token change. qualify() admits one to comparisons after a passing recheck of
+its bytes against the CURRENT regression suite (and bumps the generation: the contender set changed, so a running
+comparison must restart). contenders() is the one listing a comparison uses for historical versions: every eligible
+non-incumbent hash and every qualified candidate, each exactly once. Only a comparison win and C5 then publish one.
+Historical portal scores are never recorded where a ranker reads (provenance.json is retrospective only).
+
+API other modules rely on (stable): view, eligible, contenders, regression_cases, regression_suite (cases + the
+rows whose files are missing), failures, suspend, add_regressions, qualify, awaiting, publish, rollback.
 
 CLI (starter/.venv/bin/python -m fora.registry ...):
     where                                         the registry folder
-    list [SLUG ...]                               keys, incumbents, eligible and suspended hashes
+    list [SLUG ...]                               keys, incumbents, eligible, suspended, awaiting and qualified
     show SLUG [SHA]  [--data DIR]                 one record (default: the incumbent of the current key)
     history SLUG [--data DIR]                     the events of the current key
-    import-ledger SRC [--runs DIR] [--data DIR] [--worktree NAME]
-                                                  import a per-worktree state/releases folder (migration)
+    regressions SLUG [--data DIR]                 the key's regression suite (origin, checker verdict, failed_by)
+    import-ledger SRC [--runs DIR] [--data DIR] [--worktree NAME] [--awaiting]
+                                                  import a per-worktree state/releases folder (migration): restores
+                                                  the inputs of recorded failures as regression cases (verified by
+                                                  the published checker); --awaiting imports ANOTHER worktree's
+                                                  versions as candidates awaiting qualification instead
+    import-package DIR --label TEXT [--manifest FILE] [--data DIR]
+                                                  an archived submission (algorithms/<slug>/solve.py + manifest):
+                                                  every solver as a candidate awaiting qualification
+    import-file SLUG FILE --label TEXT [--exclude WHY] [--data DIR]
+                                                  one archived solver file (or record its exclusion)
+    inventory [--report FILE]                     every archived hash and its disposition
+    replay SLUG SHA [SHA ...] [--suspend] [--data DIR]
+                                                  run recorded bytes on the regression suite natively with the
+                                                  published checker; record failures against the hash (--suspend
+                                                  suspends a hash with a confirmed feasibility failure)
     suspend SLUG SHA --why TEXT [--data DIR]      suspend a hash by hand (confirmed failure found outside a run)
 """
 
@@ -71,6 +110,11 @@ FALLBACK = "fallback.json"
 FALLBACK_TIERS = ("fallback", "last-resort")
 HISTORY = "history.jsonl"
 PACKAGES = "packages.json"
+CANDIDATES = "candidates.json"
+PROVENANCE = "provenance.json"
+INVENTORY = "inventory.json"
+AWAITING, QUALIFIED = "awaiting", "qualified"
+KIT_FILE = "a5_private/coordinator-kit.json"  # a run's frozen kit (fora.coordinator KIT): failing cases resolve here
 
 
 class Conflict(RuntimeError):
@@ -211,15 +255,18 @@ def token(data: dict) -> str:
 
 def view(settings, key: dict) -> dict:
     """The key's eligibility now: {"key_id", "generation", "incumbent", "eligible": [sha...], "suspended": {sha:
-    reason}, "token", "regression": count}."""
+    reason}, "token", "regression": count, "awaiting": [sha...], "qualified": [sha...]}."""
     folder = home(settings, key)
     data = _eligibility(folder)
     designated = _read_json(folder / FALLBACK, {}) or {}
+    cands = _candidates(folder)
     return {"key_id": key_id(key), "generation": data["generation"], "incumbent": data["incumbent"],
             "eligible": sorted(data["eligible"]), "suspended": dict(data["suspended"]), "token": token(data),
             "regression": len(_read_json(folder / "regression" / "cases.json", [])),
             "known": (folder / ELIGIBILITY).is_file(),
-            "fallback": designated.get("sha256") if designated.get("active", True) else None}
+            "fallback": designated.get("sha256") if designated.get("active", True) else None,
+            "awaiting": sorted(s for s, c in cands.items() if c.get("status") == AWAITING),
+            "qualified": sorted(s for s, c in cands.items() if c.get("status") == QUALIFIED)}
 
 
 def eligible(settings, key: dict) -> list[tuple[str, dict]]:
@@ -228,6 +275,35 @@ def eligible(settings, key: dict) -> list[tuple[str, dict]]:
     rows = [(sha, info) for sha, info in data["eligible"].items()
             if sha != data["incumbent"] and sha not in data["suspended"]]
     return sorted(rows, key=lambda row: -float((row[1] or {}).get("since") or 0.0))
+
+
+def contenders(settings, key: dict, *, exclude=()) -> list[tuple[str, dict]]:
+    """The historical versions a comparison considers (amendment section 1; issue 03), each EXACTLY ONCE: every
+    eligible hash that is not the incumbent (most recently eligible first), then every QUALIFIED archived candidate
+    whose qualification saw the current regression suite (earliest qualified first). Never a suspended hash, never
+    one with a recorded failure on the current regression suite, never one in `exclude` (e.g. the comparison's own
+    nominees and control). Candidates awaiting qualification are never listed. info: the eligibility or candidate
+    entry plus "status" ("eligible" | "qualified")."""
+    folder = home(settings, key)
+    data = _eligibility(folder)
+    blocked = _failed_hashes(folder)
+    taken = set(exclude) | set(data["suspended"]) | blocked | ({data["incumbent"]} if data["incumbent"] else set())
+    out = []
+    for sha, info in eligible(settings, key):
+        if sha not in taken:
+            taken.add(sha)
+            out.append((sha, dict(info or {}) | {"status": "eligible"}))
+    size = len(_read_json(folder / "regression" / "cases.json", []))
+    rows = sorted(((s, c) for s, c in _candidates(folder).items() if c.get("status") == QUALIFIED),
+                  key=lambda r: float((r[1].get("qualification") or {}).get("time") or 0.0))
+    for sha, entry in rows:
+        if sha in taken or sha in data["eligible"]:
+            continue
+        if int((entry.get("qualification") or {}).get("regression", -1)) != size:
+            continue  # qualified against an older regression suite: requalify first
+        taken.add(sha)
+        out.append((sha, dict(entry) | {"status": "qualified", "why": entry.get("why")}))
+    return out
 
 
 def _save_eligibility(folder: Path, data: dict, key: dict) -> None:
@@ -330,8 +406,12 @@ def save_record(settings, key: dict, data: bytes, *, info: dict, evidence: dict 
         existing = record(settings, key, sha)
         if existing is not None:
             solver_bytes(settings, key, sha)
-            attach(settings, key, sha, "record", {"info": info, "evidence": sorted(evidence or {}),
-                                                   "defects": defects or []}, _locked=True)
+            same = (existing.get("info") == json.loads(json.dumps(info, default=str))
+                    and set(evidence or {}) <= set(existing.get("evidence") or [])
+                    and list(existing.get("defects") or []) == json.loads(json.dumps(list(defects or []), default=str)))
+            if not same:  # a repeated migration of the same version adds nothing
+                attach(settings, key, sha, "record", {"info": info, "evidence": sorted(evidence or {}),
+                                                       "defects": defects or []}, _locked=True)
             return existing
         tmp = folder.with_name(f".{sha}.{os.getpid()}.tmp")
         shutil.rmtree(tmp, ignore_errors=True)
@@ -376,24 +456,47 @@ def attach(settings, key: dict, sha: str, what: str, data, *, _locked: bool = Fa
 # ------------------------------------------------------------------------------------------ transitions
 
 
+def _candidates(folder: Path) -> dict:
+    data = _read_json(folder / CANDIDATES, {})
+    return data if isinstance(data, dict) else {}
+
+
+def _refuse_blocked(key: dict, folder: Path, data: dict, sha: str, what: str) -> None:
+    """Refused: a suspended hash, or one with a recorded failure on a current regression case (`failed_by`)."""
+    if sha in data["suspended"]:
+        raise Refused(f"{key['problem']}: {sha[:12]} is suspended and cannot {what}: "
+                      f"{data['suspended'][sha].get('why')}")
+    failed = failures(None, None, sha, _folder=folder)
+    if failed:
+        raise Refused(f"{key['problem']}: {sha[:12]} has a recorded failure on regression case(s) "
+                      f"{[f['name'] for f in failed]} and cannot {what}")
+
+
 def publish(settings, key: dict, sha: str, *, expected: str, why: str, actor: str = "coordinator",
             claim: str | None = None) -> dict:
     """Make a recorded hash the incumbent, atomically: `expected` is the token the comparison saw (view()
-    ["token"]); any change since then raises Conflict. A suspended or unrecorded hash is Refused."""
+    ["token"]); any change since then raises Conflict. A suspended or unrecorded hash, one with a recorded failure
+    on the regression suite, or an archived candidate still AWAITING qualification is Refused."""
     folder = home(settings, key)
     with locked(settings, key):
         data = _eligibility(folder)
         if token(data) != expected:
             raise Conflict(f"{key['problem']}: the registry changed since the comparison (now {token(data)}, "
                            f"the comparison saw {expected}): a new comparison is required")
-        if sha in data["suspended"]:
-            raise Refused(f"{key['problem']}: {sha[:12]} is suspended: {data['suspended'][sha].get('why')}")
+        _refuse_blocked(key, folder, data, sha, "be published")
         if record(settings, key, sha) is None:
             raise Refused(f"{key['problem']}: no record of {sha[:12]}: save_record first")
+        cands = _candidates(folder)
+        if (cands.get(sha) or {}).get("status") == AWAITING:
+            raise Refused(f"{key['problem']}: {sha[:12]} is an archived candidate awaiting qualification: it is "
+                          "never published through import; qualify it and let a comparison and C5 decide")
         previous = data["incumbent"]
         data["eligible"][sha] = {"since": data["eligible"].get(sha, {}).get("since", _now()), "why": why}
         data["incumbent"] = sha
         _save_eligibility(folder, data, key)
+        if sha in cands:
+            cands[sha] |= {"status": "published", "published": {"time": _now(), "why": why}}
+            _write_json(folder / CANDIDATES, cands)
         _history(folder, "publish", sha=sha, replaces=previous, why=why, actor=actor, claim=claim,
                  generation=data["generation"])
         _supersede_fallback(folder, f"{sha[:12]} published")
@@ -401,14 +504,18 @@ def publish(settings, key: dict, sha: str, *, expected: str, why: str, actor: st
 
 
 def add_eligible(settings, key: dict, sha: str, *, why: str, actor: str = "coordinator") -> dict:
-    """A verified version that is not published (kept out): eligible as a rollback target."""
+    """A verified version that is not published (kept out): eligible as a rollback target. Refused for a suspended
+    hash, an unrecorded one, one with a recorded failure on the regression suite and an archived candidate still
+    awaiting qualification (never eligible through import; a qualified one may be kept out after its C5)."""
     folder = home(settings, key)
     with locked(settings, key):
         data = _eligibility(folder)
-        if sha in data["suspended"]:
-            raise Refused(f"{key['problem']}: {sha[:12]} is suspended: {data['suspended'][sha].get('why')}")
+        _refuse_blocked(key, folder, data, sha, "become eligible")
         if record(settings, key, sha) is None:
             raise Refused(f"{key['problem']}: no record of {sha[:12]}")
+        if (_candidates(folder).get(sha) or {}).get("status") == AWAITING:
+            raise Refused(f"{key['problem']}: {sha[:12]} is an archived candidate awaiting qualification: never "
+                          "eligible through import")
         if sha not in data["eligible"]:
             data["eligible"][sha] = {"since": _now(), "why": why}
             _save_eligibility(folder, data, key)
@@ -416,93 +523,259 @@ def add_eligible(settings, key: dict, sha: str, *, why: str, actor: str = "coord
     return view(settings, key)
 
 
-def _add_regression(folder: Path, witnesses: list) -> list[str]:
-    """Copy witness cases (fora.types.Case or dicts) into the key's regression suite (deduplicated by content)."""
+# ------------------------------------------------------------------------------------------ regression suite
+
+
+def _canonical(path: Path) -> tuple[str, str] | None:
+    """(exact, loose) canonical hashes of an instance file (fora.suites.hashes), None when it is not JSON."""
+    from fora import suites
+
+    return suites.hashes(path)
+
+
+def _located(folder: Path, raw) -> Path | None:
+    """A stored regression file: its recorded path, else the same name in this registry's regression folder (a
+    copied or moved registry keeps working). None when neither exists."""
+    if not raw:
+        return None
+    path = Path(str(raw))
+    if path.is_file():
+        return path
+    local = folder / "regression" / path.name
+    return local if local.is_file() else None
+
+
+def _regression_rows(folder: Path) -> list[dict]:
+    rows = _read_json(folder / "regression" / "cases.json", [])
+    return rows if isinstance(rows, list) else []
+
+
+def _row_identity(folder: Path, row: dict) -> str:
+    """The canonical input hash of a row (rows written before canonical hashing are hashed from their file)."""
+    if row.get("canonical"):
+        return row["canonical"]
+    path = _located(folder, row.get("path"))
+    found = _canonical(path) if path else None
+    return found[0] if found else str(row.get("content") or row.get("name"))
+
+
+def _failed_hashes(folder: Path) -> set[str]:
+    return {f.get("sha256") for row in _regression_rows(folder) for f in row.get("failed_by") or [] if f.get("sha256")}
+
+
+def _add_regression(folder: Path, witnesses: list, *, failed_by: str | None = None, why: str = "",
+                    actor: str = "") -> dict:
+    """Copy witness cases (fora.types.Case or dicts) into the key's regression suite, one row per CANONICAL input
+    (a renamed or key-reordered copy of a known input adds nothing; its name is kept as an alias). `failed_by`: the
+    exact hash whose confirmed failure these cases witness (recorded on the row, also for inputs already present).
+    A dict item may carry "registry": {"checker", "verified", "origin"} (the migration's resolved evidence).
+    Returns {"added": [names], "noted": [names whose failed_by grew], "present": [names], "skipped": [why]}."""
     index_path = folder / "regression" / "cases.json"
-    index = _read_json(index_path, [])
-    seen = {row.get("content") for row in index}
-    added = []
+    index = _regression_rows(folder)
+    by_id = {_row_identity(folder, row): row for row in index}
+    out = {"added": [], "noted": [], "present": [], "skipped": []}
+    changed = False
     for item in witnesses or []:
-        row = item.to_dict() if hasattr(item, "to_dict") else dict(item)
-        source = Path(str(row.get("path") or ""))
+        row_in = item.to_dict() if hasattr(item, "to_dict") else dict(item)
+        meta = dict(row_in.pop("registry", None) or {})
+        source = Path(str(row_in.get("path") or ""))
         if not source.is_file():
+            out["skipped"].append(f"{row_in.get('name')}: input file missing ({source})")
             continue
-        content = sha256(source.read_bytes())
-        if content in seen:
-            continue
-        name = f"reg-{content[:12]}"
-        target = folder / "regression" / f"{name}.json"
-        _write(target, source.read_bytes())
-        expected = dict(row.get("expected") or {})
-        witness = expected.get("witness")
-        if witness and Path(str(witness)).is_file():
-            copy = folder / "regression" / f"{name}.witness.json"
-            _write(copy, Path(str(witness)).read_bytes())
-            expected["witness"] = str(copy)
-        index.append({"name": name, "path": str(target), "time_limit": int(row.get("time_limit") or 60),
-                      "kind": "regression", "reference": None, "expected": expected or None,
-                      "source": row.get("name"), "content": content})
-        seen.add(content)
-        added.append(name)
-    if added:
+        raw = source.read_bytes()
+        digest = _canonical(source)
+        identity = digest[0] if digest else sha256(raw)
+        row = by_id.get(identity)
+        if row is None:
+            name = f"reg-{identity[:12]}"
+            target = folder / "regression" / f"{name}.json"
+            _write(target, raw)
+            expected = dict(row_in.get("expected") or {})
+            witness = expected.get("witness")
+            if witness and Path(str(witness)).is_file():
+                copy = folder / "regression" / f"{name}.witness.json"
+                _write(copy, Path(str(witness)).read_bytes())
+                expected["witness"] = str(copy)
+            row = {"name": name, "path": str(target), "time_limit": int(row_in.get("time_limit") or 60),
+                   "kind": "regression", "reference": None, "expected": expected or None,
+                   "source": row_in.get("name"), "content": sha256(raw), "canonical": identity,
+                   "loose": digest[1] if digest else None, "checker": meta.get("checker"),
+                   "verified": meta.get("verified"), "origin": meta.get("origin"), "aliases": [],
+                   "failed_by": [], "added": _now(), "actor": actor or None}
+            index.append(row)
+            by_id[identity] = row
+            out["added"].append(name)
+            changed = True
+        else:
+            out["present"].append(row["name"])
+            alias = row_in.get("name")
+            if alias and alias != row.get("source") and alias not in (row.get("aliases") or []):
+                row.setdefault("aliases", []).append(alias)
+                changed = True
+            if meta.get("verified") and not row.get("verified"):
+                row["verified"], row["checker"] = meta.get("verified"), meta.get("checker")
+                changed = True
+        if failed_by and failed_by not in {f.get("sha256") for f in row.get("failed_by") or []}:
+            row.setdefault("failed_by", []).append({"sha256": failed_by, "case": row_in.get("name"),
+                                                    "why": str(why)[:300], "time": _now(), "actor": actor or None})
+            if row["name"] not in out["added"]:
+                out["noted"].append(row["name"])
+            changed = True
+    if changed:
         _write_json(index_path, index)
-    return added
+    return out
+
+
+def regression_suite(settings, key: dict) -> dict:
+    """The key's regression suite as {"cases": [fora.types.Case], "missing": [{"name", "why"}], "size": rows}:
+    every row whose input (and, when it names one, feasible solution) is readable becomes a Case; the others are
+    listed in "missing" so a caller can HOLD instead of silently running fewer cases (issue 07)."""
+    from fora.types import Case
+
+    folder = home(settings, key)
+    cases, missing = [], []
+    rows = _regression_rows(folder)
+    for r in rows:
+        path = _located(folder, r.get("path"))
+        expected = dict(r.get("expected") or {}) or None
+        if path is None:
+            missing.append({"name": r.get("name"), "why": f"input missing: {r.get('path')}"})
+            continue
+        if expected and expected.get("witness"):
+            witness = _located(folder, expected["witness"])
+            if witness is None:
+                missing.append({"name": r.get("name"), "why": f"feasible solution missing: {expected['witness']}"})
+                continue
+            expected["witness"] = str(witness)
+        cases.append(Case(name=r["name"], path=str(path), time_limit=int(r["time_limit"]), kind="regression",
+                          expected=expected))
+    return {"cases": cases, "missing": missing, "size": len(rows)}
 
 
 def regression_cases(settings, key: dict) -> list:
-    """The key's regression suite as fora.types.Case objects (every rollback target must pass them)."""
-    from fora.types import Case
+    """The key's regression suite as fora.types.Case objects (every rollback target must pass them). Rows whose
+    files are missing are left out here; regression_suite() reports them."""
+    return regression_suite(settings, key)["cases"]
 
-    rows = _read_json(home(settings, key) / "regression" / "cases.json", [])
-    return [Case(name=r["name"], path=r["path"], time_limit=int(r["time_limit"]), kind="regression",
-                 expected=r.get("expected")) for r in rows if Path(r["path"]).is_file()]
+
+def regression_rows(settings, key: dict) -> list[dict]:
+    """The key's regression rows as stored (origin, checker verdict, failed_by, aliases)."""
+    return _regression_rows(home(settings, key))
+
+
+def failures(settings, key: dict | None, sha: str, *, _folder: Path | None = None) -> list[dict]:
+    """Recorded failures of `sha` on the key's CURRENT regression suite: [{"name", "case", "why", "time"}]."""
+    folder = _folder if _folder is not None else home(settings, key)
+    out = []
+    for row in _regression_rows(folder):
+        for f in row.get("failed_by") or []:
+            if f.get("sha256") == sha:
+                out.append({"name": row.get("name"), "case": f.get("case"), "why": f.get("why"), "time": f.get("time")})
+    return out
+
+
+def add_regressions(settings, key: dict, witnesses: list, *, failed_by: str | None = None, why: str = "",
+                    actor: str = "coordinator") -> dict:
+    """Add witness cases to the key's regression suite (deduplicated by canonical input) and record `failed_by`.
+    New cases change the evidence every rollback, qualification and package relies on: the generation moves (a
+    snapshot taken before is stale) and every staged package carrying this problem is invalidated."""
+    folder = home(settings, key)
+    with locked(settings, key):
+        data = _eligibility(folder)
+        result = _add_regression(folder, list(witnesses or []), failed_by=failed_by, why=why, actor=actor)
+        if result["added"]:
+            _save_eligibility(folder, data, key)
+        if result["added"] or result["noted"]:
+            _history(folder, "regression", sha=failed_by, why=why, actor=actor, witnesses=result["added"],
+                     failed_by_noted=result["noted"], generation=data["generation"])
+    if result["added"]:
+        result["invalidated"] = invalidate_problem_packages(
+            settings, key["problem"], f"regression evidence changed: {result['added']} added ({why[:200]})")
+        _expose_regressions(settings, key, result["added"])
+    if failed_by and (result["added"] or result["noted"]) and record(settings, key, failed_by) is not None:
+        attach(settings, key, failed_by, "failures", {"why": why, "actor": actor,
+                                                      "cases": result["added"] + result["noted"]})
+    return result
+
+
+def _expose_regressions(settings, key: dict, names: list[str]) -> None:
+    """Registry regression inputs are known to everyone: record them (role regression) in the specification's
+    shared exposure records (fora.suites.Exposure), so no worktree can draw one as a scored case. Best effort."""
+    try:
+        from fora import suites
+        from fora.types import Case
+
+        exposure = suites.Exposure(location(settings) / key["problem"] / "exposure" / key["spec"][:16], key["problem"],
+                                   key["spec"], str(Path(settings.root).resolve()))
+        rows = {r["name"]: r for r in _regression_rows(home(settings, key))}
+        with exposure.locked(write=True) as data:
+            for name in names:
+                path = _located(home(settings, key), (rows.get(name) or {}).get("path"))
+                digest = _canonical(path) if path else None
+                if digest:
+                    suites._note_case(data, digest, role_="regression", name=name, run="registry", track=None,
+                                      worktree=exposure.worktree, shared=True)
+    except Exception:  # noqa: BLE001 - the overlap record must never block a registry transition
+        pass
 
 
 def suspend(settings, key: dict, sha: str, *, why: str, witnesses: list | None = None,
             actor: str = "coordinator") -> dict:
     """A confirmed blocking failure of `sha`: it leaves the eligible set for good (an incumbent leaves its post:
-    no incumbent until a new comparison or a rechecked rollback), its witnesses join the key's regression suite,
-    and staged packages containing it are invalidated. Idempotent."""
+    no incumbent until a new comparison or a rechecked rollback), its witnesses join the key's regression suite
+    with `failed_by` = sha, and staged packages containing it are invalidated. Idempotent."""
+    if witnesses:
+        add_regressions(settings, key, list(witnesses), failed_by=sha, why=why, actor=actor)
     folder = home(settings, key)
     with locked(settings, key):
         data = _eligibility(folder)
-        added = _add_regression(folder, list(witnesses or []))
         fresh = sha not in data["suspended"]
-        if fresh or added:
-            if fresh:
-                data["suspended"][sha] = {"time": _now(), "why": why, "actor": actor,
-                                          "was_incumbent": data["incumbent"] == sha}
+        if fresh:
+            data["suspended"][sha] = {"time": _now(), "why": why, "actor": actor,
+                                      "was_incumbent": data["incumbent"] == sha}
             data["eligible"].pop(sha, None)
             if data["incumbent"] == sha:
                 data["incumbent"] = None
             _save_eligibility(folder, data, key)
-            _history(folder, "suspend" if fresh else "regression", sha=sha, why=why, actor=actor, witnesses=added,
-                     generation=data["generation"])
+            _history(folder, "suspend", sha=sha, why=why, actor=actor, generation=data["generation"])
+            cands = _candidates(folder)
+            if sha in cands:
+                cands[sha] |= {"status": "suspended", "suspended": {"time": _now(), "why": why}}
+                _write_json(folder / CANDIDATES, cands)
     if record(settings, key, sha) is not None and fresh:
-        attach(settings, key, sha, "suspension", {"why": why, "actor": actor, "witnesses": added})
+        attach(settings, key, sha, "suspension", {"why": why, "actor": actor})
     invalidate_packages(settings, sha, why)
     return view(settings, key)
+
+
+def _check_recheck(key: dict, folder: Path, sha: str, recheck: dict, what: str) -> None:
+    """A recheck must show that these exact bytes passed the key's CURRENT regression suite: ok, the hash, the suite
+    size and, when the recheck names the cases it ran (`regression_cases`), every current case."""
+    rows = _regression_rows(folder)
+    suite = len(rows)
+    ran = recheck.get("regression_cases") if isinstance(recheck, dict) else None
+    missing = sorted({r["name"] for r in rows} - set(ran or [])) if ran is not None else []
+    if not recheck or recheck.get("ok") is not True or recheck.get("sha256") != sha \
+            or int(recheck.get("regression", -1)) != suite or missing:
+        raise Refused(f"{key['problem']}: {what} {sha[:12]} needs a passing recheck of these bytes against the current "
+                      f"regression suite ({suite} case(s)" + (f"; not run: {missing}" if missing else "")
+                      + f"); got {recheck}")
 
 
 def rollback(settings, key: dict, sha: str, *, expected: str, recheck: dict, why: str,
              actor: str = "coordinator") -> dict:
     """Make an earlier eligible hash the incumbent again. `recheck` must show that the exact bytes passed the
-    key's CURRENT regression suite and the public cases ({"ok": True, "regression": <suite size seen>, ...})."""
+    key's CURRENT regression suite and the public cases ({"ok": True, "regression": <suite size seen>, ...}). A
+    hash with a recorded failure on a current regression case never returns, whatever the recheck says."""
     folder = home(settings, key)
     with locked(settings, key):
         data = _eligibility(folder)
         if token(data) != expected:
             raise Conflict(f"{key['problem']}: the registry changed since the recheck (now {token(data)})")
-        if sha in data["suspended"]:
-            raise Refused(f"{key['problem']}: {sha[:12]} is suspended and cannot return: "
-                          f"{data['suspended'][sha].get('why')}")
+        _refuse_blocked(key, folder, data, sha, "return")
         if sha not in data["eligible"]:
             raise Refused(f"{key['problem']}: {sha[:12]} is not an eligible version")
-        suite = len(_read_json(folder / "regression" / "cases.json", []))
-        if not recheck or recheck.get("ok") is not True or recheck.get("sha256") != sha \
-                or int(recheck.get("regression", -1)) != suite:
-            raise Refused(f"{key['problem']}: a rollback to {sha[:12]} needs a passing recheck of these bytes against "
-                          f"the current regression suite ({suite} case(s)); got {recheck}")
+        _check_recheck(key, folder, sha, recheck, "a rollback to")
         previous = data["incumbent"]
         data["incumbent"] = sha
         _save_eligibility(folder, data, key)
@@ -512,6 +785,112 @@ def rollback(settings, key: dict, sha: str, *, expected: str, recheck: dict, why
                  generation=data["generation"])
     attach(settings, key, sha, "rollback-recheck", recheck)
     return view(settings, key)
+
+
+# ------------------------------------------------------------------------------------------ archived candidates
+
+
+def awaiting(settings, key: dict) -> list[tuple[str, dict]]:
+    """Archived candidates of the key (status awaiting or qualified), earliest first."""
+    rows = [(s, c) for s, c in _candidates(home(settings, key)).items() if c.get("status") in (AWAITING, QUALIFIED)]
+    return sorted(rows, key=lambda r: float(r[1].get("since") or 0.0))
+
+
+def _note_provenance(folder: Path, sha: str, provenance: dict) -> bool:
+    """Add one archive / submission / ledger sighting of `sha` (deduplicated by its "source"). Retrospective only:
+    nothing that ranks or prompts reads provenance.json."""
+    path = folder / PROVENANCE
+    data = _read_json(path, {})
+    rows = data.setdefault(sha, [])
+    if any(r.get("source") == provenance.get("source") for r in rows):
+        return False
+    rows.append(dict(provenance) | {"time": _now()})
+    _write_json(path, data)
+    return True
+
+
+def provenance(settings, key: dict, sha: str) -> list[dict]:
+    return list(_read_json(home(settings, key) / PROVENANCE, {}).get(sha) or [])
+
+
+def import_candidate(settings, key: dict, data: bytes, *, provenance: dict, evidence: dict | None = None,
+                     reviews: list | None = None, parent: dict | None = None, actor: str = "inventory") -> dict:
+    """An archived solver (its exact bytes) as a candidate AWAITING QUALIFICATION (issue 03): an immutable record and
+    an entry in candidates.json. It is never eligible and never the incumbent through import: qualify() admits it to
+    comparisons, and only a comparison win and C5 publish it. Bytes the key already records are a duplicate (the
+    sighting is added to provenance.json). Eligibility, the generation and the comparison token are unchanged.
+    `provenance` must name its "source"; never put portal scores in it. Returns {"sha256", "disposition",
+    "status"}."""
+    sha = sha256(data)
+    folder = home(settings, key)
+    if record(settings, key, sha) is not None:
+        with locked(settings, key):
+            elig, cands = _eligibility(folder), _candidates(folder)
+            status = ("incumbent" if elig["incumbent"] == sha else "suspended" if sha in elig["suspended"]
+                      else "eligible" if sha in elig["eligible"] else (cands.get(sha) or {}).get("status") or "recorded")
+            fresh = _note_provenance(folder, sha, provenance)
+        if not fresh and status in (AWAITING, QUALIFIED) and str((cands.get(sha) or {}).get("why")) \
+                == f"imported from {provenance.get('source')}":
+            return {"sha256": sha, "disposition": "imported", "status": status}  # the same import, repeated
+        return {"sha256": sha, "disposition": "duplicate", "status": status}
+    info = {"origin": provenance.get("origin") or "archive", "candidate": provenance.get("candidate"),
+            "method": provenance.get("method"), "run": provenance.get("run"), "imported_as": "awaiting qualification",
+            "source": provenance.get("source"), "label": provenance.get("label"),
+            "editable": bool(parent and "candidate.json" in parent), "flags": list(provenance.get("flags") or [])}
+    save_record(settings, key, data, info=info, evidence=evidence, reviews=reviews, parent=parent)
+    with locked(settings, key):
+        cands = _candidates(folder)
+        if sha not in cands:
+            cands[sha] = {"status": AWAITING, "since": _now(), "why": f"imported from {provenance.get('source')}",
+                          "label": provenance.get("label"), "editable": info["editable"], "flags": info["flags"],
+                          "actor": actor}
+            _write_json(folder / CANDIDATES, cands)
+            _history(folder, "awaiting", sha=sha, source=provenance.get("source"), actor=actor)
+        _note_provenance(folder, sha, provenance)
+    return {"sha256": sha, "disposition": "imported", "status": AWAITING}
+
+
+def qualify(settings, key: dict, sha: str, *, recheck: dict, why: str, actor: str = "coordinator") -> dict:
+    """Admit an archived candidate to comparisons (it then appears in contenders()). Requires a passing recheck of
+    its exact bytes against the key's CURRENT regression suite and the public cases (release.recheck), the hash not
+    suspended and without a recorded failure, and a record under this key (the same specification, checker and
+    environment: compatible specifications). Independent review and equal-budget validation follow in the comparison
+    and C5. Bumps the generation: the contender set changed, so a running comparison must restart."""
+    folder = home(settings, key)
+    with locked(settings, key):
+        data, cands = _eligibility(folder), _candidates(folder)
+        entry = cands.get(sha)
+        if entry is None or entry.get("status") not in (AWAITING, QUALIFIED):
+            raise Refused(f"{key['problem']}: {sha[:12]} is not an archived candidate awaiting qualification")
+        _refuse_blocked(key, folder, data, sha, "be qualified")
+        if record(settings, key, sha) is None:
+            raise Refused(f"{key['problem']}: no record of {sha[:12]} under this key (incompatible specification?)")
+        _check_recheck(key, folder, sha, recheck, "qualifying")
+        entry |= {"status": QUALIFIED, "qualification": {
+            "time": _now(), "why": why, "actor": actor, "regression": int(recheck.get("regression", 0)),
+            "recheck": {k: recheck.get(k) for k in ("ok", "cases", "public", "regression", "time")}}}
+        cands[sha] = entry
+        _write_json(folder / CANDIDATES, cands)
+        _save_eligibility(folder, data, key)
+        _history(folder, "qualified", sha=sha, why=why, actor=actor, generation=data["generation"])
+    attach(settings, key, sha, "qualification", recheck)
+    return view(settings, key)
+
+
+def _inventory_note(settings, row: dict) -> dict:
+    """Upsert one archived hash's disposition in <registry>/inventory.json (keyed by source and hash)."""
+    path = location(settings) / INVENTORY
+    with _flock(location(settings) / ".inventory.lock"):
+        rows = _read_json(path, [])
+        ident = (row.get("source"), row.get("problem"), row.get("sha256"))
+        rows = [r for r in rows if (r.get("source"), r.get("problem"), r.get("sha256")) != ident]
+        rows.append(dict(row) | {"time": _now()})
+        _write_json(path, rows)
+    return row
+
+
+def inventory(settings) -> list[dict]:
+    return _read_json(location(settings) / INVENTORY, [])
 
 
 def history(settings, key: dict) -> list[dict]:
@@ -544,12 +923,14 @@ def keys(settings, slug: str) -> list[dict]:
 
 def snapshot(settings, problems: dict[str, dict]) -> dict:
     """The eligibility of the requested problems at one moment ({slug: key}); its digest changes whenever any of
-    them changes (publication, suspension, rollback, new eligible version)."""
+    them changes (publication, suspension, rollback, new eligible version, new regression evidence, a
+    qualification: each moves the generation)."""
     rows = {}
     for slug, key in sorted(problems.items()):
         v = view(settings, key)
         rows[slug] = {"key": key, "key_id": v["key_id"], "generation": v["generation"], "incumbent": v["incumbent"],
-                      "token": v["token"], "suspended": sorted(v["suspended"]), "fallback": v["fallback"]}
+                      "token": v["token"], "suspended": sorted(v["suspended"]), "fallback": v["fallback"],
+                      "regression": v["regression"]}
     return {"registry": str(location(settings)), "time": _now(), "problems": rows,
             "digest": _digest({s: [r["key_id"], r["generation"], r["incumbent"], r["fallback"]] for s, r in rows.items()})}
 
@@ -582,6 +963,16 @@ def packages(settings) -> list[dict]:
 def invalidate_packages(settings, sha: str, why: str) -> list[str]:
     """Mark every staged package containing `sha` invalid (packages.json, and INVALIDATED.json beside its
     manifest). Returns the manifests touched."""
+    return _invalidate(settings, lambda entries: sha in entries.values(), {"sha256": sha}, why)
+
+
+def invalidate_problem_packages(settings, slug: str, why: str) -> list[str]:
+    """Mark every staged package carrying problem `slug` invalid: its required regression evidence changed, so the
+    solver it carries was never checked against the current suite (rebuild from a fresh snapshot)."""
+    return _invalidate(settings, lambda entries: slug in entries, {"problem": slug}, why)
+
+
+def _invalidate(settings, hit, what: dict, why: str) -> list[str]:
     path = location(settings) / PACKAGES
     if not path.is_file():
         return []
@@ -589,9 +980,9 @@ def invalidate_packages(settings, sha: str, why: str) -> list[str]:
     with _flock(location(settings) / ".packages.lock"):
         rows = _read_json(path, [])
         for row in rows:
-            if row.get("valid") and sha in (row.get("entries") or {}).values():
+            if row.get("valid") and hit(row.get("entries") or {}):
                 row["valid"] = False
-                row["invalidated"] = {"time": _now(), "sha256": sha, "why": why}
+                row["invalidated"] = {"time": _now(), **what, "why": why}
                 touched.append(row["manifest"])
                 marker = Path(row["manifest"]).with_name(Path(row["manifest"]).stem + ".INVALIDATED.json")
                 try:
@@ -625,33 +1016,215 @@ def _run_artifacts(runs_dir: Path | None, run: str | None, candidate: str | None
     return parent, [], defects
 
 
+def _rerooted(raw, runs_dir: Path | None, run: str | None) -> Path | None:
+    """A path recorded in a run folder, found again: first under `runs_dir`/<run>/ (the folder the import names, e.g.
+    a copy), then as recorded."""
+    if not raw:
+        return None
+    raw = str(raw)
+    tries = []
+    if runs_dir and run:
+        marker = "/" + str(run).strip("/") + "/"
+        at = raw.find(marker)
+        if at >= 0:
+            tries.append(Path(runs_dir) / run / raw[at + len(marker):])
+    tries.append(Path(raw))
+    return next((p for p in tries if p.is_file()), None)
+
+
+def resolve_failures(runs_dir: Path | None, run: str | None, names: list[str]) -> tuple[list[dict], list[dict]]:
+    """Each failing case name recorded by a run -> its original input, feasible solution and limit, from the run's
+    frozen kit (a5_private/coordinator-kit.json: regression, stress, tiny) or else its state.json case lists.
+    Returns (found: [{"name", "path", "time_limit", "expected", "origin"}], problems: [{"name", "why"}]); a missing
+    input or feasible solution, and a case not known to be feasible, are problems (never a blocking regression)."""
+    found, problems = [], []
+    if not runs_dir or not run:
+        return [], [{"name": n, "why": "the run folder is unknown (pass --runs)"} for n in names]
+    folder = Path(runs_dir) / run
+    kit_path = folder / KIT_FILE
+    kit = _read_json(kit_path, {}) or {}
+    state = _read_json(folder / "state.json", {}) or {}
+    index: dict[str, tuple[dict, str]] = {}
+    for part in ("regression", "stress", "tiny"):
+        for row in kit.get(part) or []:
+            index.setdefault(row.get("name"), (row, f"{KIT_FILE} ({part})"))
+    for part, rows in (state.get("cases") or {}).items():
+        for row in rows or []:
+            index.setdefault(row.get("name"), (row, f"state.json cases ({part})"))
+    for name in sorted(dict.fromkeys(names)):
+        if name not in index:
+            problems.append({"name": name, "why": f"not found in {kit_path} or {folder / 'state.json'}"})
+            continue
+        row, where = index[name]
+        expected = dict(row.get("expected") or {})
+        path = _rerooted(row.get("path"), runs_dir, run)
+        if path is None:
+            problems.append({"name": name, "why": f"input missing: {row.get('path')}"})
+            continue
+        if expected.get("feasible") is not True:
+            problems.append({"name": name, "why": "no known feasible solution (feasibility unknown): not a blocking "
+                                                  "regression case"})
+            continue
+        witness = _rerooted(expected.get("witness"), runs_dir, run)
+        if witness is None:
+            problems.append({"name": name, "why": f"feasible solution missing: {expected.get('witness')}"})
+            continue
+        expected["witness"] = str(witness)
+        found.append({"name": name, "path": str(path), "time_limit": int(row.get("time_limit") or 60),
+                      "expected": expected, "origin": {"run": str(run), "case": name, "where": where,
+                                                       "input": str(row.get("path")),
+                                                       "witness": str((row.get("expected") or {}).get("witness"))}})
+    return found, problems
+
+
+def verify_witness(problem, python: str | None, case: dict) -> dict:
+    """The published checker's verdict on a case's feasible solution: {"ok", "status", "message", "objective",
+    "expected_objective", "checker", "by", "time"}. Without a checker or an algorithm interpreter: ok None."""
+    expected = case.get("expected") or {}
+    out = {"checker": checker_digest(problem), "by": "the published checker", "time": _now(),
+           "expected_objective": expected.get("witness_objective")}
+    if not getattr(problem, "checker", None) or not python:
+        return out | {"ok": None, "status": None, "message": "not verified: no published checker or no algorithm "
+                                                              "interpreter (build .envs first)"}
+    from fora import engine
+    from fora.types import OK
+
+    status, message, objective = engine.check(python, problem.checker, str(case["path"]), Path(expected["witness"]))
+    out |= {"ok": status == OK, "status": status, "message": str(message)[:300], "objective": objective}
+    target = expected.get("witness_objective")
+    if out["ok"] and isinstance(target, (int, float)) and objective is not None \
+            and abs(float(objective) - float(target)) > 1e-6 * max(1.0, abs(float(target))):
+        out["note"] = f"the checker's objective {objective} differs from the recorded {target}: the checker's is kept"
+    return out
+
+
+def restore_failures(settings, key: dict, problem, sha: str, names: list[str], *, runs_dir: Path | None,
+                     run: str | None, python: str | None, why: str, actor: str = "migration",
+                     origin: dict | None = None) -> dict:
+    """Issue 02: copy the evidence of `sha`'s recorded failures into the registry as regression cases. Each name is
+    resolved to its original input, feasible solution and limit (resolve_failures), the solution is verified by the
+    published checker under the key's checker version, and the verified cases are added with `failed_by` = sha
+    (deduplicated by canonical input; a second migration adds nothing). Missing and invalid files are reported, never
+    added. Returns {"failing", "added", "noted", "present", "missing", "invalid", "unverified"}."""
+    report = {"failing": sorted(set(names)), "added": [], "noted": [], "present": [], "missing": [], "invalid": [],
+              "unverified": []}
+    found, problems = resolve_failures(runs_dir, run, names)
+    report["missing"] = problems
+    witnesses = []
+    for case in found:
+        verdict = verify_witness(problem, python, case)
+        if verdict["ok"] is None:
+            report["unverified"].append({"name": case["name"], "why": verdict["message"]})
+            continue
+        if not verdict["ok"]:
+            report["invalid"].append({"name": case["name"], "why": f"the published checker rejects the feasible "
+                                                                   f"solution: {verdict['message']}"})
+            continue
+        expected = dict(case["expected"])
+        if verdict.get("note"):
+            expected["witness_objective"] = verdict["objective"]
+        expected["why"] = (f"restored regression: {case['name']} failed by {sha[:12]} ({why[:160]}); "
+                           + str(expected.get("why") or ""))[:600]
+        witnesses.append({"name": case["name"], "path": case["path"], "time_limit": case["time_limit"],
+                          "kind": "regression", "expected": expected,
+                          "registry": {"checker": verdict["checker"], "verified": verdict,
+                                       "origin": dict(case["origin"]) | dict(origin or {})}})
+    if witnesses:
+        result = add_regressions(settings, key, witnesses, failed_by=sha, why=why, actor=actor)
+        for k in ("added", "noted", "present"):
+            report[k] = result[k]
+        report["missing"] += [{"name": s.split(":")[0], "why": s} for s in result["skipped"]]
+    return report
+
+
+def _editable(runs_dir: Path | None, run: str | None, candidate: str | None, sha: str) -> dict:
+    """Parent artifacts of a version ONLY when its recorded candidate recomposes to exactly `sha` with a known loader
+    (issue 03: recover editable source only when it reproduces the archived hash)."""
+    parent, _, _ = _run_artifacts(runs_dir, run, candidate)
+    path = parent.get("candidate.json")
+    if path is None:
+        return {}
+    try:
+        from fora import engine
+        from fora.types import Candidate
+
+        cand = Candidate.from_dict(json.loads(Path(path).read_text()))
+        if engine.has_loader(cand.solver):
+            return {}
+        if any(sha256(engine.compose(cand.solver, cand.strengthening, loader=name)) == sha for name in engine.LOADERS):
+            return parent
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    return {}
+
+
+def _flags(entry: dict) -> list[str]:
+    """What a ledger entry says about its own verification (Docker off, no C5 review, ...)."""
+    flags = []
+    scores = entry.get("scores") or {}
+    c5 = entry.get("c5") or {}
+    docker = ((scores.get("docker") or c5.get("docker") or {}) or {}).get("status")
+    if docker != "pass":
+        flags.append(f"docker: {docker or 'unknown'} (no passing Docker replay recorded)")
+    review = scores.get("review") or c5.get("review")
+    if review != "PASS":
+        flags.append(f"C5 review: {review or 'unknown'}")
+    return flags
+
+
 def import_ledger(settings, source: Path, *, problems: dict, runs_dir: Path | None = None,
-                  worktree: str | None = None, log=print) -> dict:
+                  worktree: str | None = None, log=print, python: str | None = None, awaiting: bool = False,
+                  data_dir: Path | None = None) -> dict:
     """Import a per-worktree state/releases folder (fora.release ledgers) into the registry. `problems`: slug ->
-    fora.types.Problem (for the key). Every version becomes an immutable record; "current" becomes the incumbent
+    fora.types.Problem (for the key). The source is only read. Idempotent: a second import adds no record, no
+    regression case and no eligibility change.
+
+    Migration (the worktree's own ledger): every version becomes an immutable record; "current" becomes the incumbent
     when the key has none (otherwise eligible, and the clash is reported: it needs a comparison); superseded and
-    kept-out versions become eligible; rolled-back versions and versions with unresolved blocking failures (the
-    run's repairs) are suspended. Idempotent. The source is only read."""
+    kept-out versions become eligible; rolled-back versions and versions with unresolved blocking failures (the run's
+    repairs) are suspended, and the inputs of those failures are restored as regression cases (restore_failures:
+    original input and feasible solution from the run's kit, verified by the published checker with `python`;
+    hashes suspended by an earlier migration are backfilled the same way).
+
+    `awaiting` (ANOTHER worktree's ledger, issue 03): versions the key does not know become archived candidates
+    awaiting qualification (never eligible, never incumbent through import), with their ledger evidence, reviews and
+    provenance; editable source only when it reproduces the hash; versions already known are duplicates; a version
+    whose problem has no data is excluded. Every version's disposition is written to the registry inventory."""
     source = Path(source)
-    report = {"source": str(source), "registry": str(location(settings)), "problems": {}}
+    report = {"source": str(source), "registry": str(location(settings)), "mode": "awaiting" if awaiting else "migration",
+              "problems": {}}
+    label = worktree or str(source)
     for ledger_path in sorted(source.glob("*/ledger.json")):
         slug = ledger_path.parent.name
         problem = problems.get(slug)
+        ledger = _read_json(ledger_path, {})
         if problem is None:
-            report["problems"][slug] = {"skipped": "problem data not found (pass --data)"}
+            why = f"problem data not found for {slug} (pass --data): no specification to key it by"
+            report["problems"][slug] = {"skipped": why}
+            for entry in ledger.get("versions") or []:
+                _inventory_note(settings, {"source": f"{ledger_path}#{entry.get('version')}", "label": label,
+                                           "problem": slug, "sha256": entry.get("sha256"), "disposition": "excluded",
+                                           "reason": why})
+            log(f"{slug}: skipped ({why})")
             continue
         key = key_of(problem, settings)
-        ledger = _read_json(ledger_path, {})
         rows = []
         for entry in ledger.get("versions") or []:
             version_dir = ledger_path.parent / entry["version"]
+            where = f"{ledger_path}#{entry['version']}"
             try:
                 data = (version_dir / "solve.py").read_bytes()
             except OSError:
                 rows.append({"version": entry["version"], "skipped": "solve.py missing"})
+                _inventory_note(settings, {"source": where, "label": label, "problem": slug,
+                                           "sha256": entry.get("sha256"), "disposition": "excluded",
+                                           "reason": "solve.py missing"})
                 continue
             if sha256(data) != entry.get("sha256"):
                 rows.append({"version": entry["version"], "skipped": "stored bytes do not match the ledger hash"})
+                _inventory_note(settings, {"source": where, "label": label, "problem": slug,
+                                           "sha256": entry.get("sha256"), "disposition": "excluded",
+                                           "reason": "stored bytes do not match the ledger hash"})
                 continue
             sha = entry["sha256"]
             evidence = {Path(name).name: version_dir / name for name in entry.get("evidence") or []}
@@ -664,6 +1237,13 @@ def import_ledger(settings, source: Path, *, problems: dict, runs_dir: Path | No
                 c5 = Path(runs_dir) / entry["run"] / "release" / "release.json"
                 if _read_json(c5, {}).get("sha256") == sha:
                     evidence["release.json"] = c5
+            failing = sorted({n for d in defects for n in (d.get("failing") or [])})
+            if awaiting:
+                row = _import_awaiting_version(settings, key, problem, data, entry, where=where, label=label,
+                                               evidence=evidence, reviews=reviews, runs_dir=runs_dir, defects=defects,
+                                               failing=failing, python=python, worktree=worktree)
+                rows.append(row)
+                continue
             info = {k: entry.get(k) for k in ("origin", "candidate", "method", "parent", "run", "phase", "why",
                                               "head_to_head", "scores")} | {
                 "imported_from": str(ledger_path), "ledger_version": entry["version"],
@@ -671,9 +1251,21 @@ def import_ledger(settings, source: Path, *, problems: dict, runs_dir: Path | No
             save_record(settings, key, data, info=info, evidence=evidence, reviews=reviews, parent=parent,
                         defects=defects)
             status = entry.get("status")
+            restored = None
+            if failing:
+                restored = restore_failures(settings, key, problem, sha, failing, runs_dir=runs_dir,
+                                            run=entry.get("run"), python=python, actor="migration",
+                                            why=f"migrated: unresolved blocking failures of {entry['version']} "
+                                                f"({status}) in {entry.get('run')}",
+                                            origin={"ledger": str(ledger_path), "version": entry["version"],
+                                                    "ledger_status": status, "candidate": entry.get("candidate")})
             v = view(settings, key)
             outcome = status
-            if status == "rolled_back" or defects:
+            recorded = failures(settings, key, sha)
+            if recorded and not (status == "rolled_back" or defects) and sha not in v["suspended"]:
+                outcome = (f"not eligible: recorded failure(s) on regression case(s) {[f['name'] for f in recorded]}"
+                           " (a rollback or comparison can never make these bytes eligible)")
+            elif status == "rolled_back" or defects:
                 why = ("migrated: rolled back in " + str(ledger_path) + ": " + str((entry.get("rolled_back") or {}).get("why"))
                        if status == "rolled_back" else f"migrated: unresolved blocking failures {defects}")
                 if sha not in v["suspended"]:
@@ -695,11 +1287,170 @@ def import_ledger(settings, source: Path, *, problems: dict, runs_dir: Path | No
                 add_eligible(settings, key, sha, why=f"migrated from {ledger_path} ({entry['version']}, {status})",
                              actor="migration")
                 outcome = "eligible"
-            rows.append({"version": entry["version"], "sha256": sha, "status": status, "outcome": outcome,
-                         "defects": len(defects), "parent": sorted(parent)})
-        report["problems"][slug] = {"key_id": key_id(key), "versions": rows, "incumbent": view(settings, key)["incumbent"]}
-        log(f"{slug}: " + "; ".join(f"{r['version']} -> {r.get('outcome') or r.get('skipped')}" for r in rows))
+            row = {"version": entry["version"], "sha256": sha, "status": status, "outcome": outcome,
+                   "defects": len(defects), "parent": sorted(parent)}
+            if restored is not None:
+                row["regression"] = restored
+            rows.append(row)
+            _inventory_note(settings, {"source": where, "label": label, "problem": slug, "sha256": sha,
+                                       "disposition": f"migrated ({outcome})", "key_id": key_id(key),
+                                       "reason": f"the worktree's own ledger ({entry['version']}, {status})"})
+        report["problems"][slug] = {"key_id": key_id(key), "versions": rows, "incumbent": view(settings, key)["incumbent"],
+                                    "regression": view(settings, key)["regression"]}
+        log(f"{slug}: " + "; ".join(f"{r['version']} -> {r.get('outcome') or r.get('skipped')}"
+                                    + (f" (regression +{len(r['regression']['added'])}, missing "
+                                       f"{len(r['regression']['missing'])}, invalid {len(r['regression']['invalid'])}, "
+                                       f"unverified {len(r['regression']['unverified'])})" if r.get("regression") else "")
+                                    for r in rows))
     return report
+
+
+def _import_awaiting_version(settings, key: dict, problem, data: bytes, entry: dict, *, where: str, label: str,
+                             evidence: dict, reviews: list, runs_dir: Path | None, defects: list, failing: list,
+                             python: str | None, worktree: str | None) -> dict:
+    sha = entry["sha256"]
+    parent = _editable(runs_dir, entry.get("run"), entry.get("candidate"), sha)
+    flags = _flags(entry)
+    if not parent:
+        flags.append("no editable source reproducing these bytes (a replay control only)")
+    prov = {"source": where, "label": label, "kind": "ledger", "worktree": worktree, "origin": entry.get("origin"),
+            "candidate": entry.get("candidate"), "method": entry.get("method"), "run": entry.get("run"),
+            "ledger_version": entry.get("version"), "ledger_status": entry.get("status"),
+            "ledger_why": str(entry.get("why") or "")[:300], "flags": flags}
+    result = import_candidate(settings, key, data, provenance=prov, evidence=evidence, reviews=reviews,
+                              parent=parent or None)
+    row = {"version": entry["version"], "sha256": sha, "status": entry.get("status"),
+           "outcome": ("awaiting qualification" if result["disposition"] == "imported"
+                       else f"duplicate ({result['status']})"), "editable": bool(parent), "flags": flags}
+    reason = None
+    if entry.get("status") == "rolled_back" or defects:
+        if failing:
+            row["regression"] = restore_failures(settings, key, problem, sha, failing, runs_dir=runs_dir,
+                                                 run=entry.get("run"), python=python, actor="inventory",
+                                                 why=f"imported: unresolved blocking failures in {entry.get('run')}",
+                                                 origin={"ledger": where})
+        why = (f"imported: rolled back in {where}: {(entry.get('rolled_back') or {}).get('why')}"
+               if entry.get("status") == "rolled_back" else f"imported: unresolved blocking failures {defects}")
+        if sha not in view(settings, key)["suspended"]:
+            suspend(settings, key, sha, why=why, actor="inventory")
+        row["outcome"] += "; suspended"
+        reason = why
+    _inventory_note(settings, {"source": where, "label": label, "problem": key["problem"], "sha256": sha,
+                               "disposition": ("imported (awaiting qualification)" if result["disposition"] == "imported"
+                                               else f"duplicate of a recorded {result['status']} hash"),
+                               "reason": reason or "; ".join(flags) or None, "key_id": key_id(key)})
+    return row
+
+
+def _manifest(path: Path | None) -> dict[str, str]:
+    """slug -> recorded hash (full or prefix) from an archive manifest: manifest.json ({"solvers": {slug:
+    {"sha256"}}}) or a text manifest of lines "<hash> <slug>" / "<hash>  algorithms/<slug>/solve.py"."""
+    if path is None or not Path(path).is_file():
+        return {}
+    text = Path(path).read_text()
+    try:
+        data = json.loads(text)
+    except ValueError:
+        data = None
+    if isinstance(data, dict):
+        return {slug: str((row or {}).get("sha256") or "") for slug, row in (data.get("solvers") or {}).items()}
+    out = {}
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) >= 2:
+            target = parts[1]
+            slug = Path(target).parent.name if target.endswith("solve.py") else target
+            out[slug] = parts[0]
+    return out
+
+
+def _spec_check(problem, archive: Path, slug: str) -> str | None:
+    """None when the archive carries no problem data or carries the same specification and checker; otherwise why
+    its specification is incompatible with the current key."""
+    folder = Path(archive) / "data" / "problems" / slug
+    if not (folder / "problem.json").is_file():
+        return None
+    try:
+        theirs = _problem(Path(archive) / "data", slug)
+    except Exception as error:  # noqa: BLE001 - an unreadable archive copy is reported, never fatal
+        return f"the archive's problem data is unreadable ({type(error).__name__})"
+    if theirs is None:
+        return None
+    if spec_digest(theirs) != spec_digest(problem):
+        return "the archive's specification (statement, schemas, direction or limits) differs from the current one"
+    if checker_digest(theirs) != checker_digest(problem):
+        return "the archive's published checker differs from the current one"
+    return None
+
+
+def import_package(settings, folder: Path, *, problems: dict, label: str, manifest: Path | None = None,
+                   log=print) -> list[dict]:
+    """An archived submission package (algorithms/<slug>/solve.py; its manifest beside it or given): every solver as
+    a candidate awaiting qualification (import_candidate), checked against the manifest's hash and, when the archive
+    carries its own problem data, against the current specification and checker. Every hash gets a disposition in
+    the inventory: imported (awaiting), duplicate, or excluded with the reason. The archive is only read."""
+    folder = Path(folder)
+    manifest = Path(manifest) if manifest else next((p for p in (folder / "manifest.json", folder / "MANIFEST.txt")
+                                                     if p.is_file()), None)
+    listed = _manifest(manifest)
+    rows = []
+    files = {p.parent.name: p for p in sorted((folder / "algorithms").glob("*/solve.py"))}
+    for slug in sorted(set(files) | set(listed)):
+        source = f"{folder}/algorithms/{slug}/solve.py"
+        base = {"source": source, "label": label, "problem": slug, "manifest": str(manifest) if manifest else None}
+        path = files.get(slug)
+        if path is None:
+            rows.append(_inventory_note(settings, base | {"sha256": listed[slug], "disposition": "excluded",
+                                                          "reason": "listed in the manifest, but the archive holds no "
+                                                                    "solver file for it"}))
+            continue
+        data = path.read_bytes()
+        sha = sha256(data)
+        base["sha256"] = sha
+        if slug in listed and listed[slug] and not sha.startswith(listed[slug]):
+            rows.append(_inventory_note(settings, base | {"disposition": "excluded", "reason": f"the bytes ({sha[:12]}) "
+                                                          f"differ from the manifest's {listed[slug][:12]}"}))
+            continue
+        if manifest and slug not in listed:
+            rows.append(_inventory_note(settings, base | {"disposition": "excluded",
+                                                          "reason": "not listed in the archive's manifest"}))
+            continue
+        rows.append(_import_file(settings, problems.get(slug), slug, data, base=base, archive=folder))
+    log(f"{label}: " + "; ".join(f"{r['problem']} {str(r.get('sha256'))[:12]} -> {r['disposition']}" for r in rows))
+    return rows
+
+
+def _import_file(settings, problem, slug: str, data: bytes, *, base: dict, archive: Path | None = None,
+                 exclude: str | None = None) -> dict:
+    sha = sha256(data)
+    base = dict(base) | {"sha256": sha}
+    if exclude:
+        return _inventory_note(settings, base | {"disposition": "excluded", "reason": exclude})
+    if problem is None:
+        return _inventory_note(settings, base | {"disposition": "excluded",
+                                                 "reason": f"no problem data for {slug}: no specification to key it by"})
+    clash = _spec_check(problem, archive, slug) if archive else None
+    if clash:
+        return _inventory_note(settings, base | {"disposition": "excluded", "reason": f"incompatible: {clash}"})
+    key = key_of(problem, settings)
+    prov = {"source": base["source"], "label": base.get("label"), "kind": "archive", "origin": "archive",
+            "manifest": base.get("manifest"),
+            "flags": ["no editable source (archived bytes only): a replay control after qualification",
+                      "no fora review or C5 record on file"]}
+    result = import_candidate(settings, key, data, provenance=prov)
+    disposition = ("imported (awaiting qualification)" if result["disposition"] == "imported"
+                   else f"duplicate of a recorded {result['status']} hash")
+    return _inventory_note(settings, base | {"disposition": disposition, "key_id": key_id(key),
+                                             "reason": None if result["disposition"] == "imported" else
+                                             "the registry already holds these exact bytes"})
+
+
+def import_file(settings, problem, slug: str, path: Path, *, label: str, exclude: str | None = None) -> dict:
+    """One archived solver file: imported awaiting qualification (or a duplicate), or its exclusion recorded with
+    `exclude` as the reason."""
+    path = Path(path)
+    return _import_file(settings, problem, slug, path.read_bytes(), base={"source": str(path), "label": label,
+                                                                         "problem": slug}, exclude=exclude)
 
 
 # --------------------------------------------------------------------------------------------- CLI
@@ -712,6 +1463,41 @@ def _problem(data_dir: Path, slug: str):
         if (folder / "problem.json").is_file():
             return problem_loader.load(folder)
     return None
+
+
+def _resolve(settings, key: dict, prefix: str) -> str:
+    """A full recorded hash from a prefix (SystemExit when unknown or ambiguous)."""
+    found = [s for s in records(settings, key) if s.startswith(prefix)]
+    if len(found) != 1:
+        raise SystemExit(f"{key['problem']}: {prefix!r} matches {len(found)} recorded hash(es); give a longer prefix")
+    return found[0]
+
+
+def replay_hash(settings, problem, sha: str, *, python: str, suspend_on_failure: bool = False, public: bool = False,
+                workers: int = 2, log=print) -> dict:
+    """Run recorded bytes natively on the key's regression suite (and the public cases with `public`) with the
+    published checker; attach the result to the record; record every confirmed feasibility failure on a regression
+    case against the hash (failed_by); with `suspend_on_failure` suspend it (a confirmed blocking failure). A missing
+    regression file is reported, never skipped silently."""
+    from fora import release
+
+    key = key_of(problem, settings)
+    suite = regression_suite(settings, key)
+    cases = [*(problem.public if public else ()), *suite["cases"]]
+    text = solver_bytes(settings, key, sha).decode()
+    result = release.replay(settings, problem.slug, problem, python, text, cases, workers=workers)
+    result |= {"missing": suite["missing"], "regression": suite["size"]}
+    attach(settings, key, sha, "replay", result)
+    failing = [c for c in suite["cases"] if c.name in result["failed"]]
+    why = (f"native replay with the published checker: {', '.join(f'{c.name}: ' + next((r['status'] + ' ' + r['message'][:80] for r in result['rows'] if r['case'] == c.name), '') for c in failing)}")
+    if failing:
+        if suspend_on_failure:
+            suspend(settings, key, sha, why=why[:600], witnesses=failing, actor="replay")
+        else:
+            add_regressions(settings, key, failing, failed_by=sha, why=why[:600], actor="replay")
+    log(f"{problem.slug} {sha[:12]}: {len(cases)} case(s), failed {result['failed']}, unmeasured {result['unmeasured']}"
+        + (f", MISSING {[m['name'] for m in suite['missing']]}" if suite["missing"] else ""))
+    return result
 
 
 def main(argv=None) -> None:
@@ -728,10 +1514,31 @@ def main(argv=None) -> None:
     p_show.add_argument("sha", nargs="?")
     p_hist = sub.add_parser("history")
     p_hist.add_argument("slug")
+    p_reg = sub.add_parser("regressions")
+    p_reg.add_argument("slug")
     p_imp = sub.add_parser("import-ledger")
     p_imp.add_argument("source", help="a state/releases folder (read only)")
-    p_imp.add_argument("--runs", help="the runs/ folder of the same worktree (parent artifacts, repair defects)")
+    p_imp.add_argument("--runs", help="the runs/ folder of the same worktree (parent artifacts, repair defects, the "
+                                      "failing cases' inputs and feasible solutions)")
     p_imp.add_argument("--worktree", help="a label for the source worktree")
+    p_imp.add_argument("--awaiting", action="store_true",
+                       help="another worktree's ledger: import its versions as candidates awaiting qualification")
+    p_pkg = sub.add_parser("import-package")
+    p_pkg.add_argument("folder", help="an archived package: algorithms/<slug>/solve.py (read only)")
+    p_pkg.add_argument("--label", required=True, help="what the archive is (e.g. 'submission 2')")
+    p_pkg.add_argument("--manifest", help="its manifest (default: manifest.json or MANIFEST.txt in the folder)")
+    p_file = sub.add_parser("import-file")
+    p_file.add_argument("slug")
+    p_file.add_argument("file")
+    p_file.add_argument("--label", required=True)
+    p_file.add_argument("--exclude", help="record the file's exclusion with this reason instead of importing it")
+    p_inv = sub.add_parser("inventory")
+    p_inv.add_argument("--report", help="also write the rows to this JSON file")
+    p_rep = sub.add_parser("replay")
+    p_rep.add_argument("slug")
+    p_rep.add_argument("shas", nargs="+", help="recorded hashes (prefixes)")
+    p_rep.add_argument("--suspend", action="store_true", help="suspend a hash with a confirmed feasibility failure")
+    p_rep.add_argument("--public", action="store_true", help="replay the public cases too")
     p_sus = sub.add_parser("suspend")
     p_sus.add_argument("slug")
     p_sus.add_argument("sha")
@@ -740,11 +1547,19 @@ def main(argv=None) -> None:
     settings = config.load()
     data_dir = Path(args.data).resolve() if args.data else settings.data_dir
 
-    def current_key(slug: str) -> dict:
+    def current_problem(slug: str):
         problem = _problem(data_dir, slug)
         if problem is None:
             raise SystemExit(f"{slug}: no problem data under {data_dir} (pass --data)")
-        return key_of(problem, settings)
+        return problem
+
+    def current_key(slug: str) -> dict:
+        return key_of(current_problem(slug), settings)
+
+    def python_of() -> str | None:
+        from fora.coordinator import algorithm_python
+
+        return algorithm_python(settings.root)
 
     if args.command == "where":
         print(location(settings))
@@ -757,7 +1572,8 @@ def main(argv=None) -> None:
                 designated = fallback(settings, key) if v["incumbent"] is None else None
                 print(f"{slug} [{v['key_id']}] generation {v['generation']}: incumbent {(v['incumbent'] or '-')[:12]}; "
                       f"eligible {[s[:12] for s in v['eligible']]}; suspended {[s[:12] for s in v['suspended']]}; "
-                      f"regression {v['regression']}"
+                      f"regression {v['regression']}; awaiting {[s[:12] for s in v['awaiting']]}; "
+                      f"qualified {[s[:12] for s in v['qualified']]}"
                       + (f"; FALLBACK ({designated['tier']}) {designated['sha256'][:12]} with "
                          f"{len(designated['unresolved'])} unresolved failure(s)" if designated else ""))
     elif args.command == "show":
@@ -767,17 +1583,52 @@ def main(argv=None) -> None:
         entry = record(settings, key, found[0]) if len(found) == 1 else None
         if entry is None:
             raise SystemExit(f"{args.slug}: no such record")
-        print(json.dumps(entry | {"eligibility": view(settings, key)}, indent=2, default=str))
+        print(json.dumps(entry | {"eligibility": view(settings, key), "failures": failures(settings, key, found[0]),
+                                  "candidate": _candidates(home(settings, key)).get(found[0]),
+                                  "provenance": provenance(settings, key, found[0])}, indent=2, default=str))
     elif args.command == "history":
         for row in history(settings, current_key(args.slug)):
             print(json.dumps(row, default=str))
+    elif args.command == "regressions":
+        key = current_key(args.slug)
+        suite = regression_suite(settings, key)
+        print(json.dumps({"rows": regression_rows(settings, key), "missing": suite["missing"]}, indent=2, default=str))
     elif args.command == "import-ledger":
         source = Path(args.source).resolve()
         slugs = sorted(p.parent.name for p in source.glob("*/ledger.json"))
         problems = {s: p for s in slugs if (p := _problem(data_dir, s)) is not None}
         result = import_ledger(settings, source, problems=problems, runs_dir=Path(args.runs).resolve() if args.runs else None,
-                               worktree=args.worktree)
+                               worktree=args.worktree, python=python_of(), awaiting=args.awaiting)
         print(json.dumps(result, indent=2, default=str))
+    elif args.command == "import-package":
+        folder = Path(args.folder).resolve()
+        slugs = sorted({p.parent.name for p in (folder / "algorithms").glob("*/solve.py")})
+        problems = {s: p for s in slugs if (p := _problem(data_dir, s)) is not None}
+        rows = import_package(settings, folder, problems=problems, label=args.label,
+                              manifest=Path(args.manifest).resolve() if args.manifest else None)
+        print(json.dumps(rows, indent=2, default=str))
+    elif args.command == "import-file":
+        problem = _problem(data_dir, args.slug)
+        print(json.dumps(import_file(settings, problem, args.slug, Path(args.file).resolve(), label=args.label,
+                                     exclude=args.exclude), indent=2, default=str))
+    elif args.command == "inventory":
+        rows = sorted(inventory(settings), key=lambda r: (str(r.get("problem")), str(r.get("sha256")), str(r.get("source"))))
+        for r in rows:
+            print(f"{r.get('problem')} {str(r.get('sha256'))[:12]} {r.get('disposition')} <- {r.get('label')}: "
+                  f"{r.get('source')}" + (f" ({r['reason']})" if r.get("reason") else ""))
+        if args.report:
+            Path(args.report).write_text(json.dumps(rows, indent=2, default=str))
+    elif args.command == "replay":
+        problem = current_problem(args.slug)
+        key = key_of(problem, settings)
+        python = python_of()
+        if not python:
+            raise SystemExit("no algorithm interpreter under .envs/ (build it first, see README)")
+        results = [replay_hash(settings, problem, _resolve(settings, key, prefix), python=python,
+                               suspend_on_failure=args.suspend, public=args.public,
+                               workers=int(settings.run.get("workers", 2)))
+                   for prefix in args.shas]
+        print(json.dumps(results, indent=2, default=str))
     elif args.command == "suspend":
         key = current_key(args.slug)
         matches = [s for s in view(settings, key)["eligible"] if s.startswith(args.sha)] or [args.sha]

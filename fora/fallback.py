@@ -153,7 +153,8 @@ def record_row(settings, key: dict, sha: str) -> dict:
     public = c5.get("public") if isinstance(c5.get("public"), dict) else {}
     failed = sorted(n for n, v in public.items() if not isinstance(v, (int, float)) or isinstance(v, bool))
     view = registry.view(settings, key)
-    defects = list(entry.get("defects") or [])
+    defects = list(entry.get("defects") or []) + [f"failed restored regression case {f['name']}"
+                                                  for f in registry.failures(settings, key, sha)]
     blocking = len(defects) + (1 if sha in view["suspended"] else 0)
     scores = ((entry.get("info") or {}).get("scores") or {}).get("selection") or {}
     row = {"name": sha[:12], "sha256": sha, "public": len(public), "public_native": bool(public) and not failed,

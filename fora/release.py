@@ -176,13 +176,16 @@ def _to_registry(settings, slug: str, key: dict, entry: dict, *, why: str, publi
                                       "scores")} | {"ledger_version": entry["version"], "ledger": str(folder(settings, slug))}
     reg.save_record(settings, key, data, info=info, evidence=evidence, reviews=reviews)
     view = reg.view(settings, key)
-    if entry["sha256"] in view["suspended"]:
-        return
-    if publish_it and view["incumbent"] is None:
-        reg.publish(settings, key, entry["sha256"], expected=view["token"], why=why, actor="ledger",
-                    claim="imported; no comparison")
-    else:
-        reg.add_eligible(settings, key, entry["sha256"], why=why, actor="ledger")
+    if entry["sha256"] in view["suspended"] or reg.failures(settings, key, entry["sha256"]):
+        return  # a recorded failure keeps these bytes out of eligibility, whatever the local ledger says
+    try:
+        if publish_it and view["incumbent"] is None:
+            reg.publish(settings, key, entry["sha256"], expected=view["token"], why=why, actor="ledger",
+                        claim="imported; no comparison")
+        else:
+            reg.add_eligible(settings, key, entry["sha256"], why=why, actor="ledger")
+    except reg.Refused:
+        return  # e.g. bytes the registry holds as an archived candidate awaiting qualification
 
 
 def _current_local(settings, slug: str) -> dict | None:
@@ -305,7 +308,10 @@ def keep_out(settings, slug: str, text: str, *, info: dict, evidence: dict | Non
         reg.save_record(settings, key, data, info=dict(info), evidence=dict(evidence or {}), reviews=list(reviews or []),
                         parent=parent)
         if sha256(data) not in reg.view(settings, key)["suspended"]:
-            reg.add_eligible(settings, key, sha256(data), why=str(info.get("why") or "kept out"))
+            try:
+                reg.add_eligible(settings, key, sha256(data), why=str(info.get("why") or "kept out"))
+            except reg.Refused:
+                pass  # a recorded failure (or an archived candidate never qualified) stays out of eligibility
     with locked(settings, slug):
         ledger = load(settings, slug)
         entry = _add(settings, slug, ledger, text.encode(), status="kept_out", info=info, evidence=evidence or {},
@@ -498,7 +504,28 @@ def recheck(settings, slug: str, problem, python: str, text: str, *, extra=(), w
                                                        direction=problem.direction))
                     | {r.case for r in report.results if r.measured and not r.ok and r.case in required})
     return {"ok": not failed and not unmeasured, "sha256": sha256(text), "regression": size, "cases": len(cases),
-            "public": len(problem.public), "failed": failed, "unmeasured": unmeasured, "time": _now()}
+            "public": len(problem.public), "failed": failed, "unmeasured": unmeasured, "time": _now(),
+            "regression_cases": [c.name for c in suite]}
+
+
+def replay(settings, slug: str, problem, python: str, text: str, cases, *, workers: int = 2) -> dict:
+    """Run exact bytes on `cases` natively with the published checker (the evidence behind a recorded failure, e.g.
+    a registry regression suite). Feasibility failures are judged as recheck() judges them (public cases and cases
+    with a checker-accepted feasible solution; fora.selection.feasibility_failures); a row the host slept through is
+    unmeasured, never a failure. Returns {"sha256", "ok", "failed", "unmeasured", "rows", "cases", "time"}."""
+    from fora import engine, selection
+
+    cases = list(cases)
+    report = engine.evaluate(text, cases, slug=slug, python=python, checker=problem.checker, workers=workers)
+    required = selection.required_feasible(cases, strict=True)
+    unmeasured = sorted(r.case for r in report.results if not r.measured)
+    failed = sorted(set(selection.feasibility_failures([report], cases, known_feasible=required,
+                                                       direction=problem.direction))
+                    | {r.case for r in report.results if r.measured and not r.ok and r.case in required})
+    rows = [{"case": r.case, "kind": r.kind, "status": r.status, "objective": r.objective, "seconds": round(r.seconds, 2),
+             "limit": r.limit, "message": str(r.message)[:300], "measured": r.measured} for r in report.results]
+    return {"sha256": sha256(text), "ok": not failed and not unmeasured, "failed": failed, "unmeasured": unmeasured,
+            "rows": rows, "cases": len(cases), "time": _now()}
 
 
 def note_suspension(settings, slug: str, sha: str, why: str) -> None:

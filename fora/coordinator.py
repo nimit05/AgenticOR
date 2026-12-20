@@ -732,9 +732,10 @@ class _Run:
 
     @property
     def suite_store(self) -> suites.Store:
-        """The problem's evaluator-only suite store (<state>/suites/<slug>/), shared by its runs and tracks."""
+        """The problem's evaluator-only suite store (<state>/suites/<slug>/), shared by its runs and tracks, linked to
+        the specification's exposure records beside the shared registry (shared by every worktree; issue 09)."""
         if self._suite_store is None:
-            self._suite_store = suites.Store.of(self.ctx.settings, self.p.slug)
+            self._suite_store = suites.Store.of(self.ctx.settings, self.p.slug, self.p)
         return self._suite_store
 
     @property
@@ -3404,13 +3405,14 @@ class _Run:
                       "gate": list(record["gate"]) + [problem]}
 
     def historical_versions(self, exclude: set[str]) -> list[dict]:
-        """Amendment section 1: every ELIGIBLE historical version of the problem in the shared registry (eligible,
-        not the incumbent, never suspended), deduplicated by exact hash against `exclude`."""
+        """Amendment section 1 and issue 03: every ELIGIBLE historical version of the problem in the shared registry
+        (eligible, not the incumbent, never suspended) and every QUALIFIED archived candidate, each exactly once
+        (registry.contenders), deduplicated by exact hash against `exclude`."""
         if not self.shared:
             return []
         out, settings = [], self.ctx.settings
         suspended = registry.view(settings, self.key)["suspended"]
-        for sha, info in registry.eligible(settings, self.key):
+        for sha, info in registry.contenders(settings, self.key, exclude=exclude):
             if sha in exclude or sha in suspended:
                 continue
             try:
@@ -3421,7 +3423,8 @@ class _Run:
             exclude = exclude | {sha}
             out.append({"name": f"hist-{sha[:12]}", "sha256": sha, "text": text, "candidate": meta.get("candidate"),
                         "version": meta.get("ledger_version") or meta.get("version"), "run": meta.get("run"),
-                        "origin": meta.get("origin"), "why": (info or {}).get("why")})
+                        "origin": meta.get("origin"), "why": (info or {}).get("why"),
+                        "status": (info or {}).get("status", "eligible")})
         return out
 
     def republish(self, entry: dict, why: str, token: str | None, *, anchor: str | None) -> dict:

@@ -141,8 +141,15 @@ overrides it. A hash with a confirmed feasibility failure is suspended for good.
 and never uploaded by fora:
 
 ```sh
-starter/.venv/bin/python -m fora.registry import-ledger state/releases --runs runs   # migrate a worktree's ledger
-starter/.venv/bin/python -m fora.registry list                                       # incumbents, eligible, suspended
+starter/.venv/bin/python -m fora.registry import-ledger state/releases --runs runs   # migrate a worktree's ledger (restores
+                                                                                     # its failures as regression cases)
+starter/.venv/bin/python -m fora.registry list                                       # incumbents, eligible, suspended, awaiting
+starter/.venv/bin/python -m fora.registry regressions cordeau2006                    # restored cases, checker verdicts, failed_by
+starter/.venv/bin/python -m fora.registry replay cordeau2006 c82b73ba455c --suspend  # replay recorded bytes on the regression suite
+starter/.venv/bin/python -m fora.registry import-package <archive> --label "submission 2"  # archived solvers: awaiting qualification
+starter/.venv/bin/python -m fora.registry import-ledger ../AgenticOR-five-x/state/releases --runs ../AgenticOR-five-x/runs --awaiting
+starter/.venv/bin/python -m fora.registry inventory                                  # every archived hash and its disposition
+starter/.venv/bin/python -m fora.suites share state/suites --worktree NAME --runs runs   # share a store's exposure history
 starter/.venv/bin/python -m fora.submission snapshot hoffman1993 wang2019_lmts --out snap.json
 starter/.venv/bin/python -m fora.submission build hoffman1993 wang2019_lmts --snapshot snap.json --out submissions/<name>
 starter/.venv/bin/python -m fora.submission verify submissions/<name>            # recheck before you upload yourself
@@ -152,8 +159,12 @@ Every requested problem gets an entry: the eligible incumbent, else the registry
 best recorded solver by the fallback criteria; every non-incumbent entry is flagged (`!!!` on the console;
 `status`, `flags`, `unresolved` and `fallback_entries` in the manifest). The builder refuses only changed, stale or
 tampered bytes (and a problem that never produced code). The release contest and a paired run's common comparison
-also bring every eligible historical version of the registry into the same comparison; one that wins goes through C5
-on its exact bytes (natively and in Docker) and is re-published.
+also bring every eligible historical version of the registry (and every qualified archived candidate,
+`registry.contenders`) into the same comparison; one that wins goes through C5 on its exact bytes (natively and in
+Docker) and is re-published. Archived solvers (earlier submissions, other worktrees' ledgers) are imported as
+candidates awaiting qualification: never eligible or incumbent through import. Test exposure (which inputs served as
+training, regression or validation, and which generators made training data) is shared by every worktree beside the
+registry, so an imported solver's training cases never become another worktree's scored validation.
 
 Two cross-model tracks per problem (design section 2; off by default). `opus-author`: Opus 5.5 writes the
 literature review, formulation, solver, searches and A6's cases while Astra (then Sol) is A5; `gpt-author`:

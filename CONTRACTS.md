@@ -196,10 +196,25 @@ every requested problem an entry (incumbent, else designation, else `fallback.ra
 non-incumbent entry; it refuses only changed, stale or tampered bytes and a problem with no recorded bytes at all.
 
 Amendment section 1: the release contest and a paired run's common comparison add every ELIGIBLE historical version
-of the registry (`registry.eligible`, never a suspended one), deduplicated by exact hash, on the same fresh frozen
-suites under the same rule; a winning one goes through the same C5 as any winner (`coordinator.historical_release`: its
-exact bytes on all public cases, the required regressions and a fresh bound final suite, natively and in Docker) and
-is re-published through the registry against the comparison's token; a C5 failure keeps the eligible incumbent.
+of the registry and every QUALIFIED archived candidate, each exactly once (`registry.contenders(settings, key,
+exclude=)`: eligible non-incumbent hashes, then qualified candidates whose qualification saw the current regression
+suite; never a suspended hash or one with a recorded failure; `info["status"]` is `eligible` or `qualified`), on the
+same fresh frozen suites under the same rule; a winning one goes through the same C5 as any winner
+(`coordinator.historical_release`: its exact bytes on all public cases, the required regressions and a fresh bound
+final suite, natively and in Docker) and is re-published through the registry against the comparison's token; a C5
+failure keeps the eligible incumbent.
+
+## Registry evidence API (`fora/registry.py`; stable for the release, C5, publication and comparison code)
+
+| Call | Contract |
+|---|---|
+| `regression_suite(settings, key)` | `{"cases": [Case], "missing": [{"name", "why"}], "size": rows}`: every readable regression case (kind `regression`, `expected` with the feasible solution's path and objective) and the rows whose input or feasible solution is missing; hold when `missing` is not empty and the cases are required. `regression_cases` returns the readable cases only |
+| `regression_rows(settings, key)` | the stored rows: `name`, `path`, `time_limit`, `expected`, `canonical` (one row per canonical input), `aliases`, `checker`, `verified` (the published checker's verdict on the feasible solution), `origin`, `failed_by` [{`sha256`, `case`, `why`, `time`}] |
+| `failures(settings, key, sha)` | the recorded failures of exact bytes on the current suite; non-empty means never eligible |
+| `add_regressions(settings, key, cases, failed_by=, why=)` / `suspend(..., witnesses=)` | add cases deduplicated by canonical input and record `failed_by`; new cases move the generation and invalidate every staged package carrying the problem |
+| `contenders(settings, key, exclude=)` | the historical versions a comparison adds (above) |
+| `import_candidate`, `qualify(settings, key, sha, recheck=)`, `awaiting` | archived solvers awaiting qualification; `qualify` needs `release.recheck` of the exact bytes against the current suite and moves the generation; publish and add_eligible refuse an awaiting candidate |
+| `release.recheck` | also returns `regression_cases` (the names it ran); `rollback` and `qualify` require every current case among them |
 
 ## Data separation (design section 7; amendment P0·3, dataset hygiene)
 
@@ -220,7 +235,9 @@ objective is the case's common reference, fixed when the suite is frozen, before
 retires after one comparison (or a state.json `decisions` entry listing its id) and a final suite after its C5
 decision; only then are its feasibility failures disclosed as `regression` cases, and the next comparison draws a
 fresh suite. The suite store (`state/suites/<slug>/`) rejects any input seen before under another name, key order
-or list order, in any role, run or track. **No size cap**: a generated case is valid at any size (the size level
+or list order, in any role, run or track, and through the specification's shared exposure records
+(`<registry>/<slug>/exposure/<spec id>/`, `fora.suites.Exposure`) in any other worktree; a generator that made
+training cases never makes scored cases (a fresh seed alone does not establish independence). **No size cap**: a generated case is valid at any size (the size level
 has no upper bound; a level above 1 asks for more than the generator's SIZE_MAX, which only calibrates the axis).
 The checker-cost rule is a test-validity rule only: a case whose witness the published checker cannot judge within
 its own limits (120 s, 4 GB; `[data] checker_share = 1.0`) cannot serve as a measurement and is dropped, never
