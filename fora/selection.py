@@ -48,13 +48,24 @@ from pathlib import Path
 from typing import Callable
 
 from fora import feasibility
-from fora.types import (ADV_VALIDATION, CRASH, HOST_SLEPT, INVALID_JSON, MEMORY, NO_OUTPUT, PUBLIC, REGRESSION,
-                        STRESS, TIMEOUT, TINY, TOO_LARGE, TRAIN, VALIDATION, Case, Report, RunResult, score)
+import logging
+
+from fora.types import (ADV_VALIDATION, CHECKER_ERROR, CRASH, HOST_SLEPT, INVALID_JSON, KINDS, MEMORY, NO_OUTPUT, PUBLIC,
+                        REGRESSION, STRESS, TIMEOUT, TINY, TOO_LARGE, TRAIN, VALIDATION, Case, Report, RunResult, score)
 
 MISSING = frozenset({CRASH, TIMEOUT, MEMORY, NO_OUTPUT, INVALID_JSON, TOO_LARGE})  # no usable output
 ORDINARY, ADVERSARIAL = "ordinary", "adversarial"
 GROUPS = {VALIDATION: ORDINARY, ADV_VALIDATION: ADVERSARIAL}  # the only kinds with ranking weight
 DEVELOPMENT = frozenset({PUBLIC, TINY, TRAIN, REGRESSION})  # what a screen may run
+KNOWN_KINDS = frozenset(KINDS) | {ADV_VALIDATION}
+log = logging.getLogger("fora.selection")
+
+
+def measured(row: RunResult) -> bool:
+    """A measurement of the solver. Not one: a run the host slept through, a runner that failed (both
+    HOST_SLEPT), and an answer the published checker could not judge (CHECKER_ERROR: a defective test, never the
+    solver's failure; amendment section 4: replace the test or hold)."""
+    return row.measured and row.status != CHECKER_ERROR
 # Decision outcomes
 PROMOTE, KEEP, HOLD, FIRST, UNRESOLVED = "promote", "keep", "hold", "first", "unresolved"
 DEFAULTS = {
@@ -131,9 +142,10 @@ class Policy:
                       max_challengers=max(1, int(values["max_challengers"])), sealed=bool(values["sealed"]))
 
     def weight(self, case: Case | str) -> float:
-        """Ranking weight of a case's group (0 for every kind but the two validation groups)."""
+        """Ranking weight of a case (or a group name): the group's weight for ordinary and adversarial validation
+        cases, 0 for every other kind, an unknown one included (never a fallback weight of 1)."""
         name = case if isinstance(case, str) else group(case)
-        return float(self.weights.get(name, 0.0)) if name else 0.0
+        return float(self.weights.get(name, 0.0)) if name in GROUPS.values() else 0.0
 
     def screen_limit(self, limit: int) -> int:
         return int(min(limit, max(self.screen_min_s, round(limit * self.screen_share))))
@@ -227,6 +239,9 @@ def plan(cases: list[Case], policy: Policy) -> dict:
     scored: list[Case] = []
     excluded: dict[str, str] = {}
     references: dict[str, float] = {}
+    unknown = {c.name: c.kind for c in cases if c.kind not in KNOWN_KINDS}
+    if unknown:  # never a scored kind: weight 0, a gate only, and said so
+        log.warning("cases of unknown kinds get weight 0: %s", unknown)
     for case in cases:
         if group(case) is None:
             continue
@@ -258,7 +273,7 @@ def plan(cases: list[Case], policy: Policy) -> dict:
         repeat = []
     return {"scored": [c.name for c in scored], "references": references, "excluded": excluded, "counts": counts,
             "difficult": difficult, "repeat": repeat, "hold": "; ".join(hold) or None,
-            "groups": {c.name: group(c) for c in scored}}
+            "groups": {c.name: group(c) for c in scored}, "unknown_kinds": unknown}
 
 
 def repeat_subset(cases: list[Case], policy: Policy) -> list[Case]:
@@ -303,8 +318,9 @@ def measure(names: list[str], cases: list[Case], repeat: list[Case], run: Callab
             seeded: dict[str, bool] | None = None, label: str = "compare") -> dict:
     """Paired measurement. `run(name, cases, label, seed)` evaluates one contender and returns a Report. Round 0:
     every case; rounds 1..`rounds`: the repeat subset, with seed k for a contender whose solve() takes one. The
-    order of the contenders alternates by round. Rows not measured (host slept, runner failed, row missing) are
-    rerun for EVERY contender under identical limits and seeds, up to `retries` times. Returns {"runs": {name:
+    order of the contenders alternates by round. Rows not measured (host slept, runner failed, row missing, an
+    answer the published checker could not judge) are rerun for EVERY contender under identical limits and seeds,
+    up to `retries` times. Returns {"runs": {name:
     [Report per round]}, "order": [[names]], "retried": [...], "incomplete": [[round, case], ...]}."""
     seeded = seeded or {}
     schedule = [(0, list(cases), None)] + [(k, list(repeat), k) for k in range(1, rounds + 1) if repeat]
@@ -330,7 +346,7 @@ def measure(names: list[str], cases: list[Case], repeat: list[Case], run: Callab
     for attempt in range(1, retries + 1):
         todo = []
         for k, batch, seed in schedule:
-            missing = {r.case for n in names for r in runs[n][k].results if not r.measured}
+            missing = {r.case for n in names for r in runs[n][k].results if not measured(r)}
             if missing:
                 todo.append((k, [c for c in batch if c.name in missing], seed))
         if not todo:
@@ -343,7 +359,7 @@ def measure(names: list[str], cases: list[Case], repeat: list[Case], run: Callab
                 runs[n][k] = Report([fresh[n].get(r.case, r) for r in runs[n][k].results])
             retried.append({"round": k, "cases": [c.name for c in batch], "attempt": attempt})
     incomplete = sorted({(k, r.case) for n in names for k, rep in enumerate(runs[n]) for r in rep.results
-                         if not r.measured})
+                         if not measured(r)})
     return {"runs": runs, "order": order, "retried": retried, "incomplete": [list(x) for x in incomplete]}
 
 
@@ -377,14 +393,14 @@ def profile(runs: list[Report], cases: list[Case], plan_: dict, direction: str, 
     per_case: dict[str, dict] = {}
     for name in plan_["scored"]:
         rows = by_case.get(name, [])
-        measured = [r for r in rows if r.measured]
-        entry = {"group": groups[name], "runs": len(measured), "unmeasured": len(rows) - len(measured),
+        taken = [r for r in rows if measured(r)]
+        entry = {"group": groups[name], "runs": len(taken), "unmeasured": len(rows) - len(taken),
                  "statuses": sorted({r.status for r in rows}), "reference": refs[name]}
-        if measured:
-            values = [case_score(r, refs[name], direction) for r in measured]
+        if taken:
+            values = [case_score(r, refs[name], direction) for r in taken]
             entry.update(score=sum(values) / len(values), scores=[round(v, 6) for v in values],
-                         range=max(values) - min(values), ok=all(r.ok for r in measured),
-                         objectives=[r.objective for r in measured])
+                         range=max(values) - min(values), ok=all(r.ok for r in taken),
+                         objectives=[r.objective for r in taken])
         per_case[name] = entry
     means, noise = {}, {}
     for g in (ORDINARY, ADVERSARIAL):
@@ -392,7 +408,7 @@ def profile(runs: list[Report], cases: list[Case], plan_: dict, direction: str, 
         means[g] = sum(e["score"] for e in members) / len(members) if members else None
         noise[g] = 0.5 * max((e["range"] for e in members), default=0.0)
     combined, applied = combine(means, policy.weights)
-    shares = [min(r.seconds / r.limit, 1.0) for rows in by_case.values() for r in rows if r.measured and r.ok and r.limit]
+    shares = [min(r.seconds / r.limit, 1.0) for rows in by_case.values() for r in rows if measured(r) and r.ok and r.limit]
     peaks = [r.peak_mb for rows in by_case.values() for r in rows if r.peak_mb is not None]
     scored_values = [e["score"] for e in per_case.values() if "score" in e]
     return {
@@ -404,11 +420,11 @@ def profile(runs: list[Report], cases: list[Case], plan_: dict, direction: str, 
         "margin": round(1.0 - max(shares), 4) if shares else 0.0,
         "time_share": round(sum(shares) / len(shares), 4) if shares else 1.0,
         "spread": round(max(noise.values()) * 2, 6),
-        "seconds": round(sum(r.seconds for rows in by_case.values() for r in rows if r.measured and r.ok), 1),
+        "seconds": round(sum(r.seconds for rows in by_case.values() for r in rows if measured(r) and r.ok), 1),
         "peak_mb": max(peaks) if peaks else None,
-        "failures": sum(1 for rows in by_case.values() if any(r.measured and not r.ok for r in rows)),
+        "failures": sum(1 for rows in by_case.values() if any(measured(r) and not r.ok for r in rows)),
         "timeouts": sum(1 for rows in by_case.values() for r in rows if r.status == TIMEOUT),
-        "unmeasured": sum(1 for rows in by_case.values() for r in rows if not r.measured),
+        "unmeasured": sum(1 for rows in by_case.values() for r in rows if not measured(r)),
         "per_case": per_case,
     }
 
@@ -432,7 +448,7 @@ def feasibility_failures(runs: list[Report], cases: list[Case], *, known_feasibl
         if name not in known_feasible:
             continue
         for r in rows:
-            if r.measured and feasibility.is_feasibility_failure(
+            if measured(r) and feasibility.is_feasibility_failure(
                     feasibility.classify(r, meta.get(name), direction=direction)["class"]):
                 out.add(name)
     return sorted(out)
@@ -454,15 +470,15 @@ def gates(runs: list[Report], cases: list[Case], *, known_feasible: set[str], se
     by_case = rows_by_case(runs)
     meta = {c.name: c for c in cases}
     known_feasible = set(known_feasible) | {c.name for c in cases if (c.expected or {}).get("feasible") is True}
-    failed = {name for name, rows in by_case.items() if any(r.measured and not r.ok for r in rows)}
+    failed = {name for name, rows in by_case.items() if any(measured(r) and not r.ok for r in rows)}
     public = sorted(n for n in failed if (meta.get(n) and meta[n].kind == PUBLIC))
     unknown = {c.name for c in cases if c.kind in (TRAIN, VALIDATION, ADV_VALIDATION, STRESS)
                and (c.expected or {}).get("feasible") is not True and c.name not in known_feasible}
     known = sorted(n for n in failed if n in known_feasible and n not in public)
     missing = sorted(n for n in failed if n not in unknown and n not in public
-                     and any(r.status in MISSING for r in by_case[n] if r.measured))
+                     and any(r.status in MISSING for r in by_case[n] if measured(r)))
     flaky = sorted(n for n, rows in by_case.items()
-                   if len([r for r in rows if r.measured]) > 1 and len({r.ok for r in rows if r.measured}) > 1)
+                   if len([r for r in rows if measured(r)]) > 1 and len({r.ok for r in rows if measured(r)}) > 1)
     suffix = f" {stage}" if stage else ""
     blockers = []
     if public:
@@ -485,7 +501,7 @@ def gates(runs: list[Report], cases: list[Case], *, known_feasible: set[str], se
         blockers.append(f"inconsistent across repeated runs (feasible in some, not in others): {alias(flaky, sealed)}")
     if margin:
         shares = [min(r.seconds / r.limit, 1.0) for rows in by_case.values() for r in rows
-                  if r.measured and r.ok and r.limit]
+                  if measured(r) and r.ok and r.limit]
         if shares and 1.0 - max(shares) < policy.min_margin:
             blockers.append(f"runtime margin {100 * (1 - max(shares)):.1f}% of the limit, below "
                             f"{100 * policy.min_margin:.0f}%")
@@ -506,7 +522,7 @@ def screen_verdict(challenger: Report, anchor: Report, cases: list[Case], *, kno
     refs = anchor_objectives([anchor])
 
     def paired(report: Report) -> float:
-        rows = [r for r in report.results if r.measured and r.case in {c.name for c in cases}]
+        rows = [r for r in report.results if measured(r) and r.case in {c.name for c in cases}]
         return sum(case_score(r, refs.get(r.case), direction) for r in rows) / len(rows) if rows else 0.0
 
     mine, theirs = paired(challenger), paired(anchor)
@@ -596,7 +612,8 @@ def decide(profiles: dict[str, dict], blockers: dict[str, list[str]], *, incumbe
         return out | {"why": "hold: " + plan_["hold"]}
     if incomplete:
         shown = sorted({c for _, c in incomplete})
-        return out | {"why": f"hold: incomplete measurement after {policy.retries} retry(ies) under identical limits: "
+        return out | {"why": f"hold: incomplete measurement after {policy.retries} retry(ies) under identical limits "
+                             f"(host sleep, an unavailable runner or a defective test the checker cannot judge): "
                              f"{alias(shown, set(sealed))}"}
     failed = list(incumbent_failures or [])
     anchor = incumbent if incumbent in profiles and not failed else None
@@ -646,16 +663,16 @@ def head_to_head(names: list[str], cases: list[Case], run: Callable, *, incumben
     if plan_["hold"]:
         return decide({}, {}, incumbent=incumbent, plan_=plan_, policy=policy) | base
     rounds = policy.repeats if rounds is None else rounds
-    measured = measure(list(names), cases, plan_["repeat"], run, rounds=rounds if plan_["repeat"] else 0,
+    measurement = measure(list(names), cases, plan_["repeat"], run, rounds=rounds if plan_["repeat"] else 0,
                        retries=policy.retries, seeded=seeded, label=label)
-    runs = measured["runs"]
+    runs = measurement["runs"]
     required = required_feasible(cases) | set(known_feasible)
     failures = []
     if incumbent in runs:  # the incumbent's own feasibility: only cases feasible independently of it
         own = required_feasible(cases, strict=True)
         failures = sorted(set(feasibility_failures(runs[incumbent], cases, known_feasible=own, direction=direction))
                           | {r.case for rep in runs[incumbent] for r in rep.results
-                             if r.measured and not r.ok and r.case in own})
+                             if measured(r) and not r.ok and r.case in own})
     solved = set()
     if incumbent in runs and not failures:  # a case the incumbent solves is feasible: a challenger failing it is blocked
         solved = {r.case for rep in runs[incumbent] for r in rep.results if r.ok}
@@ -664,10 +681,10 @@ def head_to_head(names: list[str], cases: list[Case], run: Callable, *, incumben
                 + list((extra_blockers or {}).get(n) or []) for n in names}
     profiles = {n: profile(runs[n], cases, plan_, direction, policy) for n in names}
     decision = decide(profiles, blockers, incumbent=incumbent, plan_=plan_, policy=policy,
-                      incomplete=measured["incomplete"], incumbent_failures=failures, sealed=set(sealed))
+                      incomplete=measurement["incomplete"], incumbent_failures=failures, sealed=set(sealed))
     return decision | {"plan": plan_, "runs": runs, "profiles": profiles, "blockers": blockers,
                        "incumbent_failures": failures,
-                       "measurement": {k: measured[k] for k in ("order", "retried", "incomplete")}}
+                       "measurement": {k: measurement[k] for k in ("order", "retried", "incomplete")}}
 
 
 def record(decision: dict, *, kind: str, contenders: dict[str, str], incumbent: str | None, cases: list[Case],
@@ -676,14 +693,15 @@ def record(decision: dict, *, kind: str, contenders: dict[str, str], incumbent: 
     {"id", "kind": "promotion"|"release"|"cross", "time", "contenders": [hashes], "cases": [{"name", "kind",
     "hash"}], "suite_ids", "outcome", "why", "settings", ...}. `contenders`: name -> solver sha256 (the incumbent
     among them under its name `incumbent`); `digests`: case name -> content sha256."""
-    suites = sorted({str((c.expected or {}).get("suite_id")) for c in cases if (c.expected or {}).get("suite_id")})
+    listed = sorted({str((c.expected or {}).get("suite_id")) for c in cases if (c.expected or {}).get("suite_id")})
+    suites = listed if decision.get("runs") else []  # a suite nobody ran is not used up (fora.suites retires listed ones)
     stamp = round(time.time(), 3)
     return {"id": f"{kind}-{int(stamp * 1000)}", "kind": kind, "time": stamp,
             "contenders": [contenders[n] for n in contenders], "names": dict(contenders),
             "incumbent": contenders.get(incumbent) if incumbent else None,
             "cases": [{"name": c.name, "kind": c.kind, "group": group(c), **({"hash": digests[c.name]} if digests.get(c.name) else {})}
                       for c in cases],
-            "suite_ids": suites, "outcome": decision.get("outcome"),
+            "suite_ids": suites, "suites_not_run": [] if suites else listed, "outcome": decision.get("outcome"),
             "winner": contenders.get(decision.get("winner") or ""),
             "why": str(decision.get("why") or "")[:2000],
             "excluded": (decision.get("plan") or {}).get("excluded") or {},

@@ -343,7 +343,20 @@ def cross(problem, run_dir: Path, *, python: str, sets: list[str] | None = None,
             record["evidence"][n]["cases"] += [c.name for c in drawn]
             record["evidence"][n]["dropped"] += dropped
             record["evidence"][n]["witnessed"] += sum(1 for c in drawn if (c.expected or {}).get("feasible") is True)
-    cases = [*problem.public, *shared]
+    # Frozen in the problem's suite store before any contender runs them: verified witnesses only, no input seen
+    # before under any role, run or track; they retire with this decision (fora.suites).
+    frozen: list[Case] = []
+    for kind in (VALIDATION, ADV_VALIDATION):
+        members = [c for c in shared if c.kind == kind]
+        if members:
+            frozen += run.freeze_suite(kind, members, {"role": f"a5:{kind}", "family": "cross: A5 generators of the tracks",
+                                                       "version": digest("".join(k.generator for k in kits.values()
+                                                                                 if k and k.generator)),
+                                                       "independent_of": "both tracks' searches"},
+                                       purpose="the cross-track head-to-head")
+    record["evidence"]["frozen"] = {kind: sum(1 for c in frozen if c.kind == kind) for kind in (VALIDATION, ADV_VALIDATION)}
+    shared = frozen
+    cases = run.labelled([*problem.public, *shared])
     record["evidence"]["cases"] = [{"name": c.name, "kind": c.kind, "limit": c.time_limit} for c in cases]
     save()
 
@@ -541,6 +554,7 @@ def cross(problem, run_dir: Path, *, python: str, sets: list[str] | None = None,
     contenders = {n: shas[n] for n in names_run}
     run.record_decision(decision, kind="cross", contenders=contenders, incumbent=anchor_name, cases=cases,
                         extra={"run": f"{problem.slug}/{Path(run_dir).name}", "order": record["order"]})
+    run.sync_decisions()  # the shared suites retire with this decision
     released, attempts = None, []
     winner = ordered[0] if ordered and decision["outcome"] in (selection.PROMOTE, selection.FIRST) else None
     if winner is not None and winner["track"] == twin:

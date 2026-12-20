@@ -28,7 +28,7 @@ from fora.types import Case, Context, Problem
 
 RUNNER = Path(__file__).resolve().parent / "infra_detect.py"
 REQUIRED_KINDS = ("constraint_family", "optional_field")  # unexercised in a generated dataset -> a gap
-GENERATED = ("train", "validation", "stress", "final_stress")  # datasets checked for gaps (adversarial cases are defeats, a subset by design)
+GENERATED = ("train", "validation", "adversarial_validation", "stress", "final_stress")  # datasets checked for gaps (A6's adversarial defeats are a subset by design)
 MEASURE_S = 30  # helper allowance per case (large instances take a few seconds to parse)
 
 
@@ -243,6 +243,26 @@ def report(problem: Problem, ctx: Context, datasets: dict[str, list[Case]], *, f
     target.write_text(json.dumps(out, indent=2))
     out["_rows"] = rows
     return out
+
+
+def case_features(problem: Problem, ctx: Context, cases: list[Case], *, features: list[dict] | None = None,
+                  detector: str | None = None) -> tuple[dict[str, dict], list[dict]]:
+    """Which features each case actually exercises (dataset hygiene: recorded per scored or final case in the
+    suite store). Returns ({name: {"features": [ids exercised], "entities", "size_ratio", "dims"}}, the feature
+    list: schema features plus the statement's `features` measured with `detector`)."""
+    schema = schema_features(problem)
+    everything = schema + [f for f in (features or []) if f.get("id") and f.get("id") not in {s["id"] for s in schema}]
+    if not cases:
+        return {}, everything
+    rows = measure(problem, ctx, [*problem.public, *cases], schema=schema, detector=detector)
+    base = max(1, int(public_reference(problem, rows).get("entities") or 0))
+    out = {}
+    for case in cases:
+        row = rows.get(case.name) or {}
+        out[case.name] = {"features": [f["id"] for f in everything if exercised(row, f)],
+                          "entities": row.get("entities"), "dims": row.get("dims"),
+                          "size_ratio": round(row.get("entities", 0) / base, 2) if row else None}
+    return out, everything
 
 
 def gaps_for(problem: Problem, ctx: Context, cases: list[Case], features: list[dict], detector: str | None,

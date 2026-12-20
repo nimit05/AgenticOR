@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 from fora import coordinator, release
-from fora.types import OK, PUBLIC, Candidate, Report, RunResult
+from fora.types import OK, PUBLIC, VALIDATION, Candidate, Report, RunResult
 from tests.support import make_ctx
 from tests.test_coord_flow import Harness, RealEngineTest, tagged
 
@@ -115,12 +115,13 @@ class ReliabilityTests(SelectFlowBase):
             keep = kw.get("keep")
             if "# TAG:m1b1" in source and keep is not None and "repeat" in keep.name:
                 for row in report.results:
-                    if row.case == "validation-0":
+                    if row.kind == VALIDATION:
                         row.objective = 11.0
             return report
 
-        # H1 beats the incumbent's mean on validation-0 (1.07 vs 1.05) but not its best run (1.10): noise 0.05
-        decision = self.run_with(lambda tag, c: (OK, 10.7 if tag == "H1" and c.name == "validation-0" else 10.0),
+        # H1 gains 0.04 on every ordinary case: V 1.04 vs the incumbent's 1.0167 (its difficult case ranges
+        # 1.0-1.1: noise 0.05), so the gain 0.023 is inside the run-to-run noise
+        decision = self.run_with(lambda tag, c: (OK, 10.4 if tag == "H1" and c.kind == VALIDATION else 10.0),
                                  evaluate=noisy)
         self.assertIn("no reproducible gain", decision["why"])
         self.assertIn("run-to-run noise", decision["why"])
@@ -135,9 +136,7 @@ class ReliabilityTests(SelectFlowBase):
 
 class ReleaseTests(SelectFlowBase):
     def second_run(self, name: str):
-        # the baseline phase keeps one ordinary validation case (A6's adversarial twins come with the improve phase)
-        ctx = make_ctx(None, tmp=self.h.tmp / "runs" / "toyknap" / name,
-                       overrides={"selection": {"min_ordinary": 1, "min_adversarial": 0}})
+        ctx = make_ctx(None, tmp=self.h.tmp / "runs" / "toyknap" / name)
         ctx.settings.root = self.h.tmp
         ctx.memory = mock.MagicMock()
         return ctx

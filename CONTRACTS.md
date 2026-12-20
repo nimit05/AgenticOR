@@ -50,7 +50,7 @@ helpers and optional keyword arguments.
 
 ## Shared API (already implemented)
 
-- `fora.types`: `Case` (kinds `public | tiny | train | validation | stress | regression`), `Problem`
+- `fora.types`: `Case` (kinds `public | tiny | train | validation | adversarial_validation | stress | regression`), `Problem`
   (`spec_text()` is all a fresh agent may know), `RunResult`/`Report` (statuses, `quality(direction, refs)`
   = mean official score with failures 0, `time_share()`), `score()` (official eq. 1), `Formulation`,
   `Requirement`, `Method`, `Candidate` (`id` = hash of solver + strengthening), `Finding`, `Review`
@@ -143,24 +143,30 @@ helpers), with its evolvable logic inside EVOLVE-BLOCKs, and is appended after t
   the model, then `[budget] repair_switches` other methods). A repaired candidate reruns every regression case
   and becomes baseline and incumbent only after C2 and C5. Attempts are recorded in `state.json` `repairs`.
 
-## Data separation (design section 7)
+## Data separation (design section 7; amendment P0·3, dataset hygiene)
 
-| Kind | Made by | Seen by |
-|---|---|---|
-| `public` | portal | everyone, via the evaluator |
-| `tiny` | A5 (with `expected`) | A5 designs; results shared as regression evidence |
-| `train` | A6 (`fora.agents.a6_adversary`, role `a6`) | A3 and A4 searches; A2's feasibility gate (`[data] gate` feature-rich witnessed cases, results and structure) |
-| `validation` | coordinator via `fora.instances` | coordinator and A5 only (selection), never the searches |
-| `stress` | A5 via its private generator | A5 and the coordinator's gates only; never prompts, never shared memory |
-| `regression` | disclosed failures | everyone |
+| Kind | Made by | Seen by | Promotion weight |
+|---|---|---|---|
+| `public` | portal | everyone, via the evaluator | 0% |
+| `tiny` | A5 (with `expected`) | A5 designs; results shared as regression evidence | 0% |
+| `train` | A6 (`fora.agents.a6_adversary`, role `a6`): its train set, optional holdout, kept adversarial defeats and their twins (repair tests) | A3 and A4 searches; A2's feasibility gate | 0% |
+| `validation` | A5's ordinary generator (role `a5:validation`, "sample, then construct"), frozen in the suite store | coordinator and A5 only (the comparison), never the searches or an author | 70% |
+| `adversarial_validation` | A5's adversarial generator (role `a5:adversarial`, "several planted solutions and decoys"), frozen in the suite store | coordinator and A5 only | 30% |
+| `stress` | A5's private generator: the C2 set, and a fresh final suite per C5 (suite kind `final`) | A5 and the coordinator's gates only; never prompts, never shared memory | 0% |
+| `regression` | disclosed failures (after their decision), A5's reproduced witnesses, A6 feasibility defeats (`block-<name>`) | everyone | 0% |
 
-Fixed references for comparisons (amendment section 4) are each scored case's checker-verified witness objective
-(`expected["witness_objective"]`); only `validation` (70%) and `adversarial_validation` (30%) cases are scored,
-every other kind is a weight-0 feasibility gate (`fora.selection.head_to_head`). The frozen baseline's objectives
-(set at C2) remain the references of A3/A4's searches. A held-out
-failure disclosed for repair becomes a `regression` case and A5 replaces it with a fresh `stress` case. An A6
-feasibility defeat with a planted witness becomes a blocking `regression` case (`block-<name>`); its fresh
-twin stays in `validation`.
+The coordinator records every A6 case as `train`, whatever label it carries. Every `validation`,
+`adversarial_validation` and final case carries `expected["witness_objective"]` (a witness the published checker
+accepted, path in `expected["witness"]`) and `expected["suite_id"]` (its suite in `fora.suites`); the witness
+objective is the case's common reference, fixed when the suite is frozen, before any contender runs. A suite
+retires after one comparison (or a state.json `decisions` entry listing its id) and a final suite after its C5
+decision; only then are its feasibility failures disclosed as `regression` cases, and the next comparison draws a
+fresh suite. The suite store (`state/suites/<slug>/`) rejects any input seen before under another name, key order
+or list order, in any role, run or track. A generated case is kept only if the published checker judges its
+witness within `[data] checker_share` of its time limit and memory (measured at generation). Fixed references for
+the other cases are the frozen baseline's objectives on each case (set at C2).
+Only `validation` (70%) and `adversarial_validation` (30%) cases are scored, against their witness objectives
+(`fora.selection.head_to_head`, amendment section 4); every other kind is a weight-0 feasibility gate.
 
 ## Run layout
 

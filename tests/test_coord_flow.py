@@ -3,6 +3,7 @@
     starter/.venv/bin/python -m unittest discover -s tests -t . -p 'test_coord*.py' -v
 """
 
+import hashlib
 import json
 import re
 import shutil
@@ -20,9 +21,9 @@ from fora.agents import a3_evolution as a3
 from fora.agents import a4_research as a4
 from fora.agents import a5_checker as a5
 from fora.agents import a6_adversary as a6
-from fora.types import (ADV_VALIDATION, HOLD, OK, PASS, PUBLIC, REGRESSION, REVISE, STRESS, TINY, BudgetExceeded,
-                        Candidate, Case, Finding, Formulation, Kit, Method, Report, Requirement, Review, RunResult,
-                        Strengthening)
+from fora.types import (ADV_VALIDATION, HOLD, OK, PASS, PUBLIC, REGRESSION, REVISE, STRESS, TINY, VALIDATION,
+                        BudgetExceeded, Candidate, Case, Finding, Formulation, Kit, Method, Report, Requirement, Review,
+                        RunResult, Strengthening)
 from tests.support import make_ctx, toy_problem
 
 BODY = "def solve(instance, time_limit_s):\n    return {'objective_value': 0.0, 'chosen': []}\n"
@@ -60,9 +61,6 @@ class Harness:
         self.tmp = Path(tempfile.mkdtemp(prefix="fora-coord-"))
         test.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.problem = toy_problem()
-        # The harness's A6 makes one ordinary and one adversarial validation case with verified witnesses.
-        overrides = dict(overrides or {})
-        overrides["selection"] = {"min_ordinary": 1, "min_adversarial": 1} | dict(overrides.get("selection") or {})
         self.ctx = make_ctx(None, tmp=self.tmp / "runs" / "toyknap" / "r1", overrides=overrides)
         self.ctx.settings.root = self.tmp
         self.ctx.memory = mock.MagicMock()
@@ -84,12 +82,17 @@ class Harness:
         self.modules: list[Strengthening] = []
         self.applicable = False
         self.incompatible: set[str] = set()
+        # A5's validation suites: ordinary (VALIDATION) and adversarial (ADV_VALIDATION), verified witnesses
+        self.suite_names = {VALIDATION: ["validation-0", "validation-1", "validation-2"],
+                            ADV_VALIDATION: ["adv-validation-x", "adv-validation-y"]}
+        self.suite_extra: dict[str, list[Case]] = {}  # more cases a draw returns (tests of the freeze checks)
         patches = {
             (a1, "formulate"): self.formulate, (a1, "revise"): self.revise, (a1, "next_method"): self.next_method,
             (a2, "build"): self.build, (a2, "repair"): self.repair, (a2, "integrate"): self.integrate,
             (a3, "evolve"): self.evolve, (a4, "applicable"): lambda c: self.applicable,
             (a4, "research"): self.research, (a4, "certify"): self.certify,
             (a5, "prepare"): self.prepare, (a5, "disclose"): self.disclose, (a5, "final_stress"): self.final_stress,
+            (a5, "draw_suite"): self.draw_suite,
             (instances, "make"): self.make,
             (docker_gate, "available"): lambda root: self.docker_ready,
             (docker_gate, "replay"): self.replay,
@@ -126,13 +129,33 @@ class Harness:
 
     def final_stress(self, problem, kit, ctx, *, attempt):
         self.order.append(("final_stress", attempt))
-        return [Case(f"final{attempt}-k{i}", self.variant(f"final{attempt}-{i}"), 5, STRESS,
-                     expected={"feasible": True}) for i in range(2)]
+        return [Case(f"final{attempt}-k{i}", self.variant(f"{ctx.run_dir.name}/final{attempt}-{i}"), 5, STRESS,
+                     expected=self.witnessed(f"{ctx.run_dir.name}-final{attempt}-{i}")) for i in range(2)]
+
+    def witnessed(self, tag: str, objective: float = 10.0) -> dict:
+        """A checker-verified witness record (the harness's checker is mocked: objective 10 everywhere)."""
+        path = self.tmp / "cases" / "witness" / f"{tag}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"objective_value": objective, "chosen": []}))
+        return {"feasible": True, "objective": None, "witness": str(path), "witness_objective": objective,
+                "why": "witness accepted"}
+
+    def draw_suite(self, problem, kit, ctx, kind, *, draw, write=True, verifier=None, knobs=None, as_kind=None,
+                   label=None, prefix=None, block=None):
+        self.order.append(("draw_suite", kind, draw, as_kind))
+        if as_kind is not None:  # the typical case of a C5 final suite: none in the harness
+            return [], {}
+        suffix = "" if draw == 0 else f"-d{draw}"
+        run = ctx.run_dir.name  # every run draws fresh content (the suite store rejects inputs seen in earlier runs)
+        cases = [Case(f"{name}{suffix}", self.variant(f"{run}/{name}{suffix}"), 5, kind,
+                      expected=self.witnessed(f"{run}-{name}{suffix}"))
+                 for name in self.suite_names[kind]] + list(self.suite_extra.get(kind, []))
+        return cases, {"role": "a5:" + kind, "family": "harness", "version": "v1", "draw": draw, "cases": {}}
 
     def variant(self, tag: str) -> str:
         """A distinct copy of the large public instance (datasets must not repeat each other's content)."""
         data = json.loads(Path(self.problem.public[-1].path).read_text())
-        data["capacity"] += 1 + sum(map(ord, tag)) % 97
+        data["capacity"] += 1 + int(hashlib.sha256(tag.encode()).hexdigest()[:8], 16) % 1_000_003
         path = self.tmp / "cases" / f"{tag}.json"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(data))
@@ -140,14 +163,11 @@ class Harness:
 
     def a6_build(self, problem, ctx, *, out_dir, seed, incumbent=None, spec=None, existing=None):
         self.order.append(("a6_build", bool(incumbent)))
-        witnessed = {"feasible": True, "witness_objective": 10.0}  # checker-verified witness: the fixed reference
-        cases = {kind: [Case(f"{kind}-{i}", self.variant(f"{kind}-{i}"), 5, kind,
-                             expected=dict(witnessed) if kind == "validation" else None) for i in range(n)]
-                 for kind, n in (("train", 2), ("validation", 1))}
+        train = [Case(f"train-{i}", self.variant(f"train-{i}"), 5, "train") for i in range(2)]
         adversarial = {"train": [Case("adv-train-x", self.variant("adv-train-x"), 5, "train", expected={"feasible": True})],
-                       "validation": [Case("adv-validation-x", self.variant("adv-validation-x"), 5, ADV_VALIDATION,
-                                           expected=dict(witnessed))], "rows": [{}, {}], "minutes": 0.1, "calls": 1}
-        return {"spec": None, "generator": "", "train": cases["train"], "validation": cases["validation"],
+                       "twins": [Case("adv-twin-x", self.variant("adv-twin-x"), 5, "train", expected={"feasible": True})],
+                       "validation": [], "rows": [{}, {}], "minutes": 0.1, "calls": 1}
+        return {"spec": None, "generator": "", "train": train, "holdout": [], "validation": [],
                 "adversarial": adversarial, "records": {}, "seconds": 1.0}
 
     def disclose(self, problem, kit, names, ctx, pool=()):
@@ -519,9 +539,14 @@ class ImproveTests(unittest.TestCase):
         self.assertFalse(any(n.startswith("validation") for n in evolve[2] + evolve[3]))
         self.assertFalse(any(n.startswith("stress") for n in evolve[2] + evolve[3]))
         self.assertIn("adv-train-x", evolve[3])  # an adversarial defeat is training evidence
-        self.assertNotIn("adv-validation-x", evolve[2] + evolve[3])  # its twin is held back for selection
+        self.assertIn("adv-twin-x", evolve[3])  # so is its twin: a new seed of a failed template is a repair test
+        self.assertNotIn("adv-validation-x", evolve[2] + evolve[3])  # A5's adversarial validation stays sealed
         state = h.state()
-        self.assertIn("validation-0", state["references"])
+        # the suites' references are their verified witness objectives, fixed before any contender runs them:
+        # the frozen baseline's reference run does not include them
+        self.assertEqual(state["references"]["validation-0"], 10.0)
+        reference_run = next(cases for tag, cases in h.evaluations if any(c.name == "train-0" for c in cases))
+        self.assertFalse({c.kind for c in reference_run} & {VALIDATION, ADV_VALIDATION})
         compare = [cases for tag, cases in h.evaluations][1:]
         sealed = {c.name for c in h.kit.stress}
         # the sealed C2 set joins the head-to-head as a feasibility gate (coordinator only); no other stress case
@@ -530,11 +555,12 @@ class ImproveTests(unittest.TestCase):
         shared = (h.ctx.run_dir / "comparison.json").read_text()
         self.assertFalse(any(name in shared for name in sealed))  # sealed names stay out of shared records
         datasets = state["datasets"]
-        self.assertEqual(datasets["train"]["cases"], ["train-0", "train-1", "adv-train-x"])
-        self.assertEqual(datasets["validation"]["cases"], ["validation-0", "adv-validation-x"])
+        self.assertEqual(datasets["train"]["cases"], ["train-0", "train-1", "adv-train-x", "adv-twin-x"])
+        self.assertEqual(datasets["validation"]["cases"], ["validation-0", "validation-1", "validation-2"])
+        self.assertEqual(datasets["adversarial_validation"]["cases"], ["adv-validation-x", "adv-validation-y"])
         self.assertEqual(datasets["adversarial"]["kept"], ["adv-train-x"])
-        groups = [set(datasets[k]["sha256"].values()) for k in ("train", "validation", "stress_c2")]
-        self.assertFalse(groups[0] & groups[1] or groups[0] & groups[2] or groups[1] & groups[2])
+        groups = [set(datasets[k]["sha256"].values()) for k in ("train", "validation", "adversarial_validation", "stress_c2")]
+        self.assertFalse(any(a & b for i, a in enumerate(groups) for b in groups[i + 1:]))
         self.assertTrue((h.ctx.run_dir / "coverage.json").is_file())
 
     def test_duplicate_generated_case_is_dropped(self):
@@ -587,27 +613,20 @@ class ImproveTests(unittest.TestCase):
         comparison = json.loads((h.ctx.run_dir / "comparison.json").read_text())
         self.assertIn("failed public cases", comparison["decisions"][0]["why"])
 
-    def test_crash_on_a_feasibility_unknown_case_does_not_block(self):
+    def test_a_generated_case_without_a_verified_witness_never_reaches_the_comparison(self):
         h = self.h
         h.evolved = [self.h_candidate()]
-        build = h.a6_build
-
-        def with_open_case(*args, **kw):  # a validation case without a verified witness
-            built = build(*args, **kw)
-            built["validation"].append(Case("validation-open", h.variant("validation-open"), 5, "validation"))
-            return built
-
-        h.mock_a6_build.side_effect = with_open_case
-        # validation-open has no witness and the baseline does not solve it either: feasibility unknown, and no
-        # reference: it is excluded from scoring with the reason recorded, and its crash blocks nothing
-        h.outcome = lambda tag, c: ("crash", None) if c.name == "validation-open" else ((OK, 12.0) if tag == "H1" else (OK, 10.0))
+        # A5's draw also returns a case without a verified witness: the suite store drops it, so a crash there
+        # can neither block nor score (an unwitnessed generated case is never a scored case)
+        h.suite_extra[VALIDATION] = [Case("validation-nowit", h.variant("validation-nowit"), 5, VALIDATION)]
+        h.outcome = lambda tag, c: ("crash", None) if c.name == "validation-nowit" else ((OK, 12.0) if tag == "H1" else (OK, 10.0))
         state = coordinator.improve_phase(h.problem, h.ctx)
         comparison = json.loads((h.ctx.run_dir / "comparison.json").read_text())
+        self.assertNotIn("validation-nowit", [c["name"] for c in comparison["cases"]])
         rows = {r["variant"]: r for r in comparison["rows"]}
         self.assertEqual(rows["H"]["blockers"], [])
-        self.assertEqual(comparison["plan"]["excluded"], {"validation-open": "missing reference"})
         self.assertEqual(state["incumbent"]["origin"], "A3")
-        # a crash on a witnessed (known feasible) adversarial twin still blocks
+        # a crash on a witnessed (known feasible) adversarial validation case still blocks
         h2 = Harness(self)
         coordinator.baseline_phase(h2.problem, h2.ctx)
         h2.evolved = [self.h_candidate()]
@@ -751,7 +770,9 @@ class RealEngineTest(unittest.TestCase):
         self.assertTrue(all(isinstance(v, float) for v in state["release"]["public"].values()))
         # C5 ran a FRESH final set from A5's generator, not C2's stress cases
         self.assertEqual(state["release"]["stress"], {"ok": 2, "total": 2})
-        self.assertEqual(state["release"]["final_stress"], {"cases": 2, "witnessed": 2})
+        final = state["release"]["final_stress"]
+        self.assertEqual((final["cases"], final["witnessed"]), (2, 2))
+        self.assertTrue(final["suite"].startswith("fin-"))  # frozen in the evaluator-only suite store
         c5 = json.loads((h.ctx.run_dir / "release" / "attempts" / "1" / "native.json").read_text())
         names = {r["case"] for r in c5["results"]}
         self.assertFalse(names & {"stress-1", "stress-2"})

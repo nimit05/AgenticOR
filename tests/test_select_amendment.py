@@ -7,10 +7,10 @@ import json
 import unittest
 from unittest import mock
 
-from fora import coordinator, selection
-from fora.types import (ADV_VALIDATION, CRASH, HOST_SLEPT, NO_OUTPUT, OK, PUBLIC, REGRESSION, TINY, TRAIN, VALIDATION,
-                        Case, Report, RunResult)
-from tests.test_coord_flow import tagged
+from fora import coordinator, registry, selection, suites
+from fora.types import (ADV_VALIDATION, CHECKER_ERROR, CRASH, HOST_SLEPT, NO_OUTPUT, OK, PUBLIC, REGRESSION, TINY, TRAIN, VALIDATION,
+                        Candidate, Case, Report, RunResult)
+from tests.test_coord_flow import Harness, tagged
 from tests.test_select_flow import SelectFlowBase
 
 REF = 100.0  # every scored case's checker-verified witness objective (maximization)
@@ -153,6 +153,28 @@ class AcceptanceTests(unittest.TestCase):
         nobody = decide({"incumbent": {"v2": CRASH}, "broken": {"a1": CRASH}})
         self.assertEqual(nobody["outcome"], selection.UNRESOLVED)
 
+    def test_a_checker_error_is_a_defective_test_never_a_solver_failure(self):
+        table = {"incumbent": {}, "challenger": {"v1": 120.0, "v2": CHECKER_ERROR}}
+        fake = Fake(table)
+        decision = selection.head_to_head(list(table), CASES, fake, incumbent="incumbent", direction="maximize",
+                                          policy=selection.Policy())
+        self.assertEqual(decision["outcome"], selection.HOLD)  # retried for both, still unjudged: hold
+        self.assertIn("defective test", decision["why"])
+        self.assertEqual(decision["blockers"]["challenger"], [])  # never counted as the solver's failure
+        self.assertTrue(any("retry" in label and name == "incumbent" for name, _, label in fake.calls))
+
+    def test_adversarial_validation_weighs_30_percent_and_unknown_kinds_nothing(self):
+        policy = selection.Policy()
+        adversarial = witnessed("a9", ADV_VALIDATION)
+        self.assertEqual((selection.case_class(adversarial), policy.weight(adversarial)), ("adversarial", 0.3))
+        odd = Case("odd-1", "", 10, "mystery", expected={"feasible": True, "witness_objective": REF})
+        self.assertEqual(policy.weight(odd), 0.0)  # never a fallback weight of 1
+        with self.assertLogs("fora.selection", level="WARNING") as logged:
+            plan = selection.plan([*CASES, odd], policy)
+        self.assertEqual(plan["unknown_kinds"], {"odd-1": "mystery"})
+        self.assertNotIn("odd-1", plan["scored"])
+        self.assertIn("odd-1", logged.output[0])
+
     def test_no_incumbent_ranks_against_the_references(self):
         decision = decide({"x": {"v1": 101.0}, "y": {"v1": 105.0}}, incumbent=None)
         self.assertEqual((decision["outcome"], decision["ranking"]), (selection.FIRST, ["y", "x"]))
@@ -162,17 +184,11 @@ class OneEvaluatorFlowTests(SelectFlowBase):
     """The improve phase's comparison and the release contest both go through selection.head_to_head, and every
     decision is recorded in state.json "decisions" with its pilot settings."""
 
-    def test_comparison_and_contest_use_the_one_rule_and_record_decisions(self):
+    def test_suites_frozen_compared_retired_and_c5_bound_to_the_one_winner(self):
+        """The merged path end to end: A5's suites drawn and frozen before search (3 ordinary, 2 adversarial),
+        the comparison under the one rule, the suites retired by its decision, C5's final suite bound to the
+        single winner; the next comparison draws fresh suites."""
         h = self.h
-        build = h.a6_build
-
-        def suites(*args, **kw):
-            built = build(*args, **kw)
-            for c in built["validation"] + built["adversarial"]["validation"]:
-                c.expected["suite_id"] = "suite-7"
-            return built
-
-        h.mock_a6_build.side_effect = suites
         h.evolved = [self.cand("H1")]
         h.outcome = lambda tag, c: (OK, 12.0) if tag == "H1" else (OK, 10.0)
         with mock.patch.object(selection, "head_to_head", wraps=selection.head_to_head) as rule:
@@ -180,32 +196,67 @@ class OneEvaluatorFlowTests(SelectFlowBase):
         self.assertEqual(state["incumbent"]["origin"], "A3")
         # one final comparison against the anchor B; it is the published version, so no separate contest
         self.assertEqual([call.kwargs.get("incumbent") for call in rule.call_args_list], ["B"])
-        decision = state["decisions"][-1]
-        self.assertEqual((decision["kind"], decision["outcome"]), ("promotion", "promote"))
-        self.assertEqual(decision["suite_ids"], ["suite-7"])
+        decision = [d for d in state["decisions"] if d["kind"] == "promotion"][-1]
+        self.assertEqual(decision["outcome"], "promote")
+        self.assertEqual(sorted(i.split("-")[0] for i in decision["suite_ids"]), ["adv", "val"])
         self.assertTrue(all(len(h_) == 64 for h_ in decision["contenders"]))
         self.assertEqual(decision["settings"]["weights"], {"ordinary": 0.7, "adversarial": 0.3})
-        kinds = {c["name"]: c["kind"] for c in decision["cases"]}
-        self.assertEqual((kinds["validation-0"], kinds["adv-validation-x"]), (VALIDATION, ADV_VALIDATION))
-        self.assertTrue(all(c.get("hash") for c in decision["cases"] if c["kind"] != PUBLIC))
+        kinds = [c["kind"] for c in decision["cases"]]
+        self.assertEqual((kinds.count(VALIDATION), kinds.count(ADV_VALIDATION)), (3, 2))
         comparison = json.loads((h.ctx.run_dir / "comparison.json").read_text())
-        self.assertEqual(comparison["plan"]["counts"], {"ordinary": 1, "adversarial": 1})
-        self.assertEqual(comparison["outcome"], "promote")
+        self.assertEqual(comparison["plan"]["counts"], {"ordinary": 3, "adversarial": 2})
+        store = suites.Store.of(h.ctx.settings, "toyknap")
+        for sid in decision["suite_ids"]:  # one comparison per suite
+            self.assertEqual(store.suite(sid)["status"], "retired")
+        winner = registry.sha256(h.released_source())
+        finals = [s for s in store.suites(kind=suites.FINAL) if s.get("bound")]
+        self.assertEqual(finals[-1]["bound"]["candidate"], winner)  # C5 verified the single frozen winner
+        self.assertEqual(finals[-1]["status"], "retired")
+        with self.assertRaises(suites.Bound):  # and never ranks another candidate on that opened suite
+            store.bind(finals[-1]["id"], "0" * 64)
+        # the next comparison draws fresh suites
+        h.evolved = [self.cand("H2")]
+        h.outcome = lambda tag, c: (OK, 13.0) if tag == "H2" else ((OK, 12.0) if tag == "H1" else (OK, 10.0))
+        state = coordinator.improve_phase(h.problem, h.ctx)
+        later = [d for d in state["decisions"] if d["kind"] == "promotion"][-1]
+        self.assertFalse(set(later["suite_ids"]) & set(decision["suite_ids"]))
+
+    def test_no_decision_passes_with_fewer_than_three_ordinary_and_two_adversarial_cases(self):
+        h = Harness(self)
+        h.suite_names[VALIDATION] = ["validation-0", "validation-1"]  # every A5 draw falls short of the minimum
+        base = coordinator.baseline_phase(h.problem, h.ctx)["incumbent"]["id"]
+        h.evolved = [Candidate(solver=tagged("H1"), origin="A3", method="m1", parent=base)]
+        h.outcome = lambda tag, c: (OK, 20.0) if tag == "H1" else (OK, 10.0)
+        state = coordinator.improve_phase(h.problem, h.ctx)
+        self.assertEqual(state["incumbent"]["id"], base)  # a large gain cannot pass on thin evidence
+        self.assertTrue(any(not row.get("sufficient", True) for row in state["suites"]["log"]
+                            if row.get("kind") == VALIDATION))  # the store marked the suite short
+        decision = [d for d in state["decisions"] if d["kind"] == "promotion"][-1]
+        self.assertEqual(decision["outcome"], "hold")
+        self.assertIn("insufficient independent cases: 2 ordinary", decision["why"])
+        self.assertEqual(decision["suite_ids"], [])  # nobody ran them: they are not used up
 
     def test_a_new_run_contests_the_published_version_under_the_same_rule(self):
         h = self.h
         from tests.support import make_ctx
 
-        ctx2 = make_ctx(None, tmp=h.tmp / "runs" / "toyknap" / "r2",
-                        overrides={"selection": {"min_ordinary": 1, "min_adversarial": 0}})
+        ctx2 = make_ctx(None, tmp=h.tmp / "runs" / "toyknap" / "r2")
         ctx2.settings.root = h.tmp
         ctx2.memory = mock.MagicMock()
         h.outcome = lambda tag, c: (OK, 12.0) if tag.startswith("m1b") and tag != "m1b1" else (OK, 10.0)
         with mock.patch.object(selection, "head_to_head", wraps=selection.head_to_head) as rule:
             state2 = coordinator.baseline_phase(h.problem, ctx2)
         self.assertEqual([call.kwargs.get("incumbent") for call in rule.call_args_list], ["published"])
-        self.assertEqual(state2["decisions"][-1]["kind"], "release")
-        self.assertEqual(state2["decisions"][-1]["outcome"], "promote")
+        contest = state2["decisions"][-1]
+        self.assertEqual((contest["kind"], contest["outcome"]), ("release", "promote"))
+        # fresh frozen suites of this run, never the opened C5 final suite (which verifies the new version alone)
+        kinds = [c["kind"] for c in contest["cases"]]
+        self.assertEqual((kinds.count(VALIDATION), kinds.count(ADV_VALIDATION)), (3, 2))
+        self.assertFalse([c["name"] for c in contest["cases"] if c["name"].startswith("final")])
+        store = suites.Store.of(ctx2.settings, "toyknap")
+        self.assertEqual(len(contest["suite_ids"]), 2)
+        for sid in contest["suite_ids"]:  # this run's own suites, retired with the contest's decision
+            self.assertEqual((store.suite(sid)["run"].split("/")[-1], store.suite(sid)["status"]), ("r2", "retired"))
         self.assertEqual(state2["status"], "released")
         self.assertNotIn(tagged("m1b1").splitlines()[0], h.released_source())
 
