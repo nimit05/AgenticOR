@@ -1,62 +1,80 @@
-"""Reliability-aware, progressive selection between solver versions (improvement items 5, 15 and 18).
+"""One comparison rule for every replacement (amendment sections 3 and 4; improvement items 5, 15 and 18).
 
-Standard library only. The coordinator uses it for every replacement decision: the improve phase's comparison
-(B, I, H..., C, HC) and the release contest between a new verified version and the published one
-(fora.release). Every contender runs on the same cases, limits and repeats (a head-to-head); the anchor is the
-version that would stay (the incumbent, or the published release).
+Standard library only. The same evaluator decides the improve phase's comparison (fora.coordinator: B, I, H...,
+C, HC), the release contest against the published version and the cross-track head-to-head (fora.tracks). Only
+the coordinator's final comparison promotes; the screen before it (and A3/A4's evaluator) uses DEVELOPMENT cases
+only (public, tiny, train, regression), never a validation case.
 
-Order of a decision:
-  1. Screen (progressive evaluation): every challenger and the anchor run on a few small or cheap cases with
-     reduced limits (`screen_cases`, `screen_share` of the limit, at least `screen_min_s`). A challenger that
-     fails a screen case the anchor solved, fails a public case, or whose paired screen score is more than
-     `screen_tolerance` below the anchor's is out; at most `finalists` survivors go on.
-  2. Full evaluation: the anchor and the survivors on every selection case at full limits, plus `repeats`
-     reruns of a `repeat_cases` subset (with a new seed per rerun when solve() takes a `seed` parameter,
-     otherwise as is) to measure run-to-run variability.
-  3. Hard gates (feasibility first): every public case, every sealed case known to be feasible, every case
-     known to be feasible (witnessed, baseline-solved, regression, tiny, or solved by the anchor in this very
-     comparison), in every run; no missing output on such cases; no empty or near-empty decisions on them
-     (fora.feasibility; this is how a blocking regression case blocks); a runtime margin of at least `min_margin`.
-  4. Ranking and acceptance: the weighted mean score (case-class weights, `weights`), the worst case, the
-     runtime margin. A challenger replaces the anchor only when its weighted mean gain exceeds both the
-     threshold and the measured run-to-run noise, and no case gets worse than `worst_drop` / its class
-     weight. Feasibility always counts fully, whatever the class weight.
+Order of a decision (head_to_head):
+  1. Plan, before any contender runs: the scored cases are the ordinary validation cases (kind VALIDATION) and
+     the adversarial validation cases (kind ADV_VALIDATION). Each must carry a checker-verified witness objective
+     (case.expected["witness_objective"] with expected["feasible"] True): that is its fixed reference. A case
+     without one is excluded with the reason recorded (missing reference, unverified witness), never scored.
+     Fewer than `min_ordinary` / `min_adversarial` referenced cases: HOLD (insufficient independent cases),
+     nothing runs. One difficult case per group is preselected for the repeats.
+  2. Paired measurement: every contender on the same cases, limits, repeat schedule and seeds (where solve()
+     takes `seed`), the execution order alternating by round. Times are the engine's wall time of the whole
+     process (startup, imports, output, exit). A row the host slept through, a runner that failed or a missing
+     row is retried for EVERY contender under identical limits (`retries`); still incomplete: HOLD (never
+     compare different denominators).
+  3. Hard gates (feasibility first), every case of every kind: an invalid answer, crash, timeout, missing or
+     oversized output, or empty decisions on a case known to be feasible blocks the contender; inconsistent
+     feasibility across repeats blocks; less than `min_margin` of the limit left on any timed run blocks. A
+     confirmed feasibility failure of the INCUMBENT suspends it (the caller records it in the registry) and the
+     no-incumbent rule applies.
+  4. Scores: objectives recomputed by the published checker, scored with the official direction-aware score
+     against the fixed references; repeats averaged per case, cases averaged per group:
+         V = mean ordinary score, A = mean adversarial score, Q = 0.70 V + 0.30 A
+     Public, tiny, train, regression, A6 probes and stress cases weigh 0 (gates only). Noise per group: half the
+     largest repeat range of either solver in that group; combined noise with the same weights.
+  5. Acceptance against an eligible incumbent: ordinary gain > max(min_gain, ordinary noise) AND combined gain >
+     max(min_gain, combined noise) AND no scored case drops more than `worst_drop`. Qualifying challengers rank
+     by Q, then the worst case, then the runtime margin (differences within min_gain are ties). An inconclusive
+     result or a tie keeps the incumbent.
+  6. No eligible incumbent: contenders passing every gate rank against the fixed references; the best goes to C5
+     without claiming an improvement. None qualifies: unresolved.
 
-Case classes: public, validation, adversarial (validation twins of A6's adversarial defeats, names "adv-..."),
-tiny, regression, stress (sealed: A5's C2 set and the C5 final set), train. Rows the host slept through
-(fora.engine HOST_SLEPT) are not measurements: they are left out of every gate and score, pairwise.
+The pilot numbers (weights, thresholds, minimum counts, repeats) come from fora.toml [selection], are fixed per
+experiment and are recorded in every decision (Policy.record()).
 """
 
 from __future__ import annotations
 
 import ast
+import math
+import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from typing import Callable
 
 from fora import feasibility
-from fora.types import (CRASH, INVALID_JSON, MEMORY, NO_OUTPUT, PUBLIC, REGRESSION, STRESS, TIMEOUT, TINY,
-                        TOO_LARGE, TRAIN, VALIDATION, Case, Report, RunResult, score)
+from fora.types import (ADV_VALIDATION, CRASH, HOST_SLEPT, INVALID_JSON, MEMORY, NO_OUTPUT, PUBLIC, REGRESSION,
+                        STRESS, TIMEOUT, TINY, TOO_LARGE, TRAIN, VALIDATION, Case, Report, RunResult, score)
 
 MISSING = frozenset({CRASH, TIMEOUT, MEMORY, NO_OUTPUT, INVALID_JSON, TOO_LARGE})  # no usable output
-CLASSES = ("public", "validation", "adversarial", "tiny", "regression", "stress", "train")
+ORDINARY, ADVERSARIAL = "ordinary", "adversarial"
+GROUPS = {VALIDATION: ORDINARY, ADV_VALIDATION: ADVERSARIAL}  # the only kinds with ranking weight
+DEVELOPMENT = frozenset({PUBLIC, TINY, TRAIN, REGRESSION})  # what a screen may run
+# Decision outcomes
+PROMOTE, KEEP, HOLD, FIRST, UNRESOLVED = "promote", "keep", "hold", "first", "unresolved"
 DEFAULTS = {
-    # Objective-quality weight per case class (feasibility always counts fully). Public and validation cases
-    # resemble the private instances; adversarial twins and sealed stress cases are extreme by construction;
-    # tiny cases are correctness checks that most solvers answer optimally.
-    "weights": {"public": 1.0, "validation": 1.0, "adversarial": 0.25, "tiny": 0.25, "regression": 0.5,
-                "stress": 0.5, "train": 0.0},
-    "repeats": 1,             # reruns of the variability subset per contender
-    "repeat_cases": 2,        # cases in the variability subset (public first, the cheapest)
-    "worst_drop": 0.05,       # largest allowed per-case score drop at weight 1 (scaled by 1 / class weight)
-    "min_margin": 0.05,       # 1 - max(seconds / limit) over every run must stay at least this
-    "screen": True,           # progressive evaluation in the comparison and in A3/A4's evaluator
+    "weights": {ORDINARY: 0.70, ADVERSARIAL: 0.30},  # share of the promotion score per validation group
+    "min_gain": 2e-4,         # the smallest gain that counts (ordinary and combined), and the ranking tie band
+    "worst_drop": 0.05,       # largest allowed score drop on any scored case
+    "min_margin": 0.05,       # 1 - max(seconds / limit) over every timed run must stay at least this
+    "min_ordinary": 3,        # referenced ordinary validation cases required, else HOLD
+    "min_adversarial": 2,     # referenced adversarial validation cases required, else HOLD
+    "repeats": 1,             # extra rounds on the repeat subset (one difficult case per group, preselected)
+    "repeat_cases": 0,        # further scored cases in the repeat subset (the cheapest first)
+    "retries": 1,             # reruns of unmeasured rows (every contender, identical limits) before a HOLD
+    "screen": True,           # progressive evaluation on development cases (comparison and A3/A4's evaluator)
     "screen_share": 0.25,     # screen limit = max(screen_min_s, share x limit), never above the limit
     "screen_min_s": 5,
-    "screen_cases": 3,        # the smallest public case, then the smallest weighted others
+    "screen_cases": 3,        # the smallest public case, then the smallest other development cases
     "screen_tolerance": 0.02,  # paired screen score below 1 - tolerance (anchor = 1) is out
-    "finalists": 2,           # challengers that go on to the full evaluation
+    "finalists": 2,           # challengers that go on to the full comparison
     "max_challengers": 6,     # A3 candidates (and others) entering the screen
-    "sealed": True,           # the sealed C2 stress set joins the full evaluation (feasibility gate)
+    "sealed": True,           # the sealed C2 stress set joins the full comparison (feasibility gate, weight 0)
 }
 
 
@@ -70,11 +88,14 @@ def section(settings, name: str) -> dict:
 @dataclass
 class Policy:
     weights: dict = field(default_factory=lambda: dict(DEFAULTS["weights"]))
-    threshold: float = 0.0
-    repeats: int = DEFAULTS["repeats"]
-    repeat_cases: int = DEFAULTS["repeat_cases"]
+    min_gain: float = DEFAULTS["min_gain"]
     worst_drop: float = DEFAULTS["worst_drop"]
     min_margin: float = DEFAULTS["min_margin"]
+    min_ordinary: int = DEFAULTS["min_ordinary"]
+    min_adversarial: int = DEFAULTS["min_adversarial"]
+    repeats: int = DEFAULTS["repeats"]
+    repeat_cases: int = DEFAULTS["repeat_cases"]
+    retries: int = DEFAULTS["retries"]
     screen: bool = DEFAULTS["screen"]
     screen_share: float = DEFAULTS["screen_share"]
     screen_min_s: int = DEFAULTS["screen_min_s"]
@@ -84,23 +105,34 @@ class Policy:
     max_challengers: int = DEFAULTS["max_challengers"]
     sealed: bool = DEFAULTS["sealed"]
 
+    @property
+    def threshold(self) -> float:
+        """The smallest gain that counts (the former budget.threshold of the comparison)."""
+        return self.min_gain
+
     @staticmethod
     def from_settings(settings) -> "Policy":
         raw = section(settings, "selection")
-        weights = dict(DEFAULTS["weights"]) | {k: float(v) for k, v in dict(raw.get("weights") or {}).items()}
+        given = {str(k): float(v) for k, v in dict(raw.get("weights") or {}).items()}
+        unknown = sorted(set(given) - set(DEFAULTS["weights"]))
+        if unknown:
+            raise ValueError(f"[selection] weights may name only {sorted(DEFAULTS['weights'])} (the validation groups); "
+                             f"{unknown} have no ranking weight under the amendment: remove them")
+        weights = dict(DEFAULTS["weights"]) | given
         values = {k: raw.get(k, v) for k, v in DEFAULTS.items() if k != "weights"}
-        budget = getattr(settings, "budget", {}) or {}
-        return Policy(weights=weights, threshold=float(budget.get("threshold", 0.0)),
-                      repeats=max(0, int(values["repeats"])), repeat_cases=max(0, int(values["repeat_cases"])),
-                      worst_drop=float(values["worst_drop"]), min_margin=float(values["min_margin"]),
+        return Policy(weights=weights, min_gain=float(values["min_gain"]), worst_drop=float(values["worst_drop"]),
+                      min_margin=float(values["min_margin"]), min_ordinary=max(0, int(values["min_ordinary"])),
+                      min_adversarial=max(0, int(values["min_adversarial"])), repeats=max(0, int(values["repeats"])),
+                      repeat_cases=max(0, int(values["repeat_cases"])), retries=max(0, int(values["retries"])),
                       screen=bool(values["screen"]), screen_share=float(values["screen_share"]),
                       screen_min_s=max(1, int(values["screen_min_s"])), screen_cases=max(0, int(values["screen_cases"])),
                       screen_tolerance=float(values["screen_tolerance"]), finalists=max(1, int(values["finalists"])),
                       max_challengers=max(1, int(values["max_challengers"])), sealed=bool(values["sealed"]))
 
     def weight(self, case: Case | str) -> float:
-        kind = case if isinstance(case, str) else case_class(case)
-        return float(self.weights.get(kind, 1.0))
+        """Ranking weight of a case's group (0 for every kind but the two validation groups)."""
+        name = case if isinstance(case, str) else group(case)
+        return float(self.weights.get(name, 0.0)) if name else 0.0
 
     def screen_limit(self, limit: int) -> int:
         return int(min(limit, max(self.screen_min_s, round(limit * self.screen_share))))
@@ -110,12 +142,22 @@ class Policy:
         return {"enabled": self.screen, "cases": self.screen_cases, "share": self.screen_share,
                 "min_s": self.screen_min_s, "tolerance": self.screen_tolerance}
 
+    def record(self) -> dict:
+        """The pilot settings recorded in every decision."""
+        return {"weights": dict(self.weights), "min_gain": self.min_gain, "worst_drop": self.worst_drop,
+                "min_margin": self.min_margin, "min_ordinary": self.min_ordinary,
+                "min_adversarial": self.min_adversarial, "repeats": self.repeats, "repeat_cases": self.repeat_cases,
+                "retries": self.retries}
+
+
+def group(case: Case) -> str | None:
+    """The validation group a case is scored in (None: weight 0, a gate only)."""
+    return GROUPS.get(case.kind)
+
 
 def case_class(case: Case) -> str:
-    if case.kind == VALIDATION and case.name.startswith("adv-"):
-        return "adversarial"
-    return {PUBLIC: "public", VALIDATION: "validation", TINY: "tiny", REGRESSION: "regression", STRESS: "stress",
-            TRAIN: "train"}.get(case.kind, case.kind)
+    """The case's role in a comparison record: its validation group, else its kind."""
+    return group(case) or case.kind
 
 
 def _size(case: Case) -> int:
@@ -126,11 +168,12 @@ def _size(case: Case) -> int:
 
 
 def screen_cases(cases: list[Case], policy: Policy) -> list[Case]:
-    """The cheap first stage: the smallest public case, then the smallest weighted others (never sealed), each
-    with its reduced limit. Empty when screening would not be cheaper than the full evaluation."""
+    """The cheap first stage, on DEVELOPMENT cases only (never validation or sealed cases): the smallest public
+    case, then the smallest other development cases, each with its reduced limit. Empty when screening would not
+    be cheaper than the full evaluation."""
     if not policy.screen or policy.screen_cases <= 0:
         return []
-    pool = [c for c in cases if c.kind != STRESS and (c.kind == PUBLIC or policy.weight(c) > 0)]
+    pool = [c for c in cases if c.kind in DEVELOPMENT]
     publics = sorted((c for c in pool if c.kind == PUBLIC), key=lambda c: (_size(c), c.name))
     others = sorted((c for c in pool if c.kind != PUBLIC), key=lambda c: (_size(c), c.time_limit, c.name))
     chosen = (publics[:1] + others + publics[1:])[:policy.screen_cases]
@@ -139,15 +182,6 @@ def screen_cases(cases: list[Case], policy: Policy) -> list[Case]:
     if not reduced or sum(c.time_limit for c in reduced) >= 0.6 * full:
         return []  # nothing to save: the screen would cost about as much as the full run
     return reduced
-
-
-def repeat_subset(cases: list[Case], policy: Policy) -> list[Case]:
-    """Cases rerun to measure variability: weighted, not sealed, public first, cheapest limit then size."""
-    if policy.repeats <= 0 or policy.repeat_cases <= 0:
-        return []
-    pool = [c for c in cases if c.kind != STRESS and policy.weight(c) > 0]
-    pool.sort(key=lambda c: (c.kind != PUBLIC, c.time_limit, _size(c), c.name))
-    return pool[:policy.repeat_cases]
 
 
 def takes_seed(solver: str) -> bool:
@@ -163,14 +197,76 @@ def takes_seed(solver: str) -> bool:
     return False
 
 
-# ------------------------------------------------------------------------------------------- measuring
+# ------------------------------------------------------------------------------------------------ plan
 
 
-def case_score(row: RunResult, reference: float | None, direction: str) -> float:
-    """The official per-instance score with failures 0; a feasible result without a reference scores 1."""
-    if not (row.ok and row.objective is not None):
-        return 0.0
-    return 1.0 if reference is None else score(row.objective, reference, direction)
+def reference(case: Case) -> tuple[float | None, str | None]:
+    """(fixed reference, None) of a scored case: its checker-verified witness objective; else (None, reason)."""
+    expected = case.expected or {}
+    value = expected.get("witness_objective")
+    numeric = isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+    if expected.get("feasible") is not True:
+        return None, "unverified witness" if numeric or expected.get("witness") else "missing reference"
+    if not numeric:
+        return None, "missing reference"
+    return float(value), None
+
+
+def _difficulty(case: Case) -> tuple:
+    """Larger is harder: a declared difficulty, else the instance size, then the time limit."""
+    declared = (case.expected or {}).get("difficulty")
+    declared = float(declared) if isinstance(declared, (int, float)) and not isinstance(declared, bool) else -1.0
+    return (declared, _size(case), case.time_limit, case.name)
+
+
+def plan(cases: list[Case], policy: Policy) -> dict:
+    """Fixed before any contender runs: the scored cases and their references, the excluded cases with the
+    reason, the counts per group, the preselected difficult case per group and the repeat subset, and the hold
+    reason when the evidence is insufficient."""
+    scored: list[Case] = []
+    excluded: dict[str, str] = {}
+    references: dict[str, float] = {}
+    for case in cases:
+        if group(case) is None:
+            continue
+        value, why = reference(case)
+        if why:
+            excluded[case.name] = why
+            continue
+        references[case.name] = value
+        scored.append(case)
+    counts = {g: sum(1 for c in scored if group(c) == g) for g in (ORDINARY, ADVERSARIAL)}
+    hold = []
+    for g, needed in ((ORDINARY, policy.min_ordinary), (ADVERSARIAL, policy.min_adversarial)):
+        if counts[g] < needed:
+            hold.append(f"insufficient independent cases: {counts[g]} {g} validation case(s) with a verified "
+                        f"reference, {needed} required")
+    if not scored and not hold:
+        hold.append("no scored validation case")
+    if excluded and hold:
+        hold.append("excluded " + ", ".join(f"{n} ({why})" for n, why in sorted(excluded.items())))
+    difficult = {}
+    for g in (ORDINARY, ADVERSARIAL):
+        members = [c for c in scored if group(c) == g]
+        if members:
+            difficult[g] = max(members, key=_difficulty).name
+    repeat = [c for c in scored if c.name in difficult.values()]
+    rest = sorted((c for c in scored if c.name not in difficult.values()), key=lambda c: (c.time_limit, _size(c), c.name))
+    repeat += rest[:policy.repeat_cases]
+    if policy.repeats <= 0:
+        repeat = []
+    return {"scored": [c.name for c in scored], "references": references, "excluded": excluded, "counts": counts,
+            "difficult": difficult, "repeat": repeat, "hold": "; ".join(hold) or None,
+            "groups": {c.name: group(c) for c in scored}}
+
+
+def repeat_subset(cases: list[Case], policy: Policy) -> list[Case]:
+    """The cases rerun in every extra round: the difficult case of each group (preselected), plus
+    `repeat_cases` other scored cases."""
+    return list(plan(cases, policy)["repeat"])
+
+
+# --------------------------------------------------------------------------------------------- measuring
 
 
 def rows_by_case(runs: list[Report]) -> dict[str, list[RunResult]]:
@@ -182,7 +278,7 @@ def rows_by_case(runs: list[Report]) -> dict[str, list[RunResult]]:
 
 
 def anchor_objectives(runs: list[Report]) -> dict[str, float]:
-    """The anchor's objective per case (its first feasible run): the reference where no fixed one exists."""
+    """The anchor's objective per case (its first feasible run): the paired reference of a screen."""
     out: dict[str, float] = {}
     for report in runs:
         for row in report.results:
@@ -191,44 +287,127 @@ def anchor_objectives(runs: list[Report]) -> dict[str, float]:
     return out
 
 
-def profile(runs: list[Report], cases: list[Case], references: dict, fallback: dict, direction: str,
-            policy: Policy) -> dict:
-    """Per-case scores (mean over runs, failures 0) against the fixed `references`, else `fallback` (the
-    anchor's objectives in the same comparison); weighted mean, worst case, runtime margin, variability."""
+def _unmeasured(case: Case, why: str) -> RunResult:
+    return RunResult(case=case.name, kind=case.kind, status=HOST_SLEPT, message=f"not measured: {why}",
+                     objective=None, claimed=None, seconds=0.0, limit=case.time_limit)
+
+
+def _complete(report: Report, cases: list[Case]) -> Report:
+    """One row per case, in case order; a missing row becomes an unmeasured placeholder."""
+    rows = {r.case: r for r in report.results}
+    return Report([rows.get(c.name) or _unmeasured(c, "missing measurement") for c in cases])
+
+
+def measure(names: list[str], cases: list[Case], repeat: list[Case], run: Callable, *, rounds: int, retries: int,
+            seeded: dict[str, bool] | None = None, label: str = "compare") -> dict:
+    """Paired measurement. `run(name, cases, label, seed)` evaluates one contender and returns a Report. Round 0:
+    every case; rounds 1..`rounds`: the repeat subset, with seed k for a contender whose solve() takes one. The
+    order of the contenders alternates by round. Rows not measured (host slept, runner failed, row missing) are
+    rerun for EVERY contender under identical limits and seeds, up to `retries` times. Returns {"runs": {name:
+    [Report per round]}, "order": [[names]], "retried": [...], "incomplete": [[round, case], ...]}."""
+    seeded = seeded or {}
+    schedule = [(0, list(cases), None)] + [(k, list(repeat), k) for k in range(1, rounds + 1) if repeat]
+    runs: dict[str, list[Report]] = {n: [] for n in names}
+    order: list[list[str]] = []
+
+    def one(name: str, batch: list[Case], seed: int | None, tag: str) -> Report:
+        try:
+            report = run(name, batch, tag, seed if seeded.get(name) else None)
+        except Exception as error:  # noqa: BLE001 - an unavailable runner is a missing measurement, never a failure
+            return Report([_unmeasured(c, f"runner unavailable: {type(error).__name__}: {str(error)[:200]}")
+                           for c in batch])
+        return _complete(report, batch)
+
+    for k, batch, seed in schedule:
+        turn = list(names) if k % 2 == 0 else list(reversed(names))
+        order.append(turn)
+        tag = label if k == 0 else f"{label}-repeat-{k}"
+        reports = {n: one(n, batch, seed, tag) for n in turn}
+        for n in names:
+            runs[n].append(reports[n])
+    retried = []
+    for attempt in range(1, retries + 1):
+        todo = []
+        for k, batch, seed in schedule:
+            missing = {r.case for n in names for r in runs[n][k].results if not r.measured}
+            if missing:
+                todo.append((k, [c for c in batch if c.name in missing], seed))
+        if not todo:
+            break
+        for k, batch, seed in todo:
+            turn = list(names) if (k + attempt) % 2 == 0 else list(reversed(names))
+            tag = (label if k == 0 else f"{label}-repeat-{k}") + f"-retry-{attempt}"
+            fresh = {n: {r.case: r for r in one(n, batch, seed, tag).results} for n in turn}
+            for n in names:
+                runs[n][k] = Report([fresh[n].get(r.case, r) for r in runs[n][k].results])
+            retried.append({"round": k, "cases": [c.name for c in batch], "attempt": attempt})
+    incomplete = sorted({(k, r.case) for n in names for k, rep in enumerate(runs[n]) for r in rep.results
+                         if not r.measured})
+    return {"runs": runs, "order": order, "retried": retried, "incomplete": [list(x) for x in incomplete]}
+
+
+# ---------------------------------------------------------------------------------------------- scoring
+
+
+def case_score(row: RunResult, reference: float | None, direction: str) -> float:
+    """The official per-instance score with failures 0 (no reference: a feasible answer scores 1, screens only)."""
+    if not (row.ok and row.objective is not None):
+        return 0.0
+    return 1.0 if reference is None else score(row.objective, reference, direction)
+
+
+def combine(values: dict[str, float | None], weights: dict) -> tuple[float, dict]:
+    """Q from the group means; a group without cases (allowed only when its minimum is 0) leaves the weights of
+    the others, renormalised. Returns (Q, the weights applied)."""
+    present = {g: float(weights.get(g, 0.0)) for g, v in values.items() if v is not None}
+    total = sum(present.values())
+    if not total:
+        return 0.0, {}
+    applied = {g: w / total for g, w in present.items()}
+    return sum(applied[g] * values[g] for g in applied), applied
+
+
+def profile(runs: list[Report], cases: list[Case], plan_: dict, direction: str, policy: Policy) -> dict:
+    """One contender's evidence: per scored case the mean score over its measured runs (failures 0) and the
+    range across them; per group the mean over its cases and the noise (half the largest range); Q; the worst
+    scored case; the runtime margin over every timed run; failure, timeout and unmeasured counts."""
     by_case = rows_by_case(runs)
-    meta = {c.name: c for c in cases}
+    refs, groups = plan_["references"], plan_["groups"]
     per_case: dict[str, dict] = {}
-    for name, rows in by_case.items():
+    for name in plan_["scored"]:
+        rows = by_case.get(name, [])
         measured = [r for r in rows if r.measured]
-        case = meta.get(name) or Case(name, "", rows[0].limit, rows[0].kind)
-        entry = {"class": case_class(case), "weight": policy.weight(case), "runs": len(measured),
-                 "statuses": sorted({r.status for r in rows}), "unmeasured": len(rows) - len(measured)}
+        entry = {"group": groups[name], "runs": len(measured), "unmeasured": len(rows) - len(measured),
+                 "statuses": sorted({r.status for r in rows}), "reference": refs[name]}
         if measured:
-            ref = references[name] if name in references else fallback.get(name)
-            values = [case_score(r, ref, direction) for r in measured]
-            shares = [min(r.seconds / r.limit, 1.0) for r in measured if r.ok and r.limit]
-            entry.update(score=sum(values) / len(values), spread=max(values) - min(values),
-                         ok=all(r.ok for r in measured), any_ok=any(r.ok for r in measured),
-                         time_share=max(shares) if shares else None)
+            values = [case_score(r, refs[name], direction) for r in measured]
+            entry.update(score=sum(values) / len(values), scores=[round(v, 6) for v in values],
+                         range=max(values) - min(values), ok=all(r.ok for r in measured),
+                         objectives=[r.objective for r in measured])
         per_case[name] = entry
-    weighted = [(e["weight"], e["score"]) for e in per_case.values() if "score" in e and e["weight"] > 0]
-    total = sum(w for w, _ in weighted)
-    mean = sum(w * s for w, s in weighted) / total if total else 0.0
-    worst = min((s for _, s in weighted), default=0.0)
-    shares = [e["time_share"] for e in per_case.values() if e.get("time_share") is not None]
-    repeated = [e["spread"] for e in per_case.values() if e.get("runs", 0) > 1 and "spread" in e]
-    seconds = [r.seconds for rows in by_case.values() for r in rows if r.measured and r.ok]
+    means, noise = {}, {}
+    for g in (ORDINARY, ADVERSARIAL):
+        members = [e for e in per_case.values() if e["group"] == g and "score" in e]
+        means[g] = sum(e["score"] for e in members) / len(members) if members else None
+        noise[g] = 0.5 * max((e["range"] for e in members), default=0.0)
+    combined, applied = combine(means, policy.weights)
+    shares = [min(r.seconds / r.limit, 1.0) for rows in by_case.values() for r in rows if r.measured and r.ok and r.limit]
     peaks = [r.peak_mb for rows in by_case.values() for r in rows if r.peak_mb is not None]
+    scored_values = [e["score"] for e in per_case.values() if "score" in e]
     return {
-        "mean": round(mean, 6), "worst": round(worst, 6),
+        "Q": round(combined, 6), "mean": round(combined, 6),
+        "V": None if means[ORDINARY] is None else round(means[ORDINARY], 6),
+        "A": None if means[ADVERSARIAL] is None else round(means[ADVERSARIAL], 6),
+        "noise": {g: round(v, 6) for g, v in noise.items()}, "weights_applied": applied,
+        "worst": round(min(scored_values), 6) if scored_values else 0.0,
         "margin": round(1.0 - max(shares), 4) if shares else 0.0,
         "time_share": round(sum(shares) / len(shares), 4) if shares else 1.0,
-        "spread": round(sum(repeated) / len(repeated), 6) if repeated else 0.0,
-        "repeated": len(repeated), "seconds": round(sum(seconds), 1),
+        "spread": round(max(noise.values()) * 2, 6),
+        "seconds": round(sum(r.seconds for rows in by_case.values() for r in rows if r.measured and r.ok), 1),
         "peak_mb": max(peaks) if peaks else None,
-        "failures": sum(1 for e in per_case.values() if e.get("runs") and not e.get("ok")),
+        "failures": sum(1 for rows in by_case.values() if any(r.measured and not r.ok for r in rows)),
         "timeouts": sum(1 for rows in by_case.values() for r in rows if r.status == TIMEOUT),
-        "unmeasured": sum(e["unmeasured"] for e in per_case.values()),
+        "unmeasured": sum(1 for rows in by_case.values() for r in rows if not r.measured),
         "per_case": per_case,
     }
 
@@ -244,7 +423,8 @@ def feasibility_failures(runs: list[Report], cases: list[Case], *, known_feasibl
                          direction: str) -> list[str]:
     """Known-feasible cases on which a measured run has a feasibility failure (fora.feasibility.classify: empty
     or near-empty decisions far below the case's witness, a checker rejection, no usable output). One definition
-    for the selection gate, the release gate and the coordinator's blocking regression cases."""
+    for the selection gate, the release gate, the coordinator's blocking regression cases and the suspension of
+    an incumbent."""
     meta = {c.name: c for c in cases}
     out = set()
     for name, rows in rows_by_case(runs).items():
@@ -257,6 +437,14 @@ def feasibility_failures(runs: list[Report], cases: list[Case], *, known_feasibl
     return sorted(out)
 
 
+def required_feasible(cases: list[Case], *, strict: bool = False) -> set[str]:
+    """Cases known to be feasible independently of any contender: public instances and cases with an accepted
+    witness; unless `strict`, also regression cases not known to be infeasible (a gate for challengers). The
+    strict set is what can confirm a feasibility failure of an incumbent (and suspend it)."""
+    return {c.name for c in cases if c.kind == PUBLIC or (c.expected or {}).get("feasible") is True
+            or (not strict and c.kind == REGRESSION and (c.expected or {}).get("feasible") is not False)}
+
+
 def gates(runs: list[Report], cases: list[Case], *, known_feasible: set[str], sealed: set[str], policy: Policy,
           margin: bool = True, stage: str = "", direction: str | None = None) -> list[str]:
     """Hard gates, feasibility first. A case counts as failed when any measured run of it failed. With
@@ -267,7 +455,7 @@ def gates(runs: list[Report], cases: list[Case], *, known_feasible: set[str], se
     known_feasible = set(known_feasible) | {c.name for c in cases if (c.expected or {}).get("feasible") is True}
     failed = {name for name, rows in by_case.items() if any(r.measured and not r.ok for r in rows)}
     public = sorted(n for n in failed if (meta.get(n) and meta[n].kind == PUBLIC))
-    unknown = {c.name for c in cases if c.kind in (TRAIN, VALIDATION, STRESS)
+    unknown = {c.name for c in cases if c.kind in (TRAIN, VALIDATION, ADV_VALIDATION, STRESS)
                and (c.expected or {}).get("feasible") is not True and c.name not in known_feasible}
     known = sorted(n for n in failed if n in known_feasible and n not in public)
     missing = sorted(n for n in failed if n not in unknown and n not in public
@@ -308,67 +496,199 @@ def gates(runs: list[Report], cases: list[Case], *, known_feasible: set[str], se
 
 def screen_verdict(challenger: Report, anchor: Report, cases: list[Case], *, known_feasible: set[str],
                    direction: str, policy: Policy) -> dict:
-    """Stage 1 at reduced limits. Scores are paired: the anchor's screen objective is each case's reference
-    (anchor = 1). Out when a gate fails (a case the anchor solved counts as known feasible) or the paired mean
-    is below 1 - screen_tolerance."""
+    """Stage 1 at reduced limits on development cases. Scores are paired: the anchor's screen objective is each
+    case's reference (anchor = 1). Out when a gate fails (a case the anchor solved counts as known feasible) or
+    the paired mean is below 1 - screen_tolerance. A screen never promotes."""
     solved = {r.case for r in anchor.results if r.ok}
     blockers = gates([challenger], cases, known_feasible=set(known_feasible) | solved, sealed=set(), policy=policy,
                      margin=False, stage="(screen at reduced limits)")
     refs = anchor_objectives([anchor])
-    mine = profile([challenger], cases, {}, refs, direction, policy)
-    theirs = profile([anchor], cases, {}, refs, direction, policy)
-    passed = not blockers and mine["mean"] >= theirs["mean"] - policy.screen_tolerance
+
+    def paired(report: Report) -> float:
+        rows = [r for r in report.results if r.measured and r.case in {c.name for c in cases}]
+        return sum(case_score(r, refs.get(r.case), direction) for r in rows) / len(rows) if rows else 0.0
+
+    mine, theirs = paired(challenger), paired(anchor)
+    passed = not blockers and mine >= theirs - policy.screen_tolerance
     if blockers:
         why = "screened out: " + "; ".join(blockers)
     elif not passed:
-        why = (f"screened out: paired score {mine['mean']:.4f} vs incumbent {theirs['mean']:.4f} at reduced limits "
+        why = (f"screened out: paired score {mine:.4f} vs incumbent {theirs:.4f} at reduced limits "
                f"(more than {policy.screen_tolerance} below)")
     else:
-        why = f"screen passed: paired score {mine['mean']:.4f} vs incumbent {theirs['mean']:.4f}"
-    return {"passed": passed, "why": why, "blockers": blockers, "mean": mine["mean"], "anchor_mean": theirs["mean"],
+        why = f"screen passed: paired score {mine:.4f} vs incumbent {theirs:.4f}"
+    return {"passed": passed, "why": why, "blockers": blockers, "mean": round(mine, 6), "anchor_mean": round(theirs, 6),
             "cases": [{"name": c.name, "limit": c.time_limit} for c in cases]}
 
 
-def judge(challenger: dict, anchor: dict, policy: Policy, sealed: set[str] = frozenset()) -> dict:
-    """Would `challenger` replace `anchor`? Both are profile() results (plus "blockers" for the challenger)
-    on the same evidence. Returns {"accept", "why", "gain", "required", "noise", "worst_case"}."""
-    gain = challenger["mean"] - anchor["mean"]
-    noise = 0.5 * max(challenger.get("spread", 0.0), anchor.get("spread", 0.0))
-    required = max(policy.threshold, noise)
-    out = {"gain": round(gain, 6), "required": round(required, 6), "noise": round(noise, 6), "accept": False}
+def judge(challenger: dict, incumbent: dict, policy: Policy, sealed: set[str] = frozenset()) -> dict:
+    """Would `challenger` replace the eligible `incumbent`? Both are profile() results on the same evidence
+    (plus "blockers" for the challenger). Returns {"accept", "why", "gain", "required", "noise", "worst_case"}
+    where gain/required/noise hold the ordinary ("V") and combined ("Q") values."""
+    applied = challenger.get("weights_applied") or incumbent.get("weights_applied") or {}
+    noise_g = {g: max(challenger["noise"].get(g, 0.0), incumbent["noise"].get(g, 0.0)) for g in (ORDINARY, ADVERSARIAL)}
+    noise = {"V": round(noise_g[ORDINARY], 6),
+             "Q": round(sum(applied.get(g, 0.0) * noise_g[g] for g in noise_g), 6)}
+    has_v = challenger.get("V") is not None and incumbent.get("V") is not None
+    gain = {"V": round(challenger["V"] - incumbent["V"], 6) if has_v else None,
+            "Q": round(challenger["Q"] - incumbent["Q"], 6)}
+    required = {"V": round(max(policy.min_gain, noise["V"]), 6), "Q": round(max(policy.min_gain, noise["Q"]), 6)}
+    out = {"gain": gain, "required": required, "noise": noise, "accept": False, "worst_case": None}
     if challenger.get("blockers"):
         return out | {"why": "blocked: " + "; ".join(challenger["blockers"])}
-    worst_case, worst_excess = None, 0.0
+    worst = None
     for name, mine in challenger["per_case"].items():
-        theirs = anchor["per_case"].get(name)
-        if not theirs or "score" not in mine or "score" not in theirs or mine["weight"] <= 0:
+        theirs = incumbent["per_case"].get(name) or {}
+        if "score" not in mine or "score" not in theirs:
             continue
         drop = theirs["score"] - mine["score"]
-        allowed = min(1.0, policy.worst_drop / mine["weight"])
-        if drop > allowed and drop - allowed > worst_excess:
-            worst_case, worst_excess = (name, mine["score"], theirs["score"], allowed), drop - allowed
-    out["worst_case"] = None if worst_case is None else alias([worst_case[0]], set(sealed))[0]
-    if gain <= required:
-        detail = f"threshold {policy.threshold}" + (f", run-to-run noise {noise:.6f}" if noise > policy.threshold else "")
-        return out | {"why": f"no reproducible gain: quality {challenger['mean']:.6f} vs incumbent "
-                             f"{anchor['mean']:.6f} (gain {gain:.6f} <= required {required:.6f}: {detail})"}
-    if worst_case is not None:
-        name, mine, theirs, allowed = worst_case
-        return out | {"why": f"worst-case regression on {out['worst_case']}: score {mine:.4f} vs incumbent "
-                             f"{theirs:.4f} (drop {theirs - mine:.4f} > allowed {allowed:.4f})"}
+        if drop > policy.worst_drop and (worst is None or drop > worst[1]):
+            worst = (name, drop, mine["score"], theirs["score"])
+    if worst is not None:
+        out["worst_case"] = alias([worst[0]], set(sealed))[0]
+        return out | {"why": f"worst-case regression on {out['worst_case']}: score {worst[2]:.4f} vs incumbent "
+                             f"{worst[3]:.4f} (drop {worst[1]:.4f} > {policy.worst_drop})"}
+    short = []
+    if has_v and gain["V"] <= required["V"]:
+        short.append(f"ordinary gain {gain['V']:.6f} <= required {required['V']:.6f}"
+                     + (f" (noise {noise['V']:.6f})" if noise["V"] > policy.min_gain else ""))
+    if gain["Q"] <= required["Q"]:
+        short.append(f"combined gain {gain['Q']:.6f} <= required {required['Q']:.6f}"
+                     + (f" (noise {noise['Q']:.6f})" if noise["Q"] > policy.min_gain else ""))
+    if short:
+        detail = "; ".join(short)
+        noisy = noise["V"] > policy.min_gain or noise["Q"] > policy.min_gain
+        return out | {"why": f"no reproducible gain: Q {challenger['Q']:.6f} vs incumbent {incumbent['Q']:.6f}, "
+                             f"V {challenger.get('V')} vs {incumbent.get('V')}: {detail}"
+                             + (" (run-to-run noise)" if noisy else "")}
     return out | {"accept": True, "why": (
-        f"quality {challenger['mean']:.6f} vs incumbent {anchor['mean']:.6f} (gain {gain:.6f} > required "
-        f"{required:.6f}); worst case {challenger['worst']:.4f} vs {anchor['worst']:.4f}; runtime margin "
-        f"{100 * challenger['margin']:.0f}% vs {100 * anchor['margin']:.0f}%; spread {challenger['spread']:.4f}")}
+        f"Q {challenger['Q']:.6f} vs incumbent {incumbent['Q']:.6f} (gain {gain['Q']:.6f} > {required['Q']:.6f}); "
+        f"V {challenger.get('V')} vs {incumbent.get('V')}"
+        + (f" (gain {gain['V']:.6f} > {required['V']:.6f})" if has_v else "")
+        + f"; worst case {challenger['worst']:.4f} vs {incumbent['worst']:.4f}; runtime margin "
+          f"{100 * challenger['margin']:.0f}% vs {100 * incumbent['margin']:.0f}%")}
 
 
 def order(rows: list[dict], policy: Policy) -> list[dict]:
-    """Accepted challengers, best first: weighted mean (within a `threshold` band of the best, ties broken by
-    the worst case, then the runtime margin, then the run-to-run spread)."""
-    pool, ordered = sorted(rows, key=lambda r: -r["mean"]), []
+    """Qualifying contenders, best first: Q (differences within min_gain are ties), then the worst scored case,
+    then the runtime margin. Rows carry "Q" (or "mean"), "worst" and "margin"."""
+    key = lambda r: r.get("Q", r.get("mean", 0.0))  # noqa: E731
+    pool, ordered = sorted(rows, key=lambda r: -key(r)), []
     while pool:
-        band = [r for r in pool if pool[0]["mean"] - r["mean"] <= max(policy.threshold, 1e-12)]
-        band.sort(key=lambda r: (-r["worst"], -r["margin"], r.get("spread", 0.0), -r["mean"]))
+        band = [r for r in pool if key(pool[0]) - key(r) <= max(policy.min_gain, 1e-12)]
+        band.sort(key=lambda r: (-r.get("worst", 0.0), -r.get("margin", 0.0), -key(r)))
         ordered += band
         pool = [r for r in pool if r not in band]
     return ordered
+
+
+def decide(profiles: dict[str, dict], blockers: dict[str, list[str]], *, incumbent: str | None, plan_: dict,
+           policy: Policy, incomplete: list | None = None, incumbent_failures: list[str] | None = None,
+           sealed: set[str] = frozenset()) -> dict:
+    """The decision from measured evidence. Outcomes: HOLD (insufficient or incomplete evidence), PROMOTE (a
+    challenger beats the eligible incumbent), KEEP (inconclusive or tie: the incumbent stays), FIRST (no eligible
+    incumbent: the best contender passing every gate goes to C5 without claiming an improvement), UNRESOLVED (no
+    eligible incumbent and nothing qualifies). Returns {"outcome", "winner", "ranking", "rows", "why", "suspend"}."""
+    out = {"outcome": HOLD, "winner": None, "ranking": [], "rows": {}, "why": "", "suspend": None,
+           "settings": policy.record()}
+    if plan_.get("hold"):
+        return out | {"why": "hold: " + plan_["hold"]}
+    if incomplete:
+        shown = sorted({c for _, c in incomplete})
+        return out | {"why": f"hold: incomplete measurement after {policy.retries} retry(ies) under identical limits: "
+                             f"{alias(shown, set(sealed))}"}
+    failed = list(incumbent_failures or [])
+    anchor = incumbent if incumbent in profiles and not failed else None
+    if incumbent and failed:
+        out["suspend"] = incumbent
+    rows = {}
+    for name, prof in profiles.items():
+        if name == incumbent:
+            continue
+        mine = prof | {"blockers": list(blockers.get(name) or [])}
+        if anchor is not None:
+            verdict = judge(mine, profiles[anchor], policy, sealed)
+        elif mine["blockers"]:
+            verdict = {"accept": False, "why": "blocked: " + "; ".join(mine["blockers"])}
+        else:
+            verdict = {"accept": True, "why": (f"passes every gate; Q {prof['Q']:.6f} against the fixed references "
+                                               f"(no eligible incumbent: no improvement claimed)")}
+        rows[name] = verdict | {"Q": prof["Q"], "V": prof.get("V"), "A": prof.get("A"), "worst": prof["worst"],
+                                "margin": prof["margin"], "name": name}
+    qualified = order([r for r in rows.values() if r["accept"]], policy)
+    ranking = [r["name"] for r in qualified]
+    prefix = (f"incumbent {incumbent} failed required feasible cases {alias(failed, set(sealed))}: suspended; "
+              if failed else "")
+    if anchor is not None:
+        if not qualified:
+            why = "incumbent kept: " + ("; ".join(f"{n}: {r['why']}" for n, r in rows.items()) or "no challenger")
+            return out | {"outcome": KEEP, "rows": rows, "why": why}
+        return out | {"outcome": PROMOTE, "winner": ranking[0], "ranking": ranking, "rows": rows,
+                      "why": f"{ranking[0]}: {rows[ranking[0]]['why']}"}
+    if not qualified:
+        return out | {"outcome": UNRESOLVED, "rows": rows,
+                      "why": prefix + "no eligible incumbent and no contender passes every gate: "
+                             + ("; ".join(f"{n}: {r['why']}" for n, r in rows.items()) or "no contender")}
+    return out | {"outcome": FIRST, "winner": ranking[0], "ranking": ranking, "rows": rows,
+                  "why": prefix + f"{ranking[0]}: {rows[ranking[0]]['why']}"}
+
+
+def head_to_head(names: list[str], cases: list[Case], run: Callable, *, incumbent: str | None, direction: str,
+                 policy: Policy, known_feasible: set[str] = frozenset(), sealed: set[str] = frozenset(),
+                 seeded: dict[str, bool] | None = None, extra_blockers: dict[str, list[str]] | None = None,
+                 rounds: int | None = None, label: str = "compare") -> dict:
+    """The whole comparison rule (module docstring) for contenders `names` (the incumbent among them, or None).
+    `run(name, cases, label, seed)` -> Report. Nothing runs when the plan holds. Returns decide()'s result plus
+    "plan", "runs", "profiles", "blockers", "measurement" and "incumbent_failures"."""
+    plan_ = plan(cases, policy)
+    base = {"plan": plan_, "runs": {}, "profiles": {}, "blockers": {}, "measurement": {}, "incumbent_failures": []}
+    if plan_["hold"]:
+        return decide({}, {}, incumbent=incumbent, plan_=plan_, policy=policy) | base
+    rounds = policy.repeats if rounds is None else rounds
+    measured = measure(list(names), cases, plan_["repeat"], run, rounds=rounds if plan_["repeat"] else 0,
+                       retries=policy.retries, seeded=seeded, label=label)
+    runs = measured["runs"]
+    required = required_feasible(cases) | set(known_feasible)
+    failures = []
+    if incumbent in runs:  # the incumbent's own feasibility: only cases feasible independently of it
+        own = required_feasible(cases, strict=True)
+        failures = sorted(set(feasibility_failures(runs[incumbent], cases, known_feasible=own, direction=direction))
+                          | {r.case for rep in runs[incumbent] for r in rep.results
+                             if r.measured and not r.ok and r.case in own})
+    solved = set()
+    if incumbent in runs and not failures:  # a case the incumbent solves is feasible: a challenger failing it is blocked
+        solved = {r.case for rep in runs[incumbent] for r in rep.results if r.ok}
+    blockers = {n: ([] if n == incumbent else gates(runs[n], cases, known_feasible=required | solved, sealed=set(sealed),
+                                                     policy=policy, direction=direction))
+                + list((extra_blockers or {}).get(n) or []) for n in names}
+    profiles = {n: profile(runs[n], cases, plan_, direction, policy) for n in names}
+    decision = decide(profiles, blockers, incumbent=incumbent, plan_=plan_, policy=policy,
+                      incomplete=measured["incomplete"], incumbent_failures=failures, sealed=set(sealed))
+    return decision | {"plan": plan_, "runs": runs, "profiles": profiles, "blockers": blockers,
+                       "incumbent_failures": failures,
+                       "measurement": {k: measured[k] for k in ("order", "retried", "incomplete")}}
+
+
+def record(decision: dict, *, kind: str, contenders: dict[str, str], incumbent: str | None, cases: list[Case],
+           digests: dict[str, str], extra: dict | None = None) -> dict:
+    """The decision record kept in state.json "decisions" (read by the suite store to retire used suites):
+    {"id", "kind": "promotion"|"release"|"cross", "time", "contenders": [hashes], "cases": [{"name", "kind",
+    "hash"}], "suite_ids", "outcome", "why", "settings", ...}. `contenders`: name -> solver sha256 (the incumbent
+    among them under its name `incumbent`); `digests`: case name -> content sha256."""
+    suites = sorted({str((c.expected or {}).get("suite_id")) for c in cases if (c.expected or {}).get("suite_id")})
+    stamp = round(time.time(), 3)
+    return {"id": f"{kind}-{int(stamp * 1000)}", "kind": kind, "time": stamp,
+            "contenders": [contenders[n] for n in contenders], "names": dict(contenders),
+            "incumbent": contenders.get(incumbent) if incumbent else None,
+            "cases": [{"name": c.name, "kind": c.kind, "group": group(c), **({"hash": digests[c.name]} if digests.get(c.name) else {})}
+                      for c in cases],
+            "suite_ids": suites, "outcome": decision.get("outcome"),
+            "winner": contenders.get(decision.get("winner") or ""),
+            "why": str(decision.get("why") or "")[:2000],
+            "excluded": (decision.get("plan") or {}).get("excluded") or {},
+            "references": (decision.get("plan") or {}).get("references") or {},
+            "repeat": [c.name for c in (decision.get("plan") or {}).get("repeat") or []],
+            "scores": {contenders.get(n, n): {k: p.get(k) for k in ("Q", "V", "A", "worst", "margin", "noise", "unmeasured")}
+                       for n, p in (decision.get("profiles") or {}).items()},
+            "suspend": contenders.get(decision.get("suspend") or ""),
+            "settings": decision.get("settings") or {}} | (extra or {})

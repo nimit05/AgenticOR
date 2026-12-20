@@ -37,16 +37,19 @@ IN_ORDER = RATIO.replace("sorted(instance['items'], key=lambda it: -it['value'] 
 CRASHES_ON_LARGE = RATIO.replace("    items = sorted(", "    if len(instance['items']) > 12:\n"
                                                     "        raise RuntimeError('too many items')\n"
                                                     "    items = sorted(")
+# Equal weights: the ratio greedy (RATIO) is optimal and the in-order greedy (IN_ORDER) is exactly the planted
+# witness, whose checked objective is each case's fixed reference (IN_ORDER scores 1, RATIO above 1).
 GENERATOR = (
     "import random\n"
     "SIZE_MAX = 2.0\n"
     "def generate(seed, knobs):\n"
     "    rng = random.Random(seed)\n"
     "    n = max(16, round(20 * knobs['size']))\n"
-    "    items = [{'id': i, 'weight': rng.randint(8, 40), 'value': rng.randint(12, 99)} for i in range(n)]\n"
-    "    capacity = sum(it['weight'] for it in items) // 2\n"
-    "    return {'instance': {'capacity': capacity, 'items': items},\n"
-    "            'witness': {'objective_value': 0.0, 'chosen': []}, 'measures': {'items': n}}\n"
+    "    items = [{'id': i, 'weight': 10, 'value': rng.randint(12, 99)} for i in range(n)]\n"
+    "    chosen = list(range(n // 2))\n"
+    "    value = float(sum(items[i]['value'] for i in chosen))\n"
+    "    return {'instance': {'capacity': 10 * (n // 2), 'items': items},\n"
+    "            'witness': {'objective_value': value, 'chosen': chosen}, 'measures': {'items': n}}\n"
 )
 VERIFIER = (
     "def verify(instance, solution):\n"
@@ -280,7 +283,7 @@ class CrossTests(unittest.TestCase):
 
     def cross(self, *sets: str) -> dict:
         return tracks.cross(self.problem, self.run_dir, python=algo_python(), root=self.tmp, log=lambda m: None,
-                            sets=["run.docker=false", "tracks.cross_stress=1", *sets])
+                            sets=["run.docker=false", "tracks.cross_validation=2", "tracks.cross_stress=1", *sets])
 
     def binding(self, record: dict, name: str) -> dict:
         path = self.run_dir / "cross" / record["reviews"][name]["record"]
@@ -294,8 +297,11 @@ class CrossTests(unittest.TestCase):
         released = (self.tmp / "algorithms" / "toyknap" / "solve.py").read_text()
         self.assertIn("-it['value'] / max(it['weight'], 1)", released)
         self.assertEqual(record["order"], ["opus-author", "gpt-author"])
-        shared = [c["name"] for c in record["evidence"]["cases"] if c["kind"] == "stress"]
-        self.assertEqual(len(shared), 2)  # one fresh case from each track's A5 generator
+        kinds = [c["kind"] for c in record["evidence"]["cases"]]
+        # from each track's A5 generator: two ordinary and one adversarial validation case, witnessed
+        self.assertEqual((kinds.count("validation"), kinds.count("adversarial_validation")), (4, 2))
+        self.assertEqual(len(record["references"]), 6)  # every scored case has its witness objective
+        self.assertEqual(record["outcome"]["outcome"], "first")  # no published version: no improvement claimed
         self.assertEqual({r["track"] for r in record["head_to_head"]}, {"opus-author", "gpt-author"})
         # "other-track": each finalist is re-checked by the other track's A5 model and kit
         opus = self.binding(record, "opus-author")
@@ -350,13 +356,19 @@ class CrossTests(unittest.TestCase):
         self.track("opus-author", None, authors=OPUS)
         self.track("gpt-author", RATIO, authors=ASTRA)
         first = self.cross()
+        self.assertEqual(first["decision"]["track"], "gpt-author")
         second = self.cross()
         kept = json.loads((self.run_dir / "cross" / "cross-1.json").read_text())
         self.assertEqual(kept["time"], first["time"])
-        self.assertEqual(second["decision"]["track"], "gpt-author")
-        self.assertEqual(len(second["release_attempts"]), 1)
+        # the finalist is now the published (eligible) incumbent: kept, not released again
+        self.assertEqual(second["published"]["finalist"], "gpt-author")
+        self.assertIsNone(second["decision"]["released"])
+        self.assertEqual(second["decision"]["kept"], "v1")
+        self.assertEqual(second["release_attempts"], [])
         state = json.loads((self.run_dir / "cross" / "state.json").read_text())
-        self.assertEqual([r["attempt"] for r in state["releases"]], [1, 2])  # every C5 draws a fresh set
+        self.assertEqual([r["attempt"] for r in state["releases"]], [1])  # the earlier C5 stays recorded
+        self.assertEqual([d["kind"] for d in state["decisions"]], ["cross", "cross"])  # one decision per step
+        self.assertEqual([d["outcome"] for d in state["decisions"]], ["first", "keep"])
 
     def published(self, solver: str) -> dict:
         settings = config.load()

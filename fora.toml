@@ -41,23 +41,40 @@ validator_seconds = 60       # A4 cut validator, per run on known solutions
 certify_seconds = 60         # A4 exact certification, per instance
 
 [selection]
-# Reliability-aware, progressive head-to-head (fora/selection.py) for every replacement: the comparison of the
-# improve phase and the release contest against the published version. Feasibility on public, sealed and
-# known-feasible cases is a hard gate in every run; then the weighted mean score, the worst case and the
-# runtime margin decide. A challenger must gain more than budget.threshold and the run-to-run noise.
-weights = { public = 1.0, validation = 1.0, adversarial = 0.25, tiny = 0.25, regression = 0.5, stress = 0.5 }
-repeats = 1            # reruns of the variability subset per contender (new seed if solve() takes `seed`)
-repeat_cases = 2       # the subset: public first, cheapest
-worst_drop = 0.05      # largest per-case score drop at weight 1 (an adversarial case at 0.25 may drop 0.20)
-min_margin = 0.05      # every run must leave at least 5% of its time limit unused
-screen = true          # screen on cheap cases at reduced limits first (comparison and A3/A4 evaluator)
-screen_cases = 3       # the smallest public case, then the smallest weighted others
+# One comparison rule for every replacement (fora/selection.py; amendment section 4): the improve phase's final
+# comparison, the release contest against the published version and the cross-track head-to-head. PILOT
+# SETTINGS: fixed before an experiment and recorded in every decision (state.json "decisions").
+#   Scored: ordinary validation (kind "validation") and adversarial validation (kind "adversarial_validation")
+#   cases, each against its checker-verified witness objective (fixed before any contender runs); a case without
+#   one is excluded with the reason. Public, tiny, train, A6 probes, regression and stress cases weigh 0 but stay
+#   hard feasibility gates. Q = weights.ordinary x V + weights.adversarial x A.
+#   A challenger replaces an eligible incumbent only when the ordinary gain exceeds max(min_gain, ordinary noise)
+#   AND the combined gain exceeds max(min_gain, combined noise), with no scored case dropping more than
+#   worst_drop. Noise per group: half the largest repeat range of either solver; combined with the same weights.
+weights = { ordinary = 0.70, adversarial = 0.30 }
+min_gain = 2e-4        # the smallest gain that counts (ordinary and combined); also the ranking tie band
+worst_drop = 0.05      # largest allowed score drop on any scored case
+min_margin = 0.05      # every timed run must leave at least 5% of its time limit unused
+min_ordinary = 3       # referenced ordinary validation cases required, else the decision is held
+min_adversarial = 2    # referenced adversarial validation cases required, else the decision is held
+repeats = 1            # extra rounds on the repeat subset: one difficult case per group, preselected
+repeat_cases = 0       # further scored cases in the repeat subset (cheapest first)
+retries = 1            # reruns of unmeasured rows (host sleep, runner failure) for every contender, then hold
+screen = true          # screen on cheap DEVELOPMENT cases at reduced limits first (never validation cases)
+screen_cases = 3       # the smallest public case, then the smallest other development cases
 screen_share = 0.25    # screen limit = max(screen_min_s, share x limit)
 screen_min_s = 5
 screen_tolerance = 0.02  # paired screen score below 1 - tolerance (the incumbent scores 1) is out
-finalists = 2          # screened challengers that get the full evaluation
+finalists = 2          # screened challengers that get the full comparison
 max_challengers = 6    # A3 candidates (all rounds) entering the screen
-sealed = true          # the sealed C2 stress set joins the full evaluation as a feasibility gate
+sealed = true          # the sealed C2 stress set joins the full comparison as a feasibility gate (weight 0)
+
+[registry]
+# The shared solver registry (fora/registry.py): immutable records per problem, specification, checker,
+# environment and SHA-256, and submission eligibility (incumbent, eligible, suspended). The environment variable
+# FORA_REGISTRY overrides this path; a relative path is resolved against the worktree root. Point every worktree
+# at the same folder to share one registry. Submissions are built from it: python -m fora.submission build.
+path = "state/registry"
 
 [plateau]
 # Unused A3 budget (fora/plateau.py): restart from the best with a new seed, restart on harder TRAIN cases
@@ -143,7 +160,8 @@ enabled = false
 order = ["opus-author", "gpt-author"]
 cross_reviewer = "other-track"  # who re-checks each finalist: "other-track" (the other track's A5 model and kit)
                                 # or "opposite" (the model opposite its authors, with the other track's kit)
-cross_stress = 2                # fresh sealed cases drawn from EACH track's A5 generator for the head-to-head
+cross_validation = 2            # ordinary validation cases drawn from EACH track's A5 generator (scored, 70%)
+cross_stress = 2                # adversarial validation cases drawn from EACH track's A5 generator (scored, 30%)
 cross_minutes = 40              # wall clock of the cross-track step per problem (evaluations, reviews, release)
 cross_calls = 6                 # a5 model calls per cross review (critique and its re-asks, audits, minimization)
 

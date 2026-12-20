@@ -70,7 +70,8 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 
-from fora import config, coverage, docker_gate, engine, evolve_store, feasibility, instances, plateau, selection, tracks
+from fora import (config, coverage, docker_gate, engine, evolve_store, feasibility, instances, plateau, registry, selection,
+                  tracks)
 from fora import problem as problem_loader
 from fora import release as releases
 from fora.agents import a1_formulation as a1
@@ -79,8 +80,8 @@ from fora.agents import a3_evolution as a3
 from fora.agents import a4_research as a4
 from fora.agents import a5_checker as a5
 from fora.agents import a6_adversary as a6
-from fora.types import (CRASH, HOLD, INVALID_JSON, MEMORY, NO_OUTPUT, PASS, PUBLIC, REGRESSION, REVISE, STRESS,
-                        TIMEOUT, TINY, TOO_LARGE, TRAIN, VALIDATION, Budget, BudgetExceeded, Candidate, Case,
+from fora.types import (ADV_VALIDATION, CRASH, HOLD, INVALID_JSON, MEMORY, NO_OUTPUT, PASS, PUBLIC, REGRESSION, REVISE,
+                        STRESS, TIMEOUT, TINY, TOO_LARGE, TRAIN, VALIDATION, Budget, BudgetExceeded, Candidate, Case,
                         Context, Finding, Formulation, Kit, Method, Problem, Report, Review, digest)
 
 STATE = "state.json"
@@ -124,6 +125,7 @@ def new_state(slug: str, run_id: str) -> dict:
         "baseline": None, "incumbent": None, "verified": [], "held": [], "references": {}, "known": {},
         "cases": {}, "datasets": {}, "coverage": None, "comparison": None, "release": None, "releases": [],
         "hypotheses": [], "unresolved": [], "counters": {}, "history": [], "gate": [], "repairs": [],
+        "decisions": [], "suspended": [],
     }
 
 
@@ -187,6 +189,8 @@ class _Run:
         self.policy = selection.Policy.from_settings(ctx.settings)
         self.profiles: dict[str, dict] = {}  # variant -> fora.selection.profile() of the last comparison
         self.anchor = None  # (variant, candidate id, sha256 of its composed source) of the last comparison
+        self.decision: dict = {}  # fora.selection.head_to_head() of the last comparison
+        self._key = None  # the registry key (problem, specification, checker, environment)
         self.extra_repeats = 0  # reruns per contender added when a search leaves time unused
         self.measured: dict[str, float] = {}  # case -> the frozen baseline's seconds in the reference run
 
@@ -222,6 +226,111 @@ class _Run:
         counters = self.st.setdefault("counters", {})
         counters[name] = counters.get(name, 0) + 1
         return counters[name]
+
+    # ----------------------------------------------------------------- registry (amendment section 5)
+
+    @property
+    def shared(self) -> bool:
+        """Whether this process may update the shared registry's incumbent: never inside a track (its C5 only
+        freezes the finalist in the track's own ledger; the cross step is the coordinator's final comparison)."""
+        return not getattr(self.ctx.settings, "track", None)
+
+    @property
+    def key(self) -> dict:
+        if self._key is None:
+            self._key = registry.key_of(self.p, self.ctx.settings)
+        return self._key
+
+    @staticmethod
+    def sha_of(cand: Candidate) -> str:
+        return releases.sha256(engine.compose(cand.solver, cand.strengthening))
+
+    def suspend_hash(self, sha: str, why: str, *, witnesses: list[Case] | None = None, candidate: str | None = None) -> None:
+        """A confirmed blocking feasibility failure of these exact bytes: they lose submission eligibility in the
+        shared registry for good (a failed repair cannot restore it), the witnesses join its regression suite and
+        staged packages containing them are invalidated. Recorded in state "suspended" and the local ledger. Inside
+        a track only a hash the registry already holds is suspended there (a track-local hash stays local)."""
+        if not self.shared and registry.record(self.ctx.settings, self.key, sha) is None:
+            with self.lock:
+                self.st.setdefault("suspended", []).append({"time": _now(), "sha256": sha, "candidate": candidate,
+                                                            "why": why[:500], "scope": "track"})
+            releases.note_suspension(self.ctx.settings, self.p.slug, sha, why)
+            self.event("registry", "ineligible (track-local)", why=f"{sha[:12]}: {why[:300]}")
+            return
+        try:
+            view = registry.suspend(self.ctx.settings, self.key, sha, why=why, witnesses=list(witnesses or []),
+                                    actor=f"coordinator {self.p.slug}/{self.ctx.run_dir.name}")
+            releases.note_suspension(self.ctx.settings, self.p.slug, sha, why)
+        except Exception as error:  # noqa: BLE001 - recorded; the run's own gates still block the hash
+            self.event("registry", "suspension failed", why=f"{type(error).__name__}: {error}")
+            return
+        with self.lock:
+            self.st.setdefault("suspended", []).append({"time": _now(), "sha256": sha, "candidate": candidate,
+                                                        "why": why[:500], "witnesses": len(witnesses or []),
+                                                        "incumbent_now": view["incumbent"]})
+        self.event("registry", "suspended", why=f"{sha[:12]}" + (f" ({candidate})" if candidate else "") + f": {why[:300]}")
+
+    def fallback(self, why: str) -> dict | None:
+        """No eligible incumbent in the registry: propose the most recent eligible earlier version, rechecked
+        against the current regression suite (registry witnesses and this run's known-feasible regression cases)
+        and the public cases; one that fails is suspended, the next is tried. None: unresolved."""
+        settings, slug = self.ctx.settings, self.p.slug
+        if not self.shared:  # a track's own ledger: the previous track-local version, as before
+            try:
+                return releases.rollback(settings, slug, why=why)
+            except (releases.NoTarget, releases.Conflict) as error:
+                self.event("release", "no fallback", why=str(error)[:300])
+                return None
+        if registry.view(settings, self.key)["incumbent"] is not None:
+            return None
+        extra = [c for c in (self.kit.regression if self.kit else []) if feasibility.known_feasible(c)]
+        for sha, _info in registry.eligible(settings, self.key):
+            try:
+                text = registry.solver_bytes(settings, self.key, sha).decode()
+                check = releases.recheck(settings, slug, self.p, self.ctx.python, text, extra=extra,
+                                         workers=self.ctx.workers)
+            except Exception as error:  # noqa: BLE001
+                self.event("registry", "fallback recheck failed", why=f"{sha[:12]}: {type(error).__name__}: {error}")
+                continue
+            if not check["ok"]:
+                if check["failed"]:
+                    self.suspend_hash(sha, f"rollback recheck failed on {check['failed'][:10]}")
+                continue
+            try:
+                entry = releases.rollback(settings, slug, why=why, to=sha, actor="coordinator", problem=self.p,
+                                          recheck=check)
+            except (releases.NoTarget, releases.Conflict) as error:
+                self.event("registry", "fallback refused", why=str(error)[:300])
+                continue
+            self.event("registry", "rolled back", why=f"{sha[:12]} ({entry['version']}) rechecked on {check['cases']} "
+                       f"case(s) incl. {check['regression']} registry regression case(s): {why[:200]}")
+            return entry
+        reason = f"no eligible released solver: {why[:300]}"
+        if reason not in self.st["unresolved"]:
+            self.st["unresolved"].append(reason)
+        self.event("registry", "unresolved", why=reason)
+        return None
+
+    def parent_artifacts(self, cand: Candidate) -> dict:
+        """The editable source of a released solver: its candidate record (solver body, A4 module, lineage) and
+        the reviewed formulation."""
+        run = self.ctx.run_dir
+        out = {}
+        if (run / "solutions" / cand.id / "candidate.json").is_file():
+            out["candidate.json"] = run / "solutions" / cand.id / "candidate.json"
+        if (run / FORMULATION).is_file():
+            out["formulation.json"] = run / FORMULATION
+        return out
+
+    def record_decision(self, decision: dict, *, kind: str, contenders: dict[str, str], incumbent: str | None,
+                        cases: list[Case], extra: dict | None = None) -> dict:
+        """Append a comparison decision to state.json "decisions" (the suite store retires used suites from it)."""
+        entry = selection.record(decision, kind=kind, contenders=contenders, incumbent=incumbent, cases=cases,
+                                 digests={c.name: _sha(c.path) for c in cases}, extra=extra)
+        with self.lock:
+            self.st.setdefault("decisions", []).append(entry)
+        self.save()
+        return entry
 
     # ----------------------------------------------------------------- kit, formulation, candidates
 
@@ -1090,9 +1199,14 @@ class _Run:
         sources = sorted({(c.expected or {}).get("source") or ("A5" if "reproduced" in str((c.expected or {}).get("why"))
                                                                   else "regression") for c in failing})
         why = f"incumbent {incumbent.id} fails blocking cases {failing_names} (owner {owner})"
-        entry = {"time": _now(), "incumbent": incumbent.id, "failing": failing_names, "sources": sources,
+        sha = self.sha_of(incumbent)
+        entry = {"time": _now(), "incumbent": incumbent.id, "sha256": sha, "failing": failing_names, "sources": sources,
                  "owner": owner, "start": start.id, "attempts": [], "outcome": "running"}
         self.st.setdefault("repairs", []).append(entry)
+        # A confirmed blocking feasibility failure of these exact bytes: they lose submission eligibility now, for
+        # good (amendment section 5); the repair can only produce a NEW hash, which must pass C2 and C5.
+        self.suspend_hash(sha, f"confirmed feasibility failure on blocking regression cases {failing_names}",
+                          witnesses=failing, candidate=incumbent.id)
         self.event("repair", "start", why=why)
         if owner == "A4":
             self.st["hypotheses"].append({"module": "strengthening of " + incumbent.id, "families": {},
@@ -1139,8 +1253,9 @@ class _Run:
             reason = f"failure-driven repair unresolved: {why}"
             if reason not in self.st["unresolved"]:
                 self.st["unresolved"].append(reason)
-            self.event("repair", "unresolved", why=f"{why}; incumbent {incumbent.id} kept (candidates failing the "
-                       "blocking cases cannot be promoted)")
+            self.event("repair", "unresolved", why=f"{why}; incumbent {incumbent.id} kept as this run's parent, "
+                       "suspended for submission (candidates failing the blocking cases cannot be promoted)")
+            self.fallback(f"repair budget spent: {why}")  # an earlier eligible version, rechecked, or unresolved
         entry["finished"] = _now()
         self.save()
         return self.candidate(self.st["incumbent"])
@@ -1462,54 +1577,69 @@ class _Run:
                     f"screen passed (paired score {screens[name]['mean']:.4f}) but {policy.finalists} better-screened "
                     "challenger(s) took the full evaluation")}
             self.event("compare", "screen", why="; ".join(f"{n}: {screens[n]['why']}" for n in challengers)[:900])
-        # Stage 2: the anchor and the finalists in full, then the variability reruns.
-        subset = selection.repeat_subset(list(cases), policy)
+        # Stage 2: the final comparison (fora.selection.head_to_head): the anchor and the finalists on the same
+        # cases, limits, repeat schedule and seeds, order alternating; scored on the validation groups only.
+        anchor_sha = self.sha_of(contenders[anchor_name])
+        suspended = registry.view(self.ctx.settings, self.key)["suspended"]
+        plan = selection.plan(full_cases, policy)
+        subset = plan["repeat"]
         repeats = (policy.repeats + self.extra_repeats) if subset else 0
-        runs: dict[str, list[Report]] = {}
-        for name in [anchor_name, *finalists]:
+        names = [anchor_name]
+        if not plan["hold"]:
+            cost = self.expect(full_cases) + repeats * self.expect(subset)
+            self.need(f"compare {anchor_name}", cost)
+            for name in finalists:
+                try:
+                    self.need(f"compare {name}", (1 + len(names)) * cost)
+                except BudgetExceeded as error:
+                    screens[name] = (screens.get(name) or {}) | {"passed": False, "why": f"no time for the full run: {error}"}
+                    continue
+                names.append(name)
+        extra = {}
+        for name in names:
             cand = contenders[name]
-            try:
-                self.need(f"compare {name}", self.expect(full_cases) + repeats * self.expect(subset))
-            except BudgetExceeded as error:
-                if name == anchor_name:
-                    raise
-                screens[name] = (screens.get(name) or {}) | {"passed": False, "why": f"no time for the full run: {error}"}
-                continue
-            seeded = selection.takes_seed(cand.solver)
-            runs[name] = [self.evaluate(cand, full_cases, "compare")] + [
-                self.evaluate(cand, subset, f"repeat-{k}", seed=k if seeded else None) for k in range(1, repeats + 1)]
-        anchor_runs = runs[anchor_name]
-        fallback = selection.anchor_objectives(anchor_runs)
-        known = known_feasible | {r.case for rep in anchor_runs for r in rep.results if r.ok}
+            if cand.strengthening and (module is None or cand.strengthening.strip() != module.code.strip()
+                                       or not module.admitted()):
+                extra[name] = ["invalid or unverified cuts: the strengthening differs from the admitted module"]
+        if anchor_sha in suspended:  # it never competes again; the no-incumbent rule applies to the others
+            extra[anchor_name] = [f"suspended in the registry: {suspended[anchor_sha].get('why')}"]
+        decision = selection.head_to_head(
+            names, full_cases, lambda n, batch, label, seed: self.evaluate(contenders[n], batch, label, seed=seed),
+            incumbent=None if anchor_sha in suspended else anchor_name, direction=direction, policy=policy,
+            known_feasible=known_feasible, sealed=sealed, seeded={n: selection.takes_seed(contenders[n].solver) for n in names},
+            extra_blockers=extra, rounds=repeats)
+        self.decision = decision
+        if decision["suspend"]:
+            failing = [c for c in full_cases if c.name in decision["incumbent_failures"]]
+            self.suspend_hash(anchor_sha, f"confirmed feasibility failure in the comparison on "
+                              f"{selection.alias(decision['incumbent_failures'], sealed)}", witnesses=failing,
+                              candidate=contenders[anchor_name].id)
+        runs = decision["runs"]
         reports = {name: rep[0] for name, rep in runs.items()}
         self.reports, self.selection, self.module = reports, list(cases), module
-        self.profiles = {}
+        self.profiles = dict(decision["profiles"])
         for row in rows:
             name = row["variant"]
             if row["skipped"]:
                 continue
             if name not in runs:
                 screen = screens.get(name) or {}
-                row.update(stage="screen", screen=screen, eligible=False,
-                           blockers=list(screen.get("blockers") or []) or [screen.get("why", "not evaluated")])
+                why = decision["why"] if plan["hold"] and name in finalists else screen.get("why", "not evaluated")
+                row.update(stage="screen" if not plan["hold"] or name not in finalists else "held", screen=screen,
+                           eligible=False, blockers=list(screen.get("blockers") or []) or [why])
                 continue
-            prof = selection.profile(runs[name], full_cases, references, fallback, direction, policy)
-            self.profiles[name] = prof
-            blockers = [] if name == anchor_name else selection.gates(
-                runs[name], full_cases, known_feasible=known, sealed=sealed, policy=policy, direction=direction)
+            prof = decision["profiles"][name]
+            blockers = list(decision["blockers"].get(name) or [])
             cand = row["_cand"]
-            if cand.strengthening and (module is None or cand.strengthening.strip() != module.code.strip()
-                                       or not module.admitted()):
-                blockers.append("invalid or unverified cuts: the strengthening differs from the admitted module")
-            validation = reports[name].of(VALIDATION)
+            validation = [r for r in reports[name].results if r.kind in (VALIDATION, ADV_VALIDATION)]
             row.update({
                 "stage": "full", "screen": screens.get(name),
-                "quality": prof["mean"], "mean": prof["mean"], "worst": prof["worst"], "margin": prof["margin"],
+                "quality": prof["Q"], "mean": prof["Q"], "Q": prof["Q"], "V": prof["V"], "A": prof["A"],
+                "worst": prof["worst"], "margin": prof["margin"], "noise": prof["noise"],
                 "spread": prof["spread"], "time_share": prof["time_share"], "peak_mb": prof["peak_mb"],
                 "failures": prof["failures"], "timeouts": prof["timeouts"], "unmeasured": prof["unmeasured"],
                 "validation": {"ok": sum(r.ok for r in validation), "total": len(validation),
-                               "quality": round(reports[name].quality(direction, references, VALIDATION), 6)
-                               if validation else None},
+                               "quality": prof["Q"] if validation else None},
                 "runs": len(runs[name]), "seeded": selection.takes_seed(cand.solver),
                 "blockers": blockers, "eligible": not blockers})
         anchor_source = engine.compose(contenders[anchor_name].solver, contenders[anchor_name].strengthening)
@@ -1520,13 +1650,24 @@ class _Run:
                                       "weight": policy.weight(c), "limit": c.time_limit} for c in cases],
                            "sealed_cases": len(sealed_cases),
                            "screen_cases": [{"name": c.name, "limit": c.time_limit} for c in cheap],
-                           "repeat_cases": [c.name for c in subset], "repeats": repeats,
-                           "policy": {k: v for k, v in vars(policy).items()},
-                           "references": references, "threshold": policy.threshold, "rows": rows,
+                           "repeat_cases": selection.alias([c.name for c in subset], sealed), "repeats": repeats,
+                           "policy": policy.record(), "outcome": decision["outcome"],
+                           "decision_why": decision["why"],
+                           "plan": {"scored": selection.alias(plan["scored"], sealed), "counts": plan["counts"],
+                                    "excluded": {k: v for k, v in plan["excluded"].items() if k not in sealed},
+                                    "references": {k: v for k, v in plan["references"].items() if k not in sealed},
+                                    "hold": plan["hold"]},
+                           "measurement": decision["measurement"] | {"incomplete": len(decision["measurement"].get("incomplete") or [])},
+                           "baseline_objectives": references, "threshold": policy.min_gain, "rows": rows,
                            "per_case": public_rows}
         if sealed:
             self.ctx.save("a5_private/comparison-sealed.json", {k: [r.to_dict() for r in v.results if r.case in sealed]
                                                                  for k, v in reports.items()})
+        self.record_decision(decision, kind="promotion",
+                             contenders={n: self.sha_of(contenders[n]) for n in names},
+                             incumbent=anchor_name if anchor_sha not in suspended else None, cases=full_cases,
+                             extra={"run": f"{self.p.slug}/{self.ctx.run_dir.name}",
+                                    "variants": {n: contenders[n].id for n in names}})
         self.save_comparison()
         return rows
 
@@ -1538,15 +1679,17 @@ class _Run:
         self.save()
 
     def choose(self, rows: list[dict], incumbent: Candidate, references: dict) -> Candidate | None:
-        """Feasibility gates first, then the head-to-head judgement (fora.selection.judge: weighted mean gain
-        above the threshold and the run-to-run noise, no per-case drop beyond the allowance), then the ranking
-        (mean band, worst case, runtime margin, spread). The proposed winner needs A5's PASS (C3; C4 when it
-        carries an A4 module); otherwise the next one is reviewed, and without one the incumbent stays. Every
-        decision is recorded with its reason."""
+        """The final comparison's decision (fora.selection.head_to_head): feasibility gates first; against an
+        eligible incumbent, the ordinary and combined gains above max(min_gain, noise) and no scored case
+        dropping more than worst_drop; without one (suspended), the best contender passing every gate, with no
+        improvement claimed. Qualifying challengers in the decision's ranking (Q, worst case, runtime margin);
+        the proposed winner needs A5's PASS (C3; C4 when it carries an A4 module), otherwise the next one is
+        reviewed, and without one the incumbent stays (or the problem is unresolved). Every decision is recorded."""
         policy = self.policy
         anchor = next(r for r in rows if r["variant"] == self.comparison.get("anchor", "B"))
-        anchor_profile = self.profiles.get(anchor["variant"]) or {}
-        sealed = {c.name for c in self.kit.stress} if self.kit else set()
+        decision = self.decision or {}
+        outcome = decision.get("outcome")
+        verdicts = decision.get("rows") or {}
         decisions, accepted = [], []
 
         def reject(row: dict, why: str) -> None:
@@ -1562,22 +1705,27 @@ class _Run:
             if row.get("stage") == "screen":
                 reject(row, (row.get("screen") or {}).get("why") or "; ".join(row.get("blockers") or []))
                 continue
-            verdict = selection.judge(self.profiles[row["variant"]] | {"blockers": row["blockers"]}, anchor_profile,
-                                      policy, sealed)
-            row.update(gain=verdict["gain"], required_gain=verdict["required"], noise=verdict["noise"],
+            if outcome == selection.HOLD or row["variant"] not in verdicts:
+                reject(row, decision.get("why") or "; ".join(row.get("blockers") or []) or "not evaluated")
+                continue
+            verdict = verdicts[row["variant"]]
+            row.update(gain=verdict.get("gain"), required_gain=verdict.get("required"), noise=verdict.get("noise"),
                        judgement=verdict["why"])
             if verdict["accept"]:
                 accepted.append(row)
             else:
                 reject(row, verdict["why"])
+        ranking = list(decision.get("ranking") or [])
+        accepted.sort(key=lambda r: ranking.index(r["variant"]) if r["variant"] in ranking else len(ranking))
         winner = None
-        for row in selection.order(accepted, policy):
+        for row in accepted:
             cand = row["_cand"]
             checkpoint = "C4" if cand.strengthening else "C3"
             evidence = {"candidate": self.reports[row["variant"]].to_dict(),
                         "incumbent": self.reports[anchor["variant"]].to_dict(),
                         "table": [{k: v for k, v in r.items() if not k.startswith("_")} for r in rows],
-                        "references": references, "proposed": row["variant"], "threshold": policy.threshold,
+                        "references": (decision.get("plan") or {}).get("references"), "proposed": row["variant"],
+                        "threshold": policy.min_gain, "outcome": outcome,
                         "incumbent_id": incumbent.id, "judgement": row["judgement"],
                         "admission": self.module.admission if cand.strengthening and self.module else None}
             try:
@@ -1594,8 +1742,9 @@ class _Run:
                 decisions.append({"variant": row["variant"], "candidate": cand.id, "decision": "promoted", "why": why})
                 winner = cand
                 winner.metrics = dict(winner.metrics) | {"selection": {k: row.get(k) for k in (
-                    "quality", "gain", "required_gain", "worst", "margin", "spread", "failures", "timeouts", "peak_mb",
-                    "time_share", "validation", "runs")} | {"anchor": anchor["variant"], "anchor_id": anchor["candidate"]}}
+                    "quality", "Q", "V", "A", "gain", "required_gain", "worst", "margin", "noise", "failures",
+                    "timeouts", "peak_mb", "time_share", "validation", "runs")} | {
+                    "anchor": anchor["variant"], "anchor_id": anchor["candidate"], "outcome": outcome}}
                 self.remember("experiments", {"event": "selection", "candidate": cand.id, "variant": row["variant"],
                                               "origin": cand.origin, "parent": incumbent.id, "quality": row["quality"],
                                               "decision": "promoted", "reason": why})
@@ -1612,9 +1761,18 @@ class _Run:
                 self.event("select", "not chosen", variant=row["variant"], candidate=row["candidate"], why=why)
         self.comparison["decisions"] = decisions
         self.comparison["winner"] = winner.id if winner else None
-        self.comparison["why"] = self.winner_why if winner else "incumbent kept: no eligible candidate with a reviewed gain"
+        if winner:
+            self.comparison["why"] = self.winner_why
+        elif outcome == selection.HOLD:
+            self.comparison["why"] = f"incumbent kept: decision held ({decision.get('why')})"
+        elif outcome == selection.UNRESOLVED or (outcome == selection.FIRST and not winner):
+            self.comparison["why"] = f"no eligible solver: {decision.get('why')}"
+        else:
+            self.comparison["why"] = "incumbent kept: no eligible candidate with a reviewed gain"
         self.save_comparison()
         self.event("select", "winner" if winner else "incumbent kept", why=self.comparison["why"])
+        if not winner and outcome in (selection.UNRESOLVED, selection.FIRST):
+            self.fallback(self.comparison["why"])
         return winner
 
     def promote(self, winner: Candidate) -> None:
@@ -1779,7 +1937,8 @@ class _Run:
         then checked (fora.release.post_check: its bytes, and a replay of the public cases); a failure rolls
         the pointer back to the previous verified version. Returns the fields to merge into the C5 record."""
         settings, slug, run = self.ctx.settings, self.p.slug, self.ctx.run_dir
-        evidence = {"native.json": run / folder / "native.json", "docker.json": run / folder / "docker.json"}
+        evidence = {"native.json": run / folder / "native.json", "docker.json": run / folder / "docker.json",
+                    "release.json": {k: v for k, v in record.items() if not k.endswith("_obj")}}  # the C5 record
         if self.comparison:
             evidence["comparison.json"] = run / "comparison.json"
         reviews = [run / e["record"] for e in self.st["history"] if e.get("subject") == cand.id and e.get("record")]
@@ -1791,27 +1950,50 @@ class _Run:
                            "stress": record["stress"], "regression": record["regression"],
                            "docker": record["docker"], "review": record["review"]}}
         h2h = None
+        parent = self.parent_artifacts(cand)
+        defects = [{"source": "repair", "failing": r.get("failing"), "owner": r.get("owner")}
+                   for r in self.st.get("repairs") or [] if r.get("outcome") == "unresolved" and r.get("incumbent") == cand.id]
+        prob = self.p if self.shared else None  # inside a track: the track's own ledger only
         for _try in range(2):
-            published = releases.current(settings, slug)
+            view = registry.view(settings, self.key)
+            if record["sha256"] in view["suspended"]:
+                why = f"suspended in the registry: {view['suspended'][record['sha256']].get('why')}"
+                self.event("release", "refused", why=why)
+                return {"passed": False, "published": False, "version": None, "why": why,
+                        "gate": list(record["gate"]) + [why]}
+            published = releases.current(settings, slug, problem=prob)  # the registry's eligible incumbent
+            token = (published or {}).get("registry_token") or (view["token"] if prob else None)
+            claim = None
             if published is not None and published["sha256"] == record["sha256"]:
                 return {"passed": True, "published": True, "version": published["version"],
                         "ledger": "already the published version"}
             if published is not None:
-                if self.anchor and self.anchor[2] == published["sha256"] and (self.comparison or {}).get("winner") == cand.id:
+                if (self.anchor and self.anchor[2] == published["sha256"] and (self.comparison or {}).get("winner") == cand.id
+                        and (self.decision or {}).get("outcome") == selection.PROMOTE):
                     h2h = {"against": published["version"], "decision": "won", "accept": True, "why": self.winner_why,
                            "evidence": "comparison.json (the published version was the anchor)"}
                 else:
                     h2h = self.contest(published, cand, source, final, folder=folder, native=native)
                 evidence["head_to_head.json"] = h2h
+                if h2h.get("suspended"):  # our own suspension of the published version: the token moved by one step
+                    after = registry.view(settings, self.key)
+                    token = after["token"] if after["incumbent"] is None else token
+                    claim = "the published version was suspended in the head-to-head: no improvement claimed"
                 if not h2h["accept"]:
                     entry = releases.keep_out(settings, slug, source, info=info | {
                         "head_to_head": {k: h2h.get(k) for k in ("against", "decision", "why")},
-                        "why": f"lost the head-to-head against {published['version']}"}, evidence=evidence, reviews=reviews)
+                        "why": f"lost the head-to-head against {published['version']}"}, evidence=evidence, reviews=reviews,
+                        problem=prob, parent=parent)
+                    if h2h.get("suspended"):
+                        self.fallback(f"the published version failed the head-to-head: {h2h['why'][:200]}")
                     return {"passed": True, "published": False, "version": entry["version"], "kept": published["version"],
                             "why_kept": h2h["why"], "head_to_head": {k: h2h.get(k) for k in ("against", "decision", "why")}}
+            else:
+                claim = "no eligible incumbent: published without claiming an improvement"
             try:
                 entry = releases.publish(settings, slug, source, info=info | {"head_to_head": h2h and {
-                    k: h2h.get(k) for k in ("against", "decision", "why")}}, evidence=evidence, reviews=reviews,
+                    k: h2h.get(k) for k in ("against", "decision", "why")}, "claim": claim}, evidence=evidence,
+                    reviews=reviews, problem=prob, token=token, parent=parent, defects=defects, claim=claim,
                     expected=published["version"] if published else None)
                 break
             except releases.Conflict as error:  # another run published meanwhile: contest the new one
@@ -1832,29 +2014,38 @@ class _Run:
                 self.event("release", "post-release check inconclusive", why="the host slept through a public run")
             return out
         problem = "post-release check failed: " + "; ".join(check["problems"])[:500]
-        try:
-            back = releases.rollback(settings, slug, why=problem, expected=entry["version"])
-        except (releases.NoTarget, releases.Conflict) as error:
-            self.event("release", "post-release check failed", why=f"{problem}; {error}: {entry['version']} stays")
-            return out | {"passed": False, "why": problem, "gate": list(record["gate"]) + [problem]}
+        # A confirmed failure of the published bytes: suspended for good, then the most recent eligible earlier
+        # version is proposed, rechecked against the current regression suite (fallback); none: unresolved.
+        self.suspend_hash(entry["sha256"], problem, candidate=cand.id)
+        back = self.fallback(problem)
+        if back is None:
+            self.event("release", "post-release check failed", why=f"{problem}; no eligible fallback")
+            return out | {"passed": False, "published": False, "why": problem, "gate": list(record["gate"]) + [problem]}
         self.event("release", "rolled back", why=f"{entry['version']} -> {back['version']}: {problem}")
         return out | {"passed": False, "published": False, "rolled_back_to": back["version"], "why": problem,
                       "gate": list(record["gate"]) + [problem]}
 
     def contest(self, published: dict, cand: Candidate, source: str, final: list[Case], *, folder: Path,
                 native: Report | None = None) -> dict:
-        """Head-to-head of a verified version with the published one (another run's, or adopted) on the same
-        evidence: public, tiny, regression, this run's validation cases, the sealed C2 set and this C5's final
-        set, at full limits, with the same reruns. The published version is the anchor (fora.selection.judge)."""
+        """Head-to-head of a verified version with the published one (the registry's incumbent: another run's,
+        another worktree's, or imported) under the one comparison rule (fora.selection.head_to_head): public,
+        tiny, regression, this run's validation cases (the only scored ones), the sealed C2 set and this C5's
+        final set as gates, the same limits, repeats and seeds. A confirmed feasibility failure of the published
+        version suspends it (the no-incumbent rule then applies)."""
         policy, direction, run = self.policy, self.p.direction, self.ctx.run_dir
         kit = self.kit or Kit(invariants=[], verifier="", tiny=[], stress=[])
         stored = (self.st.get("cases") or {}).get(VALIDATION, [])
         cases = [*self.p.public, *kit.tiny, *kit.regression, *[Case.from_dict(c) for c in stored],
                  *(kit.stress if policy.sealed else []), *final]
         sealed = {c.name for c in (*kit.stress, *final)}
-        subset = selection.repeat_subset(cases, policy)
-        repeats = policy.repeats if subset else 0
-        base = {"against": published["version"], "accept": False, "decision": "lost"}
+        plan = selection.plan(cases, policy)
+        repeats = policy.repeats if plan["repeat"] else 0
+        base = {"against": published["version"], "accept": False, "decision": "lost", "repeats": repeats,
+                "outcome": selection.HOLD}
+        if plan["hold"]:
+            why = f"hold: {plan['hold']}; the published version stays"
+            self.event("release", "head-to-head", why=f"{cand.id} vs published {published['version']}: {why}")
+            return base | {"why": why}
         # Expected time: the new version's C5 run times where measured (x1.5), else the limit; both contenders.
         seen = {r.case: r.seconds for r in (native.results if native else []) if r.measured}
 
@@ -1863,34 +2054,47 @@ class _Run:
                        for c in rows) / max(1, self.ctx.workers) + 15
 
         try:
-            self.need("release head-to-head", 2 * (expect(cases) + repeats * expect(subset)))
+            self.need("release head-to-head", 2 * (expect(cases) + repeats * expect(plan["repeat"])))
         except BudgetExceeded as error:
             return base | {"why": f"no time for the head-to-head ({error}); the published version stays"}
-        texts = {"published": releases.source(self.ctx.settings, self.p.slug, published["version"]), "new": source}
-        runs = {}
-        for label, text in texts.items():
-            seeded = selection.takes_seed(text)
-            common = dict(slug=self.p.slug, python=self.ctx.python, checker=self.p.checker, workers=self.ctx.workers)
-            runs[label] = [engine.evaluate(text, cases, keep=run / folder / "contest" / label, **common)] + [
-                engine.evaluate(engine.seeded(text, k) if seeded else text, subset, **common)
-                for k in range(1, repeats + 1)]
-        references = dict(self.st.get("references") or {})
-        fallback = selection.anchor_objectives(runs["published"])
-        known = set(references) | {c.name for c in cases if (c.expected or {}).get("feasible") is True} \
-            | {r.case for rep in runs["published"] for r in rep.results if r.ok}
-        anchor = selection.profile(runs["published"], cases, references, fallback, direction, policy)
-        mine = selection.profile(runs["new"], cases, references, fallback, direction, policy)
-        mine["blockers"] = selection.gates(runs["new"], cases, known_feasible=known, sealed=sealed, policy=policy,
-                                           direction=direction)
-        verdict = selection.judge(mine, anchor, policy, sealed)
-        summary = lambda prof: {k: prof[k] for k in ("mean", "worst", "margin", "spread", "failures", "unmeasured")}
-        result = base | {"accept": verdict["accept"], "decision": "won" if verdict["accept"] else "lost",
-                         "why": verdict["why"], "gain": verdict["gain"], "required": verdict["required"],
+        texts = {"published": releases.source(self.ctx.settings, self.p.slug, published["version"], problem=self.p,
+                                              sha=published["sha256"]), "new": source}
+        common = dict(slug=self.p.slug, python=self.ctx.python, checker=self.p.checker, workers=self.ctx.workers)
+
+        def measure(name: str, batch: list[Case], label: str, seed: int | None) -> Report:
+            text = engine.seeded(texts[name], seed) if seed is not None else texts[name]
+            return engine.evaluate(text, batch, keep=run / folder / "contest" / name / label, **common)
+
+        suspended = registry.view(self.ctx.settings, self.key)["suspended"]
+        decision = selection.head_to_head(["published", "new"], cases, measure, incumbent="published",
+                                          direction=direction, policy=policy, sealed=sealed,
+                                          seeded={n: selection.takes_seed(t) for n, t in texts.items()},
+                                          rounds=repeats, label="contest")
+        if decision["suspend"] and published["sha256"] not in suspended:
+            failing = [c for c in cases if c.name in decision["incumbent_failures"]]
+            self.suspend_hash(published["sha256"], f"confirmed feasibility failure in a release head-to-head on "
+                              f"{selection.alias(decision['incumbent_failures'], sealed)}", witnesses=failing,
+                              candidate=published.get("candidate"))
+        accept = decision["outcome"] in (selection.PROMOTE, selection.FIRST) and decision["winner"] == "new"
+        verdict = (decision.get("rows") or {}).get("new") or {}
+        profiles = decision["profiles"]
+        summary = lambda prof: {k: prof.get(k) for k in ("Q", "V", "A", "mean", "worst", "margin", "noise", "failures",
+                                                         "unmeasured")}
+        result = base | {"accept": accept, "decision": "won" if accept else "lost", "outcome": decision["outcome"],
+                         "why": decision["why"] if not verdict else verdict.get("why", decision["why"]),
+                         "gain": verdict.get("gain"), "required": verdict.get("required"),
+                         "suspended": bool(decision["suspend"]),
                          "cases": len(cases), "sealed": len(sealed & {c.name for c in cases}), "repeats": repeats,
-                         "repeat_cases": [c.name for c in subset], "new": summary(mine) | {"blockers": mine["blockers"]},
-                         "published": summary(anchor)}
+                         "repeat_cases": selection.alias([c.name for c in plan["repeat"]], sealed),
+                         "scored": selection.alias(plan["scored"], sealed), "excluded": len(plan["excluded"]),
+                         "new": summary(profiles.get("new") or {}) | {"blockers": decision["blockers"].get("new")},
+                         "published": summary(profiles.get("published") or {})}
+        self.record_decision(decision, kind="release", contenders={"published": published["sha256"],
+                                                                     "new": releases.sha256(source)},
+                             incumbent="published", cases=cases,
+                             extra={"run": f"{self.p.slug}/{self.ctx.run_dir.name}", "against": published["version"]})
         self.event("release", "head-to-head", why=f"{cand.id} vs published {published['version']}: "
-                   f"{result['decision']}: {verdict['why']}")
+                   f"{result['decision']}: {result['why']}")
         return result
 
     def feature_counts(self) -> dict[str, int]:

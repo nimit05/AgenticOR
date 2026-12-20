@@ -77,7 +77,7 @@ class ProgressiveTests(SelectFlowBase):
 
     def test_every_eligible_challenger_gets_a_recorded_decision(self):
         h = self.h
-        h.ctx.settings.extra["sections"]["selection"] = {"screen_cases": 1, "finalists": 2}
+        h.ctx.settings.extra["sections"]["selection"] |= {"screen_cases": 1, "finalists": 2}
         h.evolved = [self.cand("H1"), self.cand("H2")]
         values = {"H1": 11.0, "H2": 12.0}
         h.outcome = lambda tag, c: (OK, values.get(tag, 10.0))
@@ -110,16 +110,18 @@ class ReliabilityTests(SelectFlowBase):
         h = self.h
         real = h.evaluate
 
-        def noisy(source, cases, **kw):  # the incumbent varies between its runs on the variability subset
+        def noisy(source, cases, **kw):  # the incumbent varies between its runs on the preselected difficult case
             report = real(source, cases, **kw)
             keep = kw.get("keep")
-            if "# TAG:m1b1" in source and keep is not None and keep.name.startswith("repeat"):
+            if "# TAG:m1b1" in source and keep is not None and "repeat" in keep.name:
                 for row in report.results:
-                    if row.case == "tiny_instance":
+                    if row.case == "validation-0":
                         row.objective = 11.0
             return report
 
-        decision = self.run_with(lambda tag, c: (OK, 10.3 if tag == "H1" else 10.0), evaluate=noisy)
+        # H1 beats the incumbent's mean on validation-0 (1.07 vs 1.05) but not its best run (1.10): noise 0.05
+        decision = self.run_with(lambda tag, c: (OK, 10.7 if tag == "H1" and c.name == "validation-0" else 10.0),
+                                 evaluate=noisy)
         self.assertIn("no reproducible gain", decision["why"])
         self.assertIn("run-to-run noise", decision["why"])
 
@@ -133,7 +135,9 @@ class ReliabilityTests(SelectFlowBase):
 
 class ReleaseTests(SelectFlowBase):
     def second_run(self, name: str):
-        ctx = make_ctx(None, tmp=self.h.tmp / "runs" / "toyknap" / name)
+        # the baseline phase keeps one ordinary validation case (A6's adversarial twins come with the improve phase)
+        ctx = make_ctx(None, tmp=self.h.tmp / "runs" / "toyknap" / name,
+                       overrides={"selection": {"min_ordinary": 1, "min_adversarial": 0}})
         ctx.settings.root = self.h.tmp
         ctx.memory = mock.MagicMock()
         return ctx

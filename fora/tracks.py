@@ -13,30 +13,30 @@ its own C5. A track's C5 only freezes its finalist (Settings.algorithms_dir is r
 
 The cross step (runs/<slug>/<run id>/cross/, cross.json):
   1. Finalist of each track: its incumbent, verified and released by its in-track C5; otherwise the track is
-     unresolved (recorded with its reasons).
-  2. Shared sealed evidence neither track saw: the public instances plus `cross_stress` fresh cases drawn from
-     EACH track's A5 generator on seeds of the "cross" block (a5.draw_sealed), witnesses checked by the
-     published checker, content-disjoint from both tracks' kits.
-  3. Head-to-head (fora.selection): every finalist, and the version published now (the release ledger's
-     current algorithms/<slug>/solve.py, when it is not one of the finalists), runs the same cases from a
-     clean state with the same reruns of the variability subset; scores against shared per-case references
-     (the best objective any contestant reached) with the case-class weights; the same hard gates as the
-     improve phase (public, witnessed sealed cases and cases the published version solves, in every run;
-     runtime margin).
+     unresolved (recorded with its reasons). A track's own C5 only freezes its finalist: only this step (the
+     coordinator's final comparison) updates the shared registry.
+  2. Shared validation evidence neither track saw, drawn from EACH track's A5 generator on seeds of the "cross"
+     block (a5.draw_sealed): `cross_validation` ordinary validation cases (fora.toml [data] validation knobs, kind
+     VALIDATION) and `cross_stress` adversarial validation cases ([data] final_stress knobs, kind
+     ADV_VALIDATION), witnesses checked by the published checker (their objectives are the fixed references),
+     content-disjoint from both tracks' kits; plus the public instances (a gate, weight 0).
+  3. Head-to-head under the one comparison rule (fora.selection.head_to_head): every finalist and the registry's
+     eligible incumbent (when it is not one of the finalists) on the same cases, limits, repeat schedule and seeds,
+     the order alternating; Q = 0.70 V + 0.30 A against the witness references; the same hard gates. A finalist
+     must beat an eligible incumbent (ordinary and combined gain above max(min_gain, noise), no scored case
+     dropping more than worst_drop); without one, the finalists passing every gate rank against the references
+     (no improvement claimed). A confirmed feasibility failure of the incumbent suspends it.
   4. Cross review of each finalist by the OTHER track's A5 (its model and its kit; `cross_reviewer =
      "opposite"` keeps the kit but uses the model opposite the finalist's authors): a fresh A5 review with
      the published checker and the reviewer's own verifier on the shared evidence (a5.review_candidate,
-     checkpoint X5), bound to the real models used.
-  5. One release per problem: eligible finalists (no blocker, review not failed), reviewed before
-     unreviewed, each group in fora.selection's order; with a published version, only finalists that beat it
-     head-to-head (selection.judge: gain above the threshold and the run-to-run noise, no per-case drop
-     beyond the allowance) remain, else it stays. The first that passes a final C5 (in cross/ with the
-     reviewer's kit under the finalist's own model map: fresh sealed set, Docker replay, dependency check) is
-     published through the release ledger (fora.release: algorithms/<slug>/solve.py, post-release check,
-     automatic rollback). A review fails on REVISE or on a HOLD with evidence; an objection of A5's own on a
-     checker-accepted solution never counts (a5._settle_accepted), and a reviewer that could not answer
-     leaves the finalist unreviewed, not failed. Nothing is released when every finalist fails the cross
-     check.
+     checkpoint X5), bound to the real models used. A review fails on REVISE or on a HOLD with evidence; an
+     objection of A5's own on a checker-accepted solution never counts (a5._settle_accepted), and a reviewer that
+     could not answer leaves the finalist unreviewed, not failed.
+  5. One frozen winner per problem: the qualifying finalists in the decision's ranking (Q, worst case, runtime
+     margin), reviewed before unreviewed, review failures out. Only the first goes to the final C5 (in cross/
+     with the reviewer's kit under the finalist's own model map: fresh sealed set, Docker replay, dependency
+     check) and, on a pass, is published through the release ledger and the registry. A C5 failure keeps the
+     eligible incumbent (or leaves the problem unresolved): C5 never reorders the finalists or ranks a runner-up.
 
 Review bindings (in-track C0-C5 and cross X5) record the models that actually answered, read from the
 call records (models_used): `same_model` is any overlap between the reviewer's and the authors' models.
@@ -56,7 +56,8 @@ from dataclasses import replace
 from pathlib import Path
 
 from fora import config
-from fora.types import HOLD, PASS, PUBLIC, REVISE, STRESS, Budget, Candidate, Case, Context, Finding, Review, digest
+from fora.types import (ADV_VALIDATION, HOLD, PASS, PUBLIC, REVISE, STRESS, VALIDATION, Budget, Candidate, Case,
+                        Context, Finding, Review, digest)
 
 CROSS = "cross"
 RECORD = "cross.json"
@@ -314,94 +315,109 @@ def cross(problem, run_dir: Path, *, python: str, sets: list[str] | None = None,
 
     ctx = Context(run_dir=folder, settings=base, python=python, budget=Budget({"a5": 0}, deadline), log=log,
                   workers=workers)
-    run = coordinator._Run(problem, ctx, state=coordinator.new_state(problem.slug, CROSS))
+    run = coordinator._Run(problem, ctx, state=coordinator.load_state(folder) or coordinator.new_state(problem.slug, CROSS))
 
-    # 2. Shared sealed evidence from every track's A5 generator, fresh seeds, disjoint from both kits.
-    count = max(0, int(cfg.get("cross_stress", 2)))
-    knobs = a5.stress_knobs(ctx, "final_stress")
+    # 2. Shared validation evidence from every track's A5 generator, fresh seeds, disjoint from both kits:
+    #    ordinary (typical knobs) and adversarial (final-stress knobs) validation cases with verified witnesses.
+    groups = ((VALIDATION, "o", max(0, int(cfg.get("cross_validation", 2))), a5.stress_knobs(ctx, "validation")),
+              (ADV_VALIDATION, "a", max(0, int(cfg.get("cross_stress", 2))), a5.stress_knobs(ctx, "final_stress")))
     seen = [*problem.public, *(c for k in kits.values() if k for c in (*k.tiny, *k.regression, *k.stress))]
     shared: list[Case] = []
     for k, n in enumerate(names):
         kit = kits[n]
-        if kit is None or not kit.generator or not count:
+        if kit is None or not kit.generator:
             record["evidence"][n] = {"cases": 0, "why": "no A5 generator" if kit is not None else "no A5 kit"}
             continue
-        seed = int(digest(f"{problem.slug}/{Path(run_dir).name}/{n}/{started}"), 16) % 1_000_000
-        drawn = a5.draw_sealed(problem, kit, ctx, out_dir=folder / "a5_private" / "shared" / f"g{k + 1}", seed=seed,
-                               prefix=f"x{k + 1}", knobs=[knobs[i % len(knobs)] for i in range(count)])
-        drawn, dropped = coordinator._disjoint([replace(c, kind=STRESS) for c in drawn], seen + shared)
-        shared += drawn
-        record["evidence"][n] = {"generator_of": n, "cases": [c.name for c in drawn], "dropped": dropped,
-                                 "witnessed": sum(1 for c in drawn if (c.expected or {}).get("feasible") is True)}
+        record["evidence"][n] = {"generator_of": n, "cases": [], "dropped": [], "witnessed": 0}
+        for kind, tag, count, knobs in groups:
+            if not count or not knobs:
+                continue
+            seed = int(digest(f"{problem.slug}/{Path(run_dir).name}/{n}/{kind}/{started}"), 16) % 1_000_000
+            drawn = a5.draw_sealed(problem, kit, ctx, out_dir=folder / "a5_private" / "shared" / f"g{k + 1}{tag}", seed=seed,
+                                   prefix=f"x{k + 1}{tag}", knobs=[knobs[i % len(knobs)] for i in range(count)])
+            drawn, dropped = coordinator._disjoint([replace(c, kind=kind) for c in drawn], seen + shared)
+            shared += drawn
+            record["evidence"][n]["cases"] += [c.name for c in drawn]
+            record["evidence"][n]["dropped"] += dropped
+            record["evidence"][n]["witnessed"] += sum(1 for c in drawn if (c.expected or {}).get("feasible") is True)
     cases = [*problem.public, *shared]
     record["evidence"]["cases"] = [{"name": c.name, "kind": c.kind, "limit": c.time_limit} for c in cases]
     save()
 
-    # 3. Head-to-head on the same cases, limits and reruns, from a clean state (fora.selection): every finalist
-    #    and the version published now (the release ledger's current algorithms/<slug>/solve.py), if any.
+    # 3. Head-to-head under the one comparison rule (fora.selection.head_to_head): every finalist and the
+    #    registry's eligible incumbent (when it is not one of the finalists).
+    from fora import registry
     from fora import release as releases
     from fora import selection
 
     policy = selection.Policy.from_settings(base)
-    subset = selection.repeat_subset(cases, policy)
-    repeats = policy.repeats if subset else 0
     sealed = {c.name for c in shared}
     common = dict(slug=problem.slug, python=python, checker=problem.checker, workers=workers)
-    runs: dict[str, list] = {}
+    published = releases.current(base, problem.slug, problem=problem)
+    texts: dict[str, str] = {}
     for n, (cand, _, _) in finalists.items():
         run.store(cand)
-        seeded = selection.takes_seed(cand.solver)
-        runs[n] = [run.evaluate(cand, cases, "cross")] + [
-            run.evaluate(cand, subset, f"cross-repeat-{k}", seed=k if seeded else None) for k in range(1, repeats + 1)]
-    published = releases.current(base, problem.slug)
+        texts[n] = engine.compose(cand.solver, cand.strengthening)
+    twin, anchor_name = None, None
     if published is not None:
-        text = releases.source(base, problem.slug, published["version"])
-        twin = next((n for n, (cand, _, _) in finalists.items()
-                     if releases.sha256(engine.compose(cand.solver, cand.strengthening)) == published["sha256"]), None)
+        twin = next((n for n in finalists if releases.sha256(texts[n]) == published["sha256"]), None)
         record["published"] = {k: published.get(k) for k in ("version", "candidate", "origin", "run", "sha256")} | {
             "finalist": twin}
+        anchor_name = twin or PUBLISHED
         if twin is None:
-            keep = folder / "published" / published["version"]
-            seeded = selection.takes_seed(text)
-            runs[PUBLISHED] = [engine.evaluate(text, cases, keep=keep, **common)] + [
-                engine.evaluate(engine.seeded(text, k) if seeded else text, subset, keep=keep / f"repeat-{k}", **common)
-                for k in range(1, repeats + 1)]
+            texts[PUBLISHED] = releases.source(base, problem.slug, published["version"], problem=problem,
+                                               sha=published["sha256"])
+    names_run = list(texts)
+    shas = {n: releases.sha256(t) for n, t in texts.items()}
+
+    def measure(name: str, batch: list[Case], label: str, seed: int | None):
+        if name in finalists:
+            return run.evaluate(finalists[name][0], batch, label.replace("compare", "cross"), seed=seed)
+        text = engine.seeded(texts[name], seed) if seed is not None else texts[name]
+        return engine.evaluate(text, batch, keep=folder / "published" / published["version"] / label, **common)
+
+    extra = {}
+    for n, (cand, track_dir, _) in finalists.items():
+        module = _module(track_dir, cand)
+        if cand.strengthening and (module is None or not module.admitted()):
+            extra[n] = ["invalid or unverified cuts: the strengthening is not an admitted module of its track"]
+    decision = selection.head_to_head(names_run, cases, measure, incumbent=anchor_name, direction=problem.direction,
+                                      policy=policy, sealed=sealed,
+                                      seeded={n: selection.takes_seed(t) for n, t in texts.items()},
+                                      extra_blockers=extra, label="compare")
+    if decision["suspend"] and published is not None:
+        failing = [c for c in cases if c.name in decision["incumbent_failures"]]
+        run.suspend_hash(published["sha256"], "confirmed feasibility failure in the cross-track head-to-head on "
+                         f"{selection.alias(decision['incumbent_failures'], sealed)}", witnesses=failing,
+                         candidate=published.get("candidate"))
+    runs = decision["runs"]
     reports = {n: rep[0] for n, rep in runs.items()}
-    references: dict[str, float] = {}  # the best objective any contestant reached, shared by all
-    for rep in reports.values():
-        for case, value in rep.objectives().items():
-            if case not in references or (value > references[case]) == (problem.direction == "maximize"):
-                references[case] = value
-    # Feasibility established independently of the finalists (public, planted witness) or by the published
-    # version: a failure there blocks. A case only the other finalist solved counts in the scores, blocks neither.
-    known = {c.name for c in problem.public} | {c.name for c in shared if (c.expected or {}).get("feasible") is True}
-    if PUBLISHED in runs:
-        known |= {r.case for rep in runs[PUBLISHED] for r in rep.results if r.ok}
     run.selection = list(cases)
-    profiles = {n: selection.profile(rep, cases, references, {}, problem.direction, policy) for n, rep in runs.items()}
+    profiles = decision["profiles"]
+    references = (decision.get("plan") or {}).get("references") or {}
 
     def row_of(name: str, blockers: list[str]) -> dict:
-        prof = profiles[name]
-        return {"quality": prof["mean"], "mean": prof["mean"], "worst": prof["worst"], "margin": prof["margin"],
-                "spread": prof["spread"], "time_share": prof["time_share"], "peak_mb": prof["peak_mb"],
-                "failures": prof["failures"], "timeouts": prof["timeouts"], "unmeasured": prof["unmeasured"],
-                "runs": len(runs[name]), "blockers": blockers, "eligible": not blockers}
+        prof = profiles.get(name) or {}
+        return {"quality": prof.get("Q"), "mean": prof.get("Q"), "Q": prof.get("Q"), "V": prof.get("V"),
+                "A": prof.get("A"), "worst": prof.get("worst"), "margin": prof.get("margin"),
+                "noise": prof.get("noise"), "spread": prof.get("spread"), "time_share": prof.get("time_share"),
+                "peak_mb": prof.get("peak_mb"), "failures": prof.get("failures"), "timeouts": prof.get("timeouts"),
+                "unmeasured": prof.get("unmeasured"), "runs": len(runs.get(name) or []), "blockers": blockers,
+                "eligible": not blockers and name in runs}
 
     rows = []
     for n, (cand, track_dir, _) in finalists.items():
-        blockers = selection.gates(runs[n], cases, known_feasible=known, sealed=sealed, policy=policy,
-                                   direction=problem.direction)
-        module = _module(track_dir, cand)
-        if cand.strengthening and (module is None or not module.admitted()):
-            blockers.append("invalid or unverified cuts: the strengthening is not an admitted module of its track")
+        blockers = list(decision["blockers"].get(n) or [])
+        if decision["outcome"] == selection.HOLD:
+            blockers = blockers or [decision["why"]]
         rows.append({"track": n, "candidate": cand.id, "origin": cand.origin} | row_of(n, blockers))
     if PUBLISHED in runs:
         record["published"]["head_to_head"] = row_of(PUBLISHED, [])
     record["head_to_head"] = rows
     record["references"] = references
-    record["policy"] = {"weights": policy.weights, "threshold": policy.threshold, "repeats": repeats,
-                        "repeat_cases": [c.name for c in subset], "worst_drop": policy.worst_drop,
-                        "min_margin": policy.min_margin}
+    record["outcome"] = {k: decision.get(k) for k in ("outcome", "winner", "ranking", "why", "suspend")}
+    record["policy"] = policy.record() | {"repeat_cases": [c.name for c in (decision.get("plan") or {}).get("repeat") or []],
+                                          "excluded": (decision.get("plan") or {}).get("excluded")}
     save()
 
     # 4. Cross review of each finalist (in parallel: different models, different folders).
@@ -491,36 +507,42 @@ def cross(problem, run_dir: Path, *, python: str, sets: list[str] | None = None,
                                 "untested": review.untested[:6]}
     save()
 
-    # 5. Rank and release one finalist per problem: eligible finalists, reviewed before unreviewed, each group
-    #    in fora.selection's order (mean band, worst case, runtime margin, spread). With a published version,
-    #    a finalist replaces it only by winning the head-to-head (gain above the threshold and the run-to-run
-    #    noise, no per-case drop beyond the allowance); otherwise the published version stays.
-    threshold = policy.threshold
-    eligible = [r for r in rows if r["eligible"]]
-    ordered = []
-    for reviewed in (True, False):  # a finalist the other model passed goes before one it could not review
-        ordered += selection.order([r for r in eligible if r["reviewed"] == reviewed], policy)
-    record["order"] = [r["track"] for r in ordered]
-    rejected = {r["track"]: ("blocked: " + "; ".join(r["blockers"]) if r["blockers"] else
-                             f"failed the cross review ({r['review']})") for r in rows if not r["eligible"]}
-    anchor = None
-    if published is not None:
-        twin = record["published"]["finalist"]
-        anchor = profiles[twin] if twin else profiles[PUBLISHED]
-        for row in list(ordered):
-            if row["track"] == twin:  # it stays eligible: its fresh final C5 re-checks the published version
-                row["versus_published"] = {"accept": True, "why": f"is the published version {published['version']}"}
-                continue
-            else:
-                verdict = selection.judge(profiles[row["track"]] | {"blockers": row["blockers"]}, anchor, policy,
-                                          sealed)
+    # 5. One frozen winner: the decision's qualifying finalists in its ranking, reviewed before unreviewed,
+    #    review failures out; only the first goes to the final C5. A C5 failure never promotes a runner-up.
+    threshold = policy.min_gain
+    verdicts = decision.get("rows") or {}
+    by_track = {r["track"]: r for r in rows}
+    for n, row in by_track.items():
+        verdict = verdicts.get(n)
+        if verdict is not None and published is not None and n != twin:
             row["versus_published"] = {k: verdict.get(k) for k in ("accept", "gain", "required", "why")}
-            if not verdict["accept"]:
-                ordered.remove(row)
-                rejected[row["track"]] = f"published {published['version']} kept: {verdict['why']}"
+        if n == twin:
+            row["versus_published"] = {"accept": True, "why": f"is the published version {published['version']}"}
+    ranked = [n for n in decision.get("ranking") or [] if n in by_track and by_track[n]["eligible"]]
+    ordered = [by_track[n] for n in ranked if by_track[n]["reviewed"]] + \
+        [by_track[n] for n in ranked if not by_track[n]["reviewed"]]
+    record["order"] = [r["track"] for r in ordered]
+    rejected = {}
+    for r in rows:
+        if r["track"] in record["order"] or r["track"] == twin:
+            continue
+        if r["blockers"]:
+            rejected[r["track"]] = "blocked: " + "; ".join(r["blockers"])
+        elif r.get("review_failed"):
+            rejected[r["track"]] = f"failed the cross review ({r['review']})"
+        elif published is not None and decision["outcome"] in (selection.KEEP, selection.PROMOTE):
+            rejected[r["track"]] = f"published {published['version']} kept: {(verdicts.get(r['track']) or {}).get('why')}"
+        else:
+            rejected[r["track"]] = (verdicts.get(r["track"]) or {}).get("why") or decision["why"]
     record["rejected"] = rejected
+    contenders = {n: shas[n] for n in names_run}
+    run.record_decision(decision, kind="cross", contenders=contenders, incumbent=anchor_name, cases=cases,
+                        extra={"run": f"{problem.slug}/{Path(run_dir).name}", "order": record["order"]})
     released, attempts = None, []
-    for row in ordered:
+    winner = ordered[0] if ordered and decision["outcome"] in (selection.PROMOTE, selection.FIRST) else None
+    if winner is not None and winner["track"] == twin:
+        winner = None  # the published version is already the incumbent
+    for row in [winner] if winner else []:
         n = row["track"]
         cand, track_dir, inc = finalists[n]
         kit_track, _ = reviewer_of(base, names, n)
@@ -536,24 +558,26 @@ def cross(problem, run_dir: Path, *, python: str, sets: list[str] | None = None,
         if formulation.is_file():
             (folder / coordinator.FORMULATION).write_text(formulation.read_text())
         # The final C5 under the finalist's own model map (its A5, opposite to its authors, answers any audit);
-        # the release goes through the release ledger (fora.release): algorithms/<slug>/, post-release check,
-        # rollback.
+        # the release goes through the release ledger and the registry (algorithms/<slug>/, post-release check,
+        # rollback with recheck).
         rsettings = _load(overrides, n, root)
         rsettings.extra = dict(rsettings.extra, track=None)
         rctx = Context(run_dir=folder, settings=rsettings, python=python, workers=workers, log=log,
                        budget=Budget({"a5": int(cfg.get("cross_calls", 6))}, deadline))
         state = coordinator.load_state(folder) or coordinator.new_state(problem.slug, CROSS)
         state["phase"] = CROSS
-        why = (f"track {n}: head-to-head quality {row['quality']:.6f} on {len(cases)} shared cases; cross review "
-               f"{row['review']}" + "".join(f"; ahead of {r['track']} ({_versus(row, r, threshold)})"
-                                            for r in ordered if r is not row)
-               + (f"; versus published {published['version']}: {row['versus_published']['why']}" if published else ""))
+        why = (f"track {n}: {decision['outcome']} under the comparison rule (Q {row['quality']:.6f} on "
+               f"{len(decision['plan']['scored'])} scored of {len(cases)} shared cases); cross review {row['review']}"
+               + "".join(f"; ahead of {r['track']} ({_versus(row, r, threshold)})" for r in ordered if r is not row)
+               + (f"; versus published {published['version']}: {(row.get('versus_published') or {}).get('why')}"
+                  if published else ""))
         rrun = coordinator._Run(problem, rctx, state)
         state["incumbent"] = rrun.entry(cand, verified=True, released=False, checkpoint=CHECKPOINT, why=why, track=n)
         coordinator.save_state(folder, state)
-        if published is not None:  # the head-to-head against the published version happened above
+        if published is not None and decision["outcome"] == selection.PROMOTE:  # won against the incumbent above
             rrun.anchor = (PUBLISHED, published["version"], published["sha256"])
             rrun.comparison = {"winner": cand.id}
+            rrun.decision = {"outcome": selection.PROMOTE}
             rrun.winner_why = why
         result = {k: v for k, v in rrun.release(grace=True).items() if not k.endswith("_obj")}
         attempts.append({"track": n, "candidate": cand.id, "passed": result.get("passed"),
@@ -564,21 +588,23 @@ def cross(problem, run_dir: Path, *, python: str, sets: list[str] | None = None,
             released = {"track": n, "candidate": cand.id, "origin": cand.origin, "method": cand.method,
                         "sha256": result.get("sha256"), "version": result.get("version"),
                         "algorithm": str(rsettings.algorithms_dir / problem.slug / "solve.py"), "why": why}
-            break
     record["release_attempts"] = attempts
     if released:
         record["decision"] = released
     else:
-        if published is not None and not ordered and eligible:
+        if attempts:
+            why = (f"the frozen winner {attempts[0]['track']} failed the final release check: "
+                   f"{str(attempts[0]['why'])[:300]}" + (f"; the published version {published['version']} stays"
+                                                        if published is not None and not decision["suspend"] else ""))
+        elif decision["outcome"] == selection.HOLD:
+            why = f"decision held: {decision['why']}"
+        elif published is not None and decision["outcome"] in (selection.KEEP, selection.PROMOTE):
             why = f"the published version {published['version']} stays: " + "; ".join(
                 f"{k}: {v}" for k, v in rejected.items())
-        elif not ordered:
-            why = "no eligible finalist: " + "; ".join(f"{k}: {v}" for k, v in rejected.items())
         else:
-            why = "every eligible finalist failed the final release check: " + "; ".join(
-                f"{a['track']}: {str(a['why'])[:200]}" for a in attempts)
+            why = "no eligible finalist: " + "; ".join(f"{k}: {v}" for k, v in rejected.items())
         record["decision"] = {"released": None, "why": why,
-                              "kept": published["version"] if published is not None else None}
+                              "kept": published["version"] if published is not None and not decision["suspend"] else None}
     record["seconds"] = round(time.time() - started, 1)
     record["usage"] = {n: usage_by_model(Path(run_dir) / n) for n in names} | {CROSS: usage_by_model(folder)}
     save()

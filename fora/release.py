@@ -1,9 +1,17 @@
-"""Versioned releases per problem and the submitted pointer (improvement items 5 and 20).
+"""Versioned releases per problem and the submitted pointer (improvement items 5 and 20; amendment section 5).
 
 Only verified versions enter the ledger: a version passed C5 (or was imported with `adopt` from an earlier
 run's passing release). The published version stays the default: a newer verified version replaces it only
 after winning a head-to-head on the same evidence (fora.selection; run by the coordinator) and is rolled back
 automatically when the post-release check of the exact submitted file fails.
+
+The SHARED REGISTRY (fora.registry) is authoritative: when a call names the `problem`, every version is also
+stored there as an immutable record keyed by problem, specification, checker, environment and SHA-256, and
+eligibility (the incumbent, eligible and suspended hashes) is decided there, across worktrees. `current()` then
+returns the registry's incumbent (None when it was suspended and nothing replaced it), `publish()` is atomic
+against the registry token its comparison saw, and `rollback()` needs a passing recheck of the target against
+the registry's current regression suite. This per-worktree ledger stays as the local history and the pointer
+algorithms/<slug>/solve.py (a convenience copy: submissions are built from the registry, fora.submission).
 
 Layout (kept outside algorithms/, which the Main track zips whole):
     state/releases/<slug>/ledger.json      every verified version (status, scores, head-to-head, evidence and
@@ -19,7 +27,10 @@ head-to-head against the published version) | rolled_back (failed a post-release
 CLI (starter/.venv/bin/python -m fora.release ...):
     list [SLUG ...]                         versions per problem, the current one marked
     show SLUG [VERSION]                     one version's record (default: the current one)
-    rollback SLUG [--to VERSION] [--why T]  back to the previous current version (or VERSION)
+    rollback SLUG [--to VERSION|SHA256] [--why T] [--data D]
+                                            back to the previous current version (or VERSION); with the problem's
+                                            data the registry rolls back too, after rechecking the target against
+                                            the current regression suite (a suspended hash never returns)
     verify SLUG [--repair] [--run]          the pointer's bytes against the ledger; --repair rewrites it from the
                                             stored version (or rolls back); --run replays the public cases
     adopt SLUG SOLVE_PY [--run-dir D] [--why T]   import a verified release of an earlier run
@@ -47,6 +58,16 @@ class NoTarget(RuntimeError):
 
 class Conflict(RuntimeError):
     """The published version changed between the head-to-head and the publish."""
+
+
+def _registry():
+    from fora import registry  # local import: the ledger alone needs no registry
+
+    return registry
+
+
+def _key(settings, problem) -> dict | None:
+    return _registry().key_of(problem, settings) if problem is not None else None
 
 
 def _now() -> float:
@@ -113,9 +134,58 @@ def _entry(ledger: dict, version: str | None) -> dict | None:
     return next((v for v in ledger["versions"] if v["version"] == version), None) if version else None
 
 
-def current(settings, slug: str) -> dict | None:
+def current(settings, slug: str, problem=None) -> dict | None:
     """The published version's ledger entry. A pointer written before the ledger existed (by an older build)
-    is adopted first as a legacy version, so it too must be beaten head-to-head before it is replaced."""
+    is adopted first as a legacy version, so it too must be beaten head-to-head before it is replaced.
+
+    With `problem`: the shared registry's incumbent (an eligible hash), as the local ledger entry of the same
+    bytes or, when another worktree published it, a registry entry {"version": "r-<sha12>", "registry": True};
+    None when the registry has no eligible incumbent (e.g. it was suspended). A registry that has never seen this
+    key first imports the local current version (first-touch migration)."""
+    local = _current_local(settings, slug)
+    if problem is None:
+        return local
+    reg, key = _registry(), _key(settings, problem)
+    view = reg.view(settings, key)
+    if not view["known"] and local is not None:
+        _to_registry(settings, slug, key, local, why="first touch: the local published version", publish_it=True)
+        view = reg.view(settings, key)
+    sha = view["incumbent"]
+    if sha is None:
+        return None
+    ledger = load(settings, slug)
+    entry = next((v for v in reversed(ledger["versions"]) if v["sha256"] == sha), None)
+    if entry is not None:
+        return dict(entry) | {"registry_token": view["token"]}
+    info = (reg.record(settings, key, sha) or {}).get("info") or {}
+    return {k: info.get(k) for k in ("origin", "candidate", "method", "parent", "run", "why")} | {
+        "version": f"r-{sha[:12]}", "sha256": sha, "status": "current", "registry": True,
+        "registry_token": view["token"]}
+
+
+def _to_registry(settings, slug: str, key: dict, entry: dict, *, why: str, publish_it: bool) -> None:
+    """Copy a local ledger version into the registry (record; incumbent when `publish_it` and none exists)."""
+    reg = _registry()
+    home = folder(settings, slug) / entry["version"]
+    data = (home / "solve.py").read_bytes()
+    if sha256(data) != entry["sha256"]:
+        return
+    evidence = {Path(name).name: home / name for name in entry.get("evidence") or []}
+    reviews = [home / name for name in entry.get("reviews") or [] if ".binding" not in name]
+    info = {k: entry.get(k) for k in ("origin", "candidate", "method", "parent", "run", "phase", "why", "head_to_head",
+                                      "scores")} | {"ledger_version": entry["version"], "ledger": str(folder(settings, slug))}
+    reg.save_record(settings, key, data, info=info, evidence=evidence, reviews=reviews)
+    view = reg.view(settings, key)
+    if entry["sha256"] in view["suspended"]:
+        return
+    if publish_it and view["incumbent"] is None:
+        reg.publish(settings, key, entry["sha256"], expected=view["token"], why=why, actor="ledger",
+                    claim="imported; no comparison")
+    else:
+        reg.add_eligible(settings, key, entry["sha256"], why=why, actor="ledger")
+
+
+def _current_local(settings, slug: str) -> dict | None:
     ledger = load(settings, slug)
     if not ledger["versions"] and pointer(settings, slug).is_file():
         with locked(settings, slug):
@@ -134,7 +204,11 @@ def get(settings, slug: str, version: str | None = None) -> dict | None:
     return _entry(ledger, version or ledger["current"])
 
 
-def source(settings, slug: str, version: str) -> str:
+def source(settings, slug: str, version: str, problem=None, sha: str | None = None) -> str:
+    """The stored text of a version; a registry entry ("r-<sha12>", with `problem` and its `sha`) is read from
+    the registry (bytes checked against the hash)."""
+    if version.startswith("r-") and problem is not None and sha:
+        return _registry().solver_bytes(settings, _key(settings, problem), sha).decode()
     return (folder(settings, slug) / version / "solve.py").read_bytes().decode()
 
 
@@ -189,23 +263,49 @@ def _add(settings, slug: str, ledger: dict, data: bytes, *, status: str, info: d
 
 
 def publish(settings, slug: str, text: str, *, info: dict, evidence: dict | None = None,
-            reviews: list | None = None, expected: str | None = None) -> dict:
+            reviews: list | None = None, expected: str | None = None, problem=None, token: str | None = None,
+            parent: dict | None = None, defects: list | None = None, claim: str | None = None) -> dict:
     """Add a verified version and make it the current one: algorithms/<slug>/solve.py gets its exact bytes.
     `expected` is the current version the head-to-head was won against (None: there was none); a different
-    current version raises Conflict, so a concurrent publish is never overwritten unseen."""
+    current version raises Conflict, so a concurrent publish is never overwritten unseen.
+
+    With `problem`: the registry decides. The bytes are stored as an immutable record (with `parent` artifacts,
+    reviews, evidence and `defects`) and published against `token`, the registry token the comparison saw
+    (fora.registry.view()["token"]); any change since raises Conflict, a suspended hash is refused. The local
+    ledger then records the version as current (its own `expected` is not checked: it is the local history)."""
+    data = text.encode()
     with locked(settings, slug):
         ledger = load(settings, slug)
-        if ledger["current"] != expected:
+        if problem is None and ledger["current"] != expected:
             raise Conflict(f"the published version is {ledger['current']}, not {expected}")
-        entry = _add(settings, slug, ledger, text.encode(), status="current", info=info, evidence=evidence or {},
+        if problem is not None:
+            reg, key = _registry(), _key(settings, problem)
+            reg.save_record(settings, key, data, info=dict(info), evidence=dict(evidence or {}),
+                            reviews=list(reviews or []), parent=parent, defects=defects)
+            try:
+                reg.publish(settings, key, sha256(data), expected=token if token is not None else
+                            reg.view(settings, key)["token"], why=str(info.get("why") or "published"), claim=claim)
+            except reg.Conflict as error:
+                raise Conflict(str(error)) from error
+            except reg.Refused as error:
+                raise Conflict(f"refused by the registry: {error}") from error
+        entry = _add(settings, slug, ledger, data, status="current", info=info, evidence=evidence or {},
                      reviews=reviews or [], make_current=True)
         _save(settings, slug, ledger)
     return entry
 
 
 def keep_out(settings, slug: str, text: str, *, info: dict, evidence: dict | None = None,
-             reviews: list | None = None) -> dict:
-    """Record a verified version that lost the head-to-head: in the ledger, never in algorithms/."""
+             reviews: list | None = None, problem=None, parent: dict | None = None) -> dict:
+    """Record a verified version that lost the head-to-head: in the ledger, never in algorithms/. With `problem`
+    also in the registry: an immutable record, eligible (a rollback target) unless suspended."""
+    if problem is not None:
+        reg, key = _registry(), _key(settings, problem)
+        data = text.encode()
+        reg.save_record(settings, key, data, info=dict(info), evidence=dict(evidence or {}), reviews=list(reviews or []),
+                        parent=parent)
+        if sha256(data) not in reg.view(settings, key)["suspended"]:
+            reg.add_eligible(settings, key, sha256(data), why=str(info.get("why") or "kept out"))
     with locked(settings, slug):
         ledger = load(settings, slug)
         entry = _add(settings, slug, ledger, text.encode(), status="kept_out", info=info, evidence=evidence or {},
@@ -224,16 +324,45 @@ def _previous(ledger: dict) -> str | None:
 
 
 def rollback(settings, slug: str, *, why: str, to: str | None = None, actor: str = "coordinator",
-             expected: str | None = None) -> dict:
+             expected: str | None = None, problem=None, recheck: dict | None = None,
+             token: str | None = None) -> dict:
     """Make an earlier verified version current again (the previous current one by default) and mark the
     current one rolled back. With `to` naming a verified version that was never current (kept out), it is put
     in front by hand and the current one is marked superseded. Raises NoTarget when there is no target.
-    `expected`: roll back only from this version (another process may have moved on)."""
+    `expected`: roll back only from this version (another process may have moved on).
+
+    With `problem`: the registry decides first. `to` may name a local version or a full SHA-256 (a version only
+    the registry holds is copied into the local ledger); the target must be eligible there (a suspended hash
+    never returns) and `recheck` must show these exact bytes passing the registry's CURRENT regression suite
+    (fora.registry.rollback); otherwise NoTarget."""
     with locked(settings, slug):
         ledger = load(settings, slug)
         if expected is not None and ledger["current"] != expected:
             raise Conflict(f"the published version is {ledger['current']}, not {expected}")
         target = to or _previous(ledger)
+        if problem is not None:
+            reg, key = _registry(), _key(settings, problem)
+            local = _entry(ledger, target) or next((v for v in reversed(ledger["versions"]) if v["sha256"] == target), None)
+            sha = local["sha256"] if local else (target if target and len(target) == 64 else None)
+            if sha is None:
+                raise NoTarget(f"{slug}: no eligible version to roll back to")
+            try:
+                reg.rollback(settings, key, sha, expected=token if token is not None else reg.view(settings, key)["token"],
+                             recheck=recheck or {}, why=why, actor=actor)
+            except (reg.Refused, reg.Conflict) as error:
+                raise NoTarget(f"{slug}: {error}") from error
+            if local is None:  # held only by the registry (published by another worktree): copy it here
+                data = reg.solver_bytes(settings, key, sha)
+                info = ((reg.record(settings, key, sha) or {}).get("info") or {}) | {"origin_registry": True}
+                local = _add(settings, slug, ledger, data, status="superseded", info=info, evidence={}, reviews=[],
+                             make_current=False)
+                ledger["events"].pop()  # the keep_out event of the copy
+            target = local["version"]
+            if target == ledger["current"]:  # already the local current version: the registry moved back to it
+                _write(pointer(settings, slug), (folder(settings, slug) / target / "solve.py").read_bytes())
+                _event(ledger, "rollback", version=target, replaces=None, why=why, actor=actor)
+                _save(settings, slug, ledger)
+                return local
         entry = _entry(ledger, target)
         if entry is None or target == ledger["current"]:
             raise NoTarget(f"{slug}: no earlier verified version to roll back to"
@@ -322,7 +451,7 @@ def post_check(settings, slug: str, problem, python: str, *, mode: str = "public
     return result
 
 
-def adopt(settings, slug: str, path: Path, *, why: str, run_dir: Path | None = None) -> dict:
+def adopt(settings, slug: str, path: Path, *, why: str, run_dir: Path | None = None, problem=None) -> dict:
     """Import a verified version from an earlier run (its release/solve.py; with `run_dir`, its
     release/release.json must record a passing C5 of these exact bytes). Current if the ledger has none,
     otherwise kept out (it must win a head-to-head to be published)."""
@@ -346,7 +475,42 @@ def adopt(settings, slug: str, path: Path, *, why: str, run_dir: Path | None = N
         entry = _add(settings, slug, ledger, data, status="current" if first else "kept_out", info=info,
                      evidence=evidence, reviews=reviews, make_current=first)
         _save(settings, slug, ledger)
+    if problem is not None:  # the registry: a record, eligible; the incumbent only when it has none
+        _to_registry(settings, slug, _key(settings, problem), entry | {"version": entry["version"]},
+                     why=why, publish_it=True)
     return entry
+
+
+def recheck(settings, slug: str, problem, python: str, text: str, *, extra=(), workers: int = 2) -> dict:
+    """A rollback target's recheck: the exact bytes on the public cases, the registry's CURRENT regression suite
+    (witnesses of confirmed failures) and `extra` cases known to be feasible; any feasibility failure or missing
+    measurement fails it. The result is what fora.registry.rollback requires."""
+    from fora import engine, selection
+
+    reg, key = _registry(), _key(settings, problem)
+    suite = reg.regression_cases(settings, key)
+    size = reg.view(settings, key)["regression"]
+    cases = [*problem.public, *suite, *[c for c in extra if c.name not in {s.name for s in suite}]]
+    report = engine.evaluate(text, cases, slug=slug, python=python, checker=problem.checker, workers=workers)
+    required = selection.required_feasible(cases, strict=True) | {c.name for c in (*suite, *extra)}
+    unmeasured = sorted(r.case for r in report.results if not r.measured)
+    failed = sorted(set(selection.feasibility_failures([report], cases, known_feasible=required,
+                                                       direction=problem.direction))
+                    | {r.case for r in report.results if r.measured and not r.ok and r.case in required})
+    return {"ok": not failed and not unmeasured, "sha256": sha256(text), "regression": size, "cases": len(cases),
+            "public": len(problem.public), "failed": failed, "unmeasured": unmeasured, "time": _now()}
+
+
+def note_suspension(settings, slug: str, sha: str, why: str) -> None:
+    """Mirror a registry suspension in the local ledger (an event and a flag on every entry of those bytes)."""
+    with locked(settings, slug):
+        ledger = load(settings, slug)
+        hit = [v for v in ledger["versions"] if v["sha256"] == sha]
+        for entry in hit:
+            entry["suspended"] = {"time": _now(), "why": why}
+        if hit:
+            _event(ledger, "suspend", version=hit[-1]["version"], why=why)
+            _save(settings, slug, ledger)
 
 
 # --------------------------------------------------------------------------------------------- CLI
@@ -375,6 +539,8 @@ def main(argv=None) -> None:
     p_back.add_argument("slug")
     p_back.add_argument("--to")
     p_back.add_argument("--why", default="manual rollback")
+    p_back.add_argument("--data", help="data folder holding problems/<slug>/ (default: data/): the registry rollback "
+                                       "rechecks the target against the current regression suite")
     p_verify = sub.add_parser("verify")
     p_verify.add_argument("slug")
     p_verify.add_argument("--repair", action="store_true")
@@ -385,8 +551,20 @@ def main(argv=None) -> None:
     p_adopt.add_argument("path")
     p_adopt.add_argument("--run-dir")
     p_adopt.add_argument("--why", default="imported from an earlier run")
+    p_adopt.add_argument("--data", help="data folder holding problems/<slug>/ (default: data/)")
     args = parser.parse_args(argv)
     settings = config.load()
+
+    def problem_of(slug: str):
+        from fora.registry import _problem
+
+        data_dir = Path(args.data).resolve() if getattr(args, "data", None) else settings.data_dir
+        return _problem(data_dir, slug)
+
+    def python_of() -> str | None:
+        from fora.coordinator import algorithm_python
+
+        return algorithm_python(settings.root)
 
     if args.command == "list":
         root = Path(settings.state_dir) / "releases"
@@ -406,8 +584,23 @@ def main(argv=None) -> None:
             raise SystemExit(f"{args.slug}: no such version")
         print(json.dumps(entry, indent=2, default=str))
     elif args.command == "rollback":
+        prob = problem_of(args.slug)
         try:
-            entry = rollback(settings, args.slug, why=args.why, to=args.to, actor="cli")
+            if prob is None:  # no problem data: the local ledger only (the registry, hence submissions, unchanged)
+                print(f"{args.slug}: no problem data: local ledger rollback only; the shared registry is unchanged")
+                entry = rollback(settings, args.slug, why=args.why, to=args.to, actor="cli")
+            else:
+                ledger = load(settings, args.slug)
+                target = args.to or _previous(ledger)
+                local = _entry(ledger, target)
+                if local is None and not (target and len(target) == 64):
+                    raise NoTarget(f"{args.slug}: no earlier version to roll back to")
+                text = source(settings, args.slug, local["version"]) if local else \
+                    _registry().solver_bytes(settings, _key(settings, prob), target).decode()
+                check = recheck(settings, args.slug, prob, python_of(), text,
+                                workers=int(settings.run.get("workers", 2)))
+                print(json.dumps({"recheck": check}, indent=2, default=str))
+                entry = rollback(settings, args.slug, why=args.why, to=target, actor="cli", problem=prob, recheck=check)
         except (NoTarget, Conflict) as error:
             raise SystemExit(str(error))
         print(f"{args.slug}: current is now {entry['version']} ({entry['sha256'][:12]}) -> {pointer(settings, args.slug)}")
@@ -424,14 +617,26 @@ def main(argv=None) -> None:
                                workers=int(settings.run.get("workers", 2)))
             print(json.dumps(check, indent=2, default=str))
             if not check["ok"] and not check["inconclusive"]:
-                entry = rollback(settings, args.slug, why="post-release check failed: " + "; ".join(check["problems"])[:300],
-                                 actor="verify")
-                print(f"{args.slug}: rolled back to {entry['version']}")
+                why = "post-release check failed: " + "; ".join(check["problems"])[:300]
+                failed = get(settings, args.slug)
+                reg, key = _registry(), _key(settings, prob)
+                reg.suspend(settings, key, failed["sha256"], why=why, actor="verify")
+                note_suspension(settings, args.slug, failed["sha256"], why)
+                target = _previous(load(settings, args.slug))
+                try:
+                    if target is None:
+                        raise NoTarget(f"{args.slug}: no earlier version")
+                    back = recheck(settings, args.slug, prob, python_of(), source(settings, args.slug, target),
+                                   workers=int(settings.run.get("workers", 2)))
+                    entry = rollback(settings, args.slug, why=why, to=target, actor="verify", problem=prob, recheck=back)
+                    print(f"{args.slug}: rolled back to {entry['version']}")
+                except NoTarget as error:
+                    print(f"{args.slug}: suspended {failed['sha256'][:12]}; no eligible fallback ({error}): unresolved")
         if not result["ok"] and not result.get("repaired"):
             raise SystemExit(1)
     elif args.command == "adopt":
         entry = adopt(settings, args.slug, Path(args.path), why=args.why,
-                      run_dir=Path(args.run_dir) if args.run_dir else None)
+                      run_dir=Path(args.run_dir) if args.run_dir else None, problem=problem_of(args.slug))
         print(f"{args.slug}: adopted as {entry['version']} ({entry['status']})")
 
 

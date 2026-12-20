@@ -15,7 +15,7 @@ from pathlib import Path
 from unittest import mock
 
 from fora import config, engine, evolve_eval, plateau, release, run, selection
-from fora.types import HOST_SLEPT, OK, PUBLIC, STRESS, TIMEOUT, VALIDATION, Case, Report, RunResult
+from fora.types import ADV_VALIDATION, HOST_SLEPT, OK, PUBLIC, STRESS, TIMEOUT, VALIDATION, Case, Report, RunResult
 from tests.support import algo_python, toy_problem
 
 GREEDY = (
@@ -42,27 +42,57 @@ def case(name, kind=PUBLIC, limit=10, path="", expected=None) -> Case:
     return Case(name, path, limit, kind, expected=expected)
 
 
+def scored(name, kind=VALIDATION, reference=10.0, limit=10, path=""):
+    """A validation case with a checker-verified witness objective (its fixed reference)."""
+    return Case(name, path, limit, kind, expected={"feasible": True, "witness_objective": reference})
+
+
 class SelectionTests(unittest.TestCase):
     def setUp(self):
-        self.policy = selection.Policy(threshold=0.001)
+        self.policy = selection.Policy(min_ordinary=1, min_adversarial=0)
 
-    def test_case_classes_and_weights(self):
-        self.assertEqual(selection.case_class(case("adv-validation-k0-1", VALIDATION)), "adversarial")
-        self.assertEqual(selection.case_class(case("validation-k0-1", VALIDATION)), "validation")
-        self.assertEqual(self.policy.weight(case("adv-validation-k0-1", VALIDATION)), 0.25)
-        cases = [case("p"), case("adv-validation-x", VALIDATION)]
-        prof = selection.profile([Report([row("p", objective=12.0), row("adv-validation-x", objective=5.0,
-                                                                         kind=VALIDATION)])],
-                                 cases, {"p": 10.0, "adv-validation-x": 10.0}, {}, "maximize", self.policy)
-        self.assertAlmostEqual(prof["mean"], (1.0 * 1.2 + 0.25 * 0.5) / 1.25, places=6)
-        self.assertEqual(prof["worst"], 0.5)
+    def test_case_groups_and_weights(self):
+        self.assertEqual(selection.group(case("v", VALIDATION)), selection.ORDINARY)
+        self.assertEqual(selection.group(case("a", ADV_VALIDATION)), selection.ADVERSARIAL)
+        self.assertEqual(selection.case_class(case("adv-validation-k0-1", VALIDATION)), "ordinary")  # kind decides
+        for kind in (PUBLIC, "tiny", "train", "regression", STRESS):
+            self.assertEqual(self.policy.weight(case("x", kind)), 0.0)
+        self.assertEqual((self.policy.weight(case("v", VALIDATION)), self.policy.weight(case("a", ADV_VALIDATION))),
+                         (0.70, 0.30))
+        cases = [case("p"), scored("v"), scored("a", ADV_VALIDATION)]
+        plan = selection.plan(cases, selection.Policy(min_ordinary=1, min_adversarial=1))
+        prof = selection.profile([Report([row("p", objective=12.0), row("v", objective=11.0, kind=VALIDATION),
+                                          row("a", objective=5.0, kind=ADV_VALIDATION)])],
+                                 cases, plan, "maximize", self.policy)
+        self.assertAlmostEqual(prof["Q"], 0.7 * 1.1 + 0.3 * 0.5, places=6)  # the public 1.2 counts for nothing
+        self.assertEqual((prof["V"], prof["A"], prof["worst"]), (1.1, 0.5, 0.5))
 
     def test_configured_weights_from_fora_toml_section(self):
-        settings = config.load(overrides={"selection": {"weights": {"adversarial": 0.5}, "repeats": 3}})
+        settings = config.load(overrides={"selection": {"weights": {"adversarial": 0.4}, "repeats": 3}})
         policy = selection.Policy.from_settings(settings)
-        self.assertEqual(policy.weights["adversarial"], 0.5)
-        self.assertEqual(policy.weights["public"], 1.0)
+        self.assertEqual(policy.weights, {"ordinary": 0.7, "adversarial": 0.4})
         self.assertEqual(policy.repeats, 3)
+        self.assertEqual(policy.record()["min_gain"], 2e-4)
+        with self.assertRaises(ValueError):  # the old per-kind weights are refused, never silently applied
+            selection.Policy.from_settings(config.load(overrides={"selection": {"weights": {"public": 1.0}}}))
+
+    def test_plan_fixes_references_and_holds_on_insufficient_cases(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        for name, size in (("v1", 10), ("v2", 500), ("a1", 50)):
+            (tmp / f"{name}.json").write_text("x" * size)
+        cases = [scored("v1", path=str(tmp / "v1.json")), scored("v2", path=str(tmp / "v2.json")),
+                 scored("a1", ADV_VALIDATION, path=str(tmp / "a1.json")),
+                 case("v3", VALIDATION), case("v4", VALIDATION, expected={"feasible": None, "witness_objective": 3.0})]
+        plan = selection.plan(cases, selection.Policy(min_ordinary=2, min_adversarial=1))
+        self.assertIsNone(plan["hold"])
+        self.assertEqual(plan["references"], {"v1": 10.0, "v2": 10.0, "a1": 10.0})
+        self.assertEqual(plan["excluded"], {"v3": "missing reference", "v4": "unverified witness"})
+        self.assertEqual(plan["difficult"], {"ordinary": "v2", "adversarial": "a1"})  # the largest per group
+        self.assertEqual([c.name for c in plan["repeat"]], ["v2", "a1"])
+        held = selection.plan(cases, selection.Policy())  # pilot defaults: 3 ordinary and 2 adversarial
+        self.assertIn("insufficient independent cases: 2 ordinary", held["hold"])
+        self.assertIn("1 adversarial", held["hold"])
 
     def test_gates_feasibility_first_and_sealed_names_hidden(self):
         cases = [case("p"), case("s1", STRESS, expected={"feasible": True}), case("v", VALIDATION),
@@ -84,76 +114,82 @@ class SelectionTests(unittest.TestCase):
         self.assertIn("inconsistent across repeated runs", text)
         self.assertIn("runtime margin 2.0% of the limit", text)
 
-    def test_judge_requires_a_gain_above_the_run_to_run_noise(self):
-        cases = [case("p"), case("q")]
-        anchor = selection.profile([Report([row("p"), row("q")]), Report([row("p", objective=10.8)])], cases,
-                                   {"p": 10.0, "q": 10.0}, {}, "maximize", self.policy)
-        better = selection.profile([Report([row("p", objective=10.3), row("q", objective=10.3)]),
-                                    Report([row("p", objective=10.3)])], cases, {"p": 10.0, "q": 10.0}, {},
-                                   "maximize", self.policy)
-        verdict = selection.judge(better | {"blockers": []}, anchor, self.policy)
-        self.assertFalse(verdict["accept"])
+    def test_judge_requires_both_gains_above_the_noise(self):
+        cases = [scored("v"), scored("w")]
+        plan = selection.plan(cases, self.policy)
+
+        def prof(*reports):
+            return selection.profile(list(reports), cases, plan, "maximize", self.policy)
+
+        v = lambda name, value: row(name, objective=value, kind=VALIDATION)  # noqa: E731
+        noisy = prof(Report([v("v", 10.0), v("w", 10.0)]), Report([v("v", 10.8)]))  # range 0.08 on v: noise 0.04
+        better = prof(Report([v("v", 10.5), v("w", 10.5)]), Report([v("v", 10.5)]))
+        verdict = selection.judge(better | {"blockers": []}, noisy, self.policy)
+        self.assertFalse(verdict["accept"])  # ordinary gain 0.03 (V 1.05 vs 1.02) inside the noise 0.04
         self.assertIn("run-to-run noise", verdict["why"])
-        self.assertGreater(verdict["required"], self.policy.threshold)
-        steady = selection.profile([Report([row("p"), row("q")]), Report([row("p")])], cases,
-                                   {"p": 10.0, "q": 10.0}, {}, "maximize", self.policy)
+        self.assertEqual(verdict["noise"]["V"], 0.04)
+        steady = prof(Report([v("v", 10.0), v("w", 10.0)]), Report([v("v", 10.0)]))
         verdict = selection.judge(better | {"blockers": []}, steady, self.policy)
         self.assertTrue(verdict["accept"], verdict["why"])
         self.assertIn("runtime margin", verdict["why"])
+        tiny = prof(Report([v("v", 10.001), v("w", 10.001)]), Report([v("v", 10.001)]))  # gain 1e-4 < min_gain
+        self.assertFalse(selection.judge(tiny | {"blockers": []}, steady, self.policy)["accept"])
 
-    def test_worst_case_drop_is_scaled_by_class_weight(self):
-        cases = [case("p"), case("v", VALIDATION), case("adv-validation-x", VALIDATION)]
-        refs = {"p": 10.0, "v": 10.0, "adv-validation-x": 10.0}
-        anchor = selection.profile([Report([row("p"), row("v", kind=VALIDATION), row("adv-validation-x", kind=VALIDATION)])],
-                                   cases, refs, {}, "maximize", self.policy)
+    def test_any_scored_case_dropping_more_than_worst_drop_rejects(self):
+        cases = [case("p"), scored("v"), scored("w"), scored("a", ADV_VALIDATION)]
+        policy = selection.Policy(min_ordinary=1, min_adversarial=1)
+        plan = selection.plan(cases, policy)
+        anchor = selection.profile([Report([row("p"), row("v", kind=VALIDATION), row("w", kind=VALIDATION),
+                                            row("a", kind=ADV_VALIDATION)])], cases, plan, "maximize", policy)
 
-        def challenger(v, adv):
-            return selection.profile([Report([row("p", objective=13.0), row("v", objective=v, kind=VALIDATION),
-                                              row("adv-validation-x", objective=adv, kind=VALIDATION)])],
-                                     cases, refs, {}, "maximize", self.policy) | {"blockers": []}
+        def challenger(public, adv):
+            return selection.profile([Report([row("p", objective=public), row("v", objective=13.0, kind=VALIDATION),
+                                              row("w", objective=13.0, kind=VALIDATION),
+                                              row("a", objective=adv, kind=ADV_VALIDATION)])],
+                                     cases, plan, "maximize", policy) | {"blockers": []}
 
-        exotic = selection.judge(challenger(10.0, 8.5), anchor, self.policy)  # 15% drop on an adversarial twin
-        self.assertTrue(exotic["accept"], exotic["why"])
-        ordinary = selection.judge(challenger(8.5, 10.0), anchor, self.policy)  # 15% drop on a validation case
-        self.assertFalse(ordinary["accept"])
-        self.assertIn("worst-case regression on v", ordinary["why"])
+        self.assertTrue(selection.judge(challenger(5.0, 10.0), anchor, policy)["accept"])  # a public drop: weight 0
+        exotic = selection.judge(challenger(10.0, 9.4), anchor, policy)  # a 6% drop on an adversarial case
+        self.assertFalse(exotic["accept"])
+        self.assertIn("worst-case regression on a", exotic["why"])
 
-    def test_screen_verdict_and_screen_cases(self):
+    def test_screen_uses_development_cases_only(self):
         tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
-        for name, size in (("small", 10), ("big", 1000), ("val", 50), ("st", 5)):
+        for name, size in (("small", 10), ("big", 1000), ("val", 5), ("st", 5), ("tr", 50)):
             (tmp / f"{name}.json").write_text("x" * size)
         cases = [case("big", path=str(tmp / "big.json"), limit=60), case("small", path=str(tmp / "small.json"), limit=60),
                  case("val", VALIDATION, path=str(tmp / "val.json"), limit=60),
-                 case("st", STRESS, path=str(tmp / "st.json"), limit=60)]
+                 case("st", STRESS, path=str(tmp / "st.json"), limit=60), case("tr", "train", path=str(tmp / "tr.json"), limit=60)]
         cheap = selection.screen_cases(cases, selection.Policy(screen_cases=2))
-        self.assertEqual([(c.name, c.time_limit) for c in cheap], [("small", 15), ("val", 15)])
+        self.assertEqual([(c.name, c.time_limit) for c in cheap], [("small", 15), ("tr", 15)])  # never "val"
         short = [case(c.name, c.kind, 5, c.path) for c in cases]
         self.assertEqual(selection.screen_cases(short, selection.Policy()), [])  # 5 s limits: nothing to save
-        anchor = Report([row("small", limit=15), row("val", kind=VALIDATION, limit=15)])
-        lost = selection.screen_verdict(Report([row("small", limit=15), row("val", "crash", kind=VALIDATION, limit=15)]),
+        anchor = Report([row("small", limit=15), row("tr", kind="train", limit=15)])
+        lost = selection.screen_verdict(Report([row("small", limit=15), row("tr", "crash", kind="train", limit=15)]),
                                         anchor, cheap, known_feasible=set(), direction="maximize", policy=self.policy)
         self.assertFalse(lost["passed"])
-        self.assertIn("missing outputs ['val']", lost["why"])
-        worse = selection.screen_verdict(Report([row("small", objective=9.0, limit=15), row("val", kind=VALIDATION, limit=15)]),
+        self.assertIn("['tr']", lost["why"])
+        worse = selection.screen_verdict(Report([row("small", objective=9.0, limit=15), row("tr", kind="train", limit=15)]),
                                          anchor, cheap, known_feasible=set(), direction="maximize", policy=self.policy)
         self.assertFalse(worse["passed"])
         self.assertIn("paired score", worse["why"])
 
-    def test_host_slept_rows_are_left_out_pairwise(self):
-        cases = [case("p"), case("q")]
-        runs = [Report([row("p", objective=12.0), row("q", HOST_SLEPT)])]
-        prof = selection.profile(runs, cases, {"p": 10.0, "q": 10.0}, {}, "maximize", self.policy)
-        self.assertAlmostEqual(prof["mean"], 1.2)
+    def test_host_slept_rows_are_left_out_of_the_scores(self):
+        cases = [scored("v"), scored("w")]
+        plan = selection.plan(cases, self.policy)
+        runs = [Report([row("v", objective=12.0, kind=VALIDATION), row("w", HOST_SLEPT, kind=VALIDATION)])]
+        prof = selection.profile(runs, cases, plan, "maximize", self.policy)
+        self.assertAlmostEqual(prof["V"], 1.2)
         self.assertEqual(prof["unmeasured"], 1)
-        self.assertEqual(selection.gates(runs, cases, known_feasible={"q"}, sealed=set(), policy=self.policy), [])
-        self.assertAlmostEqual(runs[0].quality("maximize", {"p": 10.0, "q": 10.0}), 1.2)
+        self.assertEqual(selection.gates(runs, cases, known_feasible={"w"}, sealed=set(), policy=self.policy), [])
+        self.assertAlmostEqual(runs[0].quality("maximize", {"v": 10.0, "w": 10.0}), 1.2)
 
-    def test_order_prefers_the_worst_case_within_the_quality_band(self):
-        rows = [{"variant": "H", "mean": 1.0500, "worst": 0.90, "margin": 0.5},
-                {"variant": "C", "mean": 1.0495, "worst": 0.99, "margin": 0.5},
-                {"variant": "HC", "mean": 1.0200, "worst": 1.00, "margin": 0.9}]
-        ordered = selection.order(rows, selection.Policy(threshold=0.001))
+    def test_order_by_quality_then_worst_case_then_margin(self):
+        rows = [{"variant": "H", "Q": 1.0500, "worst": 0.90, "margin": 0.5},
+                {"variant": "C", "Q": 1.0499, "worst": 0.99, "margin": 0.5},  # within min_gain of H: a tie
+                {"variant": "HC", "Q": 1.0200, "worst": 1.00, "margin": 0.9}]
+        ordered = selection.order(rows, selection.Policy())
         self.assertEqual([r["variant"] for r in ordered], ["C", "H", "HC"])
 
     def test_seed_detection_and_seeded_loader(self):

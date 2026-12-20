@@ -20,8 +20,9 @@ from fora.agents import a3_evolution as a3
 from fora.agents import a4_research as a4
 from fora.agents import a5_checker as a5
 from fora.agents import a6_adversary as a6
-from fora.types import (HOLD, OK, PASS, PUBLIC, REGRESSION, REVISE, STRESS, TINY, BudgetExceeded, Candidate, Case,
-                        Finding, Formulation, Kit, Method, Report, Requirement, Review, RunResult, Strengthening)
+from fora.types import (ADV_VALIDATION, HOLD, OK, PASS, PUBLIC, REGRESSION, REVISE, STRESS, TINY, BudgetExceeded,
+                        Candidate, Case, Finding, Formulation, Kit, Method, Report, Requirement, Review, RunResult,
+                        Strengthening)
 from tests.support import make_ctx, toy_problem
 
 BODY = "def solve(instance, time_limit_s):\n    return {'objective_value': 0.0, 'chosen': []}\n"
@@ -59,6 +60,9 @@ class Harness:
         self.tmp = Path(tempfile.mkdtemp(prefix="fora-coord-"))
         test.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.problem = toy_problem()
+        # The harness's A6 makes one ordinary and one adversarial validation case with verified witnesses.
+        overrides = dict(overrides or {})
+        overrides["selection"] = {"min_ordinary": 1, "min_adversarial": 1} | dict(overrides.get("selection") or {})
         self.ctx = make_ctx(None, tmp=self.tmp / "runs" / "toyknap" / "r1", overrides=overrides)
         self.ctx.settings.root = self.tmp
         self.ctx.memory = mock.MagicMock()
@@ -136,11 +140,13 @@ class Harness:
 
     def a6_build(self, problem, ctx, *, out_dir, seed, incumbent=None, spec=None, existing=None):
         self.order.append(("a6_build", bool(incumbent)))
-        cases = {kind: [Case(f"{kind}-{i}", self.variant(f"{kind}-{i}"), 5, kind) for i in range(n)]
+        witnessed = {"feasible": True, "witness_objective": 10.0}  # checker-verified witness: the fixed reference
+        cases = {kind: [Case(f"{kind}-{i}", self.variant(f"{kind}-{i}"), 5, kind,
+                             expected=dict(witnessed) if kind == "validation" else None) for i in range(n)]
                  for kind, n in (("train", 2), ("validation", 1))}
         adversarial = {"train": [Case("adv-train-x", self.variant("adv-train-x"), 5, "train", expected={"feasible": True})],
-                       "validation": [Case("adv-validation-x", self.variant("adv-validation-x"), 5, "validation",
-                                           expected={"feasible": True})], "rows": [{}, {}], "minutes": 0.1, "calls": 1}
+                       "validation": [Case("adv-validation-x", self.variant("adv-validation-x"), 5, ADV_VALIDATION,
+                                           expected=dict(witnessed))], "rows": [{}, {}], "minutes": 0.1, "calls": 1}
         return {"spec": None, "generator": "", "train": cases["train"], "validation": cases["validation"],
                 "adversarial": adversarial, "records": {}, "seconds": 1.0}
 
@@ -584,11 +590,22 @@ class ImproveTests(unittest.TestCase):
     def test_crash_on_a_feasibility_unknown_case_does_not_block(self):
         h = self.h
         h.evolved = [self.h_candidate()]
-        # validation-0 has no witness and the baseline does not solve it either: feasibility unknown
-        h.outcome = lambda tag, c: ("crash", None) if c.name == "validation-0" else ((OK, 12.0) if tag == "H1" else (OK, 10.0))
+        build = h.a6_build
+
+        def with_open_case(*args, **kw):  # a validation case without a verified witness
+            built = build(*args, **kw)
+            built["validation"].append(Case("validation-open", h.variant("validation-open"), 5, "validation"))
+            return built
+
+        h.mock_a6_build.side_effect = with_open_case
+        # validation-open has no witness and the baseline does not solve it either: feasibility unknown, and no
+        # reference: it is excluded from scoring with the reason recorded, and its crash blocks nothing
+        h.outcome = lambda tag, c: ("crash", None) if c.name == "validation-open" else ((OK, 12.0) if tag == "H1" else (OK, 10.0))
         state = coordinator.improve_phase(h.problem, h.ctx)
-        rows = {r["variant"]: r for r in json.loads((h.ctx.run_dir / "comparison.json").read_text())["rows"]}
+        comparison = json.loads((h.ctx.run_dir / "comparison.json").read_text())
+        rows = {r["variant"]: r for r in comparison["rows"]}
         self.assertEqual(rows["H"]["blockers"], [])
+        self.assertEqual(comparison["plan"]["excluded"], {"validation-open": "missing reference"})
         self.assertEqual(state["incumbent"]["origin"], "A3")
         # a crash on a witnessed (known feasible) adversarial twin still blocks
         h2 = Harness(self)
