@@ -258,6 +258,16 @@ class AdaptiveTests(unittest.TestCase):
             with self.assertRaisesRegex(Rejected, "changed"):
                 benchmark.benchmark(root, resume=run.name)
             data.return_value = [self.p, other]
+            with (
+                patch.dict(
+                    os.environ,
+                    FRONTIEROR_REASONING="high"
+                    if harness.reasoning_effort() != "high"
+                    else "low",
+                ),
+                self.assertRaisesRegex(Rejected, "changed"),
+            ):
+                benchmark.benchmark(root, resume=run.name)
             self.assertEqual(self.ask.call_count, 6)
             self.ask.side_effect = FIXTURES
             benchmark.benchmark(root, resume=run.name)

@@ -40,6 +40,13 @@ def write_json(path, data):
     path.write_text(json.dumps(data, indent=2, allow_nan=False) + "\n")
 
 
+def reasoning_effort():
+    effort = os.environ.get("FRONTIEROR_REASONING", "medium")
+    if effort not in {"low", "medium", "high"}:
+        raise Rejected("Invalid FRONTIEROR_REASONING")
+    return effort
+
+
 def ask(model, prompt):
     """Explicit chat-completions endpoint, separate from competition authentication."""
     url = os.environ.get("FRONTIEROR_MODEL_URL", "")
@@ -67,10 +74,7 @@ def ask(model, prompt):
     require_clean_text(model, prompt)
     headers = {"Authorization": f"Bearer {key}"} if key else {}
     payload = {"model": model, "messages": [{"role": "user", "content": prompt}]}
-    effort = os.environ.get("FRONTIEROR_REASONING", "medium")
-    if effort not in {"low", "medium", "high"}:
-        raise Rejected("Invalid FRONTIEROR_REASONING")
-    payload["reasoning_effort"] = effort
+    payload["reasoning_effort"] = reasoning_effort()
     with (
         guard(parsed),
         httpx.Client(
@@ -427,7 +431,13 @@ def search(
     seen = set()
     seed = secrets.randbits(64)
     write_json(
-        folder / "job.json", {"model": model, "settings": settings, "case_seed": seed}
+        folder / "job.json",
+        {
+            "model": model,
+            "reasoning_effort": reasoning_effort(),
+            "settings": settings,
+            "case_seed": seed,
+        },
     )
     if study:
         splits = study.prepare(

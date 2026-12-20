@@ -94,6 +94,7 @@ def run(root, base, settings, slug, pilot, resume):
     )
     summary = {
         "scope": "problem" if slug else "all",
+        "reasoning_effort": harness.reasoning_effort(),
         "settings": settings,
         "contexts": {p.slug: context_hash(p, image) for p in problems},
         "environment": env,
