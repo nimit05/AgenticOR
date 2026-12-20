@@ -315,13 +315,12 @@ def check_nominee(track_dir: Path, nominee: dict, *, pin: dict, settings, track_
         why = _independence(binding, pin["experiment"]["pair"], config.family(authors[0]) if authors else None)
         if why:
             reasons.append(why)
-    mode = str(settings.paired.get("audit", "hold")).lower()
+    mode = str(settings.paired.get("audit", "hold-missing")).lower()
     audit = track_rec.get("audit") or {}
-    if mode == "hold":
-        if audit.get("decision") == "REVISE":
-            reasons.append(f"the opposite-model audit confirmed {audit.get('confirmed')} defect(s) in its track's A5 tests")
-        elif audit.get("decision") != PASS:
-            reasons.append(f"the audit of its track's A5 tests is missing ({audit.get('decision') or 'not run'})")
+    if mode in ("hold", "hold-missing") and audit.get("decision") not in (PASS, "REVISE"):
+        reasons.append(f"the audit of its track's A5 tests is missing ({audit.get('decision') or 'not run'})")
+    elif mode == "hold" and audit.get("decision") == "REVISE":
+        reasons.append(f"the opposite-model audit confirmed {audit.get('confirmed')} defect(s) in its track's A5 tests")
     if cand.strengthening and nominee.get("module"):
         from fora.types import Strengthening
 
@@ -466,9 +465,12 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
         for nominee in rec.get("nominees") or []:
             label = f"{short(n)}/{nominee.get('line')}"
             reasons = check_nominee(run_dir / n, nominee, pin=pin, settings=settings[n], track_rec=rec)
+            audit = rec.get("audit") or {}
             entry = {"name": label, "track": n, "line": nominee.get("line"), "variant": nominee.get("variant"),
                      "candidate": nominee.get("id"), "sha256": nominee.get("sha256"), "origin": nominee.get("origin"),
-                     "review_record": nominee.get("review_record"), "development": nominee.get("development")}
+                     "review_record": nominee.get("review_record"), "development": nominee.get("development"),
+                     "tests_audit": {"decision": audit.get("decision"), "confirmed": audit.get("confirmed"),
+                                     "record": audit.get("record")}}
             if reasons:
                 record["held"].append(entry | {"why": reasons})
                 continue

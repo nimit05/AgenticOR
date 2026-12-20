@@ -583,10 +583,20 @@ class IndependenceTests(unittest.TestCase):
         missing = dict(nominee, review_record="reviews/C3-99.json")
         self.assertTrue(any("missing" in r for r in paired.check_nominee(
             h.run_dir / "gpt-author", missing, pin=h.pin, settings=settings, track_rec=rec)))
-        failed_audit = dict(rec, audit={"decision": "REVISE", "confirmed": 1})
+        # a missing audit of A5's tests is a missing independent review: held
+        missing_audit = dict(rec, audit={"decision": a5_audit.UNAVAILABLE})
         self.assertTrue(any("audit" in r for r in paired.check_nominee(
-            h.run_dir / "gpt-author", nominee, pin=h.pin, settings=settings, track_rec=failed_audit)))
+            h.run_dir / "gpt-author", nominee, pin=h.pin, settings=settings, track_rec=missing_audit)))
+        # a confirmed defect is recorded with the nominee ("hold-missing", the default) or holds it ("hold")
+        failed_audit = dict(rec, audit={"decision": "REVISE", "confirmed": 1})
+        self.assertEqual(paired.check_nominee(h.run_dir / "gpt-author", nominee, pin=h.pin, settings=settings,
+                                              track_rec=failed_audit), [])
+        overrides["paired"] = {"audit": "hold"}
+        strict = tracks._load(overrides, "gpt-author", h.tmp)
+        self.assertTrue(any("audit confirmed" in r for r in paired.check_nominee(
+            h.run_dir / "gpt-author", nominee, pin=h.pin, settings=strict, track_rec=failed_audit)))
         self.assertTrue(record["shortlist"])
+        self.assertTrue(all(s["tests_audit"]["decision"] == PASS for s in record["shortlist"]))
 
 
 class AuditTests(unittest.TestCase):

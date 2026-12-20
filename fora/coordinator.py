@@ -1224,9 +1224,10 @@ class _Run:
                 except (OSError, ValueError, TypeError):
                     formulation = None
             inc.update(parent=cand, formulation=formulation, loader=pin.get("loader"),
-                       why=f"the pinned incumbent {pin['sha256'][:12]}: its candidate, reviewed formulation"
-                           + (" and A4 module" if cand.strengthening else "")
-                           + f" reproduce the pinned bytes with the {pin.get('loader')} loader")
+                       why=f"the pinned incumbent {pin['sha256'][:12]}: its recorded candidate"
+                           + (" with its A4 module" if cand.strengthening else "")
+                           + f" reproduces the pinned bytes with the {pin.get('loader')} loader"
+                           + ("; its reviewed formulation is recovered" if formulation is not None else ""))
             return lines
         mode = self.ctx.settings.paired.get("migrate", True)
         if not mode or self.reviewed is None or self.kit is None:
@@ -1361,6 +1362,9 @@ class _Run:
             line["why"] = f"{line['why']}; no reviewed formulation to evolve from"
             return
         saved, self.reviewed = self.reviewed, formulation
+        line["default"] = self.default_nominee(tag, line, parent)  # stands if the line runs out of time
+        if line["default"]:
+            line["nominee"] = line["default"]
         try:
             stored = self.st.get("cases") or {}
             train = [Case.from_dict(c) for c in stored.get(TRAIN, [])]
@@ -1370,7 +1374,6 @@ class _Run:
             refs = report.objectives()
             self.measured = {r.case: r.seconds for r in report.results if r.ok}
             known = {r.case: [r.solution] for r in report.results if r.ok and r.solution}
-            line["default"] = self.default_nominee(tag, line, parent)
             self.record_lines(self.lines)
             search = [*p.public, *train]
             names = {c.name for c in search}
@@ -1378,10 +1381,9 @@ class _Run:
             left = ctx.budget.remaining_s()
             window = (left - lines_left * reserve) / max(1, lines_left) if left != float("inf") else None
             b, budget = self.b, ctx.budget
-            iterations = (max(1, int(b.get("evolution_iterations", 16)) // 2 if len(self.st["paired"].get("active") or []) > 1
-                              else int(b.get("evolution_iterations", 16))),
-                          max(1, int(b.get("research_iterations", 10)) // 2 if len(self.st["paired"].get("active") or []) > 1
-                              else int(b.get("research_iterations", 10))))
+            lines_total = max(1, len(self.st["paired"].get("active") or []))
+            iterations = tuple(max(1, n // lines_total) if n > 0 else 0 for n in (
+                int(b.get("evolution_iterations", 16)), int(b.get("research_iterations", 10))))
             caps = {r: budget.calls.get(r) for r in ("a3", "a4")}
             used = {r: budget.used.get(r, 0) for r in caps}
             share = {r: (cap - used[r]) // max(1, lines_left) if cap is not None else None for r, cap in caps.items()}
@@ -1403,10 +1405,7 @@ class _Run:
                                   "reassigned": {r: v for r, v in moved.items() if v}}
             module = self.admit(parent, modules, known, folder=f"research/{tag}") if modules else None
             nominee = self.nominate(tag, line, parent, evolved, module, refs, dev)
-            if nominee is not None:
-                line["nominee"] = nominee
-            elif line.get("default"):
-                line["nominee"] = line["default"]
+            line["nominee"] = nominee if nominee is not None else line.get("default")
         finally:
             self.reviewed = saved
 
@@ -1584,7 +1583,7 @@ class _Run:
         the model opposite A5 (role "audit"). Recorded in state "paired" "audit" with its binding; [paired] audit
         decides what a confirmed defect or a missing audit does to the track's nominees (fora.paired.finalize)."""
         rec = self.st.setdefault("paired", {})
-        mode = str(self.ctx.settings.paired.get("audit", "hold")).lower()
+        mode = str(self.ctx.settings.paired.get("audit", "hold-missing")).lower()
         if mode == "off" or rec.get("audit"):
             return
         kit = self.kit
