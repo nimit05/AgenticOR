@@ -378,6 +378,16 @@ engine reruns it, at most `HOST_SLEEP_RERUNS` (2) times; if every attempt slept,
 and `time_share`, of every selection gate and score (pairwise), of A3/A4 fitness denominators (and not
 reused from the evaluation cache); a public case not measured at C5 blocks the release with that reason.
 
+Measured live (2026-12-20, `--no-docker`, small budgets, 37 model calls in all): **stocksim2026**, with the
+earlier run's release adopted as v1: the new baseline won its release contest against v1 on 9 cases (4 sealed,
+one rerun subset; weighted mean 1.154 vs 1.000) and became v2; A3 was flat on the public case (every program
+scored the seed, which used 0.6% of the limit), so the coordinator made 2 harder TRAIN cases and restarted it,
+which found 3 candidates; all 3 were screened (3 cases at 15/5/5 s), 2 ran in full with 2 reruns each
+(the A3 stop gave its spare time to selection), and H2 won (1.0053 vs 1.0000, A5 C3 PASS), passed C5 and the
+post-release check, and became v3. **toyknap**: v1 published and post-checked; A3 flat, harder cases,
+restart, stop; the CLI adopted an earlier run's release (kept out), put it in front, detected and repaired a
+hand-edited pointer, and rolled back to v1 (pointer byte-identical to the run's release).
+
 ## Deliberate deviations
 
 1. **One track, not two.** No O/G pair of tracks and no paired finalist comparison across tracks. Each
