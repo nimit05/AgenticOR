@@ -80,8 +80,9 @@ REVIEW_TRIES = 2
 SEARCH_MIN_S = 120  # a search window shorter than this is not worth starting
 DECISION_ALLOWANCE_S = 600  # certification, integration and reviews after the searches
 # Knob levels of the harder TRAIN cases made after a flat A3 search (fora.toml [plateau] harder overrides).
-HARDER = [{"size": 0.8, "density": 0.8, "tightness": 0.95, "hardness": 0.9, "features": "all"},
-          {"size": 1.0, "density": 0.6, "tightness": 0.85, "hardness": 0.8, "features": "all"}]
+# Size levels stay below 1.0: a generator may reject SIZE_MAX ** 1.0 after rounding (seen live: 166.667).
+HARDER = [{"size": 0.75, "density": 0.8, "tightness": 0.95, "hardness": 0.9, "features": "all"},
+          {"size": 0.9, "density": 0.6, "tightness": 0.85, "hardness": 0.8, "features": "all"}]
 
 
 # ---------------------------------------------------------------------------------------- state files
