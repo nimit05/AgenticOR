@@ -81,14 +81,15 @@ starter/.venv/bin/python -m fora.agents.a1_literature hoffman1993 --force  # reb
 
 ## Commands
 
-Run everything (pass 1: the baseline phase for every problem, concurrently; pass 2: the improve phase):
+Run everything (each problem as one pipeline, its baseline phase then its improve phase, `--concurrency`
+problems at once; a slow or failed problem never delays another):
 
 ```sh
 export FORA_LLM_KEY=...                        # in your shell, never in a file in the repository
 starter/.venv/bin/python -m fora.run           # all problems in data/problems
 starter/.venv/bin/python -m fora.run barnhart2000 hoffman1993 --concurrency 2
-starter/.venv/bin/python -m fora.run --phase baseline          # pass 1 only
-starter/.venv/bin/python -m fora.run --phase improve           # pass 2 on each problem's latest run
+starter/.venv/bin/python -m fora.run --phase baseline          # the baseline phase only
+starter/.venv/bin/python -m fora.run --phase improve           # the improve phase on each problem's latest run
 starter/.venv/bin/python -m fora.run --no-docker --set budget.compute_minutes=60 --set budget.calls.a3=60
 ```
 
@@ -104,10 +105,23 @@ Options shared by both: `--data DIR`, `--python ALGO_PY` (the algorithm environm
 `budget.calls.a3=50` keep the rest of the table). `fora.run` also takes `--concurrency N` (problems at
 once, default `[run] concurrency`), `--run-id ID` and `--no-docker`.
 
-`fora.run` prints a summary table and saves `runs/summary-<time>.json`: per problem the released candidate
-(id, origin, method), its public objectives, held-out results (stress, regression, validation), the Docker
+`fora.run` prints a summary table and saves `runs/summary-<time>.json` (`-2`, `-3`, ... when another
+invocation started in the same second; run folders are reserved the same way): per problem the released
+candidate (id, origin, method), the published release (ledger version, run), its public objectives, held-out results (stress, regression, validation), the Docker
 verdict, model calls and tokens per role (from the run's `calls*.jsonl`), minutes used, the selection
 decision and any unresolved reasons.
+
+Releases (`fora/release.py`; the ledger of every verified version per problem, `algorithms/<slug>/solve.py`
+is a byte-identical copy of the current one):
+
+```sh
+starter/.venv/bin/python -m fora.release list                      # every problem: versions, status, current (*)
+starter/.venv/bin/python -m fora.release show hoffman1993 v2       # one version: scores, head-to-head, reviews
+starter/.venv/bin/python -m fora.release rollback hoffman1993      # back to the previous verified version
+starter/.venv/bin/python -m fora.release rollback hoffman1993 --to v1 --why "regression seen in testing"
+starter/.venv/bin/python -m fora.release verify hoffman1993 --repair --run   # pointer bytes; replay public cases
+starter/.venv/bin/python -m fora.release adopt hoffman1993 runs/hoffman1993/<id>/release/solve.py --run-dir runs/hoffman1993/<id>
+```
 
 A6's datasets for one problem on their own (analysis, generator, TRAIN and VALIDATION, coverage report; with
 `--incumbent`, the adversarial loop against that solver, which is run but never shown to A6):
@@ -131,6 +145,12 @@ keeps its improvement time), `final_testing_minutes` reserved for the release ch
 `formulation_revisions` per C0 loop, `same_failure_limit`, search iterations, `patience` and the smallest
 quality gain that counts (`threshold`). When the deadline nears, the coordinator stops generating and
 verifies and releases the incumbent. A problem with no verified baseline is recorded as unresolved.
+When A3 stops early with time and calls left (`fora/plateau.py`, `[plateau]`), the coordinator restarts it
+from the best program with a new seed at the level it has not tried, or, when every program tied the seed
+(the training cases do not discriminate), on harder TRAIN cases from A6's generator; otherwise it stops and
+gives the spare time to selection (one more rerun per contender). Each decision and its reason is in
+`state.json` `search_decisions` and the history. Runs during which the host slept (lid closed: wall clock
+ahead of the monotonic clock by more than 2 s) are repeated, at most twice, and never count as timeouts.
 Model calls stop at the deadline too. As a last resort `fora.run` kills a coordinator phase that is still
 running 15 minutes after its unspent budget plus the release reserve (with every process it started and the
 Docker containers working on its run folder) and records the kill in its `state.json`; the other problems go on.
@@ -153,9 +173,12 @@ runs/<slug>/<run id>/
   cases/a6/               A6's feature list (spec.json) and detector; cases/adversarial/: probes, outcomes, kept defeats
   coverage.json           features exercised per dataset, scale reached, witness rate, coverage gaps (counts only)
   evolution/ research/    the A3 and A4 searches (OpenEvolve output, certified modules)
-  comparison.json         the four-way comparison (B, H, C, HC), blockers, decisions and the reason
+  comparison.json         the head-to-head (anchor, B, H, H2.., C, HC): screen, full runs, reruns, gates, scores,
+                          decisions and reasons (sealed case names stay in a5_private/comparison-sealed.json)
   release/                solve.py, release.json, docker.json of the released version; attempts/<n>/ per C5 run
-algorithms/<slug>/solve.py   the released solver (written only by the coordinator, only on a C5 PASS)
+state/releases/<slug>/       the release ledger: ledger.json (every verified version, lineage, events) and
+                             v<N>/ (solve.py, release.json, evidence/, reviews/)
+algorithms/<slug>/solve.py   the published solver: a copy of the ledger's current version (C5 PASS, won its head-to-head)
 state/memory/*.jsonl         research memory shared across problems; state/memory_private/ (A5)
 state/literature/            HTTP answer cache, pacing files and reusable dossiers (dossiers/<slug>-<hash>.json)
 runs/summary-<time>.json     the summary of a fora.run invocation

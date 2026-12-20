@@ -13,8 +13,9 @@ generator for the sealed stress sets; cross-model review is a configuration choi
 
 | Design component | Code |
 |---|---|
-| Coordinator (starts work, retries, budgets, freezes versions, compares, preserves the incumbent) | `fora/coordinator.py` (one process per problem and phase), `fora/run.py` (all problems, two passes, summary) |
-| Evaluation engine (isolated runs, fixed checks, measurements; tests and scoring outside the search space) | `fora/engine.py` (`compose`, `evaluate`, `check`, `run_helper`), `fora/docker_gate.py` (official image replay) |
+| Coordinator (starts work, retries, budgets, freezes versions, compares, preserves the incumbent) | `fora/coordinator.py` (one process per problem and phase), `fora/run.py` (a baseline-then-improve pipeline per problem under one concurrency limit, summary) |
+| Selection and release management | `fora/selection.py` (progressive, reliability-aware head-to-head), `fora/release.py` (release ledger, pointer, rollback, CLI), `fora/plateau.py` (unused search budget) |
+| Evaluation engine (isolated runs, fixed checks, measurements; tests and scoring outside the search space) | `fora/engine.py` (`compose`, `evaluate`, `check`, `run_helper`; host-sleep reruns), `fora/docker_gate.py` (official image replay) |
 | Research memory | `fora/memory.py` (`state/memory/*.jsonl`, A5's `state/memory_private/`) |
 | Static rules for generated code | `fora/safety.py` |
 | Generated instances and their coverage | `fora/instances.py` (generator contracts, witnesses checked by the published checker), `fora/infra_genrunner.py` (runs generators in the algorithm environment), `fora/coverage.py` + `fora/infra_detect.py` (schema features, measurements, `coverage.json`) |
@@ -53,10 +54,11 @@ code changes outside the searches; A4 owns its modules and their arguments.
 | Compare B, H, C and HC | `_Run.compare`, `_Run.measure` -> `comparison.json` |
 | Compare with the incumbent; C5; promote or keep | `_Run.choose`, `_Run.promote`, `_Run.release` / `_release`, `_Run.revert` |
 
-Process model: `fora.run` starts `python -m fora.coordinator <slug> --phase baseline` for every problem
-(`[run] concurrency` at once), then the improve phase for every problem. Inside a coordinator, parallel
+Process model: `fora.run` runs every problem as one pipeline, `python -m fora.coordinator <slug> --phase
+baseline` then `--phase improve`, with `[run] concurrency` pipelines at once; a problem starts its improve
+phase as soon as its own baseline phase ends (no barrier between problems). Inside a coordinator, parallel
 steps are threads; A3 and A4 each start their own OpenEvolve process with its own folder, population,
-seeds and checkpoints. Each problem has its own run folder.
+seeds and checkpoints. Each problem has its own run folder, reserved exclusively (`<time>`, `<time>-2`, ...).
 
 ## Section 3 · From literature to a baseline
 
@@ -246,12 +248,12 @@ the C1 contract of `a5.review_first_run` and the routing above.
 
 | Design item | Code |
 |---|---|
-| Four-way comparison on the same instances and limits from a clean state | `_Run.compare`: B (frozen baseline), I (the incumbent, if it is no longer the baseline), H (A3's best), C (`a2.integrate(baseline, module)`), HC (`a2.integrate(H, module)`), each on public + validation + tiny + regression with `engine.evaluate` (fresh temporary folders per run); skipped variants keep their reason |
-| Correctness and reliability first | `_Run.measure` blockers: failed public case, failure on a known-feasible case (baseline-solved, regression, tiny expected feasible), missing output (crash, timeout, memory, no output, invalid JSON, too large), a strengthening that is not the admitted module |
-| Fixed, direction-aware references; failures score zero | `references` = the frozen baseline's objectives on every case (`state.references`); `Report.quality` (official score, failures 0) |
-| Rank: quality, then reliability, then time | `_Run.choose`: quality gain over the incumbent above `threshold`; within a `threshold` band: failures, timeouts, worst per-case regression, peak memory, time share |
-| Verify the proposed replacement | A5 C3/C4 review, then C5 (`_Run.promote` -> `_Run.release`) |
-| Only the coordinator writes `algorithms/<slug>/solve.py` | `_Run._release`, on PASS only, atomically; `release/release.json` records the source hash, review, gate, versions and reason |
+| Four-way comparison on the same instances and limits from a clean state | `_Run.compare`, a progressive head-to-head (see "Selection, releases and scheduling"): the anchor (I, the incumbent, or B when the baseline is the incumbent) against B, every A3 candidate (H, H2, ...), C (`a2.integrate(baseline, module)`) and HC (`a2.integrate(H, module)`), on public + validation + tiny + regression (+ the sealed C2 set), identical limits and reruns, fresh temporary folders per run; skipped and screened-out variants keep their reason |
+| Correctness and reliability first | `selection.gates`: failed public case, failure on a known-feasible case (witnessed, baseline-solved, regression, tiny expected feasible, or solved by the anchor in the same comparison) in any run, a failed sealed case (counted, never named), missing output, a case feasible in some reruns but not others, a runtime margin below `min_margin`; plus a strengthening that is not the admitted module |
+| Fixed, direction-aware references; failures score zero | `references` = the frozen baseline's objectives on every case (`state.references`); a case without one is scored against the anchor's objective in the same comparison; failures 0; host-slept rows left out |
+| Rank: quality, then reliability, then time | `selection.judge` and `selection.order`: weighted mean gain (case-class weights) above `threshold` and the measured run-to-run noise, no per-case drop above `worst_drop` / class weight; within a `threshold` band: worst case, runtime margin, spread |
+| Verify the proposed replacement | A5 C3/C4 review, then C5 (`_Run.promote` -> `_Run.release`), then the release ledger's head-to-head against the published version and the post-release check |
+| Only the coordinator writes `algorithms/<slug>/solve.py` | `fora.release.publish` (from `_Run.publish`, after a C5 PASS and a won head-to-head), `rollback` (after a failed post-release check, or the CLI); a byte-identical copy of the ledger's current version, written atomically under a per-problem lock |
 | Data separation | see below |
 
 Data separation as enforced by the coordinator:
@@ -262,7 +264,7 @@ Data separation as enforced by the coordinator:
 | Tiny cases | A5 | evaluations at C1, C2, references, comparison |
 | TRAIN | A6 (`a6.build`), incl. adversarial defeats | A3 and A4 (with references and known solutions for public + train only) |
 | VALIDATION | A6 (`a6.build`), incl. the defeats' fresh twins | the reference run, the comparison and A5's C3/C4 evidence; never A3/A4 (`search_refs`, `known_visible` exclude them) |
-| STRESS (C2) | A5's private generator | C2 runs and A5's C2 reviews only; `_Run.visible` strips them from every report given to A2; stress results never enter memory or prompts (findings naming them go to A5's private memory) |
+| STRESS (C2) | A5's private generator | C2 runs and A5's C2 reviews, and the coordinator's head-to-head as a feasibility gate (rows in `a5_private/comparison-sealed.json`, blockers count them without names); `_Run.visible` strips them from every report given to A2; stress results never enter memory or prompts (findings naming them go to A5's private memory) |
 | STRESS (C5 final) | A5's private generator, fresh per C5 attempt | that C5's native run, Docker sample and review only; never C2's cases |
 | REGRESSION | `a5.disclose` of failed stress or final-set cases | everyone; part of C1, C2, the comparison and C5 |
 
@@ -277,7 +279,7 @@ Data separation as enforced by the coordinator:
 | One budget per problem; reserve for validation, stress and Docker replay | `Budget(calls, deadline)`; `state.clock` spans both phases; development stops `final_testing_minutes` before the deadline (`_Run.dev_deadline`); the search window also leaves room for the four-way comparison and the decisions (`_Run.searches`); `_Run.need` checks the time before each evaluation stage |
 | Redirect A4's allocation when it cannot help | `a4.applicable` false -> A3 |
 | Repeated failure | `same_failure_limit` -> back to the reviewed model -> next method; incumbent preserved |
-| Plateau | A3/A4 `patience` (early stop inside the searches) |
+| Plateau | A3/A4 `patience` (early stop inside the searches); then `fora.plateau.decide` on A3's unused budget: restart from the best with a new seed, restart on harder TRAIN cases when every program tied the seed, or stop (spare time to selection reruns); recorded in `search_decisions` |
 | Deadline | `BudgetExceeded` in any stage stops generation; the incumbent is verified and released if it has not been; a problem without a verified baseline is `unresolved`. Model calls end at the budget deadline (`llm.chat(deadline=)`: no attempt starts after it, each request times out at it), and `fora.run` kills a coordinator still running `compute_minutes` (unspent) + `final_testing_minutes` + 15 min after its start, with every process below it and the Docker containers working on its run folder (`docker_gate.cleanup`); the kill is recorded in `state.json` |
 
 ## Section 9 · Main Track boundary
@@ -293,6 +295,84 @@ Data separation as enforced by the coordinator:
 
 Not code: run `python -m fora.run barnhart2000 hoffman1993` and read `comparison.json`, `reviews/` and the
 summary.
+
+## Selection, releases and scheduling
+
+Evidence from the run of 2026-12-20 (8 problems, all released, two A3 promotions): four A3 searches stopped
+after about 20 children in ~13 minutes of a 100-minute budget because every program scored exactly the seed
+(the solvers finished the tiny training cases in under 1% of the limit); the others spent 2-3 minutes per
+child on full 60-second evaluations (12-23 children); one slow baseline held every improve phase back; two
+`fora.run` invocations in the same second overwrote one summary; a lid-closed Mac produced runs whose
+solvers saw the sleep as elapsed time.
+
+**Incumbent preservation (5).** Every replacement is a head-to-head on the same evidence (cases, limits,
+reruns), with the version that would stay as the anchor: the improve phase's comparison (anchor = the
+incumbent), and the release contest (`_Run.contest`, anchor = the published version) when the version to
+publish was not already compared with the published one (a rebuild in a new run, another run's release, a
+legacy pointer, a candidate from another track). A loser is still verified: it enters the ledger as
+`kept_out`, and the published version stays the default. Candidates from other tracks join the same path
+(`compare` takes any number of challengers; a verified version of another run meets `contest` at its C5).
+
+**Reliability-aware selection (15)** (`fora/selection.py`, `[selection]`):
+
+| Step | Rule |
+|---|---|
+| Hard gates | every public case; every sealed case known to be feasible (the C2 stress set joins the full run; the C5 final set at C5); every known-feasible case (witnessed, baseline-solved, regression, tiny, or solved by the anchor in this comparison) in every run; no missing output on such cases; no case feasible in some reruns and not in others; runtime margin `1 - max(t/T)` at least `min_margin` (5%) |
+| Scores | per case: official score against the fixed reference (else the anchor's objective), mean over runs, failures 0; weighted mean with class weights `public 1, validation 1, adversarial 0.25, tiny 0.25, regression 0.5, stress 0.5` (feasibility always counts fully); worst case; runtime margin; spread = mean per-case max-min over reruns |
+| Variability | `repeats` reruns (1) of `repeat_cases` (2, public first, cheapest) per contender; with a new seed when solve() has a `seed` parameter (the fixed loader passes it, `engine.compose(seed=)`), otherwise as is (no generated solver takes a seed today, so reruns measure timing-driven variation) |
+| Acceptance | weighted mean gain > max(`threshold`, 0.5 x the larger spread), and no case drops by more than `worst_drop` / its class weight (5% on a public or validation case, 20% on an adversarial twin) |
+| Ranking | mean (within a `threshold` band), then worst case, runtime margin, spread; then A5's C3/C4 review in that order |
+| Explanation | every challenger's decision (screened out, gated, rejected with numbers, unreviewed, promoted) is a history event `select` and a `comparison.json` decision |
+
+Default weights: the private instances are drawn like the public ones, so public and A6's ordinary
+validation cases carry full weight; A6's adversarial twins and the sealed stress cases are extreme by
+construction (all axes raised), so they gate feasibility fully but steer quality at a quarter / half; tiny
+cases are correctness checks that most solvers answer optimally (a quarter, so they do not dilute gains).
+
+**Progressive evaluation (18).** In the comparison: stage 1 screens every challenger and the anchor on
+`screen_cases` (3) cheap cases, the smallest public case first, at `screen_share` (25%) of the limit (at
+least `screen_min_s`); a challenger that fails a case the anchor solved, or scores more than
+`screen_tolerance` (2%) below the anchor (paired: the anchor's screen objective is the reference) is out;
+the best `finalists` (2) go to stage 2 (full limits, sealed set, reruns). Up to `max_challengers` (6) A3
+candidates enter, instead of only the best one. In A3/A4's evaluator (`fora/evolve_eval.py`), each child first
+runs on the job's smallest cases at reduced limits against the seed's screen run; a screened-out child gets
+half its paired screen score as fitness (below every program that ran in full without failing) with the
+reason and any crash output as artifacts. The screen is skipped where it would not save at least 40% of the
+time (e.g. 5-second limits). When there is no challenger at all, the anchor is not rerun.
+
+**Release management (20)** (`fora/release.py`):
+
+| Item | Code |
+|---|---|
+| Versions on disk | `state/releases/<slug>/v<N>/solve.py` (the exact composed source), `release.json` (candidate, origin, run, scores, head-to-head, post-checks), `evidence/` (native and Docker C5 reports, comparison, head-to-head), `reviews/` (the version's C1-C5 records and bindings) |
+| Ledger | `ledger.json`: every verified version with status `current`, `superseded`, `kept_out` or `rolled_back`; the lineage of current versions; every publish, keep-out, rollback, repair and post-check event |
+| Pointer | `algorithms/<slug>/solve.py`, a regular file (the Main-track archive skips symbolic links) byte-identical to the current version; kept outside `algorithms/` are all other files (the archive zips the whole folder) |
+| Publish | `release.publish(expected=)`: compare-and-swap on the current version under a per-problem file lock, so a concurrent run's publish is never overwritten unseen (the coordinator re-contests once) |
+| Post-release check | after publishing, `release.post_check` on the submitted file itself: its hash against the ledger and (`[release] post_check = "public"`) a replay of every public case with the published checker; a failure rolls back automatically to the previous verified version (the run's incumbent reverts too); host-slept rows make it inconclusive, never failed |
+| Legacy | a pointer written before the ledger existed is adopted as `v1 (legacy)` on first use, so it too must be beaten head-to-head |
+| CLI | `python -m fora.release list | show | rollback [--to] | verify [--repair] [--run] | adopt` |
+
+**Barrier removal (16).** `fora.run.run_pipeline`: one job per problem (its phases in order), a thread pool of
+`concurrency` jobs. A problem's improve phase starts when its own baseline phase ends.
+
+**Unused search budget** (`fora/plateau.py`, `[plateau]`): after A3 stops with time and calls left,
+`restart` (signal but plateau or iterations used: from the best program, new seed, at the level not yet
+tried, else components), `harder` (every feasible program tied the seed exactly: harder TRAIN cases from
+A6's generator with `[plateau] harder` knobs, no model call, references from the frozen baseline, recorded
+as dataset `train_hard<k>`; never validation), or `stop` (window used, calls spent, `restarts` used up, less
+time left than `patience` children need, or no signal even on harder cases). A stop with a quarter of the
+window left gives the time to selection: one more rerun per contender. A4 is not restarted.
+
+**Summary collision.** `runs/summary-<time>.json` is created exclusively (`-2`, `-3`, ... on a clash), and
+each problem's run folder too.
+
+**Host sleep** (`fora/engine.py`). A run whose wall-clock duration exceeds its monotonic duration by more
+than `HOST_SLEEP_S` (2 s) was suspended: on macOS the monotonic clock stops while the lid is closed, but a
+solver reading the wall clock stops early, and a timer measured on the wall clock can fire on wake. The
+engine reruns it, at most `HOST_SLEEP_RERUNS` (2) times; if every attempt slept, the row is `host_slept`
+(`RunResult.slept`, `attempts`), which is never a timeout or a defect: it is left out of `Report.quality`
+and `time_share`, of every selection gate and score (pairwise), of A3/A4 fitness denominators (and not
+reused from the evaluation cache); a public case not measured at C5 blocks the release with that reason.
 
 ## Deliberate deviations
 
@@ -320,8 +400,8 @@ summary.
    baseline did not solve has no reference, and a feasible result there scores 1.
 7. **Progress over blocking at C0 and C1.** C0 still on REVISE after `formulation_revisions` revisions, and
    a C0 or C1 HOLD, proceed with the open points recorded; C2 and C5 are the gates that decide.
-8. **Time accounting.** Only time spent inside a phase counts against `compute_minutes`, so the wait
-   between the two passes of `fora.run` does not eat a problem's improvement time.
+8. **Time accounting.** Only time spent inside a phase counts against `compute_minutes` (there is no
+   longer a wait between passes: each problem's phases run back to back).
 9. **Memory is written as events happen** (there is no "both tracks closed" moment in one track).
 10. **Docker replay covers the public cases and a sample of the fresh final stress set** (`[run]
     docker_stress`, default 2 cases; `docker_gate.pick`: cases that passed natively, most optional features
@@ -338,3 +418,17 @@ summary.
     HC go through the same compatibility check; HC is skipped when A3 found nothing.
 12. **Fast-agreement rule not implemented** (design section 8: ask A6 for contrasting cases when both
     tracks agree quickly); with one track there is nothing to agree.
+13. **The sealed C2 stress set joins the improve phase's head-to-head** as a feasibility gate (requirement 15:
+    feasibility on sealed cases is a hard gate), beyond the design's "C2 only": its rows stay in
+    `a5_private/`, blockers count them without names, and nothing about them reaches an author or memory.
+14. **Screened-out candidates are not reviewed and not run in full.** The screen runs at reduced limits, so it
+    can reject a candidate that would have caught up at the full limit; the 2% tolerance and the paired
+    reference (the anchor at the same reduced limit) keep that rare, and the decision is recorded.
+15. **Variability reruns are as-is today.** No generated solver takes a seed; reruns measure timing-driven
+    variation only. A solver whose `solve()` declares `seed` gets a new seed per rerun.
+16. **A release contest needs time inside the C5 reserve.** When the head-to-head against another run's
+    published version does not fit, the new version is kept out and the published one stays.
+17. **Restarts are for A3 only.** A4's search keeps its single run (its budget is small and its fitness
+    already includes the validator).
+18. **Post-release check without a previous version** (the first release) cannot roll back: the version
+    stays published, the failure is recorded and treated as a failed C5 (A2 repairs in the baseline phase).
