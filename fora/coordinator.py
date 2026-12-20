@@ -93,8 +93,8 @@ REVIEW_TRIES = 2
 SEARCH_MIN_S = 120  # a search window shorter than this is not worth starting
 DECISION_ALLOWANCE_S = 600  # certification, integration and reviews after the searches
 AUDIT_DEFAULT = "hold"  # [paired] audit: a confirmed defect in A5's tests holds the track's nominees until corrected
-# Knob levels of the harder TRAIN cases made after a flat A3 search (fora.toml [plateau] harder overrides).
-# Size levels stay below 1.0: a generator may reject SIZE_MAX ** 1.0 after rounding (seen live: 166.667).
+# Knob levels of the harder TRAIN cases made after a flat A3 search (fora.toml [plateau] harder overrides). No size
+# cap (decision 4): a level may exceed 1 (beyond the generator's SIZE_MAX), and generators must honour any size.
 HARDER = [{"size": 0.75, "density": 0.8, "tightness": 0.95, "hardness": 0.9, "features": "all"},
           {"size": 0.9, "density": 0.6, "tightness": 0.85, "hardness": 0.8, "features": "all"}]
 

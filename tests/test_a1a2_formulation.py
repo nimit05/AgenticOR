@@ -144,6 +144,16 @@ class ValidationTest(unittest.TestCase):
         revised = a1.parse_formulation(data, version=2, previous=first)
         self.assertEqual([m.feasibility for m in revised.methods], [m.feasibility for m in first.methods])
 
+    def test_anytime_time_budget_is_required_and_kept_by_a_revision(self):
+        """Decision 4: every method states how it answers any instance size before the internal deadline."""
+        methods = FORMULATION["methods"]
+        self.assertRejected('"anytime" must state', methods=[{k: v for k, v in methods[1].items() if k != "anytime"}])
+        first = self.parse()
+        self.assertIn("Time budget and anytime:", first.text())
+        data = formulation_json(methods=[{k: v for k, v in m.items() if k != "anytime"} for m in methods])
+        revised = a1.parse_formulation(data, version=2, previous=first)
+        self.assertEqual([m.anytime for m in revised.methods], [m.anytime for m in first.methods])
+
     def test_paper_hint(self):
         self.assertEqual(a1.paper_hint("smith1999"), "Smith 1999")
         self.assertEqual(a1.paper_hint("lee2019_abc"), "Lee 2019")

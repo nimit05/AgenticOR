@@ -206,6 +206,7 @@ class Method:
     rank: int = 0  # 1 = build first
     sources: list[str] = field(default_factory=list)  # literature dossier ids it follows (L1, ...); [] = own design
     feasibility: str = ""  # feasibility-first strategy: the construction that honours every hard constraint family
+    anytime: str = ""  # time budget and anytime behaviour: an answer at ANY size by the contract deadline, then improvement
 
 
 @dataclass
@@ -232,6 +233,7 @@ class Formulation:
         methods = "\n".join(
             f"{m.rank}. {m.name} ({m.family}{', MIP' if m.uses_mip else ''}): {m.plan}"
             + (f"\n   Feasibility first: {m.feasibility}" if getattr(m, "feasibility", "") else "")
+            + (f"\n   Time budget and anytime: {m.anytime}" if getattr(m, "anytime", "") else "")
             for m in sorted(self.methods, key=lambda m: m.rank)
         )
         return (

@@ -23,16 +23,19 @@ HIDDEN_KINDS = (STRESS, VALIDATION, ADV_VALIDATION)  # never shown to an author 
 SYSTEM = """You are A2, the systems programmer of a team that builds optimization solvers for the FrontierOR \
 Challenge. You turn a reviewed mathematical formulation and a chosen method into one standalone, efficient \
 Python solver. It runs on unseen instances in a sandbox with Python 3.14, 2 vCPU, 4 GB of memory, no \
-network and a hard time limit per instance (10, 60 or 300 seconds). An infeasible, empty, missing or late \
-answer scores zero, and one failed public instance zeroes the whole problem, so feasibility and the deadline \
-come first, then solution quality.
+network and a hard time limit per instance (10, 60 or 300 seconds, by the problem's time class, whatever the \
+instance's size). The sandbox stops a program still running at its limit and the instance scores zero even if a \
+solution was already written. An infeasible, empty, missing or late answer scores zero, and one failed public \
+instance zeroes the whole problem, so feasibility and the deadline come first, then solution quality.
 
 Good practice that always applies:
-- Scale: hidden instances can be ten or more times larger than the public ones and may get the shortest \
-time limit. Use linear or near-linear data structures (dicts, lists, numpy arrays, heaps), avoid quadratic \
-or worse loops over large sets, keep memory well below 4 GB, and make every expensive exact component \
-optional: if a model is too large to finish, skip it and return the heuristic solution.
-- One monotonic deadline for the whole run; every loop and every solver call respects it; leave a margin.
+- Scale: there is no size cap. Hidden instances can be ten or more times larger than the public ones and get \
+the same time limit. Use linear or near-linear data structures (dicts, lists, numpy arrays, heaps), avoid \
+quadratic or worse loops over large sets, keep memory well below 4 GB (no swap: going over ends the run), and \
+make every expensive exact component optional: if a model is too large to finish, skip it and return the \
+heuristic solution. Never refuse or skip the answer because an instance is large.
+- One monotonic deadline measured from PROCESS START (contract point 3); every loop and every solver call \
+respects it.
 - Feasibility first: obtain a feasible solution that honours EVERY hard constraint family of the statement, \
 including optional ones the public examples leave out (flags, nullable blocks, side or base constraints), \
 before any improvement. Hidden instances do activate them. Returning empty decisions because a heuristic \
@@ -54,10 +57,21 @@ converted automatically; NaN and infinity are not allowed).
 2. Write only the module body: no `if __name__ == "__main__":` block, no command-line parsing, no file, \
 network, subprocess or environment access, no eval/exec, no large printing. A fixed loader appended by the \
 harness reads the instance, calls solve() and writes the solution file.
-3. One monotonic deadline: at the very start of solve(), `start = time.monotonic()` and \
-`deadline = start + time_limit_s - max(3, 0.15 * time_limit_s)`. Every phase checks it (model building, \
-solver time limits, search loops) and solve() returns before it. Python start-up, imports and writing the \
-output count against the limit; a late answer scores zero.
+3. Time budget from PROCESS START. The sandbox stops the program at the time limit and the instance scores \
+zero even if a solution was already written, so the module's first two lines are `import time` and \
+`_START = time.monotonic()`, before every other import (the clock then covers start-up, imports and reading the \
+instance), and solve() computes `deadline = _START + max(0.5 * time_limit_s, 0.9 * time_limit_s - 1.0)` \
+(10 s -> 8 s, 60 s -> 53 s, 300 s -> 269 s). Every phase checks it (model building, solver time limits, search \
+loops) and solve() returns by it; the rest of the limit is for writing the answer and exiting. Never sleep or \
+wait for the limit.
+3a. Anytime, at any size. No instance is too large: answer every instance before the deadline. Reach a feasible \
+answer first with a construction whose cost grows (near) linearly with the instance, then improve while time \
+remains, always keeping the best feasible solution. Scale the expensive parts to the time left (a time limit \
+on every solver call, sampling, decomposition, skipping a model that would not finish); never skip the answer \
+or return early empty-handed because the instance is large.
+3b. Exit cleanly: solve() returns one solution dict; the loader writes it once and the process exits with code 0. \
+Stay under 4 GB of memory, keep the solution file under 16 MB (only the schema's fields), at most 2 solver threads \
+(256 processes and threads, 1024 open files in all), and write no files.
 4. Never raise. Guard every phase with try/except, build a simple feasible solution (fallback) as early as \
 possible, keep the best feasible solution found so far, and return it if a later phase fails or time runs \
 out. Before returning, check the solution with your own validation function; if it fails, return the best \
@@ -112,9 +126,11 @@ reconstructs decisions and recomputes the objective; assumptions and known limit
 The mapping must cover every requirement id of the formulation."""
 
 ADVICE = {
-    TIMEOUT: "It was still running at the time limit. Compute one deadline at the start of solve(), pass "
-             "the remaining time to every solver call, check it inside every loop, and return the best "
-             "solution well before the limit (imports and output count too).",
+    TIMEOUT: "It was still running at the time limit, so it scores zero even if it had written a solution. "
+             "Take `_START = time.monotonic()` on the module's second line (after `import time`, before every other "
+             "import), compute deadline = _START + max(0.5 * time_limit_s, 0.9 * time_limit_s - 1.0) in solve(), "
+             "pass the remaining time to every solver call, check it inside every loop, and return the best "
+             "feasible solution by the deadline, whatever the instance's size (contract points 3 and 3a).",
     MEMORY: "It exceeded 4 GB. Avoid dense matrices and all-pairs structures; build sparse or incremental "
             "data and skip a component when it would be too large.",
     NO_OUTPUT: "No solution file was written. solve() must return the solution dict normally; do not exit "

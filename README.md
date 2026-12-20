@@ -67,9 +67,11 @@ datasets' difficulty knobs in `[data]`, the adversarial loop's bounds in `[data.
 A5 review with a different model than the authors (the design's cross-review), give `a5` a different first
 model from `a1`..`a4`; every review record notes whether author and reviewer used the same model.
 
-**Feasibility first and failure-driven repair** (CONTRACTS.md, docs/ARCHITECTURE.md): generated solvers must
-reach a feasible solution that honours every hard constraint family before improving, and never answer with
-empty decisions on a feasible instance. `[data] gate` (default 2) builds A6's datasets in the baseline phase and
+**Feasibility first, a time budget from process start, and failure-driven repair** (CONTRACTS.md,
+docs/ARCHITECTURE.md): generated solvers must reach a feasible solution that honours every hard constraint family
+before improving, never answer with empty decisions on a feasible instance, and stop by
+`max(0.5 x limit, 0.9 x limit - 1 s)` measured from process start (8 s of 10, 53 s of 60, 269 s of 300), anytime at
+any instance size: the sandbox scores 0 a run still going at its limit, and generated cases have no size cap. `[data] gate` (default 2) builds A6's datasets in the baseline phase and
 makes every A2 build answer that many feature-rich witnessed TRAIN cases feasibly before C1.
 `[data.adversary] block` (default `"feasibility"`, or `"all"`, `"none"`) decides which A6 defeats become
 blocking regression cases; an incumbent that fails one is sent back to its author in the improve phase

@@ -1,17 +1,21 @@
 """Static facts about generated solver code (A2). Standard library only. Owner: A1A2 agent.
 
 Detects the MIP extension of the solver contract (VARIABLES, export_model, to_variables, a call to
-separate()), the evolve-block markers and the other contract points that a successful run cannot show.
+separate()), the evolve-block markers, the time budget's clock (contract point 3: a module-level monotonic
+timestamp taken before any third-party import, used by the code) and the other contract points that a successful
+run cannot show.
 """
 
 from __future__ import annotations
 
 import ast
+import sys
 from dataclasses import dataclass, field
 
 START, END = "# EVOLVE-BLOCK-START", "# EVOLVE-BLOCK-END"
 MIP_MODULES = ("highspy", "pulp", "pyomo", "ortools.linear_solver", "ortools.math_opt")
 MIP_NAMES = ("milp", "linprog")
+CLOCKS = ("monotonic", "perf_counter", "monotonic_ns", "perf_counter_ns")  # clocks that never jump
 
 
 @dataclass
@@ -22,6 +26,9 @@ class Facts:
     mip_api: bool = False  # builds an LP/MIP with an in-process solver API
     blocks: int = 0  # well-formed evolve blocks
     block_error: str = ""
+    start_clock: str = ""  # module-level name holding a monotonic timestamp (contract point 3), "" when none
+    clock_late: bool = False  # ... but taken after a third-party import (heavy imports escape the clock)
+    clock_used: bool = False  # the name is read inside a function (the deadline is computed from it)
 
     @property
     def names(self) -> set[str]:
@@ -82,11 +89,42 @@ def _markers(code: str, facts: Facts) -> None:
         facts.block_error = "an EVOLVE-BLOCK-START has no matching EVOLVE-BLOCK-END"
 
 
+def _is_clock(value: ast.AST) -> bool:
+    return isinstance(value, ast.Call) and isinstance(value.func, ast.Attribute) and value.func.attr in CLOCKS
+
+
+def _third_party(node: ast.stmt) -> bool:
+    names = [a.name for a in node.names] if isinstance(node, ast.Import) else \
+        [node.module or ""] if isinstance(node, ast.ImportFrom) and not node.level else []
+    return any(n.split(".")[0] not in sys.stdlib_module_names for n in names if n)
+
+
+def _clock(tree: ast.Module, facts: Facts) -> None:
+    """Contract point 3: a module-level `NAME = time.monotonic()` (or perf_counter), before any third-party import,
+    read inside a function."""
+    seen_third_party = False
+    for node in tree.body:
+        if isinstance(node, (ast.Import, ast.ImportFrom)) and _third_party(node):
+            seen_third_party = True
+        elif isinstance(node, ast.Assign) and _is_clock(node.value) and not facts.start_clock:
+            names = [n for t in node.targets for n in _targets(t)]
+            if names:
+                facts.start_clock, facts.clock_late = names[0], seen_third_party
+    if facts.start_clock:
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if any(isinstance(n, ast.Name) and n.id == facts.start_clock and isinstance(n.ctx, ast.Load)
+                       for n in ast.walk(node)):
+                    facts.clock_used = True
+                    break
+
+
 def analyse(code: str) -> Facts:
     """Facts of parseable code (raises SyntaxError otherwise)."""
     tree = ast.parse(code)
     facts = Facts()
     _top_level(tree.body, facts)
+    _clock(tree, facts)
     for node in ast.walk(tree):
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "separate":
             facts.calls_separate = True
@@ -133,6 +171,24 @@ def contract_gaps(facts: Facts, *, needs_mip: bool) -> list[str]:
     if needs_mip and not facts.exports_model:
         gaps.append("The method builds an explicit MIP, but the MIP extension is incomplete; missing: "
                     + ", ".join(facts.missing_exports()) + ".")
+    gaps += clock_gaps(facts)
+    return gaps
+
+
+def clock_gaps(facts: Facts) -> list[str]:
+    """Contract point 3: the time budget is measured from process start."""
+    if not facts.start_clock:
+        return ["No module-level start clock: the module's first two lines must be `import time` and "
+                "`_START = time.monotonic()` (before every other import), and solve() must compute "
+                "deadline = _START + max(0.5 * time_limit_s, 0.9 * time_limit_s - 1.0) (contract point 3)."]
+    gaps = []
+    if facts.clock_late:
+        gaps.append(f"The start clock `{facts.start_clock}` is taken after a third-party import, so start-up and "
+                    "imports escape the time budget: take it right after `import time`, before every other import "
+                    "(contract point 3).")
+    if not facts.clock_used:
+        gaps.append(f"The start clock `{facts.start_clock}` is never read: compute the deadline from it in solve() "
+                    "(deadline = _START + max(0.5 * time_limit_s, 0.9 * time_limit_s - 1.0); contract point 3).")
     return gaps
 
 

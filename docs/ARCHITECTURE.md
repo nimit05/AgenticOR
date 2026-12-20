@@ -92,13 +92,15 @@ message). It never sees A1's formulation, A2's or A3's code, or the sealed stres
 For hoffman1993 the schema pass alone finds `has_base_constraints` (always false) and `base_constraints`
 (always null); nothing in `fora/` names a problem.
 
-**Generator contract 2** (`fora/instances.py`): the module declares `SIZE_MAX` (the largest realistic size it
-supports, as a multiple of the largest public instance) and `generate(seed, knobs)` with four independent axes
-and the features:
+**Generator contract 2** (`fora/instances.py`): the module declares `SIZE_MAX` (the largest realistic size, as a
+multiple of the largest public instance: it calibrates the size axis and is NOT a cap) and `generate(seed, knobs)`
+with four independent axes and the features. **No size cap** (the user's decision 4): a size level may exceed 1
+(beyond SIZE_MAX), `infra_genrunner` no longer clamps SIZE_MAX or refuses large instances, and a generator must honour
+any size; a case is valid at any size, and a solver that does not answer it in time scores 0 there, as on the site:
 
 | Knob | Meaning | Range |
 |---|---|---|
-| `size` | main dimensions as a multiple of the largest public instance | callers give a level in [0, 1]; the runner maps it to `SIZE_MAX ** level` |
+| `size` | main dimensions as a multiple of the largest public instance | callers give a level >= 0 (1 = SIZE_MAX, above 1 larger still); the runner maps it to `SIZE_MAX ** level` |
 | `density` | alternatives per element (choices per element, nonzeros, arcs per node) | [0, 1], 0.5 public-like |
 | `tightness` | slack of binding limits against the planted witness; 1 = barely feasible | [0, 1] |
 | `hardness` | decoys, near-ties, symmetry, scarce feasible completions | [0, 1] |
@@ -231,7 +233,7 @@ sections 3 and 5) separates development, ranking and final verification. Its dat
 | Minimum sizes | `[data.suites]` | 3 ordinary and 2 adversarial verified cases (one spare knob each), 2 final cases (+ 1 typical). A short suite is recorded `sufficient: false` (the comparison holds); an empty or short final suite holds C5 |
 | Freeze, retire, disclose | `_Run.validation_cases`, `close_suites`, `sync_decisions`, `Store.available` | Suites are drawn in baseline step 1 and frozen after A6's TRAIN is registered; a suite is handed to one comparison, retired after it (or when a state.json `decisions` entry lists it), and only then are its feasibility failures copied into regression. A used, retired, bound or overlapping suite is never handed out again: the next comparison draws a fresh one |
 | Label check | `suites.honest`, `_Run.labelled` | A scored case survives only as a member of a frozen, unretired suite of its kind whose input was never seen in an unscored role |
-| Checker cost | `instances.timed_check`, `checker_allowance`, `[data] checker_share` | Every generated witness is judged by the published checker within half its 120 s and 4 GB (measured; recorded per case); a case above it is drawn once more at a smaller size, then dropped, never left for C5. A checker failure on a contender's answer later is a defective test (store `defects`; C5 holds), never a solver failure |
+| Checker cost | `instances.timed_check`, `checker_allowance`, `[data] checker_share` (1.0) | A test-validity rule only (decision 4): a case whose witness the published checker cannot judge within ITS OWN limits (the sandbox's 120 s checker timeout and 4 GB, the most permissive setting) cannot serve as a measurement and is dropped (measured and recorded per case); it is never shrunk or redrawn smaller, so it is no size limit. A witness above the 16 MB solution limit is dropped by the same rule. A checker failure on a contender's answer later is a defective test (store `defects`; C5 holds), never a solver failure |
 | C5 | `_Run._release`, `_Run.final_stress`, `docker_gate.c5_cases`, `docker_gate.verdict` | See the C5 row of the checkpoint table |
 
 ## Section 4 · Independent checking
@@ -330,7 +332,8 @@ Data separation as enforced by the coordinator:
 | Rule | Code |
 |---|---|
 | Algorithms produced by the workflow | solver text only from model replies; `engine.compose` concatenates fixed hooks and loader. The loader runs inside `_fora_main()` and binds no module global: the earlier loader's `for _name in ...` replaced a solver's own `_name()` helper by a string at run time (found 2026-12-20: both regenerated hoffman1993 and wang2019_lmts solvers answered `{}` on every non-trivial instance through the loader, while solve() itself worked) |
-| Sandbox: no network, 2 vCPU, 4 GB, per-instance limit | `engine.run_case` (thread caps, memory rlimit and peak measurement, kill at the limit), `docker_gate.replay` at C5 |
+| Sandbox: no network, 2 vCPU, 4 GB, per-instance limit | `engine.run_case` (thread caps, memory rlimit and peak measurement, 1,024 open files, kill at the limit: a run still going at its limit is a TIMEOUT even if it wrote an answer, at any instance size), `docker_gate.replay` at C5 (read-only file system, 64 MB /tmp, 256 processes) |
+| When a solver must stop and answer (decision 4) | CONTRACTS.md generated-solver contract; `engine.time_budget` = max(0.5 L, 0.9 L - 1) from process start (8/53/269 s for 10/60/300 s); `a2_prompts.CONTRACT` points 3, 3a, 3b; `a1_prompts` and `Method.anytime` (required); `a2_static.clock_gaps` (module-level `_START = time.monotonic()` before third-party imports, read in a function); `a2_programmer.late_gaps` (a run past the deadline + 1 s is a gap) |
 | A public failure zeroes the problem | C5 gate: every public case natively and in Docker must pass before a release; a Docker sample of the fresh sealed final set must not crash or answer infeasibly either |
 | Stage 2 checkers private | A5's independent verifier and tests stay in the loop even with a published checker |
 

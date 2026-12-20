@@ -96,6 +96,19 @@ def _meta(reply: str) -> tuple[dict[str, str], str]:
             notes if isinstance(notes, str) else json.dumps(notes))
 
 
+def late_gaps(report: Report) -> list[str]:
+    """The time budget, checked on real runs (contract point 3): a run that answered but ended after the contract
+    deadline plus the exit allowance (engine.time_budget(limit) + engine.EXIT_ALLOWANCE_S, i.e. 90% of the limit)
+    leaves too little room on a larger instance or a slower machine."""
+    out = []
+    for r in report.results:
+        if r.status in RUNNABLE and r.limit and r.seconds > engine.time_budget(r.limit) + engine.EXIT_ALLOWANCE_S:
+            out.append(f'On "{r.case}" the program ended after {r.seconds:.1f} s of its {r.limit} s limit, past the '
+                       f"contract deadline ({engine.time_budget(r.limit):.0f} s from process start, then about "
+                       f"{engine.EXIT_ALLOWANCE_S:.0f} s to write and exit): stop by the deadline (contract point 3).")
+    return out
+
+
 def _run_first(problem: Problem, source: str, candidate_id: str, ctx: Context) -> Report:
     return engine.evaluate(source, [problem.public[0]], slug=problem.slug, python=ctx.python,
                            checker=problem.checker, workers=1, keep=ctx.run_dir / "solutions" / candidate_id)
@@ -152,7 +165,7 @@ def _attempt(reply: str, *, problem: Problem, formulation: Formulation, method: 
     result = report.results[0]
     if result.status not in RUNNABLE:
         return _Attempt(prompts.failure_message(result), candidate, report)
-    gaps = static.contract_gaps(facts, needs_mip=needs_mip)
+    gaps = static.contract_gaps(facts, needs_mip=needs_mip) + late_gaps(report)
     candidate.metrics = {"first_run": _first_run(result), "gaps": gaps,
                          "unmapped": [r.id for r in formulation.requirements if r.id not in mapping]}
     failures: list = []
@@ -160,6 +173,8 @@ def _attempt(reply: str, *, problem: Problem, formulation: Formulation, method: 
         gate_report, failures = _run_gate(problem, source, candidate.id, ctx, list(gate))
         candidate.metrics["gate"] = _gate_record(list(gate), gate_report, failures)
         report = Report(report.results + gate_report.results)
+        gaps += [g for g in late_gaps(gate_report) if g not in gaps]
+        candidate.metrics["gaps"] = gaps
     if failures:
         return _Attempt(prompts.gate_message(result, failures, gaps), candidate, report, True, len(failures))
     if not gaps:

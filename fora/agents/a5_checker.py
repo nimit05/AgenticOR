@@ -116,7 +116,7 @@ No printing, files, network or processes. Reply with one fenced python block con
 
 STRESS_PURPOSE = (
     "hard but feasible held-out stress instances for the final checks: far larger than the public ones (up to "
-    "the largest realistic size), tighter (resources and capacities close to binding, many competing choices, "
+    "the largest realistic size and beyond when asked: no size is too large), tighter (resources and capacities close to binding, many competing choices, "
     "few feasible alternatives), every optional constraint family of the statement present and active, and "
     "edge cases (extreme value ranges, ties); always return a planted feasible witness"
 )

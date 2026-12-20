@@ -416,8 +416,9 @@ class CoordinatorTests(unittest.TestCase):
 
 
 class CheckerCostTests(unittest.TestCase):
-    """A generated case is valid only if the published checker judges its witness within its allowance: measured
-    and recorded at generation; a case above it is shrunk once, then dropped, never left for C5."""
+    """Decision 4: checker cost is a test-validity rule only. A generated case is a valid measurement only if the
+    published checker judges its witness within the checker's own limits (measured and recorded at generation); a
+    case above them is dropped, never shrunk or redrawn smaller (no size cap)."""
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="fora-checker-cost-"))
@@ -431,25 +432,22 @@ class CheckerCostTests(unittest.TestCase):
             "    if len(instance['items']) > 150:\n        __import__('time').sleep(3)  # slow on large instances\n"))
         self.problem = problems.load(folder)
 
-    def test_a_case_the_checker_cannot_judge_in_time_is_shrunk_or_dropped_at_generation(self):
+    def test_the_allowance_is_the_checkers_own_limits_by_default(self):
+        ctx = make_ctx(None, tmp=self.tmp / "run")
+        self.assertEqual(instances.checker_allowance(ctx), (float(engine.CHECKER_TIMEOUT_S), float(engine.MEMORY_MB)))
+
+    def test_a_case_the_checker_cannot_judge_is_dropped_never_shrunk(self):
         ctx = make_ctx(None, tmp=self.tmp / "run", overrides={"data": {"checker_time_share": 1.0 / 120}})
         self.assertEqual(instances.checker_allowance(ctx)[0], 1.0)
         cases, found = instances.generate(self.problem, KNOB_GEN, ctx, kind=TRAIN, out_dir=self.tmp / "out", seed=3,
                                           knobs=[{"size": 1.0}, {"size": 0.0}])
-        self.assertEqual(sorted(c.name for c in cases), ["train-k0-3", "train-k1-4"])  # k0 drawn again, smaller
+        self.assertEqual([c.name for c in cases], ["train-k1-4"])  # the large case is dropped, not redrawn smaller
         records = instances.records(self.tmp / "out")
-        self.assertEqual(records["train-k0-3"]["shrunk_from"], 1.0)
-        self.assertLess(records["train-k0-3"]["levels"]["size"], 1.0)
+        self.assertNotIn("train-k0-3", records)
+        self.assertFalse(any("shrunk_from" in r for r in records.values()))
         self.assertTrue(all(c.expected["checker_seconds"] < 1.0 for c in cases))
-        self.assertTrue(all(records[c.name]["checker_seconds"] < 1.0 for c in cases))
-        self.assertTrue(any("above the allowance" in p and "drawn once more at a smaller size" in p for p in found))
-        # a generator whose every instance is too slow to check: nothing is kept, the problem says why
-        big = KNOB_GEN.replace('n = max(4, round(60 * knobs["size"]))', "n = 200")
-        cases, found = instances.generate(self.problem, big, ctx, kind=TRAIN, out_dir=self.tmp / "big", seed=5,
-                                          knobs=[{"size": 0.5}])
-        self.assertEqual(cases, [])
-        self.assertTrue(any("keep such instances smaller" in p for p in found))
-        self.assertTrue((self.tmp / "big" / "rejected").is_dir())
+        self.assertTrue(any("cannot serve as a measurement" in p and "not a size limit" in p for p in found))
+        self.assertTrue((self.tmp / "out" / "rejected").is_dir())
 
 
 class FeatureRecordTests(unittest.TestCase):

@@ -95,8 +95,9 @@ post_check = "public"
 [data]
 # Generated datasets (architecture section 7; amendment P0·3, dataset hygiene). Each entry is one case's difficulty
 # knobs, as LEVELS:
-#   size in [0, 1] -> 1 .. SIZE_MAX x the largest public instance (log scale; SIZE_MAX is declared by the
-#   generator: the largest realistic instance); density (choices per element), tightness (slack of binding
+#   size >= 0 -> SIZE_MAX ** size x the largest public instance (log scale; SIZE_MAX is declared by the generator:
+#   the largest realistic instance, level 1; NO size cap: a level above 1 asks for larger instances still, and a
+#   case is valid at any size: the solver must answer it feasibly within its time limit or score 0); density (choices per element), tightness (slack of binding
 #   limits: 1 = barely feasible) and hardness (decoys, near-ties, symmetry) in [0, 1], 0.5 ~ public-like;
 #   features = "all" (every optional field / constraint family active) | "none" (as in the public instances).
 # Roles and promotion weights: train (A6) A2-A4 diagnostics only, 0%; regression and C2 stress: A5's checks, 0%;
@@ -139,9 +140,11 @@ tiny_cases = 4                   # A5 hand-checkable cases
 # witnessed TRAIN cases with every optional feature active must get a feasible, non-empty answer from every A2
 # build and repair; they also run at C1 and C2. 0: off (A6 runs in the improve phase only).
 gate = 2
-# A generated case is kept only if the published checker judges its witness within this share of the checker's
-# 120 s limit and of its container's 4 GB (measured at generation, recorded per case; else shrunk once, then dropped).
-checker_share = 0.5
+# Checker cost, a TEST-VALIDITY rule only (never a size rule): a generated case whose witness the published checker
+# cannot judge within this share of ITS OWN limits (the sandbox's 120 s checker timeout and 4 GB) cannot serve as a
+# measurement and is dropped (measured at generation, recorded per case; never shrunk or redrawn smaller). 1.0: as
+# permissive as the checker's real limits allow.
+checker_share = 1.0
 
 [data.suites]
 # Pilot settings (amendment section 3), fixed before each experiment.

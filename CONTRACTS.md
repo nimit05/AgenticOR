@@ -80,14 +80,37 @@ helpers and optional keyword arguments.
 
 ## Generated solver contract (A2 writes it; A3 must preserve it)
 
+The competition's rules (frontieror-challenge.com/docs/main/submission-format and /scoring) decide when a solver
+must stop and answer: the limit is 10 s, 60 s or 5 min by the problem's time class, whatever the instance's size;
+"the sandbox stops the algorithm when it runs out", and "an algorithm still running at its time limit is stopped and
+the instance scores 0, even if it has already written a solution"; "give your algorithm a time budget a few seconds
+under `--time-limit`, write the solution file and exit" (`SANDBOX_TIMEOUT_S` equals `--time-limit`). Memory is 4 GB
+with no swap (going over ends the run), the solution file at most 16 MB, 256 processes and threads, 1,024 open
+files; only /work/out and /tmp (64 MB) are writable.
+
 A solver body is Python source that:
 
 - defines `solve(instance: dict, time_limit_s: int) -> dict` returning the solution-schema object with a
   numeric `objective_value` recomputed from the returned decisions (the checker rejects a mismatch);
 - has no `__main__` block, CLI, file or network access (the fixed loader is appended by `engine.compose`);
-- keeps one monotonic deadline from the start of `solve`: finish by `time_limit_s - max(3, 0.15 * time_limit_s)`
-  (imports and output count), returns the best feasible solution found so far, and never raises: every
-  phase is guarded and a feasible fallback is kept throughout;
+- **keeps a time budget measured from process start**: its first two lines are `import time` and
+  `_START = time.monotonic()`, before every other import (so the clock covers interpreter start-up, imports and
+  reading the instance), and `solve` stops improving and returns by
+  `deadline = _START + max(0.5 * time_limit_s, 0.9 * time_limit_s - 1.0)` (`fora.engine.time_budget`:
+  10 s -> 8 s, 60 s -> 53 s, 300 s -> 269 s); the rest of the limit is for writing the answer and exiting.
+  Why this formula: 5% of the limit is the comparison's runtime-margin gate (`[selection] min_margin`); 1 s covers
+  what no deadline check inside `solve` controls (start-up before the first line, writing up to 16 MB, interpreter
+  exit); another 5% covers the overrun of the last step, which grows with the limit (a MIP or CP-SAT call given the
+  remaining time returns late, a move started just before the deadline, timer noise on 2 shared vCPUs); for the
+  10 s class this is 2 s, "a few seconds"; the floor of half the limit keeps reduced screen limits positive;
+- **is anytime at any size**: there is no size cap; it reaches a feasible answer first with a construction whose
+  cost grows (near) linearly with the instance, then improves while time remains, keeping the best feasible
+  solution, so that every instance, however large, is answered before the deadline. Expensive parts are bounded by
+  the time left (solver time limits, sampling, decomposition, skipping a model that would not finish); an answer is
+  never skipped because an instance is large. A1's methods state this (`Method.anytime`, required);
+- **exits cleanly**: `solve` returns one dict, the loader writes it once and the process exits with code 0; it
+  stays under 4 GB, keeps the answer under 16 MB, and writes no files. It returns the best feasible solution
+  found so far and never raises: every phase is guarded and a feasible fallback is kept throughout;
 - **is feasibility-first**: it always writes a schema-valid answer within the limit, and its first phase
   obtains a feasible solution by a construction that honours **every** hard constraint family of the
   statement, optional ones included (flags, nullable blocks, side or base constraints that the public
@@ -102,7 +125,15 @@ A solver body is Python source that:
   official image; `scipy.optimize.milp` uses its own bundled HiGHS and is fine with either);
 - marks the parts worth evolving with `# EVOLVE-BLOCK-START` / `# EVOLVE-BLOCK-END` (one or more blocks).
   Input parsing, output reconstruction, feasibility validation and objective recomputation stay OUTSIDE
-  the blocks.
+  the blocks (the start clock too).
+
+Checks: `a2_static.clock_gaps` (no module-level monotonic start clock, one taken after a third-party import, or one
+never read) and `a2_programmer.late_gaps` (a run that answered but ended after `time_budget(limit)` + 1 s, i.e. 90% of
+the limit, on the first public case or a gate case) are contract gaps A2 repairs while its budget allows. The
+evaluation is the sandbox's: the engine times the whole process and a run still going at its limit is a TIMEOUT
+(score 0, a feasibility failure on a known-feasible case) even if it wrote an answer, at any instance size; it caps
+memory (4 GB), open files (1,024) and the answer (16 MB); the Docker replay at C5 adds the read-only file system,
+the 64 MB /tmp and the 256-process limit; the comparison requires 5% of the limit unused on every timed run.
 
 **MIP-based solvers** (`Method.uses_mip`) must also define, so that A4 and A5 can work with the model:
 
@@ -168,9 +199,12 @@ objective is the case's common reference, fixed when the suite is frozen, before
 retires after one comparison (or a state.json `decisions` entry listing its id) and a final suite after its C5
 decision; only then are its feasibility failures disclosed as `regression` cases, and the next comparison draws a
 fresh suite. The suite store (`state/suites/<slug>/`) rejects any input seen before under another name, key order
-or list order, in any role, run or track. A generated case is kept only if the published checker judges its
-witness within `[data] checker_share` of its time limit and memory (measured at generation). Fixed references for
-the other cases are the frozen baseline's objectives on each case (set at C2).
+or list order, in any role, run or track. **No size cap**: a generated case is valid at any size (the size level
+has no upper bound; a level above 1 asks for more than the generator's SIZE_MAX, which only calibrates the axis).
+The checker-cost rule is a test-validity rule only: a case whose witness the published checker cannot judge within
+its own limits (120 s, 4 GB; `[data] checker_share = 1.0`) cannot serve as a measurement and is dropped, never
+shrunk or redrawn smaller; so is a case whose witness exceeds the 16 MB solution limit. Fixed references for the
+other cases are the frozen baseline's objectives on each case (set at C2).
 Only `validation` (70%) and `adversarial_validation` (30%) cases are scored, against their witness objectives
 (`fora.selection.head_to_head`, amendment section 4); every other kind is a weight-0 feasibility gate.
 

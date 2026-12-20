@@ -117,8 +117,10 @@ A case solved in a small fraction of the time limit at exactly the witness objec
 about difficulty: the planted solution is probably forced or obvious (unique feasible completion, witness =
 cheapest choice per element, an integral relaxation). Bigger files alone rarely help; change the STRUCTURE.
 
-Propose up to {n} new knob settings most likely to defeat the solver. Knobs are LEVELS: size in [0, 1] maps to
-1 .. SIZE_MAX times the largest public instance on a log scale; density, tightness and hardness are in [0, 1];
+Propose up to {n} new knob settings most likely to defeat the solver. Knobs are LEVELS: size >= 0 maps to
+SIZE_MAX ** size times the largest public instance (log scale; 1 = SIZE_MAX, the largest realistic size; above 1
+is larger still: there is no size cap, and the solver must still answer any size feasibly in time); density,
+tightness and hardness are in [0, 1];
 features is "all" or "none". Escalate the axes that hurt it and combine them; avoid settings that only repeat
 an outcome you already saw. You may also return a revised generator that adds a NEW difficulty mechanism the
 current one lacks (same contract: SIZE_MAX, generate(seed, knobs), a planted witness for every case), for

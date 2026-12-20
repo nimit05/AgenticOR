@@ -6,9 +6,11 @@ Owner: INFRA agent.
 
 jobs.json is [{"name": str, "seed": int, "scale": float}, ...] (contract 1: generate(seed, scale)) or
 [{"name": str, "seed": int, "levels": {"size": level, "density": d, "tightness": t, "hardness": h,
-"features": ...}}, ...] (contract 2: generate(seed, knobs)). For contract 2 the size level in [0, 1] becomes
-the multiplier SIZE_MAX ** level (SIZE_MAX is the module's constant, clamped to [1, 1000]; default 4); a
-module whose second parameter is not named knobs/params/spec gets that multiplier as a plain scale.
+"features": ...}}, ...] (contract 2: generate(seed, knobs)). For contract 2 the size level (any level >= 0: 1 is
+SIZE_MAX, above 1 is larger still) becomes the multiplier SIZE_MAX ** level (SIZE_MAX is the module's constant,
+at least 1; default 4). There is NO size cap: SIZE_MAX calibrates the size axis, and an instance of any size is
+written (the generator's own time and the helper's memory are its only bounds). A module whose second parameter is
+not named knobs/params/spec gets that multiplier as a plain scale.
 
 For each job it writes <out_dir>/<name>.json (the instance), <name>.witness.json (when a witness is
 returned) and <name>.status.json ({"ok", "error", "seconds", "witness", "bytes", "deterministic", "knobs",
@@ -24,8 +26,7 @@ import sys
 import time
 import traceback
 
-MAX_BYTES = 64 * 1024 * 1024  # a generated instance larger than this is refused
-SIZE_MAX_DEFAULT, SIZE_MAX_CAP = 4.0, 1000.0
+SIZE_MAX_DEFAULT = 4.0  # no cap on SIZE_MAX, on the size level or on the instance's bytes (a case is valid at any size)
 AXES = ("density", "tightness", "hardness")
 
 
@@ -57,7 +58,7 @@ def _size_max(namespace: dict) -> float:
         value = float(value)
     except (TypeError, ValueError):
         return SIZE_MAX_DEFAULT
-    return min(SIZE_MAX_CAP, max(1.0, value)) if value == value else SIZE_MAX_DEFAULT
+    return max(1.0, value) if value == value and value != float("inf") else SIZE_MAX_DEFAULT
 
 
 def _knobs(job: dict, size_max: float) -> dict | None:
@@ -65,7 +66,7 @@ def _knobs(job: dict, size_max: float) -> dict | None:
     levels = job.get("levels")
     if levels is None:
         return None
-    level = min(1.0, max(0.0, float(levels.get("size", 0.0))))
+    level = max(0.0, float(levels.get("size", 0.0)))  # no upper bound: above 1 asks for more than SIZE_MAX
     knobs = {"size": round(size_max ** level, 4)}
     for axis in AXES:
         knobs[axis] = round(min(1.0, max(0.0, float(levels.get(axis, 0.5)))), 4)
@@ -101,8 +102,6 @@ def _run(generate, job: dict, knobs: dict | None = None) -> tuple[str, str | Non
         witness_text = None if witness is None else _dump(witness)
     except ValueError as error:  # NaN or infinity
         raise ValueError(f"the output is not valid JSON ({error}); NaN and infinity are not allowed") from None
-    if len(text) > MAX_BYTES:
-        raise ValueError(f"the instance is {len(text) // 2**20} MB; keep it under {MAX_BYTES // 2**20} MB")
     measures = result.get("measures")
     if not isinstance(measures, dict):
         measures = None
