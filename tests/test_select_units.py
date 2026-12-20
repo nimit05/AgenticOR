@@ -356,6 +356,12 @@ class ReleaseLedgerTests(unittest.TestCase):
         self.assertIn("current is now v1", text)
         self.assertIn("adopted as v3 (kept_out)", text)
         self.assertEqual(release.pointer(s, "alpha").read_text(), "print(1)\n")
+        # a kept-out version put in front by hand supersedes the current one, which stays a rollback target
+        release.rollback(s, "alpha", to="v3", why="manual", actor="cli")
+        self.assertEqual(release.get(s, "alpha", "v1")["status"], "superseded")
+        self.assertEqual(release.rollback(s, "alpha", why="back")["version"], "v1")
+        self.assertEqual(release.get(s, "alpha", "v3")["status"], "rolled_back")
+        self.assertEqual(release.pointer(s, "alpha").read_text(), "print(1)\n")
 
 
 class PipelineTests(unittest.TestCase):

@@ -221,8 +221,9 @@ def _previous(ledger: dict) -> str | None:
 def rollback(settings, slug: str, *, why: str, to: str | None = None, actor: str = "coordinator",
              expected: str | None = None) -> dict:
     """Make an earlier verified version current again (the previous current one by default) and mark the
-    current one rolled back. Raises NoTarget when there is none. `expected`: roll back only from this
-    version (another process may have moved on)."""
+    current one rolled back. With `to` naming a verified version that was never current (kept out), it is put
+    in front by hand and the current one is marked superseded. Raises NoTarget when there is no target.
+    `expected`: roll back only from this version (another process may have moved on)."""
     with locked(settings, slug):
         ledger = load(settings, slug)
         if expected is not None and ledger["current"] != expected:
@@ -236,14 +237,17 @@ def rollback(settings, slug: str, *, why: str, to: str | None = None, actor: str
         if sha256(data) != entry["sha256"]:
             raise NoTarget(f"{slug}: the stored bytes of {target} do not match its recorded hash")
         old = _entry(ledger, ledger["current"])
-        if old is not None:
-            old["status"] = "rolled_back"
-            old["rolled_back"] = {"time": _now(), "why": why, "actor": actor, "to": target}
+        back = target in ledger["lineage"]  # it was current before: a rollback; else a verified kept-out version
+        if old is not None:              # is put in front by hand, and the old one is superseded, not condemned
+            old["status"] = "rolled_back" if back else "superseded"
+            old["rolled_back" if back else "superseded_by"] = (
+                {"time": _now(), "why": why, "actor": actor, "to": target} if back else target)
         entry["status"] = "current"
         ledger["current"] = target
         ledger["lineage"].append(target)
         _write(pointer(settings, slug), data)
-        _event(ledger, "rollback", version=target, replaces=old["version"] if old else None, why=why, actor=actor)
+        _event(ledger, "rollback" if back else "promote", version=target, replaces=old["version"] if old else None,
+               why=why, actor=actor)
         _save(settings, slug, ledger)
     return entry
 
