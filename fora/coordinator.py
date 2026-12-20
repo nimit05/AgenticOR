@@ -176,6 +176,7 @@ class _Run:
         self.profiles: dict[str, dict] = {}  # variant -> fora.selection.profile() of the last comparison
         self.anchor = None  # (variant, candidate id, sha256 of its composed source) of the last comparison
         self.extra_repeats = 0  # reruns per contender added when a search leaves time unused
+        self.measured: dict[str, float] = {}  # case -> the frozen baseline's seconds in the reference run
 
     # ----------------------------------------------------------------- records
 
@@ -265,6 +266,14 @@ class _Run:
 
     def estimate(self, cases: list[Case]) -> float:
         return sum(c.time_limit + 5 for c in cases) / max(1, self.ctx.workers) + 15
+
+    def expect(self, cases: list[Case]) -> float:
+        """Expected time of a comparison stage: 1.5 x the frozen baseline's measured time on each case (the
+        reference run), capped at the limit, else the limit. A slower challenger is skipped by need(), never
+        waited for past the deadline; a solver that stops in a second no longer reserves its full limits."""
+        seen = self.measured
+        return sum(min(c.time_limit, 1.5 * seen[c.name]) + 5 if c.name in seen else c.time_limit + 5
+                   for c in cases) / max(1, self.ctx.workers) + 15
 
     def need(self, stage: str, seconds: float) -> None:
         left = self.ctx.budget.remaining_s()
@@ -779,6 +788,7 @@ class _Run:
         self.need("references", self.estimate(reference_cases))
         report = self.evaluate(base, reference_cases, "reference")
         references = report.objectives()
+        self.measured = {r.case: r.seconds for r in report.results if r.ok}
         known = {r.case: [r.solution] for r in report.results if r.ok and r.solution}
         self.st["references"] = references
         self.st["known"] = known
@@ -935,8 +945,8 @@ class _Run:
         sealed = list(self.kit.stress) if policy.sealed and self.kit else []
         screen = selection.screen_cases(list(cases), policy)
         subset = selection.repeat_subset(list(cases), policy)
-        full = self.estimate([*cases, *sealed]) + policy.repeats * (self.estimate(subset) if subset else 0)
-        return ((1 + policy.max_challengers) * (self.estimate(screen) if screen else 0)
+        full = self.expect([*cases, *sealed]) + policy.repeats * (self.expect(subset) if subset else 0)
+        return ((1 + policy.max_challengers) * (self.expect(screen) if screen else 0)
                 + (1 + policy.finalists) * full + DECISION_ALLOWANCE_S)
 
     def a3_rounds(self, base: Candidate, cases: list[Case], refs: dict, iterations: int, window: float) -> list[Candidate]:
@@ -1144,7 +1154,7 @@ class _Run:
         finalists = list(challengers)
         cheap = selection.screen_cases(list(cases), policy) if challengers else []
         if cheap:
-            self.need("screen", self.estimate(cheap) * (1 + len(challengers)))
+            self.need("screen", self.expect(cheap) * (1 + len(challengers)))
             anchor_screen = self.evaluate(contenders[anchor_name], cheap, "screen")
             for name in challengers:
                 report = self.evaluate(contenders[name], cheap, "screen")
@@ -1164,7 +1174,7 @@ class _Run:
         for name in [anchor_name, *finalists]:
             cand = contenders[name]
             try:
-                self.need(f"compare {name}", self.estimate(full_cases) + repeats * self.estimate(subset))
+                self.need(f"compare {name}", self.expect(full_cases) + repeats * self.expect(subset))
             except BudgetExceeded as error:
                 if name == anchor_name:
                     raise
