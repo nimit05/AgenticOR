@@ -24,18 +24,21 @@ Improve phase:
      else its budget goes to A3). A4's best module is certified; A5 reviews each family's argument.
   9. Four-way comparison on identical cases, seeds and limits, from a clean state: B, H, C, HC (A2
      checks compatibility; incompatible combinations are skipped with the reason).
- 10. Choose: correctness first (unresolved failures, invalid cuts, missing outputs, failed public cases
-     excluded), then quality vs the fixed references, reliability (timeouts, peak memory, worst
-     regressions; failures counted), full deadline; A5 reviews suspicious gains and the proposed winner
-     (C3/C4). A rejected candidate never overwrites the incumbent. Record why.
+ 10. Choose (fora.selection): a progressive head-to-head against the incumbent (screen at reduced limits,
+     then full limits with the sealed C2 set and reruns); feasibility gates first (public, sealed,
+     known-feasible cases in every run, runtime margin), then the weighted mean gain above the threshold and
+     the run-to-run noise, no large per-case drop; ranking by mean, worst case, margin; A5 reviews the
+     proposed winner (C3/C4). A rejected candidate never overwrites the incumbent. Record why.
  11. C5 release: clean rerun of the exact package on the public cases and a FRESH sealed final stress set
      (never C2's), Docker replay of the public cases plus a sample of that set, dependency check. Failure ->
-     revert to the last verified version.
+     revert to the last verified version. A pass enters the release ledger (fora.release); it replaces the
+     published version only after winning a head-to-head against it, and is rolled back when the post-release
+     check of the submitted file fails.
 Stopping: deadline near -> stop generating and verify the incumbent; no baseline -> record unresolved.
 
 Time: one wall-clock budget per problem (budget.compute_minutes) spans both phases. Only time spent inside
-a phase counts (state.json "clock"), so a problem waiting for the other problems' baseline pass keeps its
-improvement time. Development stages stop `final_testing_minutes` before the deadline so C5 always has
+a phase counts (state.json "clock"). When A3 stops early with budget left, fora.plateau decides: restart,
+restart on harder training cases, or stop (recorded). Development stages stop `final_testing_minutes` before the deadline so C5 always has
 its reserve; the search stage also leaves room for the four-way comparison.
 """
 
@@ -56,8 +59,9 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 
-from fora import config, coverage, docker_gate, engine, instances
+from fora import config, coverage, docker_gate, engine, evolve_store, instances, plateau, selection
 from fora import problem as problem_loader
+from fora import release as releases
 from fora.agents import a1_formulation as a1
 from fora.agents import a2_programmer as a2
 from fora.agents import a3_evolution as a3
@@ -66,8 +70,7 @@ from fora.agents import a5_checker as a5
 from fora.agents import a6_adversary as a6
 from fora.types import (CRASH, HOLD, INVALID_JSON, MEMORY, NO_OUTPUT, PASS, PUBLIC, REGRESSION, REVISE, STRESS,
                         TIMEOUT, TINY, TOO_LARGE, TRAIN, VALIDATION, Budget, BudgetExceeded, Candidate, Case,
-                        Context, Finding, Formulation, Kit, Method, Problem, Report, Review, digest,
-                        score)
+                        Context, Finding, Formulation, Kit, Method, Problem, Report, Review, digest)
 
 STATE = "state.json"
 KIT = "a5_private/coordinator-kit.json"  # the coordinator's copy of A5's kit (holds the private stress cases)
@@ -76,6 +79,9 @@ MISSING = frozenset({CRASH, TIMEOUT, MEMORY, NO_OUTPUT, INVALID_JSON, TOO_LARGE}
 REVIEW_TRIES = 2
 SEARCH_MIN_S = 120  # a search window shorter than this is not worth starting
 DECISION_ALLOWANCE_S = 600  # certification, integration and reviews after the searches
+# Knob levels of the harder TRAIN cases made after a flat A3 search (fora.toml [plateau] harder overrides).
+HARDER = [{"size": 0.8, "density": 0.8, "tightness": 0.95, "hardness": 0.9, "features": "all"},
+          {"size": 1.0, "density": 0.6, "tightness": 0.85, "hardness": 0.8, "features": "all"}]
 
 
 # ---------------------------------------------------------------------------------------- state files
@@ -166,6 +172,10 @@ class _Run:
         self.reports: dict[str, Report] = {}
         self.selection: list[Case] = []
         self.module = None
+        self.policy = selection.Policy.from_settings(ctx.settings)
+        self.profiles: dict[str, dict] = {}  # variant -> fora.selection.profile() of the last comparison
+        self.anchor = None  # (variant, candidate id, sha256 of its composed source) of the last comparison
+        self.extra_repeats = 0  # reruns per contender added when a search leaves time unused
 
     # ----------------------------------------------------------------- records
 
@@ -271,8 +281,8 @@ class _Run:
 
     # ----------------------------------------------------------------- evaluation and reviews
 
-    def evaluate(self, cand: Candidate, cases: list[Case], label: str) -> Report:
-        source = engine.compose(cand.solver, cand.strengthening)
+    def evaluate(self, cand: Candidate, cases: list[Case], label: str, seed: int | None = None) -> Report:
+        source = engine.compose(cand.solver, cand.strengthening, seed=seed)
         keep = self.ctx.run_dir / "solutions" / cand.id / label
         report = engine.evaluate(source, cases, slug=self.p.slug, python=self.ctx.python, checker=self.p.checker,
                                  workers=self.ctx.workers, keep=keep)
@@ -435,8 +445,9 @@ class _Run:
         if self.full is not None:
             self.ctx.budget.deadline = self.full
         if self.st["status"] == "running":
-            self.st["status"] = ("released" if (self.st.get("incumbent") or {}).get("released")
-                                 else "verified" if self.st.get("incumbent") else "unresolved")
+            inc = self.st.get("incumbent") or {}
+            self.st["status"] = ("released" if inc.get("released") and inc.get("published", True)
+                                 else "verified" if inc else "unresolved")
         self.save()
 
     def baseline_phase(self) -> dict:
@@ -880,8 +891,8 @@ class _Run:
                 budget.calls["a3"] += spare
                 budget.calls["a4"] = budget.used.get("a4", 0)
             self.event("A4", "not applicable", why=f"no MIP model export / cut hook; A3 gets {iterations3} iterations")
-        # Leave room for the comparison of up to four variants and the decisions after the searches.
-        reserve = 4 * self.estimate(selection) + DECISION_ALLOWANCE_S
+        # Leave room for the progressive comparison (screen, full runs, reruns) and the decisions afterwards.
+        reserve = self.compare_reserve(selection)
         window = ctx.budget.remaining_s() - reserve
         if window < SEARCH_MIN_S:
             self.event("search", "skipped", why=f"{max(window, 0):.0f} s for searches after reserving the comparison")
@@ -892,8 +903,7 @@ class _Run:
         evolved, modules = [], []
         try:
             with ThreadPoolExecutor(max_workers=2) as pool:
-                f3 = pool.submit(a3.evolve, self.p, base, self.reviewed, cases, refs, ctx,
-                                 out_dir=ctx.run_dir / "evolution", iterations=iterations3)
+                f3 = pool.submit(self.a3_rounds, base, cases, refs, iterations3, window)
                 f4 = pool.submit(a4.research, self.p, self.reviewed, base, cases, refs, known, ctx,
                                  out_dir=ctx.run_dir / "research", iterations=iterations4) if applicable else None
                 for name, future in (("A3", f3), ("A4", f4)):
@@ -917,6 +927,110 @@ class _Run:
             self.store(cand)
         self.event("search", "done", why=f"A3 {len(evolved)} candidates, A4 {len(modules)} modules")
         return evolved, modules
+
+    def compare_reserve(self, cases: list[Case]) -> float:
+        """Time the progressive comparison may need: every challenger screened, the anchor and the finalists
+        run in full (with the sealed set) and rerun on the variability subset, then the decisions."""
+        policy = self.policy
+        sealed = list(self.kit.stress) if policy.sealed and self.kit else []
+        screen = selection.screen_cases(list(cases), policy)
+        subset = selection.repeat_subset(list(cases), policy)
+        full = self.estimate([*cases, *sealed]) + policy.repeats * (self.estimate(subset) if subset else 0)
+        return ((1 + policy.max_challengers) * (self.estimate(screen) if screen else 0)
+                + (1 + policy.finalists) * full + DECISION_ALLOWANCE_S)
+
+    def a3_rounds(self, base: Candidate, cases: list[Case], refs: dict, iterations: int, window: float) -> list[Candidate]:
+        """A3's search, then the plateau decision on its unused budget (fora.plateau): restart from the best
+        program with a new seed, restart on harder TRAIN cases, or stop (spare time to selection). Every
+        decision is recorded. Returns every round's candidates, the latest round first."""
+        ctx = self.ctx
+        found = list(a3.evolve(self.p, base, self.reviewed, cases, refs, ctx, out_dir=ctx.run_dir / "evolution",
+                               iterations=iterations) or [])
+        out, restarts, harder = ctx.run_dir / "evolution", 0, 0
+        cases, refs = list(cases), dict(refs)
+        while True:
+            info = plateau.assess(evolve_store.read_json(out / "result.json"))
+            decision = plateau.decide(info, left_s=ctx.budget.remaining_s(), window_s=window,
+                                      calls_left=ctx.budget.left("a3"), restarts=restarts,
+                                      max_restarts=int(selection.section(ctx.settings, "plateau").get("restarts", 2)),
+                                      patience=int(self.b.get("patience", 6)), iterations=iterations,
+                                      harder_possible=self.generator_code() is not None, harder_done=harder > 0)
+            with self.lock:
+                self.st.setdefault("search_decisions", []).append(
+                    {"time": _now(), "search": "A3", "round": restarts, "folder": str(out.relative_to(ctx.run_dir)),
+                     "facts": {k: info[k] for k in ("status", "stop", "levels", "seed", "best", "flat", "evaluated",
+                                                    "screened_out", "children", "calls")}} | decision)
+            self.event("A3", f"plateau decision: {decision['action']}", why=decision["why"])
+            if decision["action"] == "stop":
+                if decision.get("spare"):
+                    self.extra_repeats = 1
+                return found
+            restarts += 1
+            seed = found[0] if found else base
+            if decision["action"] == "harder":
+                harder += 1
+                try:
+                    made, more = self.harder_cases(harder, base)
+                except BudgetExceeded as error:
+                    self.event("A3", "plateau decision: stop", why=f"no time for harder cases: {error}")
+                    return found
+                if not made:
+                    self.event("A3", "plateau decision: stop", why="no harder training case could be made")
+                    return found
+                cases, refs = cases + made, refs | more
+            out = ctx.run_dir / "evolution" / f"restart-{restarts}"
+            try:
+                new = list(a3.evolve(self.p, seed, self.reviewed, cases, refs, ctx, out_dir=out,
+                                     iterations=int(decision["iterations"]), seed_offset=restarts,
+                                     start_level=decision.get("level")) or [])
+            except BudgetExceeded as error:
+                self.event("A3", "restart stopped", why=str(error))
+                return found
+            known = {c.id for c in new}
+            found = new + [c for c in found if c.id not in known]
+
+    def generator_code(self) -> str | None:
+        """A6's current generator (revised by the adversarial loop, else the TRAIN generator), if any."""
+        for path in (self.ctx.run_dir / "cases" / "adversarial" / "generator.py",
+                     self.ctx.run_dir / "cases" / "train" / "generator.py"):
+            if path.is_file():
+                return path.read_text()
+        return None
+
+    def harder_cases(self, k: int, base: Candidate) -> tuple[list[Case], dict]:
+        """Harder TRAIN cases from A6's generator (no model call; [plateau] harder knobs), disjoint from every
+        other dataset, with the frozen baseline's objectives as their references. Search only."""
+        code = self.generator_code()
+        if code is None:
+            return [], {}
+        knobs = list(selection.section(self.ctx.settings, "plateau").get("harder") or HARDER)
+        seed = int(digest(f"{self.p.slug}/{self.ctx.run_dir.name}"), 16) % 1_000_000
+        made, problems = instances.generate(self.p, code, self.ctx, kind=TRAIN, knobs=knobs,
+                                            out_dir=self.ctx.run_dir / "cases" / f"train-hard{k}",
+                                            seed=a6.SEEDS["train"] + 500_000 * k + seed, prefix=f"train-hard{k}")
+        stored = self.st.get("cases") or {}
+        others = [*self.p.public, *self.kit.tiny, *self.kit.regression, *self.kit.stress,
+                  *[Case.from_dict(c) for kind in (TRAIN, VALIDATION) for c in stored.get(kind, [])]]
+        made, dropped = _disjoint(made, others)
+        made = [c for c in made if (c.expected or {}).get("feasible") is not False]
+        if not made:
+            self.event("A6", "harder cases failed", why="; ".join(problems[:3]) or f"dropped {dropped}")
+            return [], {}
+        self.need("references (harder cases)", self.estimate(made))
+        report = self.evaluate(base, made, f"reference-hard{k}")
+        refs = report.objectives()
+        with self.lock:
+            self.st["references"] = dict(self.st.get("references") or {}) | refs
+            self.st["known"] = dict(self.st.get("known") or {}) | {
+                r.case: [r.solution] for r in report.results if r.ok and r.solution}
+            cases = self.st.setdefault("cases", {})
+            cases[TRAIN] = list(cases.get(TRAIN, [])) + [c.to_dict() for c in made]
+            datasets = self.st.setdefault("datasets", {})
+            datasets[f"train_hard{k}"] = _dataset("A6 generator (no model call)",
+                                                  "harder A3 training cases after a flat search", made)
+        self.event("A6", "harder training cases", why=f"{len(made)} case(s) {[c.name for c in made]}, "
+                   f"{len(refs)} with a baseline objective" + (f"; generator problems: {problems[:2]}" if problems else ""))
+        return made, refs
 
     def admit(self, base: Candidate, modules: list, known: dict):
         """Certify A4's modules (best first) on small cases; A5 reviews the proof of each family left open.
@@ -973,13 +1087,21 @@ class _Run:
 
     def compare(self, base: Candidate, incumbent: Candidate, evolved: list[Candidate], module,
                 cases: list[Case], references: dict) -> list[dict]:
-        """B, H, C, HC (and the incumbent I when it is not the baseline) on identical cases and limits; each
-        run in fresh temporary folders. Skipped combinations keep their reason."""
-        variants: list[tuple[str, Candidate | None, str | None]] = [("B", base, None)]
-        if incumbent.id != base.id:
-            variants.append(("I", incumbent, None))
-        h = evolved[0] if evolved else None
+        """Head-to-head of every challenger with the anchor (the incumbent I, or the frozen baseline B when it
+        is the incumbent) on identical cases, limits and repeats, progressively (fora.selection): a screen at
+        reduced limits on cheap cases, then the full evaluation of the best `finalists` survivors and the anchor
+        (the sealed C2 stress set joins as a feasibility gate) with reruns of a variability subset. B (when it
+        is not the anchor), every A3 candidate (H, H2, ...), C and HC challenge; skipped, screened-out and
+        out-of-time variants keep their reason."""
+        policy, direction = self.policy, self.p.direction
+        anchor_name = "I" if incumbent.id != base.id else "B"
+        variants: list[tuple[str, Candidate | None, str | None]] = [(anchor_name, incumbent, None)]
+        if anchor_name == "I":
+            variants.append(("B", base, None))
+        hs = list(evolved)[:policy.max_challengers]
+        h = hs[0] if hs else None
         variants.append(("H", h, None if h else "A3 found no candidate better than the baseline on training"))
+        variants += [(f"H{k + 2}", cand, None) for k, cand in enumerate(hs[1:])]
         if module is None:
             why = "no admitted A4 module" if a4_applicable_safe(base) else "A4 not applicable to the baseline"
             variants += [("C", None, why), ("HC", None, why)]
@@ -991,81 +1113,117 @@ class _Run:
             else:
                 hc, why = self.integrate(h, module)
                 variants.append(("HC", hc, None if hc else f"incompatible: {why}"))
+        sealed_cases = list(self.kit.stress) if policy.sealed and self.kit else []
+        sealed = {c.name for c in sealed_cases}
+        full_cases = [*cases, *sealed_cases]
         known_feasible = set(references) | {c.name for c in cases if c.kind == REGRESSION and
                                             (c.expected or {}).get("feasible") is not False} \
-            | {c.name for c in cases if c.kind == TINY and (c.expected or {}).get("feasible") is True}
-        rows, reports = [], {}
+            | {c.name for c in full_cases if c.kind in (TINY, STRESS) and (c.expected or {}).get("feasible") is True}
+        rows, contenders = [], {}
         for name, cand, skipped in variants:
             if cand is None:
                 rows.append({"variant": name, "candidate": None, "skipped": skipped})
                 self.event("compare", f"{name} skipped", why=skipped)
                 continue
-            try:
-                self.need(f"compare {name}", self.estimate(cases))
-            except BudgetExceeded as error:
-                if name in ("B", "I"):
-                    raise
-                rows.append({"variant": name, "candidate": cand.id, "skipped": f"no time: {error}"})
-                self.event("compare", f"{name} skipped", why=str(error))
+            if any(c.id == cand.id for c in contenders.values()):
+                rows.append({"variant": name, "candidate": cand.id, "skipped": "same solver as another variant"})
                 continue
-            reports[name] = self.evaluate(cand, cases, "compare")
-            rows.append({"variant": name, "candidate": cand.id, "origin": cand.origin, "skipped": None,
-                         "report": f"solutions/{cand.id}/compare.json", "_cand": cand})
-        anchor = reports.get("I") or reports["B"]
+            contenders[name] = cand
+            rows.append({"variant": name, "candidate": cand.id, "origin": cand.origin, "skipped": None, "_cand": cand})
+        challengers = [n for n in contenders if n != anchor_name]
+        if not challengers:  # nothing to compare: the anchor's runs would decide nothing
+            self.reports, self.selection, self.module, self.profiles = {}, list(cases), module, {}
+            self.anchor = None
+            self.comparison = {"time": _now(), "anchor": anchor_name, "rows": rows, "references": references,
+                               "threshold": policy.threshold, "per_case": {},
+                               "note": "no challenger reached the comparison; the incumbent was not rerun"}
+            self.save_comparison()
+            return rows
+        # Stage 1: screen on cheap cases at reduced limits.
+        screens: dict[str, dict] = {}
+        finalists = list(challengers)
+        cheap = selection.screen_cases(list(cases), policy) if challengers else []
+        if cheap:
+            self.need("screen", self.estimate(cheap) * (1 + len(challengers)))
+            anchor_screen = self.evaluate(contenders[anchor_name], cheap, "screen")
+            for name in challengers:
+                report = self.evaluate(contenders[name], cheap, "screen")
+                screens[name] = selection.screen_verdict(report, anchor_screen, cheap, known_feasible=known_feasible,
+                                                         direction=direction, policy=policy)
+            passed = sorted((n for n in challengers if screens[n]["passed"]), key=lambda n: -screens[n]["mean"])
+            finalists = passed[:policy.finalists]
+            for name in passed[policy.finalists:]:
+                screens[name] = screens[name] | {"passed": False, "why": (
+                    f"screen passed (paired score {screens[name]['mean']:.4f}) but {policy.finalists} better-screened "
+                    "challenger(s) took the full evaluation")}
+            self.event("compare", "screen", why="; ".join(f"{n}: {screens[n]['why']}" for n in challengers)[:900])
+        # Stage 2: the anchor and the finalists in full, then the variability reruns.
+        subset = selection.repeat_subset(list(cases), policy)
+        repeats = (policy.repeats + self.extra_repeats) if subset else 0
+        runs: dict[str, list[Report]] = {}
+        for name in [anchor_name, *finalists]:
+            cand = contenders[name]
+            try:
+                self.need(f"compare {name}", self.estimate(full_cases) + repeats * self.estimate(subset))
+            except BudgetExceeded as error:
+                if name == anchor_name:
+                    raise
+                screens[name] = (screens.get(name) or {}) | {"passed": False, "why": f"no time for the full run: {error}"}
+                continue
+            seeded = selection.takes_seed(cand.solver)
+            runs[name] = [self.evaluate(cand, full_cases, "compare")] + [
+                self.evaluate(cand, subset, f"repeat-{k}", seed=k if seeded else None) for k in range(1, repeats + 1)]
+        anchor_runs = runs[anchor_name]
+        fallback = selection.anchor_objectives(anchor_runs)
+        known = known_feasible | {r.case for rep in anchor_runs for r in rep.results if r.ok}
+        reports = {name: rep[0] for name, rep in runs.items()}
         self.reports, self.selection, self.module = reports, list(cases), module
+        self.profiles = {}
         for row in rows:
+            name = row["variant"]
             if row["skipped"]:
                 continue
-            row.update(self.measure(row["_cand"], reports[row["variant"]], anchor, references, known_feasible, module))
-        self.comparison = {"time": _now(), "cases": [{"name": c.name, "kind": c.kind, "limit": c.time_limit} for c in cases],
-                           "references": references, "threshold": float(self.b.get("threshold", 0.0)),
-                           "rows": rows, "per_case": {k: [r.to_dict() for r in v.results] for k, v in reports.items()}}
+            if name not in runs:
+                screen = screens.get(name) or {}
+                row.update(stage="screen", screen=screen, eligible=False,
+                           blockers=list(screen.get("blockers") or []) or [screen.get("why", "not evaluated")])
+                continue
+            prof = selection.profile(runs[name], full_cases, references, fallback, direction, policy)
+            self.profiles[name] = prof
+            blockers = [] if name == anchor_name else selection.gates(
+                runs[name], full_cases, known_feasible=known, sealed=sealed, policy=policy)
+            cand = row["_cand"]
+            if cand.strengthening and (module is None or cand.strengthening.strip() != module.code.strip()
+                                       or not module.admitted()):
+                blockers.append("invalid or unverified cuts: the strengthening differs from the admitted module")
+            validation = reports[name].of(VALIDATION)
+            row.update({
+                "stage": "full", "screen": screens.get(name),
+                "quality": prof["mean"], "mean": prof["mean"], "worst": prof["worst"], "margin": prof["margin"],
+                "spread": prof["spread"], "time_share": prof["time_share"], "peak_mb": prof["peak_mb"],
+                "failures": prof["failures"], "timeouts": prof["timeouts"], "unmeasured": prof["unmeasured"],
+                "validation": {"ok": sum(r.ok for r in validation), "total": len(validation),
+                               "quality": round(reports[name].quality(direction, references, VALIDATION), 6)
+                               if validation else None},
+                "runs": len(runs[name]), "seeded": selection.takes_seed(cand.solver),
+                "blockers": blockers, "eligible": not blockers})
+        anchor_source = engine.compose(contenders[anchor_name].solver, contenders[anchor_name].strengthening)
+        self.anchor = (anchor_name, contenders[anchor_name].id, releases.sha256(anchor_source))
+        public_rows = {k: [r.to_dict() for r in v.results if r.case not in sealed] for k, v in reports.items()}
+        self.comparison = {"time": _now(), "anchor": anchor_name,
+                           "cases": [{"name": c.name, "kind": c.kind, "class": selection.case_class(c),
+                                      "weight": policy.weight(c), "limit": c.time_limit} for c in cases],
+                           "sealed_cases": len(sealed_cases),
+                           "screen_cases": [{"name": c.name, "limit": c.time_limit} for c in cheap],
+                           "repeat_cases": [c.name for c in subset], "repeats": repeats,
+                           "policy": {k: v for k, v in vars(policy).items()},
+                           "references": references, "threshold": policy.threshold, "rows": rows,
+                           "per_case": public_rows}
+        if sealed:
+            self.ctx.save("a5_private/comparison-sealed.json", {k: [r.to_dict() for r in v.results if r.case in sealed]
+                                                                 for k, v in reports.items()})
         self.save_comparison()
         return rows
-
-    def measure(self, cand: Candidate, report: Report, anchor: Report, references: dict, known_feasible: set,
-                module) -> dict:
-        direction = self.p.direction
-        public_failed = [r.case for r in report.of(PUBLIC) if not r.ok]
-        unknown = {c.name for c in self.selection if c.kind in (TRAIN, VALIDATION, STRESS)
-                   and (c.expected or {}).get("feasible") is not True and c.name not in known_feasible}
-        missing = [r.case for r in report.results if r.status in MISSING and r.case not in unknown]  # feasibility-unknown cases never block
-        known_failed = [r.case for r in report.results if not r.ok and r.case in known_feasible]
-        blockers = []
-        if public_failed:
-            blockers.append(f"failed public cases {public_failed}")
-        if known_failed:
-            blockers.append(f"failed known-feasible cases {known_failed}")
-        if missing:
-            blockers.append(f"missing outputs {missing}")
-        if cand.strengthening and (module is None or cand.strengthening.strip() != module.code.strip()
-                                   or not module.admitted()):
-            blockers.append("invalid or unverified cuts: the strengthening differs from the admitted module")
-
-        def per_case(rep: Report) -> dict[str, float]:
-            out = {}
-            for r in rep.results:
-                ref = references.get(r.case)
-                out[r.case] = 0.0 if not (r.ok and r.objective is not None) else (
-                    1.0 if ref is None else score(r.objective, ref, direction))
-            return out
-
-        mine, theirs = per_case(report), per_case(anchor)
-        deltas = [mine[c] - theirs[c] for c in mine if c in theirs]
-        peaks = [r.peak_mb for r in report.results if r.peak_mb is not None]
-        validation = report.of(VALIDATION)
-        return {
-            "quality": round(report.quality(direction, references), 6),
-            "validation": {"ok": sum(r.ok for r in validation), "total": len(validation),
-                           "quality": round(report.quality(direction, references, VALIDATION), 6) if validation else None},
-            "failures": sum(not r.ok for r in report.results),
-            "timeouts": sum(r.status == TIMEOUT for r in report.results),
-            "peak_mb": max(peaks) if peaks else None,
-            "worst": round(min(deltas), 6) if deltas else 0.0,
-            "time_share": round(report.time_share(), 6),
-            "blockers": blockers,
-            "eligible": not blockers,
-        }
 
     def save_comparison(self) -> None:
         clean = dict(self.comparison)
@@ -1075,43 +1233,47 @@ class _Run:
         self.save()
 
     def choose(self, rows: list[dict], incumbent: Candidate, references: dict) -> Candidate | None:
-        """Correctness first, then quality vs the fixed references, then reliability, then time share. The
-        proposed winner needs A5's PASS (C3; C4 when it carries an A4 module) and a quality gain above
-        budget.threshold over the incumbent; otherwise the incumbent stays."""
-        threshold = float(self.b.get("threshold", 0.0))
-        anchor = next(r for r in rows if r["variant"] == ("I" if any(r["variant"] == "I" for r in rows) else "B"))
-        decisions = []
-        challengers = [r for r in rows if r["variant"] in ("H", "C", "HC") and not r["skipped"]]
-        gainers = []
-        for row in challengers:
-            gain = row["quality"] - anchor["quality"]
-            row["gain"] = round(gain, 6)
-            if row["blockers"]:
-                why = "blocked: " + "; ".join(row["blockers"])
-            elif gain <= threshold:
-                why = f"no reproducible gain: quality {row['quality']:.6f} vs incumbent {anchor['quality']:.6f}"
-            else:
-                gainers.append(row)
-                continue
+        """Feasibility gates first, then the head-to-head judgement (fora.selection.judge: weighted mean gain
+        above the threshold and the run-to-run noise, no per-case drop beyond the allowance), then the ranking
+        (mean band, worst case, runtime margin, spread). The proposed winner needs A5's PASS (C3; C4 when it
+        carries an A4 module); otherwise the next one is reviewed, and without one the incumbent stays. Every
+        decision is recorded with its reason."""
+        policy = self.policy
+        anchor = next(r for r in rows if r["variant"] == self.comparison.get("anchor", "B"))
+        anchor_profile = self.profiles.get(anchor["variant"]) or {}
+        sealed = {c.name for c in self.kit.stress} if self.kit else set()
+        decisions, accepted = [], []
+
+        def reject(row: dict, why: str) -> None:
             decisions.append({"variant": row["variant"], "candidate": row["candidate"], "decision": "rejected", "why": why})
+            self.event("select", "rejected", variant=row["variant"], candidate=row["candidate"], why=why)
             self.remember("experiments", {"event": "selection", "candidate": row["candidate"], "variant": row["variant"],
-                                          "origin": row["origin"], "parent": incumbent.id, "quality": row["quality"],
-                                          "decision": "rejected", "reason": why})
-        ordered, pool = [], sorted(gainers, key=lambda r: -r["quality"])
-        while pool:  # within the threshold band of the best quality, reliability then time share decide
-            band = [r for r in pool if pool[0]["quality"] - r["quality"] <= threshold]
-            band.sort(key=lambda r: (r["failures"], r["timeouts"], -r["worst"], r["peak_mb"] or 0.0, r["time_share"]))
-            ordered += band
-            pool = [r for r in pool if r not in band]
+                                          "origin": row.get("origin"), "parent": incumbent.id,
+                                          "quality": row.get("quality"), "decision": "rejected", "reason": why})
+
+        for row in rows:
+            if row["variant"] == anchor["variant"] or row["skipped"]:
+                continue
+            if row.get("stage") == "screen":
+                reject(row, (row.get("screen") or {}).get("why") or "; ".join(row.get("blockers") or []))
+                continue
+            verdict = selection.judge(self.profiles[row["variant"]] | {"blockers": row["blockers"]}, anchor_profile,
+                                      policy, sealed)
+            row.update(gain=verdict["gain"], required_gain=verdict["required"], noise=verdict["noise"],
+                       judgement=verdict["why"])
+            if verdict["accept"]:
+                accepted.append(row)
+            else:
+                reject(row, verdict["why"])
         winner = None
-        for row in ordered:
+        for row in selection.order(accepted, policy):
             cand = row["_cand"]
             checkpoint = "C4" if cand.strengthening else "C3"
             evidence = {"candidate": self.reports[row["variant"]].to_dict(),
-                        "incumbent": (self.reports.get("I") or self.reports["B"]).to_dict(),
+                        "incumbent": self.reports[anchor["variant"]].to_dict(),
                         "table": [{k: v for k, v in r.items() if not k.startswith("_")} for r in rows],
-                        "references": references, "proposed": row["variant"], "threshold": threshold,
-                        "incumbent_id": incumbent.id,
+                        "references": references, "proposed": row["variant"], "threshold": policy.threshold,
+                        "incumbent_id": incumbent.id, "judgement": row["judgement"],
                         "admission": self.module.admission if cand.strengthening and self.module else None}
             try:
                 review = self.review(checkpoint, a5.review_candidate, self.p, self.kit, incumbent, cand, evidence,
@@ -1120,24 +1282,21 @@ class _Run:
             except BudgetExceeded as error:
                 decisions.append({"variant": row["variant"], "candidate": cand.id, "decision": "unreviewed",
                                   "why": f"no review within budget: {error}"})
+                self.event("select", "unreviewed", variant=row["variant"], why=str(error))
                 break
             if review.decision == PASS:
-                why = (f"{row['variant']} quality {row['quality']:.6f} vs incumbent {anchor['quality']:.6f} "
-                       f"(gain {row['gain']:.6f} > {threshold}); A5 {checkpoint} PASS")
+                why = f"{row['variant']} {row['judgement']}; A5 {checkpoint} PASS"
                 decisions.append({"variant": row["variant"], "candidate": cand.id, "decision": "promoted", "why": why})
                 winner = cand
-                winner.metrics = dict(winner.metrics) | {"selection": {k: row[k] for k in (
-                    "quality", "gain", "failures", "timeouts", "peak_mb", "worst", "time_share", "validation")}}
+                winner.metrics = dict(winner.metrics) | {"selection": {k: row.get(k) for k in (
+                    "quality", "gain", "required_gain", "worst", "margin", "spread", "failures", "timeouts", "peak_mb",
+                    "time_share", "validation", "runs")} | {"anchor": anchor["variant"], "anchor_id": anchor["candidate"]}}
                 self.remember("experiments", {"event": "selection", "candidate": cand.id, "variant": row["variant"],
                                               "origin": cand.origin, "parent": incumbent.id, "quality": row["quality"],
                                               "decision": "promoted", "reason": why})
                 self.winner_why = why
                 break
-            why = f"A5 {checkpoint} {review.decision}: " + "; ".join(f.observation[:160] for f in review.findings[:3])
-            decisions.append({"variant": row["variant"], "candidate": cand.id, "decision": "rejected", "why": why})
-            self.remember("experiments", {"event": "selection", "candidate": cand.id, "variant": row["variant"],
-                                          "origin": cand.origin, "parent": incumbent.id, "quality": row["quality"],
-                                          "decision": "rejected", "reason": why})
+            reject(row, f"A5 {checkpoint} {review.decision}: " + "; ".join(f.observation[:160] for f in review.findings[:3]))
         self.comparison["decisions"] = decisions
         self.comparison["winner"] = winner.id if winner else None
         self.comparison["why"] = self.winner_why if winner else "incumbent kept: no eligible candidate with a reviewed gain"
@@ -1196,7 +1355,9 @@ class _Run:
                                  checker=p.checker, workers=ctx.workers, keep=ctx.run_dir / folder / "native")
         ctx.save(str(folder / "native.json"), native.to_dict())
         if not native.all_ok(PUBLIC):
-            gate.append("public case failed natively: " + Report(native.of(PUBLIC)).summary()[:400])
+            slept = all(r.ok or not r.measured for r in native.of(PUBLIC))
+            gate.append(("public case not measured (the host slept through every attempt): " if slept else
+                         "public case failed natively: ") + Report(native.of(PUBLIC)).summary()[:400])
         docker, docker_info = None, {"status": "off"}
         if ctx.settings.run.get("docker", False):
             try:
@@ -1254,23 +1415,31 @@ class _Run:
             "why": "PASS" if passed else "; ".join(gate + [f"A5 {review.decision}: " + "; ".join(
                 f.observation[:160] for f in review.findings[:3])])[:1000],
         }
-        self.st["releases"].append({k: record[k] for k in ("attempt", "time", "phase", "candidate", "origin", "passed",
-                                                           "review", "gate", "docker", "why")})
+        if passed:  # C5 passed: the ledger decides whether it replaces the published version
+            record.update(self.publish(cand, source, record, folder=folder, final=final))
+            passed, gate = record["passed"], list(record["gate"])
+        self.st["releases"].append({k: record.get(k) for k in ("attempt", "time", "phase", "candidate", "origin",
+                                                               "passed", "review", "gate", "docker", "why",
+                                                               "published", "version", "kept")})
         if passed:
             target = ctx.settings.algorithms_dir / p.slug / "solve.py"
-            target.parent.mkdir(parents=True, exist_ok=True)
-            tmp = target.with_suffix(".tmp")
-            tmp.write_text(source)
-            os.replace(tmp, target)
             (ctx.run_dir / "release").mkdir(parents=True, exist_ok=True)
-            (ctx.run_dir / "release" / "solve.py").write_text(source)
+            (ctx.run_dir / "release" / "solve.py").write_bytes(source.encode())
             ctx.save("release/release.json", record | {"algorithm": str(target)})
             ctx.save("release/docker.json", docker_info | ({"report": docker.to_dict()} if docker else {}))
             inc["released"] = True
+            inc["published"] = bool(record.get("published"))
+            inc["version"] = record.get("version")
             self.st["release"] = record
-            self.event("C5", "released", why=f"{cand.id} ({cand.origin}) -> {target}")
+            if record.get("published"):
+                self.event("C5", "released", why=f"{cand.id} ({cand.origin}) -> {target} as {record['version']}")
+            else:
+                self.event("C5", "verified, kept out", why=f"{cand.id} ({cand.origin}) verified as {record.get('version')}; "
+                           f"{record.get('kept')} stays published: {record.get('why_kept', '')[:300]}")
             self.remember("experiments", {"event": "release", "candidate": cand.id, "origin": cand.origin,
-                                          "decision": "released", "reason": "C5 PASS",
+                                          "decision": "released" if record.get("published") else "kept out",
+                                          "reason": "C5 PASS" + ("" if record.get("published") else
+                                                                 f"; {record.get('why_kept', '')[:200]}"),
                                           "public": record["public"]})
         else:
             self.event("C5", "release failed", why=record["why"][:300])
@@ -1283,6 +1452,120 @@ class _Run:
         return record | {"review_obj": replace(review, findings=findings, feedback=feedback,
                                                decision=PASS if passed else REVISE),
                          "report_obj": self.visible(Report(native.results + (docker.results if docker else [])))}
+
+    # ----------------------------------------------------------------- release ledger (fora.release)
+
+    def publish(self, cand: Candidate, source: str, record: dict, *, folder: Path, final: list[Case]) -> dict:
+        """A version that passed C5 enters the problem's release ledger. It replaces the published version only
+        after winning a head-to-head against it on the same evidence: the comparison of this run when the
+        published version was its anchor, else a release contest now (self.contest). The submitted file is
+        then checked (fora.release.post_check: its bytes, and a replay of the public cases); a failure rolls
+        the pointer back to the previous verified version. Returns the fields to merge into the C5 record."""
+        settings, slug, run = self.ctx.settings, self.p.slug, self.ctx.run_dir
+        evidence = {"native.json": run / folder / "native.json", "docker.json": run / folder / "docker.json"}
+        if self.comparison:
+            evidence["comparison.json"] = run / "comparison.json"
+        reviews = [run / e["record"] for e in self.st["history"] if e.get("subject") == cand.id and e.get("record")]
+        info = {"candidate": cand.id, "origin": cand.origin, "method": cand.method, "parent": cand.parent,
+                "run": f"{slug}/{run.name}", "phase": self.st.get("phase"), "attempt": record["attempt"],
+                "why": record.get("selected_because"),
+                "scores": {"selection": (self.st.get("incumbent") or {}).get("selection"), "public": record["public"],
+                           "public_seconds": record["public_seconds"], "final_stress": record["final_stress"],
+                           "stress": record["stress"], "regression": record["regression"],
+                           "docker": record["docker"], "review": record["review"]}}
+        h2h = None
+        for _try in range(2):
+            published = releases.current(settings, slug)
+            if published is not None and published["sha256"] == record["sha256"]:
+                return {"passed": True, "published": True, "version": published["version"],
+                        "ledger": "already the published version"}
+            if published is not None:
+                if self.anchor and self.anchor[2] == published["sha256"] and (self.comparison or {}).get("winner") == cand.id:
+                    h2h = {"against": published["version"], "decision": "won", "accept": True, "why": self.winner_why,
+                           "evidence": "comparison.json (the published version was the anchor)"}
+                else:
+                    h2h = self.contest(published, cand, source, final, folder=folder)
+                evidence["head_to_head.json"] = h2h
+                if not h2h["accept"]:
+                    entry = releases.keep_out(settings, slug, source, info=info | {
+                        "head_to_head": {k: h2h.get(k) for k in ("against", "decision", "why")},
+                        "why": f"lost the head-to-head against {published['version']}"}, evidence=evidence, reviews=reviews)
+                    return {"passed": True, "published": False, "version": entry["version"], "kept": published["version"],
+                            "why_kept": h2h["why"], "head_to_head": {k: h2h.get(k) for k in ("against", "decision", "why")}}
+            try:
+                entry = releases.publish(settings, slug, source, info=info | {"head_to_head": h2h and {
+                    k: h2h.get(k) for k in ("against", "decision", "why")}}, evidence=evidence, reviews=reviews,
+                    expected=published["version"] if published else None)
+                break
+            except releases.Conflict as error:  # another run published meanwhile: contest the new one
+                self.event("release", "conflict", why=str(error))
+        else:
+            return {"passed": True, "published": False, "version": None, "kept": None,
+                    "why_kept": "the published version kept changing during the head-to-head"}
+        out = {"passed": True, "published": True, "version": entry["version"],
+               "replaces": published["version"] if published else None,
+               "head_to_head": h2h and {k: h2h.get(k) for k in ("against", "decision", "why")}}
+        mode = str(selection.section(settings, "release").get("post_check", "public"))
+        if mode == "off":
+            return out
+        check = releases.post_check(settings, slug, self.p, self.ctx.python, mode=mode, workers=self.ctx.workers)
+        out["post_check"] = {k: check.get(k) for k in ("ok", "inconclusive", "problems", "public")}
+        if check["ok"] or check["inconclusive"]:
+            if check["inconclusive"]:
+                self.event("release", "post-release check inconclusive", why="the host slept through a public run")
+            return out
+        problem = "post-release check failed: " + "; ".join(check["problems"])[:500]
+        try:
+            back = releases.rollback(settings, slug, why=problem, expected=entry["version"])
+        except (releases.NoTarget, releases.Conflict) as error:
+            self.event("release", "post-release check failed", why=f"{problem}; {error}: {entry['version']} stays")
+            return out | {"passed": False, "why": problem, "gate": list(record["gate"]) + [problem]}
+        self.event("release", "rolled back", why=f"{entry['version']} -> {back['version']}: {problem}")
+        return out | {"passed": False, "published": False, "rolled_back_to": back["version"], "why": problem,
+                      "gate": list(record["gate"]) + [problem]}
+
+    def contest(self, published: dict, cand: Candidate, source: str, final: list[Case], *, folder: Path) -> dict:
+        """Head-to-head of a verified version with the published one (another run's, or adopted) on the same
+        evidence: public, tiny, regression, this run's validation cases, the sealed C2 set and this C5's final
+        set, at full limits, with the same reruns. The published version is the anchor (fora.selection.judge)."""
+        policy, direction, run = self.policy, self.p.direction, self.ctx.run_dir
+        kit = self.kit or Kit(invariants=[], verifier="", tiny=[], stress=[])
+        stored = (self.st.get("cases") or {}).get(VALIDATION, [])
+        cases = [*self.p.public, *kit.tiny, *kit.regression, *[Case.from_dict(c) for c in stored],
+                 *(kit.stress if policy.sealed else []), *final]
+        sealed = {c.name for c in (*kit.stress, *final)}
+        subset = selection.repeat_subset(cases, policy)
+        repeats = policy.repeats if subset else 0
+        base = {"against": published["version"], "accept": False, "decision": "lost"}
+        try:
+            self.need("release head-to-head", 2 * (self.estimate(cases) + repeats * self.estimate(subset)))
+        except BudgetExceeded as error:
+            return base | {"why": f"no time for the head-to-head ({error}); the published version stays"}
+        texts = {"published": releases.source(self.ctx.settings, self.p.slug, published["version"]), "new": source}
+        runs = {}
+        for label, text in texts.items():
+            seeded = selection.takes_seed(text)
+            common = dict(slug=self.p.slug, python=self.ctx.python, checker=self.p.checker, workers=self.ctx.workers)
+            runs[label] = [engine.evaluate(text, cases, keep=run / folder / "contest" / label, **common)] + [
+                engine.evaluate(engine.seeded(text, k) if seeded else text, subset, **common)
+                for k in range(1, repeats + 1)]
+        references = dict(self.st.get("references") or {})
+        fallback = selection.anchor_objectives(runs["published"])
+        known = set(references) | {c.name for c in cases if (c.expected or {}).get("feasible") is True} \
+            | {r.case for rep in runs["published"] for r in rep.results if r.ok}
+        anchor = selection.profile(runs["published"], cases, references, fallback, direction, policy)
+        mine = selection.profile(runs["new"], cases, references, fallback, direction, policy)
+        mine["blockers"] = selection.gates(runs["new"], cases, known_feasible=known, sealed=sealed, policy=policy)
+        verdict = selection.judge(mine, anchor, policy, sealed)
+        summary = lambda prof: {k: prof[k] for k in ("mean", "worst", "margin", "spread", "failures", "unmeasured")}
+        result = base | {"accept": verdict["accept"], "decision": "won" if verdict["accept"] else "lost",
+                         "why": verdict["why"], "gain": verdict["gain"], "required": verdict["required"],
+                         "cases": len(cases), "sealed": len(sealed & {c.name for c in cases}), "repeats": repeats,
+                         "repeat_cases": [c.name for c in subset], "new": summary(mine) | {"blockers": mine["blockers"]},
+                         "published": summary(anchor)}
+        self.event("release", "head-to-head", why=f"{cand.id} vs published {published['version']}: "
+                   f"{result['decision']}: {verdict['why']}")
+        return result
 
     def feature_counts(self) -> dict[str, int]:
         """Case name -> number of features it exercises (from the coverage measurements)."""

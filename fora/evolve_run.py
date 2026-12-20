@@ -65,6 +65,10 @@ def run_job(job: dict, ctx: Context, *, timeout: float) -> dict:
     plus timed_out, exit_code, seconds); the worker's calls are charged to ctx.budget under job["role"]."""
     out = Path(job["out"])
     out.mkdir(parents=True, exist_ok=True)
+    if "screen" not in job:  # progressive evaluation in fora.evolve_eval ([selection] in fora.toml)
+        from fora.selection import Policy
+
+        job["screen"] = Policy.from_settings(ctx.settings).screen_config()
     timeout = max(5.0, float(timeout))
     margin = min(120.0, max(3.0, 0.1 * timeout))
     job.setdefault("deadline", time.time() + timeout - margin)

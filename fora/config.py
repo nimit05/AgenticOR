@@ -67,5 +67,7 @@ def load(path: Path | None = None, overrides: dict | None = None) -> Settings:
     missing = [r for r in ROLES if r not in models]
     if missing:
         raise ValueError(f"fora.toml [models] lacks {missing}")
-    return Settings(models, reasoning, budget, raw.get("data", {}), raw.get("run", {}),
-                    extra={"literature": literature})
+    settings = Settings(models, reasoning, budget, raw.get("data", {}), raw.get("run", {}),
+                        extra={"literature": literature})
+    settings.extra["sections"] = raw  # every section with its overrides (fora.selection.section, [release])
+    return settings

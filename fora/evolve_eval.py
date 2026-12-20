@@ -12,6 +12,17 @@ mode "strengthening" (A4): the program is a separate() module; the job's baselin
     a violated known solution gives fitness 0 and the witness as an artifact. Otherwise fitness is the
     quality of compose(solver, module) on the training cases, with the validator's proxy measures.
 Artifacts (checker violations, crash tails, witnesses) go back to the model in the next prompt.
+
+Progressive evaluation (job "screen", from fora.selection.Policy.screen_config; on by default): before the
+full run, a child runs on the job's first `cases` cases (smallest first) with reduced limits (`share` of the
+limit, at least `min_s`). Its paired score there is compared with the job seed's screen run (each case's
+reference is the seed's screen objective, so the seed scores 1): a child that fails a screen case the seed
+solved, or scores below 1 - `tolerance`, is screened out without the full run. Its combined_score is half its
+paired screen score (below every program that reached the full run without failing), with the reason as an
+artifact. The seed's screen run is kept in <out>/evals/_screen_seed.json (rerun on demand if missing).
+
+Host sleep: rows the engine marks HOST_SLEPT are left out of every fitness denominator; an evaluation with
+such rows is recorded (so it ranks) but not reused from the cache (it is measured again when met again).
 """
 
 from __future__ import annotations
@@ -24,6 +35,9 @@ from pathlib import Path
 from fora import engine, evolve_store, safety
 from fora.types import Case, Report, score
 
+SCREEN = {"enabled": True, "cases": 3, "share": 0.25, "min_s": 5, "tolerance": 0.02}
+SCREEN_SEED = "_screen_seed.json"
+
 ARTIFACT_CHARS = 3000
 TAIL_CHARS = 1500
 
@@ -35,7 +49,7 @@ def evaluate(program_path: str, job_path: str | None = None, phase: str | None =
     out = Path(job["out"])
     code = Path(program_path).read_text()
     cached = evolve_store.cached_eval(out, code)
-    if cached:
+    if cached and not (cached.get("metrics") or {}).get("host_slept"):
         return EvaluationResult(metrics=dict(cached["metrics"]), artifacts=dict(cached.get("artifacts") or {}))
     start = time.time()
     if job["mode"] == "solver":
@@ -65,7 +79,7 @@ def run_cases(job: dict, source: str) -> tuple[Report, int]:
     cases = _cases(job)
     common = dict(slug=job["slug"], python=job["python"], checker=job.get("checker"))
     first = engine.evaluate(source, cases[:1], workers=1, **common)
-    if len(cases) > 1 and first.all_ok():
+    if len(cases) > 1 and all(r.ok or not r.measured for r in first.results):
         rest = engine.evaluate(source, cases[1:], workers=int(job.get("workers", 2)), **common)
         return Report(first.results + rest.results), len(cases)
     return first, len(cases)
@@ -74,12 +88,16 @@ def run_cases(job: dict, source: str) -> tuple[Report, int]:
 def report_metrics(job: dict, report: Report, total: int) -> tuple[dict, dict, dict]:
     refs = job.get("references") or {}
     direction = job["direction"]
-    run = len(report.results)
+    slept = sum(1 for r in report.results if not r.measured)
+    total = max(1, total - slept)  # a run the host slept through is not a measurement
+    run = len(report.results) - slept
     quality = report.quality(direction, refs) * run / total if run else 0.0
     time_share = (report.time_share() * run + (total - run)) / total if run else 1.0
     failures = total - report.feasible
     metrics = {"combined_score": round(quality, 6), "feasible": round(report.feasible / total, 4),
                "time_share": round(time_share, 4), "failures": float(failures)}
+    if slept:
+        metrics["host_slept"] = float(slept)
     lines, failed = [], []
     for r in report.results:
         if r.ok and r.objective is not None:
@@ -91,6 +109,8 @@ def report_metrics(job: dict, report: Report, total: int) -> tuple[dict, dict, d
             failed.append(r)
     if run < total:
         lines.append(f"{total - run} more case(s) not run because the first case failed")
+    if slept:
+        lines.append(f"{slept} case(s) not measured: the host slept through the run")
     artifacts = {"per_case": "\n".join(lines)[:ARTIFACT_CHARS]}
     if failed:
         artifacts["failures"] = "\n".join(f"{r.case}: {r.status}: {r.message}" for r in failed)[:ARTIFACT_CHARS]
@@ -109,8 +129,111 @@ def evaluate_solver(job: dict, code: str) -> tuple[dict, dict, dict]:
         safety.check(code, entry="solve", arity=2)
     except safety.Unsafe as error:
         return _failed(job, f"Rejected before running: {error}", "safety")
-    report, total = run_cases(job, engine.compose(code, job.get("fixed_strengthening")))
-    return report_metrics(job, report, total)
+    source = engine.compose(code, job.get("fixed_strengthening"))
+    screened = screen(job, code, source)
+    if screened is not None and not screened["passed"]:
+        return screened_out(job, screened)
+    report, total = run_cases(job, source)
+    metrics, artifacts, extra = report_metrics(job, report, total)
+    if screened is not None:
+        extra["screen"] = {k: v for k, v in screened.items() if k not in ("rows", "crash_tail")}
+    return metrics, artifacts, extra
+
+
+# --------------------------------------------------------------------------------------- screening
+
+
+def _compose(job: dict, code: str) -> str:
+    """The program a search evaluates for `code` (a solver body for A3, a separate() module for A4)."""
+    if job["mode"] == "solver":
+        return engine.compose(code, job.get("fixed_strengthening"))
+    return engine.compose(job["fixed_solver"], code)
+
+
+def screen_cases(job: dict) -> list[Case]:
+    """The first (smallest) cases at reduced limits; [] when the screen would not save time."""
+    cfg = SCREEN | dict(job.get("screen") or {})
+    cases = _cases(job)
+    if not cfg.get("enabled") or len(cases) < 2 or int(cfg["cases"]) <= 0:
+        return []
+    chosen = cases[:max(1, min(int(cfg["cases"]), len(cases) - 1))]
+    reduced = [Case(c.name, c.path, int(min(c.time_limit, max(int(cfg["min_s"]), round(c.time_limit * float(cfg["share"]))))),
+                    c.kind, c.reference, c.expected) for c in chosen]
+    if sum(c.time_limit for c in reduced) >= 0.6 * sum(c.time_limit for c in cases):
+        return []
+    return reduced
+
+
+def _screen_run(job: dict, source: str, cases: list[Case]) -> Report:
+    common = dict(slug=job["slug"], python=job["python"], checker=job.get("checker"))
+    return engine.evaluate(source, cases, workers=int(job.get("workers", 2)), **common)
+
+
+def _seed_screen(job: dict, cases: list[Case]) -> dict:
+    """The job seed's screen objectives and statuses (computed once per job, under a lock)."""
+    out = Path(job["out"])
+    path = evolve_store.evals_dir(out) / SCREEN_SEED
+    with evolve_store._locked(path.with_suffix(".lock")):
+        record = evolve_store.read_json(path)
+        if isinstance(record, dict) and record.get("digest") == evolve_store.digest(job["seed_program"]):
+            return record
+        report = _screen_run(job, _compose(job, job["seed_program"]), cases)
+        record = {"digest": evolve_store.digest(job["seed_program"]),
+                  "rows": [{"case": r.case, "status": r.status, "objective": r.objective, "measured": r.measured}
+                           for r in report.results]}
+        evolve_store.write_json(path, record)
+        return record
+
+
+def screen(job: dict, code: str, source: str) -> dict | None:
+    """Stage 1 of a child's evaluation (None: no screen for this program or job)."""
+    cases = screen_cases(job)
+    if not cases or evolve_store.digest(code) == evolve_store.digest(job["seed_program"]):
+        return None
+    cfg = SCREEN | dict(job.get("screen") or {})
+    seed = {row["case"]: row for row in _seed_screen(job, cases)["rows"]}
+    report = _screen_run(job, source, cases)
+    direction = job["direction"]
+    scores, lost, lines = [], [], []
+    for r in report.results:
+        mine = seed.get(r.case) or {}
+        if not r.measured or not mine.get("measured", True):
+            lines.append(f"{r.case}: not measured (host slept)")
+            continue
+        ref = mine.get("objective") if mine.get("status") == "ok" else None
+        if not r.ok:
+            if mine.get("status") == "ok":
+                lost.append(r.case)
+            scores.append(0.0 if mine.get("status") == "ok" else None)
+            lines.append(f"{r.case} (limit {r.limit} s): {r.status}: {r.message[:200]}")
+            continue
+        value = 1.0 if ref is None else score(r.objective, ref, direction)
+        scores.append(value)
+        lines.append(f"{r.case} (limit {r.limit} s): objective {r.objective:.10g}"
+                     + (f" vs seed {ref:.10g} -> {value:.4f}" if ref is not None else ""))
+    counted = [v for v in scores if v is not None]
+    mean = sum(counted) / len(counted) if counted else 1.0
+    passed = not lost and mean >= 1.0 - float(cfg["tolerance"])
+    why = ("screen passed" if passed else
+           f"screened out at reduced limits: fails {lost} which the seed solves" if lost else
+           f"screened out at reduced limits: paired score {mean:.4f} < {1.0 - float(cfg['tolerance']):.4f} "
+           "(the seed scores 1)")
+    crashed = next((r for r in report.results if r.measured and not r.ok and r.log.strip()), None)
+    return {"passed": passed, "mean": round(mean, 6), "lost": lost, "why": why, "lines": lines,
+            "crash_tail": f"{crashed.case} output tail:\n" + crashed.log[-TAIL_CHARS:] if crashed else None,
+            "rows": [{k: v for k, v in r.to_dict().items() if k != "log"} for r in report.results]}
+
+
+def screened_out(job: dict, screened: dict) -> tuple[dict, dict, dict]:
+    total = len(job["cases"])
+    metrics = {"combined_score": round(0.5 * min(1.0, screened["mean"]), 6), "feasible": 0.0, "time_share": 1.0,
+               "failures": float(total), "screened_out": 1.0}
+    artifacts = {"screen": (screened["why"] + " - the full evaluation was not run.\n"
+                            + "\n".join(screened["lines"]))[:ARTIFACT_CHARS]}
+    if screened.get("crash_tail"):
+        artifacts["crash_tail"] = screened["crash_tail"]
+    return metrics, artifacts, {"stage": "screen", "report": screened["rows"], "screen": {
+        k: v for k, v in screened.items() if k not in ("rows", "crash_tail")}}
 
 
 # ------------------------------------------------------------------------------------ A4 strengthening
@@ -184,9 +307,17 @@ def evaluate_strengthening(job: dict, code: str) -> tuple[dict, dict, dict]:
         if notes:
             artifacts["validator_notes"] = "\n".join(notes)[:ARTIFACT_CHARS]
         return metrics, artifacts, {"validation": validation}
+    screened = screen(job, code, source)
+    if screened is not None and not screened["passed"]:
+        metrics, artifacts, extra = screened_out(job, screened)
+        metrics.update(proxy, violated_known=0.0)
+        extra["validation"] = validation
+        return metrics, artifacts, extra
     report, total = run_cases(job, source)
     metrics, artifacts, extra = report_metrics(job, report, total)
     metrics.update(proxy, violated_known=0.0)
+    if screened is not None:
+        extra["screen"] = {k: v for k, v in screened.items() if k not in ("rows", "crash_tail")}
     if notes:
         artifacts["validator_notes"] = "\n".join(notes)[:ARTIFACT_CHARS]
     extra["validation"] = validation
