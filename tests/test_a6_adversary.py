@@ -12,7 +12,7 @@ from fora import coverage, docker_gate, engine, instances, llm
 from fora import problem as problems
 from fora.agents import a5_checker as a5
 from fora.agents import a6_adversary as a6
-from fora.types import OK, STRESS, TIMEOUT, TRAIN, VALIDATION, Case, Kit, Report, RunResult
+from fora.types import OK, STRESS, TIMEOUT, TRAIN, Case, Kit, Report, RunResult
 from tests.support import Script, as_json, fenced, make_ctx, toy_problem
 
 # Contract 2: every axis changes the instance; the planted selection is the witness.
@@ -72,7 +72,7 @@ def solve(instance, time_limit_s):
 QUICK = {"minutes": 3, "rounds": 1, "probes": 2, "keep": 2, "gap": 0.1, "repairs": 0}
 TRAIN_KNOBS = [{"size": 0.0, "density": 0.5, "tightness": 0.5, "hardness": 0.3, "features": "all"},
                {"size": 0.5, "density": 0.9, "tightness": 1.0, "hardness": 0.6, "features": "all"}]
-VALIDATION_KNOBS = [{"size": 0.2, "density": 0.6, "tightness": 0.8, "hardness": 0.5, "features": "all"}]
+HOLDOUT_KNOBS = [{"size": 0.2, "density": 0.6, "tightness": 0.8, "hardness": 0.5, "features": "all"}]
 
 
 def optional_problem(folder: Path):
@@ -99,7 +99,7 @@ class Base(unittest.TestCase):
 
     def ctx(self, replies=None, adversary=None, **data):
         self.fake = Script(replies or {})
-        settings = {"adversary": adversary or QUICK, "train": TRAIN_KNOBS, "validation": VALIDATION_KNOBS} | data
+        settings = {"adversary": adversary or QUICK, "train": TRAIN_KNOBS, "a6_holdout": HOLDOUT_KNOBS} | data
         return make_ctx(self.fake, tmp=self.tmp / "run", overrides={"data": settings})
 
     def prompts(self, role: str) -> list[str]:
@@ -197,18 +197,24 @@ class AnalysisAndBuildTest(Base):
         spec = built["spec"]
         self.assertEqual([f["id"] for f in spec.features], ["F1", "F2"])
         self.assertTrue((ctx.run_dir / "cases" / "a6" / "detector.py").is_file())
-        train, validation = built["train"], built["validation"]
+        train, holdout = built["train"], built["holdout"]
         self.assertEqual([c.name for c in train], [f"train-k0-{10_000_005}", f"train-k1-{10_000_006}"])
-        self.assertEqual([c.name for c in validation], [f"validation-k0-{20_000_005}"])
-        self.assertTrue(all((c.expected or {}).get("feasible") for c in train + validation))
+        self.assertEqual([c.name for c in holdout], [f"holdout-k0-{20_000_005}"])
+        self.assertTrue(all((c.expected or {}).get("feasible") for c in train + holdout))
+        # dataset hygiene: A6 makes no scored case; its holdout and twins are training data (A2-A4 diagnostics)
+        self.assertEqual(built["validation"], [])
+        self.assertTrue(all(c.kind == TRAIN for c in train + holdout))
+        self.assertTrue(all((c.expected or {}).get("checker_seconds") is not None for c in train + holdout))
         adversarial = built["adversarial"]
         defeats = [r for r in adversarial["rows"] if r["defeat"]]
         self.assertTrue(defeats and all(r["status"] != OK for r in defeats))
         self.assertTrue(all(r["axis"] in ("size", "all", "a6") for r in defeats))  # only large instances crash it
         self.assertEqual(len(adversarial["train"]), 2)
         self.assertTrue(all(c.name.startswith("adv-train-") and c.kind == TRAIN for c in adversarial["train"]))
-        self.assertTrue(all(c.name.startswith("adv-validation-") and c.kind == VALIDATION for c in adversarial["validation"]))
-        names = [c.name for c in train + validation + adversarial["train"] + adversarial["validation"]]
+        self.assertTrue(adversarial["twins"])
+        self.assertTrue(all(c.name.startswith("adv-twin-") and c.kind == TRAIN for c in adversarial["twins"]))
+        self.assertEqual(adversarial["validation"], [])
+        names = [c.name for c in train + holdout + adversarial["train"] + adversarial["twins"]]
         self.assertEqual(len(names), len(set(names)))
         # Bounded: one analysis, one generator, one adversarial round (rounds = 1)
         self.assertEqual(ctx.budget.used.get("a6"), 3)

@@ -23,7 +23,15 @@ witness/<name>.json (accepted or unverified witnesses), rejected/ (instances wit
 refused witnesses, for diagnosis), records.json (per case: knobs asked and used, the generator's measures,
 seconds, bytes, witness); make() also writes generator.py and generator.json (attempt history).
 A case whose witness was accepted carries expected = {"feasible": True, "objective": None, "why": ...,
-"witness": <path>, "witness_objective": <float>}: known feasible, optimum unknown.
+"witness": <path>, "witness_objective": <float>, "checker_seconds": <float>, "checker_mb": <float>}: known
+feasible, optimum unknown.
+
+Checker cost (dataset hygiene): a generated case is valid only if the published checker judges its witness
+within CHECKER_SHARE of the checker's own limit (engine.CHECKER_TIMEOUT_S) and of the checker container's memory
+(engine.MEMORY_MB), [data] checker_share overrides the share. The checker's time and peak memory on the witness
+are measured at generation (records.json, expected); a case above the allowance is never kept: a knob case is
+generated once more at a smaller size (SHRINK x its size level), and dropped with a problem (a generator repair
+in make()) if it still costs too much. A test the checker cannot judge is caught here, never at C5.
 """
 
 from __future__ import annotations
@@ -40,7 +48,7 @@ from typing import Callable
 
 from fora import engine, llm, safety
 from fora.problem import instance_stats
-from fora.types import OK, BudgetExceeded, Case, Context, Problem
+from fora.types import CHECKER_ERROR, INFEASIBLE, OK, BudgetExceeded, Case, Context, Problem
 
 RUNNER = Path(__file__).resolve().parent / "infra_genrunner.py"
 GEN_TIMEOUT_S = 60  # allowance per generate() call (the first call runs twice: determinism check)
@@ -52,6 +60,8 @@ SYSTEM = ("You are an operations-research engineer who writes instance generator
           "Reply with the complete Python module in a single ```python code block.")
 AXES = ("size", "density", "tightness", "hardness")
 SMALL_BYTES = 0.15  # a case asked for size >= 2 whose JSON is smaller than this x size x the largest public is reported
+CHECKER_SHARE = 0.5  # the published checker must judge a generated witness within this share of its time and memory
+SHRINK = 0.6  # size level factor of the one retry of a case whose witness the checker could not judge in time
 
 
 class GeneratorFailed(RuntimeError):
@@ -61,14 +71,17 @@ class GeneratorFailed(RuntimeError):
 
 
 def write_generator(problem: Problem, ctx: Context, *, role: str, purpose: str, feedback: str = "",
-                    knobs: bool = False, features: str = "", guidance: str = "") -> str:
+                    knobs: bool = False, features: str = "", guidance: str = "", construction: str = "") -> str:
     """Ask the model (via ctx.ask(role, ...)) for a module defining
         generate(seed: int, scale: float) -> {"instance": dict, "witness": dict | None}
     or, with `knobs`, contract 2 (SIZE_MAX and generate(seed, knobs)); `features` lists the optional
     features (ids and text) the knobs may ask for and `guidance` how this problem reads the axes.
     `purpose` steers it ("diverse realistic training instances", "hard but feasible stress instances").
+    `construction` (contract 2) replaces the default planted-witness construction with another method, so that
+    independent generators (A5's validation suites versus A6's training data) build instances differently.
     Returns the source after fora.safety.check(code, entry="generate", arity=2)."""
-    text = _knob_prompt(problem, purpose, feedback, features, guidance) if knobs else _prompt(problem, purpose, feedback)
+    text = _knob_prompt(problem, purpose, feedback, features, guidance, construction) if knobs else \
+        _prompt(problem, purpose, feedback)
     messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": text}]
     reply = ctx.ask(role, messages)
     try:
@@ -122,25 +135,28 @@ def generate(problem: Problem, code: str, ctx: Context, *, kind: str, scales: li
     cases: list[Case] = []
     problems: list[str] = []
     records: dict[str, dict] = {}
-    with tempfile.TemporaryDirectory(prefix="fora-gen-") as scratch:
-        work = Path(scratch)
-        (work / "generator.py").write_text(code)
-        (work / "jobs.json").write_text(json.dumps(jobs))
-        staged = work / "out"
-        run = engine.run_helper(ctx.python, RUNNER, [work / "generator.py", work / "jobs.json", staged],
+    allowance = checker_allowance(ctx)
+
+    def batch(work: Path, todo: list[dict], label: str, retry: bool) -> list[dict] | None:
+        """Run `todo` through the generator; keep the good cases. Returns the knob jobs whose witness the checker
+        could not judge within the allowance (to be shrunk once), or None when the module failed to load."""
+        (work / f"jobs{label}.json").write_text(json.dumps(todo))
+        staged = work / f"out{label}"
+        run = engine.run_helper(ctx.python, RUNNER, [work / "generator.py", work / f"jobs{label}.json", staged],
                                 timeout=budget)
         loaded = staged / "_load.status.json"
         if loaded.is_file():
-            return [], [f"The generator module failed when loaded: {json.loads(loaded.read_text())['error']}"]
+            problems.append(f"The generator module failed when loaded: {json.loads(loaded.read_text())['error']}")
+            return None
         if run["timed_out"]:
-            problems.append(f"The generator did not finish all {len(jobs)} calls within {budget:.0f} s; make "
+            problems.append(f"The generator did not finish all {len(todo)} calls within {budget:.0f} s; make "
                             f"generate() faster (about {GEN_TIMEOUT_S // 2} s per call at most)")
         elif run["code"] or run["signal"]:
             last = next((line.strip() for line in reversed(run.get("output", "").splitlines()) if line.strip()), "")
             problems.append(f"The generator process failed (exit code {run['code']}, signal {run['signal']})"
                             + (f": {last[:300]}" if last else ""))
-
-        for job in jobs:
+        costly_jobs = []
+        for job in todo:
             name = job["name"]
             call = f"generate(seed={job['seed']}, scale={job['scale']:g})" if "scale" in job else \
                 f"generate(seed={job['seed']}, knobs={_show(job['levels'])})"
@@ -189,10 +205,22 @@ def generate(problem: Problem, code: str, ctx: Context, *, kind: str, scales: li
                 continue
             target = out_dir / f"{name}.json"
             shutil.copyfile(staged / f"{name}.json", target)
-            expected = None
+            expected, cost = None, {}
             if status.get("witness"):
-                expected, problem_text = _check_witness(problem, ctx, target, staged / f"{name}.witness.json",
-                                                        out_dir, name, verifier)
+                expected, problem_text, cost = _check_witness(problem, ctx, target, staged / f"{name}.witness.json",
+                                                              out_dir, name, verifier, allowance)
+                if cost.get("too_costly"):
+                    shutil.move(str(target), str(_stashed(out_dir / "rejected" / f"{name}.json")))
+                    again = retry and "levels" in job and job["levels"]["size"] > 0.02
+                    problems.append(f"{call}: the published checker needed {cost['seconds']:.1f} s and "
+                                    f"{cost['peak_mb']:.0f} MB to judge the planted witness, above the allowance of "
+                                    f"{allowance[0]:.0f} s and {allowance[1]:.0f} MB (a safety margin under the checker's "
+                                    f"{engine.CHECKER_TIMEOUT_S} s limit and {engine.MEMORY_MB} MB container): a test the "
+                                    "checker cannot judge reliably is dropped; keep such instances smaller"
+                                    + (" (drawn once more at a smaller size)" if again else ""))
+                    if again:
+                        costly_jobs.append(job)
+                    continue
                 if problem_text:
                     problems.append(f"{call}: {problem_text}")
             cases.append(Case(name=name, path=str(target.resolve()), time_limit=limit, kind=kind, expected=expected))
@@ -200,7 +228,21 @@ def generate(problem: Problem, code: str, ctx: Context, *, kind: str, scales: li
                              "knobs": status.get("knobs"), "size_max": status.get("size_max"),
                              "measures": status.get("measures"), "seconds": status.get("seconds"),
                              "bytes": status.get("bytes"), "witness": bool(expected and expected.get("feasible")),
-                             "witness_objective": (expected or {}).get("witness_objective")}
+                             "witness_objective": (expected or {}).get("witness_objective"),
+                             "checker_seconds": cost.get("seconds"), "checker_mb": cost.get("peak_mb"),
+                             **({"shrunk_from": job["shrunk_from"]} if job.get("shrunk_from") is not None else {})}
+        return costly_jobs
+
+    with tempfile.TemporaryDirectory(prefix="fora-gen-") as scratch:
+        work = Path(scratch)
+        (work / "generator.py").write_text(code)
+        costly = batch(work, jobs, "", retry=True)
+        if costly is None:
+            return [], problems[-1:]
+        if costly:
+            smaller = [dict(job, levels=dict(job["levels"], size=round(job["levels"]["size"] * SHRINK, 4)),
+                            shrunk_from=job["levels"]["size"]) for job in costly]
+            batch(work, smaller, "-shrunk", retry=False)
     if records:
         _merge_records(out_dir, records)
     return cases, problems
@@ -210,7 +252,7 @@ def make(problem: Problem, ctx: Context, *, role: str, purpose: str, kind: str, 
          out_dir: Path, seed: int, repairs: int = 2, per_scale: int = 1,
          verifier: Callable[[str, str], dict] | None = None, knobs: list[dict] | None = None,
          features: str = "", guidance: str = "", assess: Callable[[list[Case]], list[str]] | None = None,
-         prefix: str | None = None) -> list[Case]:
+         prefix: str | None = None, construction: str = "") -> list[Case]:
     """write_generator + generate with up to `repairs` model repairs on failures. Raises GeneratorFailed.
 
     Each repair sends the previous generator and its problems back to the model. The attempt with the most
@@ -226,7 +268,7 @@ def make(problem: Problem, ctx: Context, *, role: str, purpose: str, kind: str, 
     for attempt in range(repairs + 1):
         try:
             code = write_generator(problem, ctx, role=role, purpose=purpose, feedback=feedback, knobs=knobs is not None,
-                                   features=features, guidance=guidance)
+                                   features=features, guidance=guidance, construction=construction)
         except GeneratorFailed as error:
             history.append({"attempt": attempt, "cases": 0, "problems": [str(error)]})
             feedback = _feedback(error.code, [str(error)])
@@ -254,7 +296,7 @@ def make(problem: Problem, ctx: Context, *, role: str, purpose: str, kind: str, 
 
     out_dir.mkdir(parents=True, exist_ok=True)
     record = {"kind": kind, "purpose": purpose, "scales": list(scales or []), "knobs": knobs, "seed": seed,
-              "history": history}
+              "construction": construction or "planted witness (default)", "history": history}
     if best is None:
         shutil.rmtree(attempts, ignore_errors=True)
         (out_dir / "generator.json").write_text(json.dumps(record | {"chosen": None}, indent=2))
@@ -361,7 +403,27 @@ def _public_blocks(problem: Problem) -> tuple[str, Case]:
     return "\n\n".join(blocks), largest
 
 
-def _knob_prompt(problem: Problem, purpose: str, feedback: str, features: str, guidance: str) -> str:
+PLANTED = """Build a feasible solution FIRST (plant it) and construct the instance around it, so that every
+   instance is feasible at every knob setting, including tightness 1 and every feature. Return it as `witness`:
+   a dict in the solution schema whose objective_value is recomputed exactly from its decisions. The official
+   checker verifies it; an instance without an accepted witness counts as feasibility-unknown and is of little
+   use. Never return a witness that might be infeasible. Hide it: shuffle the order of elements and options
+   (renumbering ids consistently, in the instance and the witness) so that neither its position in the lists
+   nor its ids reveal it, and do not make it the cheapest choice for every element."""
+
+
+def _witness_rule(construction: str) -> str:
+    if not construction.strip():
+        return PLANTED
+    return (construction.strip() + "\n   Every instance must be feasible at every knob setting, including tightness 1 and "
+            "every feature. Return the feasible\n   solution as `witness`: a dict in the solution schema whose "
+            "objective_value is recomputed exactly from its\n   decisions. The official checker verifies it; an "
+            "instance without an accepted witness counts as feasibility-unknown\n   and is of little use. Never "
+            "return a witness that might be infeasible.")
+
+
+def _knob_prompt(problem: Problem, purpose: str, feedback: str, features: str, guidance: str,
+                 construction: str = "") -> str:
     stats, largest = _public_blocks(problem)
     packages = ", ".join(sorted(safety.ALLOWED_PACKAGES))
     repair = f"\n## Repair\n{feedback.strip()}\n" if feedback.strip() else ""
@@ -426,13 +488,9 @@ Requirements:
    data, identifiers unique and every cross-reference valid.
 2. Values. Keep numeric values in realistic ranges (the public ranges, unless an axis asks otherwise);
    capacities, budgets, horizons and similar limits scale with the instance and follow `tightness`.
-3. Witness. Build a feasible solution FIRST (plant it) and construct the instance around it, so that every
-   instance is feasible at every knob setting, including tightness 1 and every feature. Return it as `witness`:
-   a dict in the solution schema whose objective_value is recomputed exactly from its decisions. The official
-   checker verifies it; an instance without an accepted witness counts as feasibility-unknown and is of little
-   use. Never return a witness that might be infeasible. Hide it: shuffle the order of elements and options
-   (renumbering ids consistently, in the instance and the witness) so that neither its position in the lists
-   nor its ids reveal it, and do not make it the cheapest choice for every element.
+3. Witness. {_witness_rule(construction)}
+   The published checker must be able to judge the witness within about {int(CHECKER_SHARE * engine.CHECKER_TIMEOUT_S)} s
+   and {int(CHECKER_SHARE * engine.MEMORY_MB)} MB: an instance the checker cannot judge quickly is dropped.
 4. Measures. `measures` is a small dict of numbers describing the realized difficulty, for example
    {{"choices_per_element": 12.5, "slack": 0.03, "forced_fraction": 0.1, "active_constraints": 4}}.
 5. Determinism. All randomness comes from random.Random(seed) and/or numpy.random.default_rng(seed): the same
@@ -657,30 +715,95 @@ def _stash(source: Path, target: Path) -> None:
     shutil.copyfile(source, target)
 
 
+def checker_allowance(ctx: Context) -> tuple[float, float]:
+    """(seconds, MB) within which the published checker must judge a generated witness: CHECKER_SHARE of the
+    checker's time limit and of the checker container's memory ([data] checker_share sets both shares,
+    checker_time_share / checker_memory_share each one)."""
+    data = getattr(ctx.settings, "data", None) or {}
+
+    def share(key: str) -> float:
+        try:
+            value = float(data.get(key, data.get("checker_share", CHECKER_SHARE)))
+        except (TypeError, ValueError):
+            value = CHECKER_SHARE
+        return min(1.0, max(1e-4, value))
+
+    return share("checker_time_share") * engine.CHECKER_TIMEOUT_S, share("checker_memory_share") * engine.MEMORY_MB
+
+
+def timed_check(python: str, checker: str, instance: str | Path, solution: str | Path, *,
+                timeout: float = engine.CHECKER_TIMEOUT_S) -> dict:
+    """The published checker run as engine.check runs it, measured: {"status", "message", "objective",
+    "seconds", "peak_mb", "timed_out"}. Stopped after `timeout` seconds (status checker_error)."""
+    with tempfile.TemporaryDirectory(prefix="fora-check-") as scratch:
+        root = Path(scratch)
+        (root / "in").mkdir()
+        (root / "out").mkdir()
+        shutil.copyfile(instance, root / "in" / "instance.json")
+        shutil.copyfile(solution, root / "in" / "solution.json")
+        command = [python, str(Path(checker).resolve()), "--instance_path", "in/instance.json",
+                   "--solution_path", "in/solution.json", "--result_path", "out/result.json"]
+        env = {"HOME": str(root), "LANG": "C.UTF-8", "PYTHONDONTWRITEBYTECODE": "1"}
+        run = engine.run_process(command, cwd=root, env=env, limit=max(1.0, float(timeout)), log=root / "log.txt")
+        out = {"seconds": round(run["seconds"], 3), "peak_mb": round(run["peak_mb"], 1), "timed_out": run["timed_out"],
+               "objective": None}
+        if run["timed_out"]:
+            return out | {"status": CHECKER_ERROR, "message": f"The checker did not finish within {timeout:.0f} s."}
+        if run["code"] != 0:
+            last = next((line.strip() for line in reversed(engine._tail(root / "log.txt").splitlines()) if line.strip()), "")
+            return out | {"status": INFEASIBLE, "message": f"Checker exited with code {run['code']}"
+                          + (f": {last[:200]}" if last else "")}
+        try:
+            result = json.loads((root / "out" / "result.json").read_text())
+        except (OSError, ValueError):
+            return out | {"status": CHECKER_ERROR, "message": "The checker wrote no readable result."}
+    if not result.get("feasible"):
+        violations = [str(v)[:200] for v in (result.get("violations") or [])][:20]
+        return out | {"status": INFEASIBLE, "message": "Infeasible: " + ("; ".join(violations) or "no violations listed")}
+    value = result.get("computed_objective_value")
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return out | {"status": CHECKER_ERROR, "message": "The checker returned no numeric objective."}
+    return out | {"status": OK, "message": "feasible", "objective": float(value)}
+
+
 def _check_witness(problem: Problem, ctx: Context, instance: Path, witness: Path, out_dir: Path, name: str,
-                   verifier) -> tuple[dict | None, str | None]:
-    """(expected, problem): the published checker (else `verifier`) must accept the witness."""
+                   verifier, allowance: tuple[float, float] | None = None) -> tuple[dict | None, str | None, dict]:
+    """(expected, problem, cost): the published checker (else `verifier`) must accept the witness, and the
+    published checker must judge it within `allowance` (seconds, MB); cost = {"seconds", "peak_mb",
+    "too_costly"} of the checker's run (empty without a published checker)."""
     kept = out_dir / "witness" / f"{name}.json"
     _stash(witness, kept)
+    cost: dict = {}
     if problem.checker:
-        status, message, objective = engine.check(ctx.python, problem.checker, str(instance), kept)
+        seconds, megabytes = allowance or checker_allowance(ctx)
+        # Stopped just past the allowance: a case above it is dropped anyway, so waiting longer tells nothing.
+        measured = timed_check(ctx.python, problem.checker, str(instance), kept, timeout=seconds + 1.0)
+        cost = {"seconds": measured["seconds"], "peak_mb": measured["peak_mb"],
+                "too_costly": measured["timed_out"] or measured["seconds"] > seconds or measured["peak_mb"] > megabytes}
+        if cost["too_costly"]:
+            shutil.move(str(kept), str(_stashed(out_dir / "rejected" / f"{name}.witness.json")))
+            return None, None, cost
+        status, message, objective = measured["status"], measured["message"], measured["objective"]
         ok, by = status == OK, "the published checker"
     elif verifier is not None:
         try:
             verdict = verifier(str(instance), str(kept))
         except Exception as error:  # a broken verifier is not the generator's fault
             ctx.log(f"instances: witness verifier failed on {name}: {error}")
-            return None, None
+            return None, None, cost
         ok, by, objective = bool(verdict.get("feasible")), "the independent verifier", verdict.get("objective")
         message = "; ".join(map(str, verdict.get("violations") or [])) or str(verdict.get("error") or "")
     else:
-        return None, None  # unverified: kept, but no feasibility claim
+        return None, None, cost  # unverified: kept, but no feasibility claim
     if not ok:
         shutil.move(str(kept), str(_stashed(out_dir / "rejected" / f"{name}.witness.json")))
-        return None, f"the witness was rejected by {by}: {message[:400]}"
+        return None, f"the witness was rejected by {by}: {message[:400]}", cost
     value = f" (objective {objective:.10g})" if isinstance(objective, (int, float)) else ""
-    return {"feasible": True, "objective": None, "witness": str(kept.resolve()), "witness_objective": objective,
-            "why": f"the generator's witness was accepted by {by}{value}"}, None
+    expected = {"feasible": True, "objective": None, "witness": str(kept.resolve()), "witness_objective": objective,
+                "why": f"the generator's witness was accepted by {by}{value}"}
+    if cost:
+        expected |= {"checker_seconds": cost["seconds"], "checker_mb": cost["peak_mb"]}
+    return expected, None, cost
 
 
 def _stashed(path: Path) -> Path:

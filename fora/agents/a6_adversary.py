@@ -9,17 +9,21 @@ Deliverables (all under the given out_dir, normally <run>/cases/):
   a6/spec.json, a6/detector.py   analyse(): the feature list (schema features from fora.coverage plus the
                                  statement's constraint families, optional fields, structural variations,
                                  value ranges and edge cases) and detect(instance) -> {feature id: bool}
-  train/  validation/            build(): one knob-based generator (contract 2 of fora.instances, role a6),
-                                 TRAIN cases (A3/A4 search) and VALIDATION cases (selection) from disjoint
-                                 seed blocks, each case recorded with its knobs and measures (records.json)
+  train/  holdout/               build(): one knob-based generator (contract 2 of fora.instances, role a6),
+                                 TRAIN cases (A3/A4 search, A2's feasibility gate) and, only when [data]
+                                 a6_holdout lists knobs, a holdout from another seed block (also kind TRAIN),
+                                 each case recorded with its knobs and measures (records.json)
   adversarial/                   challenge(): the incumbent is run on escalating cases (each difficulty axis
                                  raised on its own, then together, then A6's own proposals); cases it fails,
                                  times out on, answers empty or invalid, or ends far from the witness are kept.
-                                 Each kept case joins TRAIN and a fresh twin (same knobs, new seed) joins
-                                 VALIDATION. Bounded by [data.adversary] minutes, rounds and probes and by A6's
-                                 call budget.
+                                 Each kept case joins TRAIN and a fresh twin (same knobs, new seed) joins TRAIN as
+                                 a repair test ([data.adversary] twins). Bounded by [data.adversary] minutes,
+                                 rounds and probes and by A6's call budget.
 
-A case without an accepted witness is feasibility-unknown: it is never counted as a defeat.
+Dataset hygiene (amendment P0·3): everything A6 makes is training data for A2-A4 diagnostics (kind TRAIN, 0% of
+the promotion score). A new seed from a template that defeated the incumbent is a useful repair test, not
+independent validation: the scored validation suites come from A5's own generators (fora/agents/a5_checker.py,
+fora/suites.py). A case without an accepted witness is feasibility-unknown: it is never counted as a defeat.
 
 CLI (standalone datasets for one problem, e.g. to inspect them or test a released solver):
     starter/.venv/bin/python -m fora.agents.a6_adversary <slug> [--incumbent solve.py] [--out DIR]
@@ -36,21 +40,17 @@ from pathlib import Path
 
 from fora import coverage, engine, feasibility, instances, llm, safety
 from fora.types import (CRASH, INFEASIBLE, INVALID_JSON, MEMORY, NO_OUTPUT, OK, TIMEOUT, TOO_LARGE, TRAIN,
-                        VALIDATION, BudgetExceeded, Case, Context, Problem, score)
+                        BudgetExceeded, Case, Context, Problem, score)
 
 ROLE = "a6"
 KINDS = ("constraint_family", "optional_field", "structural_variation", "value_range", "edge_case")
-SEEDS = {"train": 10_000_000, "validation": 20_000_000, "probe": 30_000_000, "twin": 40_000_000}
+SEEDS = {"train": 10_000_000, "holdout": 20_000_000, "probe": 30_000_000, "twin": 40_000_000}
 DEFAULT_TRAIN = [
     {"size": 0.0, "density": 0.5, "tightness": 0.5, "hardness": 0.3, "features": "all"},
     {"size": 0.35, "density": 0.8, "tightness": 0.8, "hardness": 0.6, "features": "all"},
     {"size": 0.2, "density": 0.3, "tightness": 0.95, "hardness": 0.5, "features": "none"},
 ]
-DEFAULT_VALIDATION = [
-    {"size": 0.1, "density": 0.6, "tightness": 0.6, "hardness": 0.4, "features": "all"},
-    {"size": 0.45, "density": 0.7, "tightness": 0.9, "hardness": 0.7, "features": "all"},
-    {"size": 0.25, "density": 0.4, "tightness": 0.7, "hardness": 0.5, "features": "none"},
-]
+DEFAULT_HOLDOUT: list[dict] = []  # [data] a6_holdout: A6's own held-out TRAIN cases (none by default)
 # Each probe raises one axis from a common base, then all together (labels name the axis).
 LADDER = [
     ("size", {"size": 0.6, "density": 0.5, "tightness": 0.5, "hardness": 0.5}),
@@ -60,7 +60,7 @@ LADDER = [
     ("hardness", {"size": 0.4, "density": 0.5, "tightness": 0.5, "hardness": 1.0}),
     ("all", {"size": 0.8, "density": 1.0, "tightness": 1.0, "hardness": 1.0}),
 ]
-ADVERSARY = {"minutes": 10.0, "rounds": 2, "probes": 4, "keep": 4, "gap": 0.10, "repairs": 2}
+ADVERSARY = {"minutes": 10.0, "rounds": 2, "probes": 4, "keep": 4, "gap": 0.10, "repairs": 2, "twins": True}
 FAILED = {CRASH, MEMORY, NO_OUTPUT, INVALID_JSON, TOO_LARGE, INFEASIBLE}
 SLEEP_DRIFT_S = 2.0  # wall-clock minus monotonic time over a round's runs above this: the host slept
 
@@ -165,7 +165,7 @@ def settings(ctx: Context) -> dict:
     data = ctx.settings.data or {}
     out = dict(ADVERSARY) | dict(data.get("adversary") or {})
     out["train"] = list(data.get("train") or DEFAULT_TRAIN)
-    out["validation"] = list(data.get("validation") or DEFAULT_VALIDATION)
+    out["holdout"] = list(data.get("a6_holdout") or DEFAULT_HOLDOUT)
     return out
 
 
@@ -276,25 +276,26 @@ def load_spec(folder: Path) -> Spec | None:
 
 def build(problem: Problem, ctx: Context, *, out_dir: Path, seed: int, incumbent: str | None = None,
           spec: Spec | None = None, existing: dict | None = None) -> dict:
-    """The full A6 stage: analysis, generator, TRAIN and VALIDATION, then the adversarial loop against the
-    incumbent's composed source (run by the engine, never shown to A6). Returns
-        {"spec", "generator", "train": [Case], "validation": [Case], "adversarial": {...}, "records", "seconds"}
-    Raises instances.GeneratorFailed when no usable generator is obtained.
+    """The full A6 stage: analysis, generator, TRAIN (and the optional holdout), then the adversarial loop against
+    the incumbent's composed source (run by the engine, never shown to A6). Returns
+        {"spec", "generator", "train": [Case], "holdout": [Case], "validation": [] (always empty: A6 makes no
+         scored case), "adversarial": {...}, "records", "seconds"}
+    Every case is of kind TRAIN. Raises instances.GeneratorFailed when no usable generator is obtained.
 
-    `existing` = {"train": [Case], "validation": [Case]}: datasets this run made earlier (the baseline phase
+    `existing` = {"train": [Case], "holdout": [Case]}: datasets this run made earlier (the baseline phase
     builds them before C1 for A2's feasibility gate). They are reused with the generator saved in
     <out_dir>/train/generator.py and the spec in <out_dir>/a6/spec.json, so only the adversarial loop runs
     (no analysis or generator call)."""
     start = time.time()
     out_dir = Path(out_dir)
     cfg = settings(ctx)
-    train_dir, validation_dir = out_dir / "train", out_dir / "validation"
+    train_dir, holdout_dir = out_dir / "train", out_dir / "holdout"
     saved = train_dir / "generator.py"
     if existing is not None and existing.get("train") and saved.is_file():
         spec = spec or load_spec(out_dir / "a6") or Spec(features=list(coverage.schema_features(problem)))
         code = saved.read_text()
-        train, validation = list(existing["train"]), list(existing.get("validation") or [])
-        ctx.log(f"A6: reusing {len(train)} train and {len(validation)} validation case(s) made earlier in this run")
+        train, holdout = list(existing["train"]), list(existing.get("holdout") or [])
+        ctx.log(f"A6: reusing {len(train)} train and {len(holdout)} holdout case(s) made earlier in this run")
     else:
         spec = spec or analyse(problem, ctx, out_dir=out_dir / "a6")
 
@@ -308,17 +309,19 @@ def build(problem: Problem, ctx: Context, *, out_dir: Path, seed: int, incumbent
                                         "and span the four difficulty axes"),
                                features=spec.feature_text(), guidance=spec.guidance(), assess=assess, prefix="train")
         code = saved.read_text()
-        validation, problems = instances.generate(problem, code, ctx, kind=VALIDATION, knobs=cfg["validation"],
-                                                  out_dir=validation_dir, seed=SEEDS["validation"] + seed,
-                                                  prefix="validation")
-        if problems:
-            ctx.log(f"A6: validation generation problems: {problems[:3]}")
-    built = {"spec": spec, "generator": code, "train": list(train), "validation": list(validation),
-             "adversarial": {"train": [], "validation": [], "rows": [], "skipped": "no incumbent"}}
+        holdout = []
+        if cfg["holdout"]:
+            holdout, problems = instances.generate(problem, code, ctx, kind=TRAIN, knobs=cfg["holdout"],
+                                                   out_dir=holdout_dir, seed=SEEDS["holdout"] + seed,
+                                                   prefix="holdout")
+            if problems:
+                ctx.log(f"A6: holdout generation problems: {problems[:3]}")
+    built = {"spec": spec, "generator": code, "train": list(train), "holdout": list(holdout), "validation": [],
+             "adversarial": {"train": [], "twins": [], "validation": [], "rows": [], "skipped": "no incumbent"}}
     if incumbent:
         built["adversarial"] = challenge(problem, ctx, spec, code, incumbent, out_dir=out_dir / "adversarial", seed=seed)
         built["generator"] = built["adversarial"].get("generator") or code
-    built["records"] = instances.records(train_dir) | instances.records(validation_dir) \
+    built["records"] = instances.records(train_dir) | instances.records(holdout_dir) \
         | instances.records(out_dir / "adversarial")
     built["seconds"] = round(time.time() - start, 1)
     return built
@@ -409,7 +412,8 @@ def _probe_levels(items) -> list[tuple[str, dict]]:
 def challenge(problem: Problem, ctx: Context, spec: Spec, code: str, incumbent: str, *, out_dir: Path,
               seed: int) -> dict:
     """The adversarial loop: the fixed LADDER, then up to `rounds` A6-guided rounds, within `minutes`.
-    Returns {"train": [Case], "validation": [Case], "rows": [...], "generator": code, "minutes", "calls"}."""
+    Returns {"train": [Case], "twins": [Case], "validation": [] (A6 makes no scored case), "rows": [...],
+    "generator": code, "minutes", "calls"}; every case is of kind TRAIN."""
     cfg = settings(ctx)
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -478,16 +482,17 @@ def challenge(problem: Problem, ctx: Context, spec: Spec, code: str, incumbent: 
             current, why = _adopt(problem, ctx, current, revised, out_dir / f"check{round_index + 1}", seed)
             notes.append(why)
     kept = _keep(rows, int(cfg["keep"]))
-    train, validation = _twins(problem, ctx, current, [cases_by_name[r["case"]] for r in kept], kept, out_dir, seed)
+    train, twins = _twins(problem, ctx, current, [cases_by_name[r["case"]] for r in kept], kept, out_dir, seed,
+                          twin=bool(cfg.get("twins", True)))
     record = {"rows": rows, "kept": [r["case"] for r in kept], "train": [c.name for c in train],
-              "validation": [c.name for c in validation], "notes": notes,
+              "twins": [c.name for c in twins], "notes": notes,
               "minutes": round((time.time() - start) / 60, 2), "calls": ctx.budget.used.get(ROLE, 0) - calls_before,
               "generator_revised": current != code}
     (out_dir / "adversarial.json").write_text(json.dumps(record, indent=2, default=str))
     if current != code:
         (out_dir / "generator.py").write_text(current)
     ctx.log(f"A6: adversarial loop kept {len(kept)} defeating case(s) of {len(rows)} in {record['minutes']} min")
-    return {"train": train, "validation": validation, "rows": rows, "generator": current, "notes": notes,
+    return {"train": train, "twins": twins, "validation": [], "rows": rows, "generator": current, "notes": notes,
             "minutes": record["minutes"], "calls": record["calls"]}
 
 
@@ -561,9 +566,9 @@ def _keep(rows: list[dict], keep: int) -> list[dict]:
 
 
 def _twins(problem: Problem, ctx: Context, code: str, cases: list[Case], rows: list[dict], out_dir: Path,
-           seed: int) -> tuple[list[Case], list[Case]]:
-    """Kept defeats join TRAIN (renamed adv-train-*); a fresh twin of each (same knobs, new seed) joins
-    VALIDATION (adv-validation-*), so selection is measured on unseen instances of the same difficulty."""
+           seed: int, twin: bool = True) -> tuple[list[Case], list[Case]]:
+    """Kept defeats join TRAIN (renamed adv-train-*). A fresh twin of each (same knobs, new seed, adv-twin-*) is a
+    repair test from the same failed template: kind TRAIN as well, never validation (amendment section 3)."""
     if not cases:
         return [], []
     folder = out_dir / "kept"
@@ -588,14 +593,16 @@ def _twins(problem: Problem, ctx: Context, code: str, cases: list[Case], rows: l
     instances._merge_records(out_dir, {c.name: {"levels": source[c.name].get("levels"), "knobs": source[c.name].get("knobs"),
                                                 "measures": source[c.name].get("measures"), "defeat": source[c.name]["defeat"],
                                                 "witness": True} for c in train})
-    twins, problems = instances.generate(problem, code, ctx, kind=VALIDATION, out_dir=out_dir / "twins",
-                                         knobs=[r["levels"] for r in rows], seed=SEEDS["twin"] + seed,
-                                         prefix="adv-validation")
+    if not twin:
+        return train, []
+    made, problems = instances.generate(problem, code, ctx, kind=TRAIN, out_dir=out_dir / "twins",
+                                        knobs=[r["levels"] for r in rows], seed=SEEDS["twin"] + seed,
+                                        prefix="adv-twin")
     if problems:
         ctx.log(f"A6: twin generation problems: {problems[:2]}")
-    validation = [c for c in twins if (c.expected or {}).get("feasible") is True]
+    twins = [c for c in made if (c.expected or {}).get("feasible") is True]
     instances._merge_records(out_dir, instances.records(out_dir / "twins"))
-    return train, validation
+    return train, twins
 
 
 # ---------------------------------------------------------------------------------------------- CLI
@@ -616,8 +623,8 @@ def main(argv=None) -> None:
     seed = int(digest(f"{problem.slug}/{ctx.run_dir.name}"), 16) % 1_000_000
     incumbent = Path(args.incumbent).read_text() if args.incumbent else None
     built = build(problem, ctx, out_dir=ctx.run_dir / "cases", seed=seed, incumbent=incumbent)
-    datasets = {"train": built["train"] + built["adversarial"]["train"],
-                "validation": built["validation"] + built["adversarial"]["validation"]}
+    datasets = {"train": built["train"] + built["holdout"] + built["adversarial"]["train"]
+                + built["adversarial"].get("twins", [])}
     report = coverage.report(problem, ctx, datasets, features=[f for f in built["spec"].features if f["source"] == "statement"],
                              detector=built["spec"].detector or None, records=built["records"])
     ctx.log(f"A6 datasets: {report['summary']}")

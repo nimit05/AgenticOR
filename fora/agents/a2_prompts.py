@@ -10,14 +10,15 @@ from fora import feasibility
 from fora import problem as problems
 from fora.agents.a1_text import clip
 from fora.feasibility import EMPTY
-from fora.types import (INFEASIBLE, INVALID_JSON, MEMORY, NO_OUTPUT, STRESS, TIMEOUT, TOO_LARGE, VALIDATION, Candidate,
+from fora.types import (ADV_VALIDATION, INFEASIBLE, INVALID_JSON, MEMORY, NO_OUTPUT, STRESS, TIMEOUT, TOO_LARGE,
+                        VALIDATION, Candidate,
                         Case, Formulation, Method, Problem, Report, Review, RunResult)
 
 CHECKER_CHARS = 24000
 SCHEMA_CHARS = 6000
 LOG_CHARS = 3000
 SUMMARY_CHARS = 4000
-HIDDEN_KINDS = (STRESS, VALIDATION)  # never shown to an author (CONTRACTS.md, data separation)
+HIDDEN_KINDS = (STRESS, VALIDATION, ADV_VALIDATION)  # never shown to an author (CONTRACTS.md, data separation)
 
 SYSTEM = """You are A2, the systems programmer of a team that builds optimization solvers for the FrontierOR \
 Challenge. You turn a reviewed mathematical formulation and a chosen method into one standalone, efficient \

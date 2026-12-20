@@ -70,7 +70,8 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 
-from fora import config, coverage, docker_gate, engine, evolve_store, feasibility, instances, plateau, selection, tracks
+from fora import (config, coverage, docker_gate, engine, evolve_store, feasibility, instances, plateau, selection, suites,
+                  tracks)
 from fora import problem as problem_loader
 from fora import release as releases
 from fora.agents import a1_formulation as a1
@@ -79,9 +80,9 @@ from fora.agents import a3_evolution as a3
 from fora.agents import a4_research as a4
 from fora.agents import a5_checker as a5
 from fora.agents import a6_adversary as a6
-from fora.types import (CRASH, HOLD, INVALID_JSON, MEMORY, NO_OUTPUT, PASS, PUBLIC, REGRESSION, REVISE, STRESS,
-                        TIMEOUT, TINY, TOO_LARGE, TRAIN, VALIDATION, Budget, BudgetExceeded, Candidate, Case,
-                        Context, Finding, Formulation, Kit, Method, Problem, Report, Review, digest)
+from fora.types import (ADV_VALIDATION, CHECKER_ERROR, CRASH, HOLD, INVALID_JSON, MEMORY, NO_OUTPUT, PASS, PUBLIC,
+                        REGRESSION, REVISE, STRESS, TIMEOUT, TINY, TOO_LARGE, TRAIN, VALIDATION, Budget, BudgetExceeded,
+                        Candidate, Case, Context, Finding, Formulation, Kit, Method, Problem, Report, Review, digest)
 
 STATE = "state.json"
 KIT = "a5_private/coordinator-kit.json"  # the coordinator's copy of A5's kit (holds the private stress cases)
@@ -124,6 +125,7 @@ def new_state(slug: str, run_id: str) -> dict:
         "baseline": None, "incumbent": None, "verified": [], "held": [], "references": {}, "known": {},
         "cases": {}, "datasets": {}, "coverage": None, "comparison": None, "release": None, "releases": [],
         "hypotheses": [], "unresolved": [], "counters": {}, "history": [], "gate": [], "repairs": [],
+        "suites": {"open": {}, "draws": {}, "log": []},
     }
 
 
@@ -189,6 +191,8 @@ class _Run:
         self.anchor = None  # (variant, candidate id, sha256 of its composed source) of the last comparison
         self.extra_repeats = 0  # reruns per contender added when a search leaves time unused
         self.measured: dict[str, float] = {}  # case -> the frozen baseline's seconds in the reference run
+        self._suite_store: suites.Store | None = None
+        self.final_problem = ""  # why the last C5 final suite was rejected or is short (a hold reason)
 
     # ----------------------------------------------------------------- records
 
@@ -223,6 +227,34 @@ class _Run:
         counters[name] = counters.get(name, 0) + 1
         return counters[name]
 
+    # ----------------------------------------------------------------- suite store (amendment P0·3)
+
+    @property
+    def suite_store(self) -> suites.Store:
+        """The problem's evaluator-only suite store (<state>/suites/<slug>/), shared by its runs and tracks."""
+        if self._suite_store is None:
+            self._suite_store = suites.Store.of(self.ctx.settings, self.p.slug)
+        return self._suite_store
+
+    @property
+    def run_key(self) -> str:
+        try:
+            return str(self.ctx.run_dir.resolve().relative_to(Path(self.ctx.settings.runs_dir).resolve()))
+        except (ValueError, OSError):
+            return self.ctx.run_dir.name
+
+    @property
+    def track(self) -> str | None:
+        return getattr(self.ctx.settings, "track", None)
+
+    def register(self, cases: list[Case], role: str | None = None) -> None:
+        """Record an unscored dataset's inputs in the suite store (overlap checks). Advisory: never fatal."""
+        try:
+            self.suite_store.register([c for c in cases if c.kind not in suites.SCORED_KINDS or role], run=self.run_key,
+                                track=self.track, role_=role)
+        except Exception as error:  # noqa: BLE001 - the overlap record must not stop a run
+            self.ctx.log(f"suites: register failed: {type(error).__name__}: {error}")
+
     # ----------------------------------------------------------------- kit, formulation, candidates
 
     def _load_kit(self) -> Kit | None:
@@ -237,6 +269,7 @@ class _Run:
                           "notes": kit.notes[:500]}
         self.st.setdefault("datasets", {})["stress_c2"] = _dataset("A5", "sealed C2 stress set", kit.stress)
         self.save()
+        self.register([*self.p.public, *kit.tiny, *kit.stress, *kit.regression])
 
     def _load_formulation(self) -> Formulation | None:
         path = self.ctx.run_dir / FORMULATION
@@ -309,7 +342,27 @@ class _Run:
                                  workers=self.ctx.workers, keep=keep)
         self.ctx.save(f"solutions/{cand.id}/{label}.json", report.to_dict())
         self.ctx.log(f"{label} {cand.id}: {report.feasible}/{len(report.results)} feasible")
+        self.exposed(cases, report, label=label, candidate=cand.id)
         return report
+
+    def exposed(self, cases: list[Case], report: Report, *, label: str, candidate: str) -> None:
+        """Exposure history of the suite cases a contender just ran; a row the published checker could not judge
+        marks a defective test (a missing measurement, never the solver's failure)."""
+        ids = suites.suite_ids(cases)
+        if not ids:
+            return
+        try:
+            self.suite_store.expose(ids, event=label, run=self.run_key, candidate=candidate,
+                              cases=sum(1 for c in cases if (c.expected or {}).get("suite_id")))
+            index = {c.name: c for c in cases}
+            for row in report.results:
+                sid = ((index.get(row.case) or Case("", "", 0)).expected or {}).get("suite_id")
+                if sid and row.status == CHECKER_ERROR:
+                    self.suite_store.defect(sid, row.case, f"{label}: {row.message[:200]}")
+                    self.event("suites", "defective test", why=f"the published checker could not judge an answer on a "
+                               f"case of suite {sid} ({label}): a missing measurement, not a solver failure")
+        except Exception as error:  # noqa: BLE001 - the record must not stop a comparison
+            self.ctx.log(f"suites: exposure record failed: {type(error).__name__}: {error}")
 
     def review(self, checkpoint: str, fn, /, *args, subject: str, author: str, version: int | None = None,
                **kw) -> Review:
@@ -421,13 +474,22 @@ class _Run:
         text = f"{finding.witness or ''} {finding.observation}"
         if "a5_private" in text:
             return True
-        return any(c.name in text or c.path in text for c in (self.kit.stress if self.kit else []))
+        if any(c.name in text or c.path in text for c in (self.kit.stress if self.kit else [])):
+            return True
+        try:  # undisclosed validation and final suite cases are sealed too
+            return any(re.search(rf"(?<![A-Za-z0-9_.-]){re.escape(n)}(?![A-Za-z0-9_])", text)
+                       for n in self.suite_store.sealed_names(self.run_key))
+        except Exception:  # noqa: BLE001
+            return False
 
     def visible(self, report: Report) -> Report:
-        """The report as authors may see it: undisclosed stress rows removed, disclosed ones as regression."""
+        """The report as authors may see it: validation suite rows and undisclosed stress rows removed, disclosed
+        ones as regression."""
         disclosed = {c.name for c in self.kit.regression} if self.kit else set()
         rows = []
         for r in report.results:
+            if r.kind in suites.SCORED_KINDS:
+                continue
             if r.kind == STRESS:
                 if r.case not in disclosed:
                     continue
@@ -508,11 +570,19 @@ class _Run:
         # 1. A1 formulates while A5 prepares its independent kit from the specification alone.
         formulation, kit = None, None
         early = self.gate_size() > 0 and not (self.st.get("cases") or {}).get(TRAIN)
-        if self.reviewed is None or self.kit is None or early:
-            with ThreadPoolExecutor(max_workers=3) as pool:
+        wanted = [k for k in suites.SCORED_KINDS if not (self.st.get("suites") or {}).get("draws", {}).get(k)]
+        drawn: dict[str, tuple[list[Case], dict]] = {}
+        if self.reviewed is None or self.kit is None or early or wanted:
+            with ThreadPoolExecutor(max_workers=3 + len(wanted)) as pool:
                 f1 = pool.submit(self._retry, "A1 formulate", a1.formulate, self.p, ctx) if self.reviewed is None else None
                 f5 = pool.submit(self._retry, "A5 prepare", a5.prepare, self.p, ctx) if self.kit is None else None
                 f6 = pool.submit(self._a6_datasets) if early else None
+
+                def verifier() -> str:  # A5's verifier checks witnesses only when no checker is published
+                    return f5.result().verifier if f5 is not None else (self.kit.verifier if self.kit else "")
+
+                # A5's validation suites: its own generators, written from the specification in parallel
+                fv = {kind: pool.submit(self.suite_job, kind, verifier) for kind in wanted}
                 formulation = f1.result() if f1 else None
                 try:
                     kit = f5.result() if f5 else self.kit
@@ -523,12 +593,15 @@ class _Run:
                               notes=f"A5 prepare failed: {type(error).__name__}: {error}")
                     self.event("A5", "prepare failed", why=kit.notes)
                 built = f6.result() if f6 else None
+                drawn = {kind: future.result() for kind, future in fv.items()}
             if kit is not self.kit:
                 self.set_kit(kit)
                 self.event("A5", "kit", why=f"{len(kit.tiny)} tiny, {len(kit.stress)} stress, {len(kit.invariants)} invariants")
             if built is not None:
-                self.record_datasets(built["train"], built["validation"], {})
+                self.record_datasets(self.a6_cases(built), {})
                 self.choose_gate(built["train"])
+            for kind, (cases, info) in drawn.items():  # after A6's TRAIN is registered: overlap is checked against it
+                self.freeze_suite(kind, cases, info, purpose="frozen before search")
             self.coverage()
         # 2. C0
         if self.reviewed is None:
@@ -703,6 +776,9 @@ class _Run:
                     record = self.release(grace=not repair)
                     if record["passed"]:
                         return True
+                    if record.get("outcome") == "hold":  # incomplete verification is nobody's defect: no repair
+                        self.event("C5", "held", why=f"baseline {cand.id} stays the unreleased incumbent: {record['why'][:300]}")
+                        return True
                     if repairs >= repair_limit:
                         self.event("C5", "baseline kept unreleased", why="repair budget spent after a failed release")
                         return True
@@ -820,8 +896,8 @@ class _Run:
         self.need("synthetic cases", 60)
         base = self.candidate(self.st["baseline"])
         incumbent = self.candidate(self.st["incumbent"])
-        # 7. A6's datasets (and its adversarial loop against the incumbent); fixed references from the baseline.
-        train, validation = self.synthetic(incumbent)
+        # 7. A6's datasets (and its adversarial loop against the incumbent): training data only.
+        train = self.synthetic(incumbent)
         # 7b. Failure-driven repair: feasibility defeats become blocking regression cases; failures go back to
         # their author until resolved or the budget is spent (a resolved repair is the new baseline).
         self.block_defeats()
@@ -829,40 +905,50 @@ class _Run:
         if repaired.id != incumbent.id:
             base, incumbent = self.candidate(self.st["baseline"]), repaired
         kit = self.kit
-        reference_cases = [*p.public, *train, *validation, *kit.tiny, *kit.regression]
+        # A5's validation suites, frozen before search; their references are the verified witness objectives,
+        # fixed before any contender runs them (the frozen baseline does not run them before the comparison).
+        validation = self.validation_cases(purpose="the improve phase's comparison")
+        reference_cases = [*p.public, *train, *kit.tiny, *kit.regression]
         self.need("references", self.estimate(reference_cases))
         report = self.evaluate(base, reference_cases, "reference")
-        references = report.objectives()
+        references = report.objectives() | {c.name: suites.witness_objective(c) for c in validation}
         self.measured = {r.case: r.seconds for r in report.results if r.ok}
+        slowest = max((r.seconds for r in report.results if r.ok and r.kind in (TRAIN, REGRESSION)), default=None)
+        if slowest is not None:  # time estimate of the unseen suite cases: the slowest training or regression run
+            self.measured |= {c.name: slowest for c in validation}
         known = {r.case: [r.solution] for r in report.results if r.ok and r.solution}
         self.st["references"] = references
         self.st["known"] = known
-        self.event("references", "fixed", why=f"{len(references)}/{len(reference_cases)} cases have a baseline objective")
+        self.event("references", "fixed", why=f"{len(references)}/{len(reference_cases) + len(validation)} cases have a "
+                   f"reference ({len(validation)} from verified witnesses)")
         visible_names = {c.name for c in (*p.public, *train, *kit.tiny, *kit.regression)}  # never validation
         search_cases = [*p.public, *train]
         search_refs = {k: v for k, v in references.items() if k in {c.name for c in search_cases}}
         known_visible = {k: v for k, v in known.items() if k in visible_names}
-        selection_cases = [*p.public, *validation, *kit.tiny, *kit.regression]
+        selection_cases = self.labelled([*p.public, *validation, *kit.tiny, *kit.regression])
         # 8. A3 and A4 in parallel from the same frozen baseline.
         evolved, modules = self.searches(base, search_cases, search_refs, known_visible, selection_cases)
         module = self.admit(base, modules, known_visible) if modules else None
-        # 9. Four-way comparison.  10. Selection.
-        rows = self.compare(base, incumbent, evolved, module, selection_cases, references)
-        winner = self.choose(rows, incumbent, references)
+        # 9. Four-way comparison.  10. Selection. The suites retire with the decision; failures are disclosed after it.
+        try:
+            rows = self.compare(base, incumbent, evolved, module, selection_cases, references)
+            winner = self.choose(rows, incumbent, references)
+        finally:
+            self.close_suites()
         # 11. Release of a new incumbent; revert on failure.
         if winner is not None:
             self.promote(winner)
 
-    def synthetic(self, incumbent: Candidate) -> tuple[list[Case], list[Case]]:
-        """A6: TRAIN (A3/A4 search) and VALIDATION (selection) cases plus the adversarial loop against the
-        incumbent (its source is run by the engine, never shown to A6). Datasets the baseline phase made (for
-        A2's feasibility gate) are reused, so only the adversarial loop runs. Disjointness is checked by content
-        against every other dataset; datasets and coverage are recorded."""
+    def synthetic(self, incumbent: Candidate) -> list[Case]:
+        """A6: TRAIN (A2-A4 diagnostics) plus the adversarial loop against the incumbent (its source is run by the
+        engine, never shown to A6): kept defeats and their twins are training data too. Datasets the baseline phase
+        made (for A2's feasibility gate) are reused, so only the adversarial loop runs. Disjointness is checked by
+        content against every other dataset; datasets and coverage are recorded. Returns TRAIN. A6 makes no scored
+        case: the validation suites are A5's (validation_cases)."""
         source = engine.compose(incumbent.solver, incumbent.strengthening)
         stored = self.st.get("cases") or {}
-        existing = {kind: [Case.from_dict(c) for c in stored.get(kind, [])] for kind in (TRAIN, VALIDATION)} \
-            if stored.get(TRAIN) else None
-        cases: dict[str, list[Case]] = {TRAIN: [], VALIDATION: []}
+        existing = {"train": [Case.from_dict(c) for c in stored.get(TRAIN, [])]} if stored.get(TRAIN) else None
+        train: list[Case] = list(existing["train"]) if existing else []
         adversarial: dict = {}
         try:
             built = a6.build(self.p, self.ctx, out_dir=self.ctx.run_dir / "cases", seed=self._a6_seed(),
@@ -871,27 +957,36 @@ class _Run:
             if self.out_of_time():
                 raise
             self.event("cases", "A6 skipped", why=str(error))
-            cases = existing or cases
         except Exception as error:
             self.event("cases", "A6 failed", why=f"{type(error).__name__}: {str(error)[:300]}")
-            cases = existing or cases
         else:
             adversarial = built["adversarial"]
-            cases[TRAIN] = built["train"] + adversarial.get("train", [])
-            cases[VALIDATION] = built["validation"] + adversarial.get("validation", [])
-            self.event("A6", "datasets", why=f"{len(built['train'])} train, {len(built['validation'])} validation"
-                       + (" (made in the baseline phase)" if existing else "") + ", "
-                       f"{len(adversarial.get('train', []))} adversarial defeat(s) of {len(adversarial.get('rows', []))} "
-                       f"probes in {built['seconds']:.0f} s")
-        train, validation = self.record_datasets(cases[TRAIN], cases[VALIDATION], adversarial)
-        return train, validation
+            train = self.a6_cases(built)
+            self.event("A6", "datasets", why=f"{len(built['train'])} train" + (" (made in the baseline phase)" if existing
+                       else "") + f", {len(adversarial.get('train', []))} adversarial defeat(s) of "
+                       f"{len(adversarial.get('rows', []))} probes, {len(self._twins(adversarial))} twin(s) as repair "
+                       f"tests, in {built['seconds']:.0f} s")
+        return self.record_datasets(train, adversarial)
+
+    @staticmethod
+    def _twins(adversarial: dict) -> list[Case]:
+        return list(adversarial.get("twins") or adversarial.get("validation") or [])
+
+    def a6_cases(self, built: dict) -> list[Case]:
+        """Everything A6 made, as training data: its train and holdout sets, the kept defeats and their twins (a
+        new seed of a failed template is a repair test, not validation). Whatever kind A6 gave a case, the
+        coordinator records it as TRAIN: an A6 case never reaches a scored kind (amendment section 3)."""
+        adversarial = built.get("adversarial") or {}
+        cases = [*built.get("train", []), *built.get("holdout", []), *built.get("validation", []),
+                 *adversarial.get("train", []), *self._twins(adversarial)]
+        return [c if c.kind == TRAIN else replace(c, kind=TRAIN) for c in cases]
 
     def _a6_seed(self) -> int:
         return int(digest(f"{self.p.slug}/{self.ctx.run_dir.name}"), 16) % 1_000_000
 
     def _a6_datasets(self) -> dict | None:
-        """Baseline step 1 (thread): A6's analysis, generator, TRAIN and VALIDATION without an incumbent, so A2's
-        feasibility gate has feature-rich witnessed cases before C1. Never fatal."""
+        """Baseline step 1 (thread): A6's analysis, generator and TRAIN without an incumbent, so A2's feasibility
+        gate has feature-rich witnessed cases before C1. Never fatal."""
         try:
             return a6.build(self.p, self.ctx, out_dir=self.ctx.run_dir / "cases", seed=self._a6_seed(), incumbent=None)
         except BudgetExceeded as error:
@@ -900,27 +995,206 @@ class _Run:
             self.event("cases", "A6 failed", why=f"baseline datasets: {type(error).__name__}: {str(error)[:300]}")
         return None
 
-    def record_datasets(self, train: list[Case], validation: list[Case], adversarial: dict) -> tuple[list[Case], list[Case]]:
-        """Drop cases repeating another dataset (name or content), record TRAIN and VALIDATION in state.json, write
-        coverage.json. Returns the kept (train, validation)."""
+    def record_datasets(self, train: list[Case], adversarial: dict) -> list[Case]:
+        """Drop cases repeating another dataset (name or content), record TRAIN in state.json and in the suite store
+        (overlap checks), write coverage.json. Returns the kept TRAIN cases."""
         others = [*self.p.public, *self.kit.tiny, *self.kit.regression, *self.kit.stress] if self.kit else list(self.p.public)
-        train, dropped = _disjoint(train, others)
-        validation, dropped2 = _disjoint(validation, others + train)
-        self.st["cases"] = {TRAIN: [c.to_dict() for c in train], VALIDATION: [c.to_dict() for c in validation]}
+        train, dropped = _disjoint([c if c.kind == TRAIN else replace(c, kind=TRAIN) for c in train], others)
+        self.st.setdefault("cases", {})[TRAIN] = [c.to_dict() for c in train]
         datasets = self.st.setdefault("datasets", {})
-        datasets["train"] = _dataset("A6", "A3/A4 search; A2's feasibility gate (feature-rich witnessed cases)", train)
-        datasets["validation"] = _dataset("A6", "selection (C3/C4) only, never the searches", validation)
+        datasets["train"] = _dataset("A6", "A2-A4 diagnostics only (A3/A4 search, A2's feasibility gate); 0% of the "
+                                     "promotion score", train)
         datasets["adversarial"] = {"probes": len(adversarial.get("rows", [])),
                                    "kept": [c.name for c in adversarial.get("train", [])],
-                                   "twins": [c.name for c in adversarial.get("validation", [])],
+                                   "twins": [c.name for c in self._twins(adversarial)],
                                    "minutes": adversarial.get("minutes"), "calls": adversarial.get("calls"),
                                    "record": "cases/adversarial/adversarial.json"}
-        if dropped or dropped2:
-            datasets["overlaps_dropped"] = dropped + dropped2
-        self.event("cases", "synthetic", why=f"{len(train)} train, {len(validation)} validation"
-                   + (f"; dropped duplicates {dropped + dropped2}" if dropped or dropped2 else ""))
+        if dropped:
+            datasets["overlaps_dropped"] = sorted(set(datasets.get("overlaps_dropped") or []) | set(dropped))
+        self.register(train)
+        self.event("cases", "synthetic", why=f"{len(train)} train" + (f"; dropped duplicates {dropped}" if dropped else ""))
         self.coverage()
-        return train, validation
+        return train
+
+    # ----------------------------------------------------------------- validation suites (amendment P0·3)
+
+    def suite_settings(self) -> dict:
+        return dict(((self.ctx.settings.data or {}).get("suites")) or {})
+
+    def suite_minimum(self, kind: str) -> int:
+        key = {VALIDATION: "validation_min", ADV_VALIDATION: "adversarial_min", suites.FINAL: "final_min"}[kind]
+        try:
+            return max(1, int(self.suite_settings().get(key, suites.MINIMUM[kind])))
+        except (TypeError, ValueError):
+            return suites.MINIMUM[kind]
+
+    def _next_draw(self, kind: str) -> int:
+        with self.lock:
+            draws = self.st.setdefault("suites", {}).setdefault("draws", {})
+            n = int(draws.get(kind, 0))
+            draws[kind] = n + 1
+            return n
+
+    def suite_job(self, kind: str, verifier=None, *, write: bool = True) -> tuple[list[Case], dict]:
+        """One draw from A5's generator for a validation suite kind (thread-safe; never raises but on budget)."""
+        draw = self._next_draw(kind)
+        try:
+            return a5.draw_suite(self.p, self.kit, self.ctx, kind, draw=draw, write=write, verifier=verifier)
+        except BudgetExceeded as error:
+            self.event("suites", "draw skipped", why=f"{kind} draw {draw}: {error}")
+        except Exception as error:  # noqa: BLE001
+            self.event("suites", "draw failed", why=f"{kind} draw {draw}: {type(error).__name__}: {str(error)[:300]}")
+        return [], {}
+
+    def case_features(self, cases: list[Case]) -> tuple[dict[str, dict], list[dict]]:
+        """Per case the features it actually exercises (schema features and, with A6's analysis, the statement's)
+        and its size against the largest public instance; and the feature list. Measurement only."""
+        spec_file = self.ctx.run_dir / "cases" / "a6" / "spec.json"
+        detector_file = self.ctx.run_dir / "cases" / "a6" / "detector.py"
+        try:
+            spec = json.loads(spec_file.read_text()) if spec_file.is_file() else {}
+        except (OSError, ValueError):
+            spec = {}
+        statement = [f for f in spec.get("features", []) if f.get("source") == "statement"]
+        detector = detector_file.read_text() if detector_file.is_file() else None
+        try:
+            return coverage.case_features(self.p, self.ctx, cases, features=statement, detector=detector)
+        except Exception as error:  # noqa: BLE001 - advisory
+            self.ctx.log(f"suites: feature measurement failed: {type(error).__name__}: {error}")
+            return {}, []
+
+    def freeze_suite(self, kind: str, cases: list[Case], info: dict, *, purpose: str) -> list[Case]:
+        """Check and freeze a drawn suite in the store (verified witnesses only, no input seen before under any
+        role, run or track; the features each case exercises recorded). Returns its cases ([] when rejected)."""
+        meta = self.st.setdefault("suites", {}).setdefault("log", [])
+        if not cases:
+            self.event("suites", "no cases", why=f"{kind}: A5's draw gave no case ({(info or {}).get('error', '')[:200]})")
+            meta.append({"kind": kind, "status": "empty", "time": _now(), "why": (info or {}).get("error")})
+            return []
+        measured, features = self.case_features(cases)
+        per_case = {c.name: dict(((info or {}).get("cases") or {}).get(c.name) or {}) | measured.get(c.name, {})
+                    for c in cases}
+        generator = {k: (info or {}).get(k) for k in ("role", "family", "construction", "independent_of", "version",
+                                                      "path", "seed", "draw", "knobs")}
+        try:
+            frozen = self.suite_store.freeze(kind, cases, run=self.run_key, track=self.track, generator=generator,
+                                       info=per_case, minimum=self.suite_minimum(kind), purpose=purpose)
+        except suites.EmptySuite as error:
+            self.event("suites", "rejected", why=str(error)[:500])
+            meta.append({"kind": kind, "status": "rejected", "time": _now(), "why": str(error)[:300]})
+            return []
+        record = frozen["suite"]
+        kept = frozen["cases"]
+        required = [f["id"] for f in features if f.get("required", True) and f.get("kind") in coverage.REQUIRED_KINDS]
+        counts = {f["id"]: sum(1 for c in kept if f["id"] in (measured.get(c.name) or {}).get("features", []))
+                  for f in features}
+        gaps = [fid for fid in required if not counts.get(fid)]
+        self.suite_store.annotate(record["id"], features=counts, gaps=gaps)
+        meta.append({"id": record["id"], "kind": kind, "status": "frozen", "time": _now(), "cases": len(kept),
+                     "minimum": record["minimum"], "sufficient": record["sufficient"], "dropped": len(frozen["dropped"]),
+                     "witnessed": len(kept), "generator": generator.get("version"), "gaps": gaps})
+        if frozen["dropped"]:
+            datasets = self.st.setdefault("datasets", {})
+            datasets["overlaps_dropped"] = sorted(set(datasets.get("overlaps_dropped") or []) | {
+                n for n, why in frozen["dropped"].items() if why.startswith(("seen before", "duplicate"))})
+        self.event("suites", "frozen", why=f"{kind} {record['id']}: {len(kept)} case(s) (minimum {record['minimum']}"
+                   + ("" if record["sufficient"] else ", INSUFFICIENT") + f"), {len(frozen['dropped'])} dropped"
+                   + (f"; features no case exercises: {gaps}" if gaps else "") + f"; {purpose}")
+        self.save()
+        return kept
+
+    def sync_decisions(self) -> None:
+        """Retire every suite a recorded comparison decision (state.json "decisions") lists."""
+        try:
+            retired = self.suite_store.sync_decisions(self.st.get("decisions"))
+        except Exception as error:  # noqa: BLE001
+            self.ctx.log(f"suites: decision sync failed: {type(error).__name__}: {error}")
+            return
+        if retired:
+            self.event("suites", "retired", why=f"suites listed by a decision: {retired}")
+
+    def validation_cases(self, *, purpose: str = "comparison", write: bool = True) -> list[Case]:
+        """The scored cases of the next comparison: the open (frozen, unretired, never run) ordinary and adversarial
+        validation suites of this run, each drawn fresh from A5's generators when the last one was retired, used or
+        rejected. Every case carries expected["suite_id"] and expected["witness_objective"] (its common reference,
+        fixed at freezing, before any contender runs). Recorded in state "suites"."""
+        self.sync_decisions()
+        out: list[Case] = []
+        meta = self.st.setdefault("suites", {})
+        meta["open"] = {}
+        for kind in suites.SCORED_KINDS:
+            found = self.suite_store.available(kind, run=self.run_key, track=self.track)
+            cases = found[1] if found else []
+            tries = 0
+            while not cases and tries < 2:
+                tries += 1
+                drawn, info = self.suite_job(kind, write=write)
+                cases = self.freeze_suite(kind, drawn, info, purpose=purpose) if drawn else []
+            if not cases:
+                self.event("suites", "missing", why=f"no {kind} suite for the {purpose}: the comparison has to hold "
+                           "or replace the test (amendment section 4)")
+                continue
+            sid = cases[0].expected["suite_id"]
+            meta["open"][kind] = sid
+            out += cases
+        out, dropped = suites.honest(out, self.suite_store)
+        if dropped:
+            self.event("suites", "label check", why=f"dropped {dropped}")
+        self.st.setdefault("cases", {})[VALIDATION] = [c.to_dict() for c in out if c.kind == VALIDATION]
+        self.st["cases"][ADV_VALIDATION] = [c.to_dict() for c in out if c.kind == ADV_VALIDATION]
+        datasets = self.st.setdefault("datasets", {})
+        datasets["validation"] = _dataset("A5", "ordinary validation suite: 70% of the promotion score; never the "
+                                          "searches", [c for c in out if c.kind == VALIDATION]) | {"suite": meta["open"].get(VALIDATION)}
+        datasets["adversarial_validation"] = _dataset("A5", "adversarial validation suite: 30% of the promotion score; "
+                                                      "never the searches", [c for c in out if c.kind == ADV_VALIDATION]) \
+            | {"suite": meta["open"].get(ADV_VALIDATION)}
+        self.save()
+        return out
+
+    def labelled(self, cases: list[Case]) -> list[Case]:
+        """A comparison's case list after the label check (fora.suites.honest): a case of a scored kind that is not
+        a member of an open suite never reaches the comparison."""
+        try:
+            kept, dropped = suites.honest(cases, self.suite_store)
+        except Exception as error:  # noqa: BLE001
+            self.ctx.log(f"suites: label check failed: {type(error).__name__}: {error}")
+            return [c for c in cases if c.kind not in suites.SCORED_KINDS]
+        if dropped:
+            self.event("suites", "label check", why=f"dropped from the comparison: {dropped}")
+        return kept
+
+    def close_suites(self) -> None:
+        """After the comparison decision: retire every suite a contender ran (one comparison per suite; a decision
+        record retires it too), then disclose the feasibility failures any contender had on it as regression cases
+        (only now, after the decision) and leave the next comparison to draw fresh suites."""
+        meta = self.st.setdefault("suites", {})
+        handed = dict(meta.get("open") or {})
+        self.sync_decisions()
+        for kind, sid in handed.items():
+            try:
+                record = self.suite_store.suite(sid)
+                if not record or not suites.Store.used(record):
+                    continue  # no contender ran it: it stays open for the next comparison
+                when = (self.comparison or {}).get("time") or _now()
+                self.suite_store.retire(sid, by=f"comparison:{self.run_key}:{when}", why="one comparison per suite")
+                index = {row["name"]: suites.Store.case_of(row) for row in record["cases"]}
+                failing = sorted({r.case for rep in self.reports.values() for r in rep.results if r.case in index
+                                  and r.measured and r.status != CHECKER_ERROR
+                                  and feasibility.classify(r, index[r.case], direction=self.p.direction)["class"]
+                                  in feasibility.FEASIBILITY})
+                if failing and self.kit is not None:
+                    kit = a5.disclose_cases(self.kit, [index[n] for n in failing], self.ctx,
+                                            why=f"feasibility failure on {kind} suite {sid}, disclosed after its decision")
+                    self.set_kit(kit)
+                    self.suite_store.disclose(sid, failing)
+                self.event("suites", "closed", why=f"{kind} {sid} retired after one comparison"
+                           + (f"; {len(failing)} failing case(s) moved into regression" if failing else ""))
+            except Exception as error:  # noqa: BLE001 - never lose the decision over the record
+                self.ctx.log(f"suites: closing {sid} failed: {type(error).__name__}: {error}")
+        meta["open"] = {k: v for k, v in (meta.get("open") or {}).items() if k not in handed}
+        for key in (VALIDATION, ADV_VALIDATION):
+            self.st.setdefault("cases", {})[key] = []
+        self.save()
 
     # ----------------------------------------------------------------- feasibility gate (improvement 6)
 
@@ -1157,13 +1431,15 @@ class _Run:
             stored = self.st.get("cases") or {}
             kit = self.kit or Kit(invariants=[], verifier="", tiny=[], stress=[])
             datasets = {"tiny": list(kit.tiny), "train": [Case.from_dict(c) for c in stored.get(TRAIN, [])],
-                        "validation": [Case.from_dict(c) for c in stored.get(VALIDATION, [])],
+                        "validation": self.latest_suite(VALIDATION), "adversarial_validation": self.latest_suite(ADV_VALIDATION),
                         "stress": list(kit.stress), "regression": list(kit.regression)}
             if final is not None:
                 datasets["final_stress"] = list(final)
             records = {}
-            for folder in ("cases/train", "cases/validation", "cases/adversarial", "a5_private/cases"):
+            for folder in ("cases/train", "cases/holdout", "cases/adversarial", "a5_private/cases"):
                 records |= instances.records(run / folder)
+            for found in sorted((run / "a5_private" / "suites").glob("*/*/records.json")):
+                records |= instances.records(found.parent)
             for folder in sorted((run / "a5_private" / "final").glob("*")) if (run / "a5_private" / "final").is_dir() else []:
                 records |= instances.records(folder)
             rows_file = run / "a5_private" / "coverage-rows.json"  # measurements, keyed by (sealed) names
@@ -1177,6 +1453,15 @@ class _Run:
             self.save()
         except Exception as error:
             self.ctx.log(f"coverage: {type(error).__name__}: {str(error)[:300]}")
+
+    def latest_suite(self, kind: str) -> list[Case]:
+        """The cases of this run's latest frozen or retired suite of `kind` (coverage report; counts only)."""
+        try:
+            rows = [s for s in self.suite_store.suites(run=self.run_key, kind=kind) if s["status"] in ("frozen", "retired")
+                    and s.get("track") == self.track]
+        except Exception:  # noqa: BLE001
+            return []
+        return [suites.Store.case_of(row) for row in rows[-1]["cases"]] if rows else []
 
     def searches(self, base: Candidate, cases: list[Case], refs: dict, known: dict,
                  selection: list[Case]) -> tuple[list[Candidate], list]:
@@ -1659,18 +1944,32 @@ class _Run:
         ctx, p = self.ctx, self.p
         cand = self.candidate(inc)
         source = engine.compose(cand.solver, cand.strengthening)
+        sha = hashlib.sha256(source.encode()).hexdigest()
         attempt = len(self.st["releases"]) + 1
         folder = Path("release") / "attempts" / str(attempt)
         kit = self.kit or Kit(invariants=[], verifier="", tiny=[], stress=[])
+        # C5 verifies this single frozen candidate. A confirmed failure BLOCKS it (gate); incomplete verification
+        # (no valid final suite, Docker unavailable, a test the checker cannot judge, an unmeasured public case, an
+        # A5 HOLD) HOLDS it (hold). Either way the incumbent stays; C5 never reorders or ranks other candidates.
         gate: list[str] = []
-        final = self.final_stress(kit, attempt)  # fresh and sealed: never C2's set, never seen before this C5
+        hold: list[str] = []
+        final = self.final_stress(kit, attempt, candidate=sha)  # fresh and sealed, bound to this candidate
+        if self.final_problem:
+            hold.append(self.final_problem)
         native = engine.evaluate(source, [*p.public, *final, *kit.regression], slug=p.slug, python=ctx.python,
                                  checker=p.checker, workers=ctx.workers, keep=ctx.run_dir / folder / "native")
         ctx.save(str(folder / "native.json"), native.to_dict())
-        if not native.all_ok(PUBLIC):
-            slept = all(r.ok or not r.measured for r in native.of(PUBLIC))
-            gate.append(("public case not measured (the host slept through every attempt): " if slept else
-                         "public case failed natively: ") + Report(native.of(PUBLIC)).summary()[:400])
+        self.exposed(final, native, label=f"C5-{attempt}-native", candidate=cand.id)
+        public_failed = [r for r in native.of(PUBLIC) if not r.ok and r.measured and r.status != CHECKER_ERROR]
+        if public_failed:
+            gate.append("public case failed natively: " + Report(public_failed).summary()[:400])
+        elif not native.all_ok(PUBLIC):
+            hold.append("public case not measured (the host slept through every attempt, or the published checker "
+                        "could not judge it): " + Report(native.of(PUBLIC)).summary()[:400])
+        unjudged = [r for r in native.results if r.status == CHECKER_ERROR and r.kind != PUBLIC]
+        if unjudged:
+            hold.append(f"the published checker could not judge {len(unjudged)} answer(s) natively: a defective test "
+                        "(a missing measurement), not a solver failure")
         blocked = self.blocking_failures(native)
         if blocked:
             gate.append(f"blocking regression cases failed for feasibility: {blocked}")
@@ -1682,21 +1981,31 @@ class _Run:
                 ready = False
                 docker_info = {"status": "unavailable", "message": f"{type(error).__name__}: {error}"}
             if ready:
-                try:
-                    sample = docker_gate.pick(final, native, int(ctx.settings.run.get("docker_stress", 2)),
-                                              features=self.feature_counts())
-                    docker = docker_gate.replay(p, source, [*p.public, *sample], root=ctx.settings.root,
+                try:  # every public case, the whole final suite and every required regression case, in the image
+                    replayed = docker_gate.c5_cases(p.public, final, kit.regression, native,
+                                                    final_cap=ctx.settings.run.get("docker_stress", "all"),
+                                                    regression_cap=ctx.settings.run.get("docker_regressions", "all"),
+                                                    features=self.feature_counts())
+                    docker = docker_gate.replay(p, source, replayed, root=ctx.settings.root,
                                                 keep=ctx.run_dir / folder / "docker", log=ctx.log)
-                    docker = docker_gate.recheck(docker, [*p.public, *sample], python=ctx.python, checker=p.checker)
+                    docker = docker_gate.recheck(docker, replayed, python=ctx.python, checker=p.checker)
+                    self.exposed(final, docker, label=f"C5-{attempt}-docker", candidate=cand.id)
                     status, problems, stress = docker_gate.verdict(docker)
-                    docker_info = {"status": status, "summary": self.visible(docker).summary()[:2000],
-                                   "stress": stress}
+                    docker_info = {"status": status, "summary": self.visible(docker).summary()[:2000], "stress": stress,
+                                   "replayed": {"public": sum(c.kind == PUBLIC for c in replayed),
+                                                "final": sum(c.kind == STRESS for c in replayed),
+                                                "regression": sum(c.kind == REGRESSION for c in replayed)}}
                     gate += [f"Docker replay failed: {problem}" for problem in problems]
+                    if status == "incomplete":
+                        hold.append(f"Docker replay incomplete: the published checker could not judge "
+                                    f"{stress.get('unjudged')} answer(s) (a defective test, not a solver failure)")
                 except Exception as error:
                     docker_info = {"status": "error", "message": f"{type(error).__name__}: {str(error)[:500]}"}
-                    gate.append(f"Docker replay could not run: {docker_info['message']}")
+                    hold.append(f"Docker replay could not run: {docker_info['message']}")
             elif docker_info["status"] == "off":
                 docker_info = {"status": "unavailable", "message": "Docker or the official images are not available"}
+            if docker_info["status"] == "unavailable":
+                hold.append(f"C5 could not run in the target Docker image: {docker_info.get('message', '')[:200]}")
         ctx.save(str(folder / "docker.json"), docker_info | ({"report": docker.to_dict()} if docker else {}))
         deps = self.dependencies(source)
         if deps.get("problem"):
@@ -1707,10 +2016,22 @@ class _Run:
         except BudgetExceeded as error:
             review = Review("C5", HOLD, cand.id, findings=[Finding(f"No release review within budget: {error}", "A5",
                                                                     confirmed=False)])
-        passed = review.decision == PASS and not gate
+        if review.decision == HOLD and not gate:
+            hold.append("A5's release review is HOLD: " + "; ".join(f.observation[:160] for f in review.findings[:2]))
+        passed = review.decision == PASS and not gate and not hold
+        outcome = "pass" if passed else ("block" if gate or review.decision == REVISE else "hold")
+        # The decision is closed: the final suite retires (one decision), then its failures are disclosed.
+        final_id = (final[0].expected or {}).get("suite_id") if final else None
+        if final_id:
+            try:
+                self.suite_store.retire(final_id, by=f"C5:{self.run_key}:{attempt}:{cand.id}", why=outcome)
+            except Exception as error:  # noqa: BLE001
+                ctx.log(f"suites: retiring {final_id} failed: {error}")
         disclosed = [n for n in (review.evidence.get("disclosed") or []) if isinstance(n, str)]
         if disclosed and final:
             self.disclose(disclosed, pool=final)  # failed final-set cases become regression cases for the repair
+            if final_id:
+                self.suite_store.disclose(final_id, disclosed)
 
         def counts(rows: list) -> dict:
             return {"ok": sum(r.ok for r in rows), "total": len(rows)}
@@ -1722,20 +2043,22 @@ class _Run:
             "formulation_version": self.reviewed.version if self.reviewed else None,
             "selected_because": inc.get("why"), "models": {r: self._models(r) for r in ("a1", "a2", "a3", "a4", "a5")},
             "review": review.decision, "review_record": self.last_record,
+            "outcome": outcome, "hold": hold,
             "gate": gate, "public": {r.case: (r.objective if r.ok else r.status) for r in native.of(PUBLIC)},
             "public_seconds": {r.case: r.seconds for r in native.of(PUBLIC)},
             "stress": counts(native.of(STRESS)), "regression": counts(native.of(REGRESSION)),
-            "final_stress": {"cases": len(final), "witnessed": sum(1 for c in final if (c.expected or {}).get("feasible"))},
+            "final_stress": {"cases": len(final), "witnessed": sum(1 for c in final if (c.expected or {}).get("feasible")),
+                             "suite": final_id},
             "docker": {"status": docker_info["status"], **({"stress": docker_info["stress"]} if "stress" in docker_info else {})},
             "dependencies": deps,
-            "why": "PASS" if passed else "; ".join(gate + [f"A5 {review.decision}: " + "; ".join(
+            "why": "PASS" if passed else "; ".join(gate + hold + [f"A5 {review.decision}: " + "; ".join(
                 f.observation[:160] for f in review.findings[:3])])[:1000],
         }
         if passed:  # C5 passed: the ledger decides whether it replaces the published version
             record.update(self.publish(cand, source, record, folder=folder, final=final, native=native))
             passed, gate = record["passed"], list(record["gate"])
         self.st["releases"].append({k: record.get(k) for k in ("attempt", "time", "phase", "candidate", "origin",
-                                                               "passed", "review", "gate", "docker", "why",
+                                                               "passed", "outcome", "hold", "review", "gate", "docker", "why",
                                                                "published", "version", "kept")})
         if passed:
             target = ctx.settings.algorithms_dir / p.slug / "solve.py"
@@ -1766,7 +2089,7 @@ class _Run:
         if gate:
             feedback.setdefault("A2", "The exact package failed the release check: " + "; ".join(gate)[:800])
         return record | {"review_obj": replace(review, findings=findings, feedback=feedback,
-                                               decision=PASS if passed else REVISE),
+                                               decision=PASS if passed else REVISE if outcome == "block" else HOLD),
                          "report_obj": self.visible(Report(native.results + (docker.results if docker else [])))}
 
     # ----------------------------------------------------------------- release ledger (fora.release)
@@ -1902,22 +2225,77 @@ class _Run:
         return {name: sum(bool(v) for v in (row.get("schema") or {}).values())
                 + sum(bool(v) for v in (row.get("detected") or {}).values()) for name, row in rows.items()}
 
-    def final_stress(self, kit: Kit, attempt: int) -> list[Case]:
-        """A5's fresh sealed set for this C5 (recorded in state "datasets"; coverage updated)."""
+    def final_stress(self, kit: Kit, attempt: int, candidate: str | None = None) -> list[Case]:
+        """C5's fresh final suite: A5's private stress generator on new seeds plus `[data.suites] final_typical`
+        typical case(s) from A5's ordinary validation generator (no model call), frozen in the suite store (verified
+        witnesses only, no input seen before under any role, run or track) and bound to the one candidate it
+        verifies (`candidate`, its sha256). An empty suite is rejected and one below the minimum is short: both set
+        self.final_problem (C5 holds). Recorded in state "datasets"; coverage updated."""
+        self.final_problem = ""
         try:
-            final = list(a5.final_stress(self.p, kit, self.ctx, attempt=attempt))
+            drawn = list(a5.final_stress(self.p, kit, self.ctx, attempt=attempt))
         except BudgetExceeded:
             raise
         except Exception as error:
             self.event("C5", "no final stress set", why=f"{type(error).__name__}: {str(error)[:300]}")
-            return []
-        overlap = {c.name for c in kit.stress} & {c.name for c in final}
-        final, dropped = _disjoint([c for c in final if c.name not in overlap], [*self.p.public, *kit.stress, *kit.regression])
-        entry = _dataset("A5", f"sealed final stress set of C5 attempt {attempt}", final) | {"attempt": attempt}
+            drawn = []
+        typical, info = [], {}
+        try:
+            count = max(0, int(self.suite_settings().get("final_typical", 1)))
+        except (TypeError, ValueError):
+            count = 1
+        if count:
+            try:
+                typical, info = a5.draw_suite(self.p, kit, self.ctx, VALIDATION, draw=attempt, write=False,
+                                              as_kind=STRESS, knobs=(a5.FINAL_TYPICAL_KNOBS * count)[:count],
+                                              label=f"final-{attempt}", prefix=f"final{attempt}-t",
+                                              block=a5.SEED_BLOCKS["final_typical"])
+            except BudgetExceeded:
+                raise
+            except Exception as error:  # noqa: BLE001
+                self.ctx.log(f"C5: no typical final case: {type(error).__name__}: {error}")
+        drawn += typical
+        overlap = {c.name for c in kit.stress} & {c.name for c in drawn}
+        drawn, dropped = _disjoint([c for c in drawn if c.name not in overlap], [*self.p.public, *kit.stress, *kit.regression])
+        measured, _features = self.case_features(drawn) if drawn else ({}, [])
+        records = {}
+        for path in [*(self.ctx.run_dir / "a5_private" / "final").glob(f"{attempt}/records.json"),
+                     *(self.ctx.run_dir / "a5_private" / "suites").glob(f"*/final-{attempt}/records.json")]:
+            records |= instances.records(path.parent)
+        per_case = {c.name: {k: (records.get(c.name) or {}).get(k) for k in ("seed", "knobs", "levels", "measures",
+                                                                            "checker_seconds", "checker_mb")}
+                    | measured.get(c.name, {}) for c in drawn}
+        generator = {"role": "a5:stress" + (" + a5:validation" if typical else ""),
+                     "family": "A5 stress generator (final knobs)" + (" + A5 ordinary generator (typical)" if typical else ""),
+                     "version": digest(kit.generator) if kit.generator else None, "typical": (info or {}).get("version")}
+        final: list[Case] = []
+        entry = {"made_by": "A5", "purpose": f"sealed final suite of C5 attempt {attempt}", "attempt": attempt}
+        try:
+            frozen = self.suite_store.freeze(suites.FINAL, drawn, run=self.run_key, track=self.track, generator=generator,
+                                       info=per_case, minimum=self.suite_minimum(suites.FINAL),
+                                       purpose=f"C5 attempt {attempt}")
+            final, record = frozen["cases"], frozen["suite"]
+            entry |= {"suite": record["id"], "sufficient": record["sufficient"], "minimum": record["minimum"]}
+            if frozen["dropped"]:
+                entry["rejected_cases"] = len(frozen["dropped"])
+            if candidate:
+                self.suite_store.bind(record["id"], candidate)
+            if not record["sufficient"]:
+                self.final_problem = (f"final suite {record['id']} has {len(final)} verified case(s), fewer than the "
+                                      f"{record['minimum']} required")
+        except suites.EmptySuite as error:
+            self.final_problem = f"final suite rejected (empty): {str(error)[:300]}"
+            entry["rejected"] = str(error)[:300]
+        except suites.Bound as error:
+            self.final_problem = str(error)
+            final = []
+        entry = _dataset("A5", entry["purpose"], final) | entry
         if dropped:
             entry["dropped"] = dropped
         self.st.setdefault("datasets", {}).setdefault("stress_c5", []).append(entry)
         self.save()
+        if self.final_problem:
+            self.event("C5", "final suite", why=self.final_problem)
         if final:
             self.coverage(final=final)
         return final
