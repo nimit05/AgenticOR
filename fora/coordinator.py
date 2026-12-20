@@ -2976,7 +2976,7 @@ class _Run:
                                     "hold": plan["hold"]},
                            "measurement": decision["measurement"] | {"incomplete": len(decision["measurement"].get("incomplete") or [])},
                            "baseline_objectives": references, "threshold": policy.min_gain, "rows": rows,
-                           "per_case": public_rows}
+                           "per_case": public_rows, "report": decision.get("report")}
         if sealed:
             self.ctx.save("a5_private/comparison-sealed.json", {k: [r.to_dict() for r in v.results if r.case in sealed]
                                                                  for k, v in reports.items()})

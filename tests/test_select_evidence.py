@@ -11,9 +11,10 @@
 
 import unittest
 
-from fora import selection
+from fora import coordinator, selection
 from fora.types import (ADV_VALIDATION, CHECKER_ERROR, CRASH, HOST_SLEPT, OK, PUBLIC, REGRESSION, TINY, TRAIN,
                         VALIDATION, Case, Report, RunResult)
+from tests.test_select_flow import SelectFlowBase
 
 REF = 100.0  # every scored case's checker-verified witness objective (maximization)
 
@@ -170,6 +171,104 @@ class IncompleteEvidenceStillSuspends(unittest.TestCase):
         decision = compare(table)
         self.assertEqual(decision["suspend"], "incumbent")
         self.assertEqual(decision["incumbent_failures"], ["public-1"])
+
+
+# Scored cases named as the generators name them: the k<i> of a name is the [data] knob template it was drawn from.
+FAMILY_CASES = [Case("public-1", "", 10, PUBLIC),
+                witnessed("val-k0-11"), witnessed("val-k0-12"), witnessed("val-k1-13", difficulty=5.0),
+                witnessed("hard-k0-21", ADV_VALIDATION, difficulty=5.0), witnessed("hard-k1-22", ADV_VALIDATION),
+                Case("regression-1", "", 10, REGRESSION, expected={"feasible": True})]
+
+
+class GeneralizationReport(unittest.TestCase):
+    """Issue 16: every comparison reports per-group scores, the largest contributing case family, repeat
+    variability and the result with that family removed (a report: the decision rule itself is unchanged)."""
+
+    def test_a_gain_carried_by_one_family_is_reported_and_does_not_survive_its_removal(self):
+        # the challenger gains 3% on the two cases of ordinary template k0 only; everything else ties
+        table = {"incumbent": {}, "challenger": {"val-k0-11": 103.0, "val-k0-12": 103.0}}
+        decision = compare(table, cases=FAMILY_CASES)
+        self.assertEqual(decision["outcome"], selection.PROMOTE, decision["why"])  # the rule is unchanged
+        report = decision["report"]
+        self.assertEqual(report["baseline"], "incumbent")
+        self.assertEqual(report["families"], {"ordinary/template k0": 2, "ordinary/template k1": 1,
+                                              "adversarial/template k0": 1, "adversarial/template k1": 1})
+        groups = report["groups"]
+        self.assertAlmostEqual(groups["challenger"]["V"], (1.03 + 1.03 + 1.0) / 3, places=6)
+        self.assertEqual((groups["challenger"]["A"], groups["incumbent"]["V"], groups["incumbent"]["A"]), (1.0, 1.0, 1.0))
+        self.assertEqual(groups["challenger"]["cases"], {"ordinary": 3, "adversarial": 2})
+        mine = report["challengers"]["challenger"]
+        self.assertEqual(mine["largest_family"]["family"], "ordinary/template k0")
+        self.assertAlmostEqual(mine["largest_family"]["share_of_gain"], 1.0, places=3)
+        self.assertAlmostEqual(mine["contributions"]["ordinary/template k0"], mine["gain_Q"], places=6)
+        without = mine["without_largest_family"]
+        self.assertEqual(without["cases"], {"ordinary": 1, "adversarial": 2})
+        self.assertFalse(without["accept"])
+        self.assertAlmostEqual(without["gain"]["Q"], 0.0, places=6)
+        self.assertTrue(mine["accepted"])
+        self.assertTrue(mine["depends_on_largest_family"])
+        self.assertIn("not an input", report["portal"])
+
+    def test_a_gain_spread_over_families_survives_the_removal_of_the_largest(self):
+        table = {"incumbent": {}, "challenger": {"val-k0-11": 103.0, "val-k0-12": 102.0, "val-k1-13": 102.0,
+                                                 "hard-k0-21": 102.0, "hard-k1-22": 102.0}}
+        mine = compare(table, cases=FAMILY_CASES)["report"]["challengers"]["challenger"]
+        self.assertEqual(mine["largest_family"]["family"], "ordinary/template k0")
+        self.assertTrue(mine["without_largest_family"]["accept"], mine["without_largest_family"]["why"])
+        self.assertFalse(mine["depends_on_largest_family"])
+
+    def test_repeat_variability_is_reported_per_group_and_per_repeated_case(self):
+        table = {"incumbent": {}, "challenger": {"val-k1-13": [100.0, 104.0], "hard-k0-21": [100.0, 90.0]}}
+        report = compare(table, cases=FAMILY_CASES, policy=selection.Policy(repeats=1))["report"]
+        variability = report["repeat_variability"]["challenger"]
+        self.assertEqual(variability["noise"], {"ordinary": 0.02, "adversarial": 0.05})
+        self.assertEqual(variability["cases"]["val-k1-13"], {"runs": 2, "range": 0.04, "scores": [1.0, 1.04]})
+        self.assertEqual(variability["cases"]["hard-k0-21"]["range"], 0.1)
+        self.assertEqual(report["repeat_variability"]["incumbent"]["noise"], {"ordinary": 0.0, "adversarial": 0.0})
+
+    def test_without_an_incumbent_contributions_are_against_the_fixed_references_and_sealed_names_stay_out(self):
+        table = {"first": {"hard-k1-22": 110.0}}
+        sealed = {c.name for c in FAMILY_CASES if selection.group(c)}
+        decision = compare(table, cases=FAMILY_CASES, incumbent=None, sealed=sealed)
+        self.assertEqual(decision["outcome"], selection.FIRST)
+        report = decision["report"]
+        self.assertEqual(report["baseline"], "fixed references (score 1)")
+        mine = report["challengers"]["first"]
+        self.assertEqual(mine["largest_family"]["family"], "adversarial/template k1")
+        self.assertAlmostEqual(mine["gain_Q"], 0.3 * 0.1 / 2, places=6)
+        self.assertAlmostEqual(mine["without_largest_family"]["gain_Q"], 0.0, places=6)
+        text = repr(report)
+        self.assertFalse(any(name in text for name in sealed), text)
+
+    def test_the_decision_record_carries_the_report(self):
+        table = {"incumbent": {}, "challenger": {"val-k0-11": 103.0}}
+        decision = compare(table, cases=FAMILY_CASES)
+        rec = selection.record(decision, kind="promotion", contenders={"incumbent": "a" * 64, "challenger": "b" * 64},
+                               incumbent="incumbent", cases=FAMILY_CASES, digests={})
+        self.assertEqual(rec["report"]["hashes"], {"incumbent": "a" * 64, "challenger": "b" * 64})
+        self.assertEqual(rec["report"]["challengers"]["challenger"]["largest_family"]["family"], "ordinary/template k0")
+
+    def test_case_families(self):
+        self.assertEqual(selection.case_family(witnessed("val-k3-80000123")), "ordinary/template k3")
+        self.assertEqual(selection.case_family(witnessed("x", family="tree depth 9")), "ordinary/tree depth 9")
+        self.assertEqual(selection.case_family(witnessed("x", ADV_VALIDATION, suite_id="adv-7")), "adversarial/suite adv-7")
+        self.assertEqual(selection.case_family(witnessed("o-tiny-a")), "ordinary")
+
+
+class ComparisonJsonReport(SelectFlowBase):
+    """Issue 16 in the improve phase's comparison.json."""
+
+    def test_comparison_json_carries_the_report(self):
+        h = self.h
+        h.evolved = [self.cand("H1")]
+        h.outcome = lambda tag, c: (OK, 11.0 if tag == "H1" else 10.0)
+        coordinator.improve_phase(h.problem, h.ctx)
+        report = self.comparison()["report"]
+        self.assertTrue(report["challengers"])
+        name, entry = next(iter(report["challengers"].items()))
+        self.assertIn(name, report["groups"])
+        self.assertIn("largest_family", entry)
+        self.assertIn("without_largest_family", entry)
 
 
 if __name__ == "__main__":

@@ -661,6 +661,7 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
         "blockers": (decision.get("blockers") or {}).get(n), "verdict": ((decision.get("rows") or {}).get(n) or {}).get("why")}
         for n in contenders]
     record["outcome"] = {k: decision.get(k) for k in ("outcome", "winner", "ranking", "why", "suspend")}
+    record["report"] = decision.get("report")  # per-group scores, largest contributing family, repeat variability
     record["policy"] = policy.record() | {"repeat_cases": selection.alias([c.name for c in plan["repeat"]], sealed),
                                           "excluded": plan["excluded"]}
     save()

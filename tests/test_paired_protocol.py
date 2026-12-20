@@ -15,7 +15,7 @@ import unittest
 from dataclasses import replace
 from unittest import mock
 
-from fora import engine, paired, registry
+from fora import coordinator, engine, paired, registry
 from fora.types import HOST_SLEPT, PUBLIC, VALIDATION
 from tests.test_paired import Paired
 
@@ -73,6 +73,30 @@ class HeldComparisonSuspends(unittest.TestCase):
         self.assertIsNone(record["decision"].get("kept"))  # a suspended incumbent is never reported as kept
         actions = [e["action"] for e in registry.history(h.base, key)]
         self.assertIn("suspend", actions)
+
+
+class PairedComparisonReport(unittest.TestCase):
+    """Issue 16 in the paired record: the common comparison's report (per-group scores, the largest contributing case
+    family and the result without it, repeat variability), sealed case names kept out."""
+
+    def test_paired_json_reports_the_generalization_of_every_challenger(self):
+        h = Paired(self)
+        h.seed_incumbent("inc")
+        h.values = {"inc-h": 11.0}
+        record = h.run()
+        report = record["report"]
+        self.assertEqual(set(report["groups"]), set(record["contenders"]))
+        self.assertEqual(report["baseline"], "incumbent")
+        challengers = [n for n in record["contenders"] if n != "control"]
+        self.assertEqual(set(report["challengers"]), set(challengers))
+        for name in challengers:
+            entry = report["challengers"][name]
+            self.assertIn("largest_family", entry)
+            self.assertIn("without_largest_family", entry)
+            self.assertIn("noise", report["repeat_variability"][name])
+        scored = [c for c in coordinator.load_state(h.run_dir / "final")["decisions"][-1]["cases"] if c["group"]]
+        text = json.dumps(report)
+        self.assertFalse(any(c["name"] in text for c in scored))  # the scored suites are sealed
 
 
 if __name__ == "__main__":
