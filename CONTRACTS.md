@@ -43,6 +43,7 @@ Stdlib-only modules must also import under `.venv-evolve/bin/python`.
 | A5 | `fora/agents/a5_checker.py` (+ any `fora/agents/a5_*.py` helper scripts), `tests/test_a5_*.py` |
 | SEARCH | `fora/agents/a3_evolution.py`, `fora/agents/a4_research.py`, `fora/evolve_worker.py`, `fora/agents/cut_validator.py`, `tests/test_search_*.py` |
 | COORD | `fora/coordinator.py`, `fora/run.py`, `docs/ARCHITECTURE.md`, `README.md`, `tests/test_coord_*.py` |
+| TRACKS | `fora/tracks.py` (two-track runs, cross step, model bindings), track resolution in `fora/config.py`, `fora.toml [tracks]`, `tests/test_tracks.py` |
 
 The stub of every module states its signatures and behaviour. Keep the signatures. You may add private
 helpers and optional keyword arguments.

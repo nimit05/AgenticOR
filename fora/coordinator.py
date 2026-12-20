@@ -56,7 +56,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 
-from fora import config, coverage, docker_gate, engine, instances
+from fora import config, coverage, docker_gate, engine, instances, tracks
 from fora import problem as problem_loader
 from fora.agents import a1_formulation as a1
 from fora.agents import a2_programmer as a2
@@ -288,6 +288,7 @@ class _Run:
         A5 wrote none."""
         folder = self.ctx.run_dir / "reviews"
         before = set(self._records(folder, checkpoint))
+        started = time.time()
         review = None
         for attempt in range(REVIEW_TRIES):
             try:
@@ -320,6 +321,10 @@ class _Run:
                    "same_model": bool(a5_models and author_models and a5_models[0] == author_models[0]),
                    "formulation_version": version if version is not None else (self.reviewed.version if self.reviewed else None),
                    "phase": self.st.get("phase"), "time": _now()}
+        binding |= tracks.binding_models(self.ctx.settings, self.ctx.run_dir, author, since=started)  # real models
+        if binding["track"] and binding["same_model"] and review.decision == PASS:
+            review = tracks.reject_same_model(review, binding)  # inside a track a same-model PASS cannot approve
+            binding |= {"decision": review.decision, "same_model_rejected": True}
         record.with_name(record.stem + ".binding.json").write_text(json.dumps(binding, indent=2))
         self.event(checkpoint, "review", decision=review.decision, subject=subject, record=name,
                    owners=sorted({f.owner for f in review.findings if f.confirmed}), untested=review.untested[:10])

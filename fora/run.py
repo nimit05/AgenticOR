@@ -311,6 +311,8 @@ def main(argv=None) -> None:
     parser.add_argument("--python", help="the algorithm environment's interpreter (default: build or reuse .envs/)")
     parser.add_argument("--run-id", help="run id (default: a new one; for --phase improve, each problem's latest)")
     parser.add_argument("--set", action="append", default=[], metavar="SECTION.KEY=VALUE")
+    parser.add_argument("--tracks", action="store_true",
+                        help="run every fora.toml [tracks] track per problem, then the cross-track step (fora/tracks.py)")
     args = parser.parse_args(argv)
 
     sets = list(args.set) + (["run.docker=false"] if args.no_docker else [])
@@ -329,6 +331,13 @@ def main(argv=None) -> None:
         raise SystemExit("No algorithm environment: download the image (frontieror init) or pass --python")
     phases = ["baseline", "improve"] if args.phase == "all" else [args.phase]
     stamp = time.strftime("%Y%m%d-%H%M%S")
+    if args.tracks or settings.tracks.get("enabled"):
+        from fora import tracks
+
+        tracks.run_all(slugs, phases=phases, root=root, settings=settings, python=python, data=args.data, sets=sets,
+                       concurrency=args.concurrency or int(settings.run.get("concurrency", 4)), stamp=stamp,
+                       run_id=args.run_id)
+        return
     if args.run_id:
         run_ids = {slug: args.run_id for slug in slugs}
     elif phases == ["improve"]:
