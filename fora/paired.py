@@ -21,7 +21,10 @@ one winner (fora.coordinator._Run.release).
    starting points; before any search, the time of the common comparison (every possible contender on the scored
    suites and gates, the repeats) and of C5 with Docker replay is reserved (`final_minutes` at least). The tracks get
    the rest as an absolute deadline ([run] deadline_at); each track splits its window, A3/A4 iterations and calls
-   between its starting points, a line's unused share passing to the next (recorded per line).
+   between its starting points, a line's unused share passing to the next (recorded per line). The clock starts when
+   the problem's work starts: fora.run --paired pins every problem at launch, but declares a problem's budget only
+   when a slot is free for both its tracks, which then start together (fora.run.pipeline gangs), so a problem that
+   waits for a slot loses none of its window and neither track starts ahead of the other.
 3. Both tracks run their phases (fora.coordinator in paired mode, `[run] paired` = pin.json): the fresh solver through
    C0-C2 without the incumbent, A6 probing both starting solvers, A3/A4 per parent, B/H/C/HC per parent on
    development cases, A5's C3/C4 on the nominee, the opposite-model audit of A5's tests; C5 deferred. A review that is
@@ -44,11 +47,8 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import stat
-import subprocess
 import sys
-import threading
 import time
 from pathlib import Path
 
@@ -249,16 +249,21 @@ def declare_budget(settings, problem, pin: dict, run_dir: Path, *, started: floa
     return budget
 
 
-def prepare(settings, problem, run_dir: Path, *, python: str, log=print) -> tuple[dict, dict]:
-    """Step 1 and 2: pin.json and budget.json in the run folder (both read-only)."""
-    started = time.time()
-    run_dir = Path(run_dir)
-    run_dir.mkdir(parents=True, exist_ok=True)
-    pin = pin_incumbent(settings, problem, run_dir, python=python, log=log)
-    budget = declare_budget(settings, problem, pin, run_dir, started=started)
+def announce(budget: dict, log=print) -> None:
     log(f"budget: {budget['compute_minutes']:.0f} min for both tracks and starting points; {budget['reserve_s']:.0f} s "
         f"reserved for the common comparison and C5 before search; tracks end by "
         f"{time.strftime('%H:%M:%S', time.localtime(budget['tracks_deadline']))}")
+
+
+def prepare(settings, problem, run_dir: Path, *, python: str, log=print) -> tuple[dict, dict]:
+    """Step 1 and 2 at once: pin.json and budget.json in the run folder (both read-only), for a problem whose
+    tracks start right after. fora.run --paired pins at launch but declares each problem's budget only when its
+    tracks start (run_all): the clock never runs while a problem waits for a slot."""
+    run_dir = Path(run_dir)
+    run_dir.mkdir(parents=True, exist_ok=True)
+    pin = pin_incumbent(settings, problem, run_dir, python=python, log=log)
+    budget = declare_budget(settings, problem, pin, run_dir)
+    announce(budget, log)
     return pin, budget
 
 
@@ -881,38 +886,19 @@ def _run_finalize_process(slug: str, run_id: str, *, root: Path, python: str, da
         command += ["--data", data]
     for item in sets:
         command += ["--set", item]
-    out.parent.mkdir(parents=True, exist_ok=True)
-    prefix = f"[{slug}]"
-    with out.open("a") as saved, subprocess.Popen(command, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                                  text=True, errors="replace", bufsize=1, start_new_session=True,
-                                                  env=dict(os.environ, PYTHONUNBUFFERED="1")) as process:
-        timer = threading.Timer(timeout, lambda: runner._kill_coordinator(process, out.parent))
-        timer.daemon = True
-        timer.start()
-        with runner._live_lock:
-            runner._live[process.pid] = (process, out.parent)
-        try:
-            assert process.stdout is not None
-            for line in process.stdout:
-                line = line.rstrip("\n")
-                shown = line if line.startswith(prefix) else f"{prefix} {line}"
-                runner._say(shown)
-                saved.write(shown + "\n")
-                saved.flush()
-            code = process.wait()
-        finally:
-            timer.cancel()
-            with runner._live_lock:
-                runner._live.pop(process.pid, None)
-    runner._say(f"{prefix} paired finalize exited with code {code}")
+    code, how = runner.launch(command, root=root, out=out, prefix=f"[{slug}]", what="paired finalize", timeout=timeout)
+    runner._say(f"[{slug}] paired finalize exited with code {code}"
+                + {"watchdog": " (killed by the watchdog)", "interrupt": " (fora.run was interrupted)"}.get(how, ""))
     return code
 
 
 def run_all(slugs: list[str], *, root: Path, settings, python: str, data: str | None, sets: list[str],
             concurrency: int, stamp: str, run_id: str | None = None) -> dict:
-    """fora.run --paired: per problem prepare (pin and budget), then both tracks (each its baseline then its improve
-    phase, one coordinator process per phase, no barrier between problems), then finalize as soon as both tracks of
-    that problem have closed. Returns the summary."""
+    """fora.run --paired: every problem's pin at launch; then per problem, when a slot is free for BOTH its tracks
+    (fora.run.pipeline gangs), its ONE budget is declared (the clock starts there, so a problem waiting for a slot
+    loses none of its search window) and both tracks start together (each its baseline then its improve phase, one
+    coordinator process per phase); finalize runs as soon as both tracks have closed, on the slot of the last
+    one. No barrier between problems. Returns the summary."""
     from fora import coordinator
     from fora import problem as problem_loader
     from fora import run as runner
@@ -921,23 +907,37 @@ def run_all(slugs: list[str], *, root: Path, settings, python: str, data: str | 
     runs_dir = settings.runs_dir
     data_dir = Path(data).resolve() if data else settings.data_dir
     run_ids = {slug: run_id for slug in slugs} if run_id else runner.reserve_run_ids(runs_dir, slugs, stamp)
-    prepared: dict[str, tuple[dict, dict]] = {}
+    pinned: dict[str, tuple] = {}
     for slug in list(slugs):
         problem = problem_loader.load(coordinator.problem_dir(data_dir, slug))
         folder = runs_dir / slug / run_ids[slug]
         try:
-            prepared[slug] = prepare(settings, problem, folder, python=python,
-                                     log=lambda m, s=slug: runner._say(f"[{s}] {m}"))
+            pinned[slug] = (problem, pin_incumbent(settings, problem, folder, python=python,
+                                                   log=lambda m, s=slug: runner._say(f"[{s}] {m}")))
         except Exception as error:  # noqa: BLE001 - one problem's pin never stops the others
-            runner._say(f"[{slug}] could not pin and declare the budget: {type(error).__name__}: {error}")
+            runner._say(f"[{slug}] could not pin the incumbent: {type(error).__name__}: {error}")
             slugs = [s for s in slugs if s != slug]
     runner._say(f"Paired run {stamp}: tracks {names} x starting points {list(LINES)} for {len(slugs)} problem(s), "
-                f"concurrency {concurrency}; experiment {config.paired_experiment(settings.paired)['id']}")
+                f"concurrency {concurrency} (a problem starts when both its tracks can run; its budget starts then); "
+                f"experiment {config.paired_experiment(settings.paired)['id']}")
     exits: dict[str, dict] = {slug: {} for slug in slugs}
+    budgets: dict[str, dict] = {}
+
+    def start(slug) -> bool:
+        """The problem's one declared budget, from now: both its tracks start right after."""
+        problem, pin = pinned[slug]
+        try:
+            budgets[slug] = declare_budget(settings, problem, pin, runs_dir / slug / run_ids[slug])
+        except Exception as error:  # noqa: BLE001 - one problem's failure never stops the others
+            runner._say(f"[{slug}] could not declare the budget: {type(error).__name__}: {error}")
+            exits[slug]["budget"] = -1
+            return False
+        announce(budget=budgets[slug], log=lambda m: runner._say(f"[{slug}] {m}"))
+        return True
 
     def step(unit, phase) -> int:
         slug, name = unit
-        pin, budget = prepared[slug]
+        budget = budgets[slug]
         folder = runs_dir / slug / run_ids[slug]
         track_dir = folder / name
         timeout = max(60.0, float(budget["tracks_deadline"]) - time.time()) + runner.WATCHDOG_SLACK_S
@@ -952,7 +952,7 @@ def run_all(slugs: list[str], *, root: Path, settings, python: str, data: str | 
         return code
 
     def finish(slug) -> int:
-        _, budget = prepared[slug]
+        budget = budgets[slug]
         folder = runs_dir / slug / run_ids[slug]
         timeout = max(600.0, float(budget["deadline"]) - time.time()) + runner.WATCHDOG_SLACK_S
         try:
@@ -965,7 +965,7 @@ def run_all(slugs: list[str], *, root: Path, settings, python: str, data: str | 
         return exits[slug]["finalize"]
 
     runner.pipeline([(slug, name) for slug in slugs for name in names], ["baseline", "improve"], step,
-                    concurrency=concurrency, group=lambda unit: unit[0], finish=finish)
+                    concurrency=concurrency, group=lambda unit: unit[0], finish=finish, start=start)
     summary = summarize(runs_dir, slugs, run_ids, exits)
     path = runner.unique_path(runs_dir, f"summary-{stamp}-paired")
     path.write_text(json.dumps(summary, indent=2, default=str))

@@ -10,6 +10,11 @@ delays another. Prints a summary table: per problem the released candidate, the 
 version), its public objectives, held-out results, Docker verdict, model calls and tokens (from the run
 records), minutes. The summary is saved as runs/summary-<time>-<n>.json (never overwriting another one), and
 each problem's run folder is reserved exclusively (a second invocation in the same second gets "<time>-2").
+
+Ctrl+C (SIGINT, or SIGTERM) stops the whole run: every running coordinator is killed with its process tree and
+Docker containers, queued work is dropped, no further phase, rescue, cross step or paired finalize is launched,
+each stopped run records the interruption in its state.json (status "interrupted"), and fora.run exits with
+code 130. The watchdog's kill of a HUNG phase is different: the rescue phase still follows it (decision 3).
 """
 
 from __future__ import annotations
@@ -17,11 +22,11 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import signal
 import subprocess
 import sys
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from fora import config
@@ -30,17 +35,58 @@ from fora.coordinator import STATE, algorithm_python, latest_run, parse_sets
 
 _print_lock = threading.Lock()
 WATCHDOG_SLACK_S = 900.0  # beyond budget + release reserve before a coordinator counts as hung
-_live: dict[int, tuple[subprocess.Popen, Path]] = {}  # running coordinators (their own sessions: Ctrl+C misses them)
+INTERRUPTED = "interrupted"  # state.json status of a run whose phase a user interrupt stopped
+INTERRUPTED_EXIT = 130  # fora.run's exit code after Ctrl+C / SIGINT (128 + SIGINT)
+
+
+class Interrupted(BaseException):
+    """fora.run was interrupted: nothing further is launched. A BaseException, like KeyboardInterrupt, so the
+    launchers' `except Exception` ("one problem's failure never stops the others") let it through."""
+
+
+class _Child:
+    """A running child of fora.run (coordinator phase, cross step, paired finalize). `stopped`: killed by
+    stop_all (an interrupt), as opposed to the watchdog or its own exit."""
+
+    __slots__ = ("process", "run_dir", "stopped")
+
+    def __init__(self, process: subprocess.Popen, run_dir: Path):
+        self.process, self.run_dir, self.stopped = process, run_dir, False
+
+
+_live: dict[int, _Child] = {}  # running children (their own sessions: Ctrl+C at the terminal misses them)
 _live_lock = threading.Lock()
+_stopping = threading.Event()  # set by interrupt(): from then on nothing is launched
 
 
 def stop_all() -> None:
-    """Kill every running coordinator and what it started (fora.run was interrupted)."""
+    """Kill every running child and what it started (fora.run was interrupted): every process tree first, then
+    the Docker containers working on their run folders."""
     with _live_lock:
-        running = list(_live.values())
-    for process, run_dir in running:
-        if process.poll() is None:
-            _kill_coordinator(process, run_dir)
+        running = [child for child in _live.values() if child.process.poll() is None]
+        for child in running:
+            child.stopped = True
+    for child in running:
+        _kill_tree(child.process)
+    for child in running:
+        _cleanup_docker(child.run_dir)
+
+
+def interrupt() -> None:
+    """Ctrl+C / SIGINT: from now on nothing is launched (no phase, rescue, cross step or finalize: launch() raises
+    Interrupted), then every running child is killed with its tree and containers. Idempotent."""
+    with _live_lock:  # atomic with launch()'s check-and-register: no child starts unseen
+        _stopping.set()
+    stop_all()
+
+
+def interrupted() -> bool:
+    return _stopping.is_set()
+
+
+def reset_interrupt() -> None:
+    """Allow launches again (tests, and library callers that run another pipeline in the same process)."""
+    _stopping.clear()
 
 
 def ensure_environment(root: Path, data_dir: Path, log=print) -> str:
@@ -75,13 +121,16 @@ def phase_timeout(settings, run_dir: Path) -> float:
     return max(0.0, budget_s - spent) + reserve + WATCHDOG_SLACK_S
 
 
-def _kill_coordinator(process: subprocess.Popen, run_dir: Path) -> None:
-    """SIGKILL the coordinator and every process below it (solver runs, A5 helpers and OpenEvolve workers
-    start their own sessions, so the tree is collected before the kill), then stop Docker containers still
-    working on this run's files."""
+def _kill_tree(process: subprocess.Popen) -> None:
+    """SIGKILL the process and every process below it (solver runs, A5 helpers and OpenEvolve workers start their
+    own sessions, so the tree is collected before the kill)."""
     from fora.evolve_run import kill_tree
 
     kill_tree(process.pid)
+
+
+def _cleanup_docker(run_dir: Path) -> None:
+    """Stop the Docker containers still working on this run's files."""
     try:
         from fora import docker_gate
 
@@ -90,65 +139,101 @@ def _kill_coordinator(process: subprocess.Popen, run_dir: Path) -> None:
         _say(f"Docker cleanup for {run_dir} failed: {type(error).__name__}: {error}")
 
 
+def _kill_coordinator(process: subprocess.Popen, run_dir: Path) -> None:
+    """SIGKILL the coordinator and its process tree, then stop Docker containers still working on this run's files."""
+    _kill_tree(process)
+    _cleanup_docker(run_dir)
+
+
 RESCUE_PENDING = "rescue-pending"  # a killed phase left no solver in place: fora.run starts the rescue phase
+
+
+def _update_state(run_dir: Path, change) -> None:
+    """Apply `change(state)` to the run's state.json (atomically), with the phase clock closed: for a coordinator
+    that was killed and so could not record it. No state.json: nothing to record."""
+    path = run_dir / STATE
+    try:
+        state = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return
+    if not isinstance(state, dict):
+        return
+    clock = state.setdefault("clock", {})
+    if clock.get("phase_started"):
+        clock["spent_s"] = round(float(clock.get("spent_s") or 0.0) + time.time() - float(clock["phase_started"]), 1)
+        clock["phase_started"] = None
+    change(state)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, indent=2, default=str))
+    os.replace(tmp, path)
 
 
 def _mark_killed(run_dir: Path, phase: str, seconds: float) -> None:
     """Record a watchdog kill in the run's state (the coordinator could not). Never "unresolved" (decision 3): a
     problem left without a released solver is marked rescue-pending, and run_phase starts the guaranteed chain
     (python -m fora.coordinator SLUG --phase rescue) in a fresh process."""
-    path = run_dir / STATE
-    try:
-        state = json.loads(path.read_text())
-    except (OSError, ValueError):
-        return
     reason = f"{phase} phase killed by the watchdog after {seconds / 60:.1f} min (hung)"
-    state.setdefault("kills", []).append({"time": round(time.time(), 3), "phase": phase, "why": reason})
-    state.setdefault("unresolved", []).append(reason)  # an open issue, carried with whatever is submitted
-    clock = state.setdefault("clock", {})
-    if clock.get("phase_started"):
-        clock["spent_s"] = round(float(clock.get("spent_s") or 0.0) + time.time() - float(clock["phase_started"]), 1)
-        clock["phase_started"] = None
-    incumbent = state.get("incumbent") or {}
-    designated = (state.get("fallback") or {}).get("tier")
-    state["status"] = ("released" if incumbent.get("released") and incumbent.get("published", True)
-                       else designated if designated == "fallback" else RESCUE_PENDING)
-    state.setdefault("history", []).append({"time": round(time.time(), 3), "phase": phase, "stage": "watchdog",
-                                            "event": "killed", "why": reason})
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(state, indent=2, default=str))
-    os.replace(tmp, path)
+
+    def change(state: dict) -> None:
+        state.setdefault("kills", []).append({"time": round(time.time(), 3), "phase": phase, "why": reason})
+        state.setdefault("unresolved", []).append(reason)  # an open issue, carried with whatever is submitted
+        incumbent = state.get("incumbent") or {}
+        designated = (state.get("fallback") or {}).get("tier")
+        state["status"] = ("released" if incumbent.get("released") and incumbent.get("published", True)
+                           else designated if designated == "fallback" else RESCUE_PENDING)
+        state.setdefault("history", []).append({"time": round(time.time(), 3), "phase": phase, "stage": "watchdog",
+                                                "event": "killed", "why": reason})
+
+    _update_state(run_dir, change)
 
 
-def run_coordinator(slug: str, phase: str, *, root: Path, run_id: str, python: str, data: str | None,
-                    sets: list[str], out: Path, timeout: float | None = None) -> int:
-    """One coordinator process; its output is shown with a [slug] prefix and saved to `out`. After `timeout`
-    seconds the process and everything it started are killed (a hang never blocks the other problems)."""
-    command = [sys.executable, "-m", "fora.coordinator", slug, "--phase", phase, "--run-id", run_id,
-               "--python", python]
-    if data:
-        command += ["--data", data]
-    for item in sets:
-        command += ["--set", item]
+def _mark_interrupted(run_dir: Path, phase: str, seconds: float | None) -> None:
+    """Record a user interrupt in the run's state: the phase it stopped after `seconds` (None: the phase was about
+    to start and never did). Status "interrupted", the status before kept in the record; no rescue follows (the
+    user stopped the run; a watchdog kill is the hung-phase case). Releases and the registry are untouched."""
+    done = f"stopped after {seconds / 60:.1f} min" if seconds is not None else "not started"
+    reason = (f"{phase} phase {done}: fora.run was interrupted (Ctrl+C / SIGINT); no further phase, rescue, cross step "
+              f"or finalize was launched")
+
+    def change(state: dict) -> None:
+        state.setdefault("interruptions", []).append({"time": round(time.time(), 3), "phase": phase,
+                                                      "started": seconds is not None,
+                                                      "status_before": state.get("status"), "why": reason})
+        state["status"] = INTERRUPTED
+        state.setdefault("history", []).append({"time": round(time.time(), 3), "phase": phase, "stage": "interrupt",
+                                                "event": "stopped" if seconds is not None else "not started",
+                                                "why": reason})
+
+    _update_state(run_dir, change)
+
+
+def launch(command: list[str], *, root: Path, out: Path, prefix: str, what: str,
+           timeout: float | None = None) -> tuple[int, str | None]:
+    """Run one child of fora.run (a coordinator phase, a cross step, a paired finalize) in its own session: its
+    output shown with `prefix` and appended to `out`. The watchdog kills it with its process tree and Docker
+    containers after `timeout` seconds (a hang never blocks the other problems); interrupt() kills it likewise.
+    Returns (exit code, None | "watchdog" | "interrupt"). Once fora.run is interrupted nothing starts: Interrupted
+    is raised instead (the check and the registration are atomic with interrupt(), so no child escapes it)."""
     out.parent.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, PYTHONUNBUFFERED="1")
-    prefix = f"[{slug}]"
-    killed = threading.Event()
-    start = time.time()
+    fired = threading.Event()
     with out.open("a") as saved:
-        with subprocess.Popen(command, cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                              text=True, errors="replace", bufsize=1, start_new_session=True) as process:
+        with _live_lock:
+            if _stopping.is_set():
+                raise Interrupted(f"{prefix} {what} not started: fora.run was interrupted")
+            process = subprocess.Popen(command, cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                       text=True, errors="replace", bufsize=1, start_new_session=True)
+            child = _live[process.pid] = _Child(process, out.parent)
+        with process:
             def watchdog() -> None:
-                killed.set()
-                _say(f"{prefix} {phase} phase still running after {timeout / 60:.1f} min: killing it")
+                fired.set()
+                _say(f"{prefix} {what} still running after {timeout / 60:.1f} min: killing it")
                 _kill_coordinator(process, out.parent)
 
             timer = threading.Timer(timeout, watchdog) if timeout else None
             if timer:
                 timer.daemon = True
                 timer.start()
-            with _live_lock:
-                _live[process.pid] = (process, out.parent)
             try:
                 assert process.stdout is not None
                 for line in process.stdout:
@@ -163,9 +248,36 @@ def run_coordinator(slug: str, phase: str, *, root: Path, run_id: str, python: s
                     timer.cancel()
                 with _live_lock:
                     _live.pop(process.pid, None)
-    if killed.is_set():
+    return code, "interrupt" if child.stopped else "watchdog" if fired.is_set() else None
+
+
+def run_coordinator(slug: str, phase: str, *, root: Path, run_id: str, python: str, data: str | None,
+                    sets: list[str], out: Path, timeout: float | None = None) -> int:
+    """One coordinator process; its output is shown with a [slug] prefix and saved to `out`. After `timeout`
+    seconds the process and everything it started are killed (a hang never blocks the other problems). After
+    an interrupt it starts nothing, and a phase it stopped is recorded: both raise Interrupted."""
+    command = [sys.executable, "-m", "fora.coordinator", slug, "--phase", phase, "--run-id", run_id,
+               "--python", python]
+    if data:
+        command += ["--data", data]
+    for item in sets:
+        command += ["--set", item]
+    prefix = f"[{slug}]"
+    start = time.time()
+    try:
+        code, how = launch(command, root=root, out=out, prefix=prefix, what=f"{phase} phase", timeout=timeout)
+    except Interrupted:
+        _mark_interrupted(out.parent, phase, None)
+        raise
+    if how == "interrupt":
+        _mark_interrupted(out.parent, phase, time.time() - start)
+        _say(f"{prefix} {phase} phase stopped (exit {code}): fora.run was interrupted")
+        if _stopping.is_set():
+            raise Interrupted(f"{prefix} {phase} phase stopped")
+        return code
+    if how == "watchdog":
         _mark_killed(out.parent, phase, time.time() - start)
-    _say(f"{prefix} {phase} phase exited with code {code}" + (" (killed by the watchdog)" if killed.is_set() else ""))
+    _say(f"{prefix} {phase} phase exited with code {code}" + (" (killed by the watchdog)" if how == "watchdog" else ""))
     return code
 
 
@@ -181,7 +293,8 @@ def rescue_timeout(settings) -> float:
 def run_phase(slug: str, phase: str, *, root: Path, runs_dir: Path, run_id: str, python: str, data: str | None,
               sets: list[str], settings=None) -> int:
     """One phase of one problem (its own coordinator process, under the watchdog). A phase killed by the watchdog
-    that left no solver in place (state "rescue-pending") is followed at once by the rescue phase (decision 3)."""
+    that left no solver in place (state "rescue-pending") is followed at once by the rescue phase (decision 3).
+    An interrupt is not a watchdog kill: Interrupted passes through, and no rescue phase starts."""
     try:
         run_dir = runs_dir / slug / run_id
         timeout = phase_timeout(settings, run_dir) if settings is not None else None
@@ -191,7 +304,7 @@ def run_phase(slug: str, phase: str, *, root: Path, runs_dir: Path, run_id: str,
             pending = json.loads((run_dir / STATE).read_text()).get("status") == RESCUE_PENDING
         except (OSError, ValueError):
             pending = False
-        if pending:
+        if pending and not _stopping.is_set():
             _say(f"[{slug}] the {phase} phase left no solver in place: starting the rescue phase")
             run_coordinator(slug, "rescue", root=root, run_id=run_id, python=python, data=data, sets=sets,
                             out=run_dir / "rescue.out",
@@ -202,47 +315,116 @@ def run_phase(slug: str, phase: str, *, root: Path, runs_dir: Path, run_id: str,
         return -1
 
 
-def pipeline(units: list, phases: list[str], step, *, concurrency: int, group=None, finish=None) -> tuple[dict, dict]:
-    """Every unit's phases in order as one job (`step(unit, phase) -> exit code`), up to `concurrency` jobs at
-    once, with no barrier between units. With `group` (unit -> key) and `finish` (key -> exit code),
-    finish(key) runs once, in the same pool, as soon as every unit of that key has ended its phases (the
-    cross-track step of a problem after its tracks). Returns ({unit: {phase: code}}, {key: code})."""
+INTERRUPT_JOIN_S = 120.0  # after an interrupt: how long the stopped jobs get to record it before fora.run exits
+
+
+def pipeline(units: list, phases: list[str], step, *, concurrency: int, group=None, finish=None,
+             start=None) -> tuple[dict, dict]:
+    """Every unit's phases in order as one job (`step(unit, phase) -> exit code`), with at most `concurrency`
+    jobs running at once and no barrier between units: a free slot goes to the next waiting unit.
+
+    With `group` (unit -> key), the units of a key are a gang (a problem's tracks): it starts only when a slot is
+    free for EACH of its units, and they all start together, so a problem's tracks always run side by side from
+    the same moment (a paired run's one budget is fair to both). `start(key)`, when given, runs just before them
+    (a paired problem's budget clock starts there, never earlier); it returns False (or raises) to skip the
+    gang. Each unit frees its slot when its phases end, except the last one of its key, whose slot then runs
+    `finish(key)` at once (the cross step or the paired finalize: never queued behind other problems' tracks).
+    Gangs start in order (no overtaking: a wide gang is never starved). A gang wider than `concurrency` raises it
+    to its width. `start` and `finish` apply only with `group`.
+
+    Ctrl+C (KeyboardInterrupt in the main thread) calls interrupt(): no gang, phase, rescue or finish starts any
+    more, every running child is killed with its tree and containers (each stopped coordinator records the
+    interruption in its state.json), then KeyboardInterrupt is re-raised. Returns ({unit: {phase: code}},
+    {key: code})."""
+    gangs: list[tuple] = []
+    if group is None:
+        gangs = [(unit, [unit]) for unit in units]
+    else:
+        where: dict = {}
+        for unit in units:
+            key = group(unit)
+            if key not in where:
+                where[key] = len(gangs)
+                gangs.append((key, []))
+            gangs[where[key]][1].append(unit)
+    widest = max((len(members) for _, members in gangs), default=1)
+    slots = max(1, concurrency, widest)
+    if slots > max(1, concurrency):
+        _say(f"Concurrency {concurrency} raised to {slots}: the {widest} tracks of a problem run side by side")
     codes: dict = {unit: {} for unit in units}
     finished: dict = {}
-    remaining: dict = {}
-    for unit in units if group and finish else []:
-        remaining[group(unit)] = remaining.get(group(unit), 0) + 1
-    lock = threading.Lock()
-    later: list = []
-    pool = ThreadPoolExecutor(max_workers=max(1, concurrency))
+    errors: list = []
+    cv = threading.Condition()
+    free = [slots]
+    threads: list[threading.Thread] = []
 
-    def last(key) -> None:
-        finished[key] = finish(key)
+    def job(key, unit, left: list) -> None:
+        try:
+            for phase in phases:
+                if _stopping.is_set():
+                    break
+                codes[unit][phase] = step(unit, phase)
+        except Interrupted:
+            pass
+        except BaseException as error:  # noqa: BLE001 - re-raised by pipeline once every job has ended
+            errors.append(error)
+        try:
+            with cv:
+                left[0] -= 1
+                last = left[0] == 0
+            if last and group is not None and finish is not None and not _stopping.is_set():
+                finished[key] = finish(key)
+        except Interrupted:
+            pass
+        except BaseException as error:  # noqa: BLE001
+            errors.append(error)
+        finally:
+            with cv:
+                free[0] += 1
+                cv.notify_all()
 
-    def job(unit) -> None:
-        for phase in phases:
-            codes[unit][phase] = step(unit, phase)
-        if group and finish:
-            key = group(unit)
-            with lock:
-                remaining[key] -= 1
-                if remaining[key] == 0:
-                    later.append(pool.submit(last, key))
-
-    futures = [pool.submit(job, unit) for unit in units]
     try:
-        for future in futures:
-            future.result()
-        for future in list(later):  # complete once every job has ended
-            future.result()
+        for key, members in gangs:
+            with cv:
+                while free[0] < len(members) and not _stopping.is_set():
+                    cv.wait(0.25)  # timed: Ctrl+C is seen at once on every platform
+                if _stopping.is_set():
+                    break
+                free[0] -= len(members)
+            if group is not None and start is not None:
+                try:
+                    begun = start(key) is not False
+                except Exception as error:  # noqa: BLE001 - one problem's failure never stops the others
+                    _say(f"[{key}] could not start: {type(error).__name__}: {error}")
+                    begun = False
+                if not begun:
+                    with cv:
+                        free[0] += len(members)
+                        cv.notify_all()
+                    continue
+            left = [len(members)]
+            for unit in members:
+                thread = threading.Thread(target=job, args=(key, unit, left), daemon=True, name=f"fora-job-{unit}")
+                threads.append(thread)
+                thread.start()
+        for thread in threads:
+            while thread.is_alive():
+                thread.join(0.25)
     except KeyboardInterrupt:
-        _say("Interrupted: stopping every coordinator")
-        for future in futures + later:
-            future.cancel()
-        stop_all()
+        _say("Interrupted: stopping every coordinator; no further phase, rescue, cross step or finalize")
+        interrupt()
+        until = time.time() + INTERRUPT_JOIN_S
+        for thread in threads:  # each stopped job records the interruption in its run's state.json
+            thread.join(max(0.0, until - time.time()))
         raise
-    finally:
-        pool.shutdown(wait=True)
+    except BaseException:
+        for thread in threads:  # an unexpected scheduler error: the running jobs end as usual, never orphaned
+            thread.join()
+        raise
+    if _stopping.is_set():
+        raise Interrupted("fora.run was interrupted")
+    if errors:
+        raise errors[0]
     return codes, finished
 
 
@@ -429,11 +611,28 @@ def table(summary: dict) -> str:
 # ----------------------------------------------------------------------------------------------- CLI
 
 
+def _terminated(signum, frame) -> None:
+    raise KeyboardInterrupt  # SIGTERM stops fora.run as Ctrl+C does (its children are in their own sessions)
+
+
 def main(argv=None) -> None:
+    """The command line. Ctrl+C / SIGINT (or SIGTERM): every coordinator stopped, nothing further launched, exit 130."""
+    if threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGTERM, _terminated)
+    try:
+        _main(argv)
+    except (KeyboardInterrupt, Interrupted):
+        interrupt()  # idempotent: also covers an interrupt outside the pipeline (pinning, the summary)
+        _say("fora.run interrupted: every coordinator stopped; no further phase, rescue, cross step or finalize "
+             "launched; the interruption is recorded in each stopped run's state.json")
+        raise SystemExit(INTERRUPTED_EXIT) from None
+
+
+def _main(argv=None) -> None:
     parser = argparse.ArgumentParser(prog="python -m fora.run", description="Run the five-agent workflow over problems.")
     parser.add_argument("slugs", nargs="*", help="problems to run (default: every problem in the data folder)")
     parser.add_argument("--phase", choices=("baseline", "improve", "all"), default="all")
-    parser.add_argument("--concurrency", type=int, help="problems at once (default: fora.toml [run] concurrency)")
+    parser.add_argument("--concurrency", type=int, help="coordinators at once: problems, or (problem, track) jobs with --tracks/--paired, where a problem starts when all its tracks can (default: fora.toml [run] concurrency)")
     parser.add_argument("--data", help="data folder holding problems/<slug>/ (default: data/)")
     parser.add_argument("--no-docker", action="store_true", help="skip the Docker replay at C5")
     parser.add_argument("--python", help="the algorithm environment's interpreter (default: build or reuse .envs/)")

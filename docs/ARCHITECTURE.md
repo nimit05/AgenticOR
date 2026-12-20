@@ -413,8 +413,34 @@ registry; amendment section 5):
 | Submission builder | `python -m fora.submission snapshot | build | verify`: one registry snapshot, only the requested problems, starter layout (`algorithms/<slug>/solve.py`, `frontieror.toml`), every SHA-256 checked against the recorded bytes, manifest beside the package. EVERY requested problem gets an entry (decision 3): the eligible incumbent (incomplete evidence flagged), else the registry's fallback designation, else the best record by the fallback criteria from recorded evidence (`fallback.rank_records`, any key of the problem); every non-incumbent entry is flagged loudly in the manifest (`status`, `flags`, `unresolved`, `fallback_entries`, `warning`) and on the console (`!!!`). Refuses only changed bytes, a stale snapshot, tampered registry bytes, and a problem with no recorded bytes under any key; never uploads |
 | Migration | `python -m fora.registry import-ledger <state/releases> --runs <runs>`: every version a record; current -> incumbent, kept out / superseded -> eligible, rolled back or with unresolved repairs -> suspended; idempotent, read-only on the source |
 
-**Barrier removal (16).** `fora.run.run_pipeline`: one job per problem (its phases in order), a thread pool of
-`concurrency` jobs. A problem's improve phase starts when its own baseline phase ends.
+**Barrier removal (16).** `fora.run.run_pipeline`: one job per problem (its phases in order), at most
+`concurrency` jobs at once. A problem's improve phase starts when its own baseline phase ends.
+
+**Tracks start together** (`fora.run.pipeline` with `group`; used by `--tracks` and `--paired`). Measured
+2026-12-20: `--paired` with 4 problems at concurrency 4 declared every problem's budget at launch ("tracks end by
+22:55:33" for all four), but concurrency 4 runs 4 (problem, track) jobs, i.e. 2 problems; the other two would have
+started around 22:55 with their track deadline already passed, and with per-track scheduling one problem's tracks
+could start at different times (one on a free slot, the other after a slow track elsewhere). The choice: a
+problem's tracks are one gang. It starts only when a slot is free for each of its tracks, and they start together
+(within milliseconds), so both get the same window and the same machine load. Just before they start, `start(key)`
+runs: a paired problem's ONE budget is declared there (`paired.declare_budget`, `budget.json`), so its clock and
+deadlines count from when its work starts, never from launch; the pin (`pin.json`) is still taken for every problem
+at launch. A track frees its slot when its phases end, except the last track of its problem, whose slot runs the
+cross step or the paired finalize at once (before, that step queued behind the other problems' tracks while its
+deadline ran). Gangs start in order (no overtaking, so none is starved). A concurrency below the number of tracks is
+raised to it (logged). The alternative, sequential tracks with equal separate windows, was not chosen: the paired
+budget covers both tracks in parallel, and running them side by side keeps their timings comparable.
+
+**Interrupts** (`fora.run.interrupt`, `launch`, `Interrupted`). Ctrl+C (SIGINT; SIGTERM likewise) during a run used
+to stop the running coordinators, after which the same pipeline jobs launched the next phase (the per-problem
+pipeline lost `run_pass`'s stop-and-re-raise), and could queue a cross step, finalize or rescue phase; the process
+went on until SIGKILL. Now `interrupt()` sets a stop flag (atomically with every launch's check-and-register, so no
+child starts unseen), kills every running child with its process tree and Docker containers, and nothing further
+is launched: no gang, phase, rescue, cross step or finalize (every launcher raises `Interrupted`, a BaseException
+that the per-problem `except Exception` handlers let through). Each stopped coordinator's run records it in
+`state.json`: status `interrupted`, `interruptions` (phase, started, `status_before`, why), the phase clock
+closed, a history event. No summary is written; `fora.run` exits with code 130. A watchdog kill of a hung phase is
+different and keeps its rescue phase (decision 3), unless an interrupt came too.
 
 **Unused search budget** (`fora/plateau.py`, `[plateau]`): after A3 stops with time and calls left,
 `restart` (signal but plateau or iterations used: from the best program, new seed, at the level not yet
@@ -472,9 +498,10 @@ commands never pick a track folder.
 **Budgets and scheduling.** Each track gets the whole `[budget]` (calls per role, `compute_minutes`), as the
 design asks for comparable allowances. `fora.run --tracks` schedules (problem, track) units on the same
 pipeline as single-track runs (`fora.run.pipeline`): each unit runs its baseline then its improve phase as
-one job, at most `--concurrency` jobs at once, no barrier between units; a problem's cross step (its own
-process, `python -m fora.tracks cross`, `cross_minutes` of wall clock and `cross_calls` A5 calls per review)
-starts as soon as both of its tracks have ended, within the same limit. Inside a track the release ledger is
+one job, at most `--concurrency` jobs at once, no barrier between problems; a problem's tracks start together
+when a slot is free for each ("Tracks start together" above); its cross step (its own process, `python -m
+fora.tracks cross`, `cross_minutes` of wall clock and `cross_calls` A5 calls per review) starts as soon as both of
+its tracks have ended, on the slot of the last one. Inside a track the release ledger is
 the track's own (`runs/_tracks/<track>/releases/`, beside its redirected `algorithms_dir`).
 
 **Bindings record the models that answered.** `_Run.review` adds `tracks.binding_models`: the models the
@@ -582,7 +609,7 @@ The amendment's section 2 ("Improve two starting solvers in each model track") a
 | The pair | `fora.toml [paired]` (`opus`, `gpt`, `tracks`), `config.paired_models`, `config.paired_experiment` | Track `opus-author`: Opus 5.5 answers every author role (A1-A4, A6, literature) and the audit; `gpt-6.3-astra` is A5. Track `gpt-author`: the reverse. One model per list, so no fallback can happen inside a run; an unavailable model fails its calls and its reviews hold. `gpt-6.3-sol` has no route on the proxy (checked 20 December); another model or pairing gets another experiment id and is a separate experiment. `tracks.cross_reviewer = "opposite"` is set for every paired process |
 | Answered models | `fora.llm` (`answered` in every call record), `tracks.binding_models` | Bindings record the model id the endpoint says answered, so an alias or a server-side fallback is visible |
 | Pin | `paired.pin_incumbent` -> `pin.json`, `pinned/` (read-only) | The registry's eligible incumbent: exact bytes, SHA-256, registry token. Recovery: the recorded candidate, reviewed formulation and A4 module are recomposed with each loader version (`engine.LOADERS`; releases before commit 78ce7e5 carry `legacy-1`) until the pinned bytes are reproduced. A solver body that already holds a `__main__` block is never composed again. No editable source (or no exact reproduction): a replay control only after qualification (`release.recheck`: public cases and the registry's regression suite; a confirmed failure suspends the hash). The original is never modified |
-| One budget | `paired.declare_budget` -> `budget.json` (read-only) | `compute_minutes` for both tracks (in parallel) and both starting points. Before any search: reserve = max(`final_minutes`, the estimate of the common comparison for every possible contender (2 per track + the control) on both tracks' scored suites and the gates, the repeats, retries, C5 natively and with Docker replay); the per-case cost is the limit, or 3 x the incumbent's slowest public run when that is smaller. The tracks get an absolute deadline (`[run] deadline_at`) = start + budget - reserve; calls per track = `calls_per_track` x `[budget] calls` |
+| One budget | `paired.declare_budget` -> `budget.json` (read-only) | `compute_minutes` for both tracks (in parallel) and both starting points. Before any search: reserve = max(`final_minutes`, the estimate of the common comparison for every possible contender (2 per track + the control) on both tracks' scored suites and the gates, the repeats, retries, C5 natively and with Docker replay); the per-case cost is the limit, or 3 x the incumbent's slowest public run when that is smaller. The tracks get an absolute deadline (`[run] deadline_at`) = start + budget - reserve, where start is when the problem's tracks start: `fora.run --paired` declares the budget then (both tracks start together on free slots), not at launch, so a problem queued behind others keeps its whole window; calls per track = `calls_per_track` x `[budget] calls` |
 | Fresh solver | the ordinary baseline phase in each track | A1/A2 complete C0-C2 without seeing the incumbent (nothing of it reaches A1, A2 or memory reads of the same problem); C5 is deferred (`_Run.release` returns "deferred": C5 verifies only the paired run's one winner) |
 | Incumbent copy | `_Run.paired_parents`, `migrate_incumbent`, `a2.migrate` | The pin's recovered candidate (the parent of the incumbent line, with its own recovered formulation). A legacy release without editable source: A2 migrates it into a NEW candidate (role `a2:migrate`, origin "A2 (migration)"), which must pass C2; otherwise the line has no parent and the pinned bytes are the control only. No incumbent: the track develops its fresh solver only |
 | A6 probes both | `_Run.probe_parents` | A6's TRAIN set (baseline phase) is reused; its adversarial loop runs against each starting solver in turn (and against the pinned bytes when they are a replay control only); defeats and twins are TRAIN; feasibility defeats become blocking regression cases. The pinned bytes failing one are suspended (`check_incumbent_line`); a failing copy is not evolved; the fresh line goes through the failure-driven repair |
@@ -635,7 +662,7 @@ the submission builder's refusal of problems with no eligible entry.
 | 3. Nothing passes the public cases | `_Run.rescue`, `_Run.construct`, `a2.construct` (`a2_prompts.construction_messages`, role `a2:construct`) | the coordinator keeps working until its deadline, and at least `[fallback] reserve_minutes` from when the chain starts (development stops that much earlier while there is no verified incumbent, `dev_deadline`): A2 writes the simplest constraint-respecting feasible construction from the reviewed formulation under the feasibility-first contract (A1 formulates first when no reviewed formulation exists), repaired with its failing public cases, within `[fallback] calls` extra A2 calls; each one is measured and ranked with the others |
 | 4. Last resort | `_Run.designate` | the best candidate even though a public case fails: tier `last-resort`, flagged loudly (state, registry, manifest, console). A missing answer scores 0 for certain |
 | Status | `_Run.final_status` | `released`, `fallback`, `last-resort`, `rolled-back`, `verified` or `no-solver` (only when no model produced runnable code before the deadline); never `unresolved`. `state.json` `unresolved` lists the open issues the solver carries |
-| Watchdog | `run._mark_killed`, `run.run_phase`, `coordinator.rescue_phase` (`--phase rescue`) | a killed phase is recorded (`kills`); with no solver in place the run is `rescue-pending` and the rescue phase (the chain alone) runs at once in a fresh process |
+| Watchdog | `run._mark_killed`, `run.run_phase`, `coordinator.rescue_phase` (`--phase rescue`) | a killed phase is recorded (`kills`); with no solver in place the run is `rescue-pending` and the rescue phase (the chain alone) runs at once in a fresh process. A user interrupt (Ctrl+C) is not a watchdog kill: the run is marked `interrupted` and nothing follows ("Interrupts" above) |
 | Tracks and paired runs | `tracks._ensure_solver`, `paired.finalize` step 6b | inside a track the chain is track-local (`state.json` `fallback`, no registry change); the cross step and the paired finalize run the chain over every contender, every track's candidates and the registry's records whenever the registry has no eligible incumbent afterwards (no finalist, nothing qualified, a C5 failure, a suspended control) |
 | Submission | `fora.submission.choose` | incumbent; else the designation; else `fallback.rank_records` over the recorded evidence of every record of the problem (any key); refusals only for changed, stale or tampered bytes and a problem with no recorded bytes at all |
 
