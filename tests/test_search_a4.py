@@ -117,13 +117,21 @@ class A4Test(SearchCase, unittest.TestCase):
         self.assertEqual(rejected[0]["metrics"]["combined_score"], 0.0)
         self.assertIn('"source": "mip"', rejected[0]["artifacts"]["validity"])
 
-    def test_certify_admits_the_valid_family_and_refutes_the_invalid_one(self):
+    def test_certify_records_certificates_of_the_valid_family_and_refutes_the_invalid_one(self):
+        """Issue 15: every cut generated on the checked instances is certified, but that certifies those uses only:
+        the family stays open (not admitted) until A5 reviews its general proof (the coordinator's C4)."""
         ctx = self.ctx()
         good = Strengthening(code=read("cover_cuts.py"), families=["cover"], arguments={"cover": COVER_ARGUMENT})
         a4_research.certify(self.problem, self.baseline, good, self.cases, self.known, ctx)
-        self.assertEqual(good.admission["cover"]["status"], "certified")
-        self.assertEqual(set(good.admission["cover"]["instances"]), {"tiny_instance", "large_instance_1"})
-        self.assertTrue(good.admitted())
+        row = good.admission["cover"]
+        self.assertEqual(row["status"], "open")
+        self.assertEqual(row["instances"], {"tiny_instance": "certified", "large_instance_1": "certified"})
+        self.assertEqual(set(row["certificates"]), {"tiny_instance", "large_instance_1"})
+        self.assertEqual(row["checks"]["kind"], "sample")
+        self.assertTrue(all(c["scope"] == "instance" and c["certified"] == c["distinct"]
+                            for c in row["checks"]["instances"].values()))
+        self.assertIsNone(row["proof"])
+        self.assertFalse(good.admitted())
 
         bad = Strengthening(code=read("bad_cuts.py"), families=["clique"], arguments={"clique": "none"})
         a4_research.certify(self.problem, self.baseline, bad, [self.tiny], {}, ctx)

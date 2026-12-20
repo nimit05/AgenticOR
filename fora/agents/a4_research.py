@@ -7,8 +7,10 @@ when to stop separating. Validity is kept separate from performance: a FIXED val
 checks every cut against known feasible solutions and, on small instances, certifies
 v* = max_{x in X} (a.x - b) <= 0 with an exact MIP over the solver's exported model; a positive violation
 is a witness that refutes the family on that instance. A family enters the verified solver only if it was
-never refuted AND (A5 accepted its proof OR it was certified on every checked instance); otherwise it is a
-research hypothesis and stays out. If the baseline has no useful relaxation (not MIP-based / no model
+never refuted AND A5 accepted its general proof (C4, the proof's assumptions checked against this problem): the
+validator's checks on a few small instances, and even a certificate of every cut generated on one of them, cover
+those cuts only, never the cuts the family will generate on other instances (issue 15). Otherwise it is a research
+hypothesis and stays out. If the baseline has no useful relaxation (not MIP-based / no model
 export), A4 is not applicable and the coordinator gives its budget to A3.
 
 Model replies:
@@ -376,10 +378,15 @@ def research(problem: Problem, formulation: Formulation, baseline: Candidate, tr
 
 def certify(problem: Problem, baseline: Candidate, module: Strengthening, cases: list[Case],
             known: dict[str, list[str]], ctx: Context) -> Strengthening:
-    """Run the fixed validator per family on `cases` (small instances): refuted (witness saved) /
-    certified (exact max violation <= 0 on every checked instance) / open. Fills module.admission
-    (family -> {"status", "instances", "witness"?}). A5's proof review is done by the coordinator and
-    may upgrade "open" to "proved"."""
+    """Run the fixed validator per family on `cases` (small instances), certifying EVERY distinct cut generated there,
+    and fill module.admission (family -> row). Three kinds of evidence are kept apart (issue 15):
+      - "refuted": a cut removes a feasible solution on some instance (witness saved, the refuted cut's index): the
+        family is rejected, whatever else holds;
+      - "checks": the sample checks, per instance (status, how many distinct cuts were generated and certified);
+      - "certificates": the instances on which every cut generated was certified, each a certificate for that
+        individual use only.
+    No sample, however clean, approves a family for the solver: a family that is not refuted stays "open" until the
+    coordinator's C4 review of A4's general proof (with its assumptions checked) makes it "proved"."""
     folder = ctx.run_dir / "research" / "certify" / evolve_store.digest(module.code)
     items = []
     for case in sorted(cases, key=lambda c: (Path(c.path).stat().st_size, c.name)):
@@ -395,7 +402,7 @@ def certify(problem: Problem, baseline: Candidate, module: Strengthening, cases:
                 families.append(family)
     admission: dict[str, dict] = {}
     for family in families:
-        instances, notes, witness = {}, [], None
+        instances, checks, certificates, notes, witness, refuted_cuts = {}, {}, {}, [], None, []
         for result in outputs:
             case = result.get("case")
             if result.get("error"):
@@ -406,22 +413,36 @@ def certify(problem: Problem, baseline: Candidate, module: Strengthening, cases:
             if info is None:
                 instances[case] = "no cuts"
                 continue
-            instances[case] = info.get("status", "open")
-            if info.get("status") == "refuted" and witness is None:
-                path = folder / f"witness-{evolve_store.digest(family)}-{case}.json"
-                evolve_store.write_json(path, {"family": family, "case": case, "witness": info.get("witness")})
-                witness = str(path)
+            status = info.get("status", "open")
+            instances[case] = status
+            checks[case] = {k: info.get(k) for k in ("status", "scope", "distinct", "checked", "dropped", "certified",
+                                                     "open", "unchecked")}
+            if status == "certified":
+                certificates[case] = (f"every one of the {info.get('checked')} distinct cut(s) generated on this "
+                                      "instance was certified (this use only)")
+            if status == "refuted":
+                refuted_cuts += [dict(c, case=case) for c in info.get("refuted_cuts") or []]
+                if witness is None:
+                    path = folder / f"witness-{evolve_store.digest(family)}-{case}.json"
+                    evolve_store.write_json(path, {"family": family, "case": case, "witness": info.get("witness"),
+                                                   "refuted_cuts": info.get("refuted_cuts")})
+                    witness = str(path)
             notes += [f"{case}: {n}" for n in info.get("notes") or []][:3]
         statuses = [s for s in instances.values() if s not in ("no cuts",)]
         if "refuted" in statuses:
             status = "refuted"
-        elif statuses and all(s == "certified" for s in statuses):
-            status = "certified"
         else:
-            status = "open"
+            status = "open"  # never approved by checks: a reviewed general proof is required (the coordinator's C4)
             if not statuses:
                 notes.append("no cuts produced on the checked instances")
-        row = {"status": status, "instances": instances}
+        row = {"status": status, "instances": instances,
+               "checks": {"kind": "sample", "instances": checks,
+                          "note": f"fixed-validator checks of the cuts generated on {len(checks)} small instance(s): "
+                                  "evidence about these cuts only, never a proof for the cuts the family generates "
+                                  "elsewhere"},
+               "certificates": certificates, "proof": None}
+        if refuted_cuts:
+            row["refuted_cuts"] = refuted_cuts[:5]
         if witness:
             row["witness"] = witness
         if family not in module.families:
@@ -430,5 +451,6 @@ def certify(problem: Problem, baseline: Candidate, module: Strengthening, cases:
             row["notes"] = notes[:8]
         admission[family] = row
     module.admission = admission
-    ctx.log("A4: admission " + ", ".join(f"{f}: {r['status']}" for f, r in admission.items()))
+    ctx.log("A4: validator checks " + ", ".join(f"{f}: {r['status']} ({len(r['certificates'])} instance certificate(s))"
+                                              for f, r in admission.items()))
     return module
