@@ -6,13 +6,22 @@ instances (never their raw data). Generated instances must have the public insta
 witness solution, accepted only if the published checker (or A5's verifier when no checker exists)
 accepts it; otherwise a caller's solver run proves feasibility later.
 
-Two independent uses:
-  - the coordinator: TRAIN (A3/A4 feedback) and VALIDATION (selection) cases;
-  - A5, in its own context: STRESS cases (held out; larger, tighter, edge cases).
+Two generator contracts:
+  1. generate(seed, scale) -> {"instance", "witness"}: `scale` multiplies the largest public instance.
+  2. generate(seed, knobs) -> {"instance", "witness", "measures"} with SIZE_MAX declared by the module:
+     knobs = {"size": multiplier in [1, SIZE_MAX], "density", "tightness", "hardness" in [0, 1],
+     "features": "all" | "none" | [feature ids]}. Callers give LEVELS (`knobs=[{"size": level in [0, 1],
+     ...}]`); the runner maps the size level to SIZE_MAX ** level, so the size axis reaches the largest
+     realistic instance the generator declares, independently of the other axes.
+
+Users (each in its own context):
+  - A6 (fora/agents/a6_adversary.py): TRAIN (A3/A4 feedback), VALIDATION (selection) and adversarial cases;
+  - A5: its sealed STRESS sets for C2 and C5 (held out; larger, tighter, edge cases).
 
 Layout of `out_dir` after generate()/make(): <name>.json (instances, name f"{kind}-{scale:g}-{seed}"),
 witness/<name>.json (accepted or unverified witnesses), rejected/ (instances with the wrong structure and
-refused witnesses, for diagnosis); make() also writes generator.py and generator.json (attempt history).
+refused witnesses, for diagnosis), records.json (per case: knobs asked and used, the generator's measures,
+seconds, bytes, witness); make() also writes generator.py and generator.json (attempt history).
 A case whose witness was accepted carries expected = {"feasible": True, "objective": None, "why": ...,
 "witness": <path>, "witness_objective": <float>}: known feasible, optimum unknown.
 """
@@ -41,6 +50,8 @@ _ID_KEY = re.compile(r"[A-Za-z_]{0,12}[-_]?\d+")  # "12", "N3", "node_7": keys t
 
 SYSTEM = ("You are an operations-research engineer who writes instance generators for optimization benchmarks. "
           "Reply with the complete Python module in a single ```python code block.")
+AXES = ("size", "density", "tightness", "hardness")
+SMALL_BYTES = 0.15  # a case asked for size >= 2 whose JSON is smaller than this x size x the largest public is reported
 
 
 class GeneratorFailed(RuntimeError):
@@ -49,13 +60,16 @@ class GeneratorFailed(RuntimeError):
         self.code = code  # the rejected generator source, if any (for repair feedback)
 
 
-def write_generator(problem: Problem, ctx: Context, *, role: str, purpose: str, feedback: str = "") -> str:
+def write_generator(problem: Problem, ctx: Context, *, role: str, purpose: str, feedback: str = "",
+                    knobs: bool = False, features: str = "", guidance: str = "") -> str:
     """Ask the model (via ctx.ask(role, ...)) for a module defining
         generate(seed: int, scale: float) -> {"instance": dict, "witness": dict | None}
+    or, with `knobs`, contract 2 (SIZE_MAX and generate(seed, knobs)); `features` lists the optional
+    features (ids and text) the knobs may ask for and `guidance` how this problem reads the axes.
     `purpose` steers it ("diverse realistic training instances", "hard but feasible stress instances").
     Returns the source after fora.safety.check(code, entry="generate", arity=2)."""
-    messages = [{"role": "system", "content": SYSTEM},
-                {"role": "user", "content": _prompt(problem, purpose, feedback)}]
+    text = _knob_prompt(problem, purpose, feedback, features, guidance) if knobs else _prompt(problem, purpose, feedback)
+    messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": text}]
     reply = ctx.ask(role, messages)
     try:
         code = llm.extract_code(reply)
@@ -69,10 +83,10 @@ def write_generator(problem: Problem, ctx: Context, *, role: str, purpose: str, 
     return code
 
 
-def generate(problem: Problem, code: str, ctx: Context, *, kind: str, scales: list[float], out_dir: Path,
-             seed: int, per_scale: int = 1, time_limit: int | None = None,
-             verifier: Callable[[str, str], dict] | None = None,
-             timeout: float | None = None) -> tuple[list[Case], list[str]]:
+def generate(problem: Problem, code: str, ctx: Context, *, kind: str, scales: list[float] | None = None,
+             out_dir: Path, seed: int, per_scale: int = 1, time_limit: int | None = None,
+             verifier: Callable[[str, str], dict] | None = None, timeout: float | None = None,
+             knobs: list[dict] | None = None, prefix: str | None = None) -> tuple[list[Case], list[str]]:
     """Run the generator in the algorithm environment (engine.run_helper), write instances to out_dir,
     check structure against the public instances, check witnesses with the published checker. `scale` is a
     multiple of the largest public instance's size. Returns (cases of `kind`, problems found). Cases use
@@ -80,15 +94,23 @@ def generate(problem: Problem, code: str, ctx: Context, *, kind: str, scales: li
 
     `verifier(instance_path, solution_path) -> {"feasible": bool, "objective": float|None, ...}` checks
     witnesses when the problem has no published checker (e.g. A5's verifier). `timeout` bounds the whole
-    generator run (default: GEN_TIMEOUT_S per call, within the remaining budget). Problems are model-facing."""
+    generator run (default: GEN_TIMEOUT_S per call, within the remaining budget). Problems are model-facing.
+
+    `knobs` (contract 2) replaces `scales`: one case per entry (levels, see the module docstring), named
+    f"{prefix or kind}-k{index}-{seed}" with seed, seed+1, ...; a case without a witness is reported as a
+    problem (every contract-2 case should carry a planted solution)."""
     try:
         safety.check(code, entry="generate", arity=2)
     except safety.Unsafe as error:
         return [], [str(error)]
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    scaled = [float(s) for s in scales for _ in range(max(1, per_scale))]
-    jobs = [{"name": _name(kind, s, seed + i), "seed": seed + i, "scale": s} for i, s in enumerate(scaled)]
+    if knobs is not None:
+        jobs = [{"name": _knob_name(prefix or kind, i, seed + i), "seed": seed + i, "levels": _levels(k)}
+                for i, k in enumerate(knobs)]
+    else:
+        scaled = [float(s) for s in (scales or [1.0]) for _ in range(max(1, per_scale))]
+        jobs = [{"name": _name(kind, s, seed + i), "seed": seed + i, "scale": s} for i, s in enumerate(scaled)]
     publics = [json.loads(Path(c.path).read_text()) for c in problem.public]
     shape = functools.reduce(_combine, [signature(p) for p in publics]) if publics else None
     largest = max((len(_compact(p)) for p in publics), default=0)
@@ -99,6 +121,7 @@ def generate(problem: Problem, code: str, ctx: Context, *, kind: str, scales: li
 
     cases: list[Case] = []
     problems: list[str] = []
+    records: dict[str, dict] = {}
     with tempfile.TemporaryDirectory(prefix="fora-gen-") as scratch:
         work = Path(scratch)
         (work / "generator.py").write_text(code)
@@ -118,12 +141,16 @@ def generate(problem: Problem, code: str, ctx: Context, *, kind: str, scales: li
                             + (f": {last[:300]}" if last else ""))
 
         for job in jobs:
-            name, call = job["name"], f"generate(seed={job['seed']}, scale={job['scale']:g})"
+            name = job["name"]
+            call = f"generate(seed={job['seed']}, scale={job['scale']:g})" if "scale" in job else \
+                f"generate(seed={job['seed']}, knobs={_show(job['levels'])})"
             status_file = staged / f"{name}.status.json"
             if not status_file.is_file():
                 problems.append(f"{call}: no result (the process ended before this call finished)")
                 continue
             status = json.loads(status_file.read_text())
+            if status.get("knobs"):
+                call = f"generate(seed={job['seed']}, knobs={_show(status['knobs'])})"
             if not status.get("ok"):
                 problems.append(f"{call} failed: {status.get('error')}")
                 continue
@@ -135,14 +162,31 @@ def generate(problem: Problem, code: str, ctx: Context, *, kind: str, scales: li
                                                                 if len(differences) > 8 else ""))
                 _stash(staged / f"{name}.json", out_dir / "rejected" / f"{name}.json")
                 continue
-            ratio = status.get("bytes", 0) / max(1.0, job["scale"] * largest)
-            if largest and not SIZE_RATIO[0] <= ratio <= SIZE_RATIO[1]:
-                problems.append(f"{call}: the instance has {status.get('bytes', 0) // 1024} KB of JSON, about "
-                                f"{ratio:.2g} times the expected size (scale x the largest public instance, "
-                                f"{largest // 1024} KB); size the instance by `scale`")
+            if "scale" in job:
+                ratio = status.get("bytes", 0) / max(1.0, job["scale"] * largest)
+                if largest and not SIZE_RATIO[0] <= ratio <= SIZE_RATIO[1]:
+                    problems.append(f"{call}: the instance has {status.get('bytes', 0) // 1024} KB of JSON, about "
+                                    f"{ratio:.2g} times the expected size (scale x the largest public instance, "
+                                    f"{largest // 1024} KB); size the instance by `scale`")
+            else:
+                size = float((status.get("knobs") or {}).get("size", 1.0))
+                if largest and size >= 2 and status.get("bytes", 0) < SMALL_BYTES * size * largest:
+                    problems.append(f"{call}: the instance has {status.get('bytes', 0) // 1024} KB of JSON although "
+                                    f"knobs['size'] = {size:g} asks for about {size:g} times the entities of the largest "
+                                    f"public instance ({largest // 1024} KB); grow the main dimensions with knobs['size']")
+                if not status.get("witness"):
+                    problems.append(f"{call}: no witness was returned; plant a feasible solution while building the "
+                                    "instance and return it, so that the case counts as known feasible")
             if status.get("deterministic") is False:
                 problems.append(f"{call}: two calls with the same seed and scale gave different output; draw all "
                                 f"randomness from random.Random(seed) or numpy.random.default_rng(seed)")
+            witness_file = staged / f"{name}.witness.json"
+            if status.get("witness") and witness_file.is_file() and witness_file.stat().st_size > engine.MAX_SOLUTION_BYTES:
+                problems.append(f"{call}: the witness is {witness_file.stat().st_size // 2**20} MB, above the "
+                                f"{engine.MAX_SOLUTION_BYTES // 2**20} MB solution limit: no valid answer fits, so the case "
+                                "is dropped; keep such instances smaller")
+                _stash(staged / f"{name}.json", out_dir / "rejected" / f"{name}.json")
+                continue
             target = out_dir / f"{name}.json"
             shutil.copyfile(staged / f"{name}.json", target)
             expected = None
@@ -152,17 +196,28 @@ def generate(problem: Problem, code: str, ctx: Context, *, kind: str, scales: li
                 if problem_text:
                     problems.append(f"{call}: {problem_text}")
             cases.append(Case(name=name, path=str(target.resolve()), time_limit=limit, kind=kind, expected=expected))
+            records[name] = {"seed": job["seed"], "levels": job.get("levels"), "scale": job.get("scale"),
+                             "knobs": status.get("knobs"), "size_max": status.get("size_max"),
+                             "measures": status.get("measures"), "seconds": status.get("seconds"),
+                             "bytes": status.get("bytes"), "witness": bool(expected and expected.get("feasible")),
+                             "witness_objective": (expected or {}).get("witness_objective")}
+    if records:
+        _merge_records(out_dir, records)
     return cases, problems
 
 
-def make(problem: Problem, ctx: Context, *, role: str, purpose: str, kind: str, scales: list[float],
+def make(problem: Problem, ctx: Context, *, role: str, purpose: str, kind: str, scales: list[float] | None = None,
          out_dir: Path, seed: int, repairs: int = 2, per_scale: int = 1,
-         verifier: Callable[[str, str], dict] | None = None) -> list[Case]:
+         verifier: Callable[[str, str], dict] | None = None, knobs: list[dict] | None = None,
+         features: str = "", guidance: str = "", assess: Callable[[list[Case]], list[str]] | None = None,
+         prefix: str | None = None) -> list[Case]:
     """write_generator + generate with up to `repairs` model repairs on failures. Raises GeneratorFailed.
 
     Each repair sends the previous generator and its problems back to the model. The attempt with the most
-    cases (then fewest problems) wins; its files are moved into out_dir. Stops early (keeping the best
-    attempt so far) when the role's call budget or the deadline runs out."""
+    cases (then the most witnesses, then the fewest problems) wins; its files are moved into out_dir. Stops
+    early (keeping the best attempt so far) when the role's call budget or the deadline runs out.
+    `knobs` selects contract 2 (with `features` and `guidance` for the prompt); `assess(cases)` may add
+    problems (e.g. coverage gaps) that also trigger a repair."""
     out_dir = Path(out_dir)
     attempts = out_dir / ".attempts"
     best: tuple[int, list[Case], list[str], str] | None = None
@@ -170,7 +225,8 @@ def make(problem: Problem, ctx: Context, *, role: str, purpose: str, kind: str, 
     feedback = ""
     for attempt in range(repairs + 1):
         try:
-            code = write_generator(problem, ctx, role=role, purpose=purpose, feedback=feedback)
+            code = write_generator(problem, ctx, role=role, purpose=purpose, feedback=feedback, knobs=knobs is not None,
+                                   features=features, guidance=guidance)
         except GeneratorFailed as error:
             history.append({"attempt": attempt, "cases": 0, "problems": [str(error)]})
             feedback = _feedback(error.code, [str(error)])
@@ -179,24 +235,36 @@ def make(problem: Problem, ctx: Context, *, role: str, purpose: str, kind: str, 
             ctx.log(f"instances: {kind} generation stopped: {error}")
             break
         cases, problems = generate(problem, code, ctx, kind=kind, scales=scales, out_dir=attempts / str(attempt),
-                                   seed=seed, per_scale=per_scale, verifier=verifier)
-        history.append({"attempt": attempt, "cases": len(cases), "problems": problems})
-        ctx.log(f"instances: {kind} generator attempt {attempt + 1}: {len(cases)} case(s), {len(problems)} problem(s)")
-        if cases and (best is None or (len(cases), -len(problems)) > (len(best[1]), -len(best[2]))):
-            best = (attempt, cases, problems, code)
+                                   seed=seed, per_scale=per_scale, verifier=verifier, knobs=knobs, prefix=prefix)
+        if cases and assess is not None:
+            try:
+                problems = problems + list(assess(cases))
+            except Exception as error:  # an assessment failure is not the generator's fault
+                ctx.log(f"instances: {kind} assessment failed: {type(error).__name__}: {error}")
+        witnessed = sum(1 for c in cases if (c.expected or {}).get("feasible") is True)
+        history.append({"attempt": attempt, "cases": len(cases), "witnessed": witnessed, "problems": problems})
+        ctx.log(f"instances: {kind} generator attempt {attempt + 1}: {len(cases)} case(s), {witnessed} witnessed, "
+                f"{len(problems)} problem(s)")
+        rank = (len(cases), witnessed, -len(problems))
+        if cases and (best is None or rank > best[4]):
+            best = (attempt, cases, problems, code, rank)
         if cases and not problems:
             break
         feedback = _feedback(code, problems)
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    record = {"kind": kind, "purpose": purpose, "scales": list(scales), "seed": seed, "history": history}
+    record = {"kind": kind, "purpose": purpose, "scales": list(scales or []), "knobs": knobs, "seed": seed,
+              "history": history}
     if best is None:
         shutil.rmtree(attempts, ignore_errors=True)
         (out_dir / "generator.json").write_text(json.dumps(record | {"chosen": None}, indent=2))
         last = history[-1]["problems"][:3] if history else ["no generator was written"]
         raise GeneratorFailed(f"no usable {kind} instances after {len(history)} attempt(s): " + " | ".join(last))
-    chosen, cases, problems, code = best
+    chosen, cases, problems, code, _rank = best
     final = [_move(case, out_dir) for case in cases]
+    chosen_records = records(attempts / str(chosen))
+    if chosen_records:
+        _merge_records(out_dir, {c.name: chosen_records[c.name] for c in final if c.name in chosen_records})
     shutil.rmtree(attempts, ignore_errors=True)
     (out_dir / "generator.py").write_text(code)
     (out_dir / "generator.json").write_text(json.dumps(
@@ -234,18 +302,7 @@ def signature(value) -> object:
 
 
 def _prompt(problem: Problem, purpose: str, feedback: str) -> str:
-    public = list(problem.public)  # smallest first
-    largest = max(public, key=lambda c: Path(c.path).stat().st_size)
-    shown = public if len(public) <= MAX_PUBLIC_IN_PROMPT else [public[0]] + public[-(MAX_PUBLIC_IN_PROMPT - 1):]
-    blocks = []
-    for case in shown:
-        tag = " - the LARGEST public instance" if case is largest else ""
-        fields = _profile(json.loads(Path(case.path).read_text()))
-        blocks.append(f"### {case.name} (time limit {case.time_limit} s){tag}\n{instance_stats(case.path)}\n"
-                      f"Fields (lists and id-keyed objects collapsed):\n{fields}")
-    if len(shown) < len(public):
-        blocks.append(f"({len(public) - len(shown)} more public instances of intermediate size are not shown.)")
-    stats = "\n\n".join(blocks)
+    stats, largest = _public_blocks(problem)
     packages = ", ".join(sorted(safety.ALLOWED_PACKAGES))
     repair = f"\n## Repair\n{feedback.strip()}\n" if feedback.strip() else ""
     return f"""{problem.spec_text()}
@@ -286,6 +343,105 @@ Requirements:
 7. Speed. One call must finish within about {GEN_TIMEOUT_S // 2} seconds even at scale 3 and use well under 2 GB of
    memory: build instances directly, do not optimise to create them.
 8. Plain JSON values only: dicts with string keys, lists, str, int, float, bool, None (no NaN or infinity).
+{repair}"""
+
+
+def _public_blocks(problem: Problem) -> tuple[str, Case]:
+    public = list(problem.public)  # smallest first
+    largest = max(public, key=lambda c: Path(c.path).stat().st_size)
+    shown = public if len(public) <= MAX_PUBLIC_IN_PROMPT else [public[0]] + public[-(MAX_PUBLIC_IN_PROMPT - 1):]
+    blocks = []
+    for case in shown:
+        tag = " - the LARGEST public instance" if case is largest else ""
+        fields = _profile(json.loads(Path(case.path).read_text()))
+        blocks.append(f"### {case.name} (time limit {case.time_limit} s){tag}\n{instance_stats(case.path)}\n"
+                      f"Fields (lists and id-keyed objects collapsed):\n{fields}")
+    if len(shown) < len(public):
+        blocks.append(f"({len(public) - len(shown)} more public instances of intermediate size are not shown.)")
+    return "\n\n".join(blocks), largest
+
+
+def _knob_prompt(problem: Problem, purpose: str, feedback: str, features: str, guidance: str) -> str:
+    stats, largest = _public_blocks(problem)
+    packages = ", ".join(sorted(safety.ALLOWED_PACKAGES))
+    repair = f"\n## Repair\n{feedback.strip()}\n" if feedback.strip() else ""
+    guide = f"\n## How the axes read for this problem\n{guidance.strip()}\n" if guidance.strip() else ""
+    return f"""{problem.spec_text()}
+## Public instances: structure only
+You do not see the public instances' data, only their structure and value ranges:
+
+{stats}
+
+## Optional features (ids)
+These are legal parts of the input that the public instances leave unused or always set one way. The private
+test instances may use them, so the generator must be able to exercise each one:
+{features.strip() or "(none listed)"}
+Also exercise, under "all", every optional constraint family or structural variation the statement allows.
+{guide}
+## Task
+Write a Python module that defines
+
+    SIZE_MAX = <float>
+
+    def generate(seed: int, knobs: dict) -> dict:
+        ...
+        return {{"instance": instance, "witness": witness, "measures": measures}}
+
+Purpose of the generated instances: {purpose}.
+
+`knobs` sets four INDEPENDENT difficulty axes plus the optional features. Each axis must change the instance on
+its own, with the others held fixed:
+- knobs["size"] (float, 1.0 to SIZE_MAX): the problem's main dimensions (list lengths, id-keyed entries) as a
+  multiple of the LARGEST public instance ({largest.name}): 1.0 = about as many entities as that instance, 10.0 =
+  about ten times as many. Grow every main dimension consistently (e.g. elements and the options covering them).
+- knobs["density"] (0 to 1): alternatives per element at the same size: choices per element, nonzeros per
+  row or column, arcs per node, options per request, candidates per slot. 0 = sparse (few options, many forced
+  decisions), 0.5 = like the public instances, 1 = dense (many competing options per element).
+- knobs["tightness"] (0 to 1): how close the binding limits (capacities, budgets, lower and upper bounds,
+  time windows, deadlines, fleet sizes, counts) are to what the witness uses. 0 = loose, 0.5 = like the public
+  instances, 1 = barely feasible: set limits at, or just beyond, the witness's own usage (and lower bounds just
+  below it) so that few alternatives remain feasible.
+- knobs["hardness"] (0 to 1): structural difficulty at the same size, density and tightness. 0 = an obvious
+  greedy rule finds a good solution; 1 = adversarial: the planted witness must NOT be easy to find. No forced
+  decisions (every element keeps several options); several competing feasible solutions with different costs;
+  cheap-looking decoy options that are locally attractive but cannot be completed feasibly or break a side
+  constraint; many near-equal costs and symmetric alternatives; costs that do not reveal the witness (it is not
+  simply the cheapest option per element); weak LP relaxations.
+- knobs["features"]: "all" (exercise every optional feature listed above and every optional constraint family
+  the statement allows, with those constraints ACTIVE: present, non-trivial and close to binding as tightness
+  says), "none" (leave the optional parts absent or off, as in the public instances), or a list of feature ids
+  (exercise exactly those).
+
+SIZE_MAX: the largest `size` your generator supports that still gives a realistic instance: as large as the
+largest instances of this problem class in the published benchmark literature, or larger as long as a solver
+can still read the instance and find a feasible solution within the time limit. The JSON must stay under
+48 MB and one generate() call must finish within about {GEN_TIMEOUT_S // 2} seconds at size = SIZE_MAX with
+density 1. Callers ask for sizes between 1 and SIZE_MAX.
+
+Requirements:
+1. Format. `instance` is a dict in the instance schema above with the structure of the public instances: the
+   same keys, value types (an int stays an int, a float stays a float) and nesting. Sizes and values change, and
+   optional fields that are null, empty or false in the public instances are filled exactly as the instance
+   schema describes them when a feature asks for them. Keep every count or dimension field consistent with the
+   data, identifiers unique and every cross-reference valid.
+2. Values. Keep numeric values in realistic ranges (the public ranges, unless an axis asks otherwise);
+   capacities, budgets, horizons and similar limits scale with the instance and follow `tightness`.
+3. Witness. Build a feasible solution FIRST (plant it) and construct the instance around it, so that every
+   instance is feasible at every knob setting, including tightness 1 and every feature. Return it as `witness`:
+   a dict in the solution schema whose objective_value is recomputed exactly from its decisions. The official
+   checker verifies it; an instance without an accepted witness counts as feasibility-unknown and is of little
+   use. Never return a witness that might be infeasible. Hide it: shuffle the order of elements and options
+   (renumbering ids consistently, in the instance and the witness) so that neither its position in the lists
+   nor its ids reveal it, and do not make it the cheapest choice for every element.
+4. Measures. `measures` is a small dict of numbers describing the realized difficulty, for example
+   {{"choices_per_element": 12.5, "slack": 0.03, "forced_fraction": 0.1, "active_constraints": 4}}.
+5. Determinism. All randomness comes from random.Random(seed) and/or numpy.random.default_rng(seed): the same
+   (seed, knobs) gives exactly the same output. Never use the global random state, the clock or hash().
+6. Sandbox. No file, network or process access, no large printing, no `if __name__ == "__main__":` block.
+   Imports: the standard library (math, random, itertools, collections, heapq, json, ...) and {packages}
+   (never both highspy and ortools). Use at most 2 GB of memory; build instances directly, do not optimise to
+   create them.
+7. Plain JSON values only: dicts with string keys, lists, str, int, float, bool, None (no NaN or infinity).
 {repair}"""
 
 
@@ -442,6 +598,47 @@ def _diff(public, generated, where: str) -> list[str]:
 
 def _name(kind: str, scale: float, seed: int) -> str:
     return re.sub(r"[^A-Za-z0-9._-]", "_", f"{kind}-{scale:g}-{seed}")
+
+
+def _knob_name(prefix: str, index: int, seed: int) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]", "_", f"{prefix}-k{index}-{seed}")
+
+
+def _levels(knob: dict) -> dict:
+    """A knob request in levels: size level and the three axes clamped to [0, 1]; features kept."""
+    out = {}
+    for axis in AXES:
+        try:
+            value = float(knob.get(axis, 0.0 if axis == "size" else 0.5))
+        except (TypeError, ValueError):
+            value = 0.5
+        out[axis] = round(min(1.0, max(0.0, value)), 4) if math.isfinite(value) else 0.5
+    features = knob.get("features", "all")
+    out["features"] = features if isinstance(features, (str, list)) else "all"
+    return out
+
+
+def _show(knobs: dict) -> str:
+    parts = [f"{a}={knobs[a]:g}" for a in AXES if isinstance(knobs.get(a), (int, float))]
+    features = knobs.get("features")
+    if features is not None:
+        parts.append(f"features={features if isinstance(features, str) else ','.join(map(str, features))}")
+    return "{" + ", ".join(parts) + "}"
+
+
+def records(out_dir: Path) -> dict[str, dict]:
+    """Per-case generation records of a folder (see the module docstring)."""
+    try:
+        return json.loads((Path(out_dir) / "records.json").read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def _merge_records(out_dir: Path, new: dict[str, dict]) -> None:
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    merged = records(out_dir) | new
+    (out_dir / "records.json").write_text(json.dumps(merged, indent=2))
 
 
 def _compact(value) -> str:

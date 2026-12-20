@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-ROLES = ("a1", "a2", "a3", "a4", "a5", "generator")
+ROLES = ("a1", "a2", "a3", "a4", "a5", "a6", "generator")
 
 
 @dataclass

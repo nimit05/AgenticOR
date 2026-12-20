@@ -19,11 +19,13 @@ from fora.agents import a2_programmer as a2
 from fora.agents import a3_evolution as a3
 from fora.agents import a4_research as a4
 from fora.agents import a5_checker as a5
+from fora.agents import a6_adversary as a6
 from fora.types import (HOLD, OK, PASS, PUBLIC, REGRESSION, REVISE, STRESS, TINY, BudgetExceeded, Candidate, Case,
                         Finding, Formulation, Kit, Method, Report, Requirement, Review, RunResult, Strengthening)
 from tests.support import make_ctx, toy_problem
 
 BODY = "def solve(instance, time_limit_s):\n    return {'objective_value': 0.0, 'chosen': []}\n"
+REAL_FINAL_STRESS = a5.final_stress  # the harness mocks it; the real-engine test runs the real one
 
 
 def tagged(tag: str) -> str:
@@ -64,6 +66,8 @@ class Harness:
         self.reviews: dict[str, list] = {}
         self.outcome = lambda tag, case: (OK, 10.0)
         self.docker_ok = lambda tag: True
+        self.docker_stress_ok = lambda tag: True
+        self.replayed: list[list[str]] = []
         self.docker_ready = False
         self.evaluations: list[tuple[str, list[Case]]] = []
         self.count = 0
@@ -80,8 +84,9 @@ class Harness:
             (a2, "build"): self.build, (a2, "repair"): self.repair, (a2, "integrate"): self.integrate,
             (a3, "evolve"): self.evolve, (a4, "applicable"): lambda c: self.applicable,
             (a4, "research"): self.research, (a4, "certify"): self.certify,
-            (a5, "prepare"): self.prepare, (a5, "disclose"): self.disclose,
-            (instances, "make"): self.make, (docker_gate, "available"): lambda root: self.docker_ready,
+            (a5, "prepare"): self.prepare, (a5, "disclose"): self.disclose, (a5, "final_stress"): self.final_stress,
+            (instances, "make"): self.make,
+            (docker_gate, "available"): lambda root: self.docker_ready,
             (docker_gate, "replay"): self.replay,
         }
         for checkpoint, name in (("C0", "review_formulation"), ("C1", "review_first_run"), ("C2", "review_baseline"),
@@ -93,6 +98,9 @@ class Harness:
             patcher = mock.patch.object(module, name, side_effect=fn)
             self.__dict__[f"mock_{name}"] = patcher.start()
             test.addCleanup(patcher.stop)
+        patcher = mock.patch.object(a6, "build", side_effect=self.a6_build)
+        self.mock_a6_build = patcher.start()
+        test.addCleanup(patcher.stop)
 
     # --- agents
     def formulate(self, problem, ctx):
@@ -111,7 +119,31 @@ class Harness:
         self.order.append(("prepare",))
         return self.kit
 
-    def disclose(self, problem, kit, names, ctx):
+    def final_stress(self, problem, kit, ctx, *, attempt):
+        self.order.append(("final_stress", attempt))
+        return [Case(f"final{attempt}-k{i}", self.variant(f"final{attempt}-{i}"), 5, STRESS,
+                     expected={"feasible": True}) for i in range(2)]
+
+    def variant(self, tag: str) -> str:
+        """A distinct copy of the large public instance (datasets must not repeat each other's content)."""
+        data = json.loads(Path(self.problem.public[-1].path).read_text())
+        data["capacity"] += 1 + sum(map(ord, tag)) % 97
+        path = self.tmp / "cases" / f"{tag}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data))
+        return str(path)
+
+    def a6_build(self, problem, ctx, *, out_dir, seed, incumbent=None, spec=None):
+        self.order.append(("a6_build", bool(incumbent)))
+        cases = {kind: [Case(f"{kind}-{i}", self.variant(f"{kind}-{i}"), 5, kind) for i in range(n)]
+                 for kind, n in (("train", 2), ("validation", 1))}
+        adversarial = {"train": [Case("adv-train-x", self.variant("adv-train-x"), 5, "train", expected={"feasible": True})],
+                       "validation": [Case("adv-validation-x", self.variant("adv-validation-x"), 5, "validation",
+                                           expected={"feasible": True})], "rows": [{}, {}], "minutes": 0.1, "calls": 1}
+        return {"spec": None, "generator": "", "train": cases["train"], "validation": cases["validation"],
+                "adversarial": adversarial, "records": {}, "seconds": 1.0}
+
+    def disclose(self, problem, kit, names, ctx, pool=()):
         self.order.append(("disclose", tuple(names)))
         moved = [replace(c, kind=REGRESSION) for c in kit.stress if c.name in names]
         fresh = [Case(f"{c.name}-fresh", c.path, c.time_limit, STRESS) for c in kit.stress if c.name in names]
@@ -178,10 +210,15 @@ class Harness:
 
     def replay(self, problem, source, cases=None, *, root, keep=None, log=print):
         tag = "+".join(re.findall(r"# TAG:(\S+)", source))
-        ok = self.docker_ok(tag)
-        return Report([RunResult(case=c.name, kind=PUBLIC, status=OK if ok else "crash",
-                                 message="feasible" if ok else "ImportError in the image", objective=10.0 if ok else None,
-                                 claimed=10.0, seconds=1.0, limit=c.time_limit) for c in (cases or problem.public)])
+        cases = list(cases or problem.public)
+        self.replayed.append([c.name for c in cases])
+        rows = []
+        for c in cases:
+            ok = self.docker_ok(tag) if c.kind == PUBLIC else self.docker_stress_ok(tag)
+            rows.append(RunResult(case=c.name, kind=c.kind, status=OK if ok else "crash",
+                                  message="feasible" if ok else "ImportError in the image", objective=10.0 if ok else None,
+                                  claimed=10.0, seconds=1.0, limit=c.time_limit))
+        return Report(rows)
 
     # --- helpers
     def state(self) -> dict:
@@ -215,6 +252,24 @@ class BaselineTests(unittest.TestCase):
         self.assertEqual([c.name for c in c1], [h.problem.public[0].name, "tiny-a"])
         self.assertEqual({c.kind for c in c2}, {PUBLIC, TINY, STRESS})
         self.assertEqual(state["clock"]["phase_started"], None)
+
+    def test_release_replays_a_fresh_stress_sample_in_docker(self):
+        h = Harness(self, overrides={"run": {"docker": True, "docker_stress": 1}})
+        h.docker_ready = True
+        h.docker_stress_ok = lambda tag: "r" in tag  # the first build crashes on the sealed sample in the image
+        state = coordinator.baseline_phase(h.problem, h.ctx)
+        first, second = h.replayed[0], h.replayed[1]
+        self.assertEqual(first[:len(h.problem.public)], [c.name for c in h.problem.public])
+        self.assertEqual(len(first), len(h.problem.public) + 1)
+        self.assertTrue(first[-1].startswith("final1-") and second[-1].startswith("final2-"))  # fresh per attempt
+        self.assertFalse(state["releases"][0]["passed"])
+        self.assertIn("sealed stress case", state["releases"][0]["why"])
+        self.assertNotIn(first[-1], state["releases"][0]["why"])  # the sealed name stays out of the record
+        self.assertEqual(state["status"], "released")  # A2's repair passes the next C5
+        self.assertEqual(state["release"]["docker"]["stress"]["cases"], 1)
+        c5 = [cases for tag, cases in h.evaluations if any(c.name.startswith("final") for c in cases)]
+        self.assertTrue(c5 and all(not {"stress-1", "stress-2"} & {c.name for c in cases} for cases in c5))
+        self.assertEqual([e["attempt"] for e in state["datasets"]["stress_c5"]], [1, 2])
 
     def test_c0_revise_loop(self):
         h = Harness(self)
@@ -449,16 +504,38 @@ class ImproveTests(unittest.TestCase):
         h = self.h
         h.evolved = [self.h_candidate()]
         coordinator.improve_phase(h.problem, h.ctx)
-        self.assertIn(("make", "generator", "train"), h.order)
-        self.assertIn(("make", "generator", "validation"), h.order)
+        self.assertIn(("a6_build", True), h.order)  # A6 challenges the incumbent (run outcomes only)
         evolve = next(o for o in h.order if o[0] == "evolve")
         self.assertEqual(evolve[1], 26)  # A4 not applicable: A3 gets its iterations
         self.assertFalse(any(n.startswith("validation") for n in evolve[2] + evolve[3]))
         self.assertFalse(any(n.startswith("stress") for n in evolve[2] + evolve[3]))
+        self.assertIn("adv-train-x", evolve[3])  # an adversarial defeat is training evidence
+        self.assertNotIn("adv-validation-x", evolve[2] + evolve[3])  # its twin is held back for selection
         state = h.state()
         self.assertIn("validation-0", state["references"])
         compare = [cases for tag, cases in h.evaluations][1:]
         self.assertTrue(all(STRESS not in {c.kind for c in cases} for cases in compare))
+        datasets = state["datasets"]
+        self.assertEqual(datasets["train"]["cases"], ["train-0", "train-1", "adv-train-x"])
+        self.assertEqual(datasets["validation"]["cases"], ["validation-0", "adv-validation-x"])
+        self.assertEqual(datasets["adversarial"]["kept"], ["adv-train-x"])
+        groups = [set(datasets[k]["sha256"].values()) for k in ("train", "validation", "stress_c2")]
+        self.assertFalse(groups[0] & groups[1] or groups[0] & groups[2] or groups[1] & groups[2])
+        self.assertTrue((h.ctx.run_dir / "coverage.json").is_file())
+
+    def test_duplicate_generated_case_is_dropped(self):
+        h = self.h
+        build = h.a6_build
+
+        def duplicated(*args, **kw):
+            built = build(*args, **kw)
+            built["validation"].append(replace(built["train"][0], name="validation-copy", kind="validation"))
+            return built
+
+        h.mock_a6_build.side_effect = duplicated
+        state = coordinator.improve_phase(h.problem, h.ctx)
+        self.assertNotIn("validation-copy", state["datasets"]["validation"]["cases"])
+        self.assertEqual(state["datasets"]["overlaps_dropped"], ["validation-copy"])
 
     def test_rejected_candidate_never_replaces_incumbent(self):
         h = self.h
@@ -495,6 +572,25 @@ class ImproveTests(unittest.TestCase):
         self.assertEqual(state["incumbent"]["id"], self.base_id)
         comparison = json.loads((h.ctx.run_dir / "comparison.json").read_text())
         self.assertIn("failed public cases", comparison["decisions"][0]["why"])
+
+    def test_crash_on_a_feasibility_unknown_case_does_not_block(self):
+        h = self.h
+        h.evolved = [self.h_candidate()]
+        # validation-0 has no witness and the baseline does not solve it either: feasibility unknown
+        h.outcome = lambda tag, c: ("crash", None) if c.name == "validation-0" else ((OK, 12.0) if tag == "H1" else (OK, 10.0))
+        state = coordinator.improve_phase(h.problem, h.ctx)
+        rows = {r["variant"]: r for r in json.loads((h.ctx.run_dir / "comparison.json").read_text())["rows"]}
+        self.assertEqual(rows["H"]["blockers"], [])
+        self.assertEqual(state["incumbent"]["origin"], "A3")
+        # a crash on a witnessed (known feasible) adversarial twin still blocks
+        h2 = Harness(self)
+        coordinator.baseline_phase(h2.problem, h2.ctx)
+        h2.evolved = [self.h_candidate()]
+        h2.outcome = lambda tag, c: ("crash", None) if c.name == "adv-validation-x" and tag == "H1" else (
+            (OK, 12.0) if tag == "H1" else (OK, 10.0))
+        coordinator.improve_phase(h2.problem, h2.ctx)
+        rows = {r["variant"]: r for r in json.loads((h2.ctx.run_dir / "comparison.json").read_text())["rows"]}
+        self.assertIn("missing outputs ['adv-validation-x']", "; ".join(rows["H"]["blockers"]))
 
     def test_improving_candidate_promoted_and_released(self):
         h = self.h
@@ -569,7 +665,7 @@ class ImproveTests(unittest.TestCase):
         h.ctx.budget.deadline = time.time() + 60  # inside the C5 reserve
         state = coordinator.improve_phase(h.problem, h.ctx)
         self.assertNotIn("evolve", h.names())
-        self.assertNotIn("make", h.names())
+        self.assertNotIn("a6_build", h.names())
         self.assertTrue(h.history("stop"))
         self.assertEqual(state["incumbent"]["id"], self.base_id)
         self.assertTrue(state["incumbent"]["released"])
@@ -607,15 +703,35 @@ class RealEngineTest(unittest.TestCase):
         "    return {'objective_value': float(value), 'chosen': chosen}\n"
     )
 
+    GENERATOR = (
+        "import random\n"
+        "SIZE_MAX = 2.0\n"
+        "def generate(seed, knobs):\n"
+        "    rng = random.Random(seed)\n"
+        "    n = max(4, round(20 * knobs['size']))\n"
+        "    items = [{'id': i, 'weight': rng.randint(8, 40), 'value': rng.randint(12, 99)} for i in range(n)]\n"
+        "    capacity = sum(it['weight'] for it in items) // 2\n"
+        "    return {'instance': {'capacity': capacity, 'items': items},\n"
+        "            'witness': {'objective_value': 0.0, 'chosen': []}, 'measures': {'items': n}}\n"
+    )
+
     def test_baseline_with_real_engine(self):
         h = Harness(self, real_engine=True)
         h.mock_build.side_effect = lambda p, f, m, ctx: Candidate(solver=self.SOLVER, origin="A2", method=m.name)
-        h.kit = replace(h.kit, stress=[replace(c, time_limit=5) for c in h.kit.stress])
+        h.mock_final_stress.side_effect = REAL_FINAL_STRESS
+        h.kit = replace(h.kit, stress=[replace(c, time_limit=5) for c in h.kit.stress], generator=self.GENERATOR)
         state = coordinator.baseline_phase(h.problem, h.ctx)
         self.assertEqual(state["status"], "released", state["history"][-3:])
         self.assertEqual(set(state["release"]["public"]), {c.name for c in h.problem.public})
         self.assertTrue(all(isinstance(v, float) for v in state["release"]["public"].values()))
+        # C5 ran a FRESH final set from A5's generator, not C2's stress cases
         self.assertEqual(state["release"]["stress"], {"ok": 2, "total": 2})
+        self.assertEqual(state["release"]["final_stress"], {"cases": 2, "witnessed": 2})
+        c5 = json.loads((h.ctx.run_dir / "release" / "attempts" / "1" / "native.json").read_text())
+        names = {r["case"] for r in c5["results"]}
+        self.assertFalse(names & {"stress-1", "stress-2"})
+        self.assertTrue(any(n.startswith("final1-") for n in names))
+        self.assertEqual(state["datasets"]["stress_c5"][0]["cases"], sorted(n for n in names if n.startswith("final")))
         kept = h.ctx.run_dir / "solutions" / state["incumbent"]["id"] / "C1-1"
         self.assertTrue(any(kept.glob("*.json")))
 
