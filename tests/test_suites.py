@@ -407,7 +407,8 @@ class CoordinatorTests(unittest.TestCase):
         self.assertNotIn("suite_id", disclosed[0].expected)
         self.assertNotIn("a5_private", disclosed[0].path)
         store = suites.Store.of(h.ctx.settings, "toyknap")
-        closed = [s for s in store.suites(kind=VALIDATION) if s["status"] == "retired"]
+        closed = [s for s in store.suites(kind=VALIDATION) if s["status"] == "retired"
+                  and s["purpose"] != "a first-release qualification"]  # the baseline's first release qualified apart
         self.assertEqual(len(closed), 1)
         self.assertEqual(closed[0]["disclosed"], ["validation-1"])
         self.assertEqual(state["cases"][VALIDATION], [])

@@ -97,6 +97,7 @@ class Harness:
             (instances, "make"): self.make,
             (docker_gate, "available"): lambda root: self.docker_ready,
             (docker_gate, "replay"): self.replay,
+            (a5, "approve_release"): self.approve,
         }
         for checkpoint, name in (("C0", "review_formulation"), ("C1", "review_first_run"), ("C2", "review_baseline"),
                                  ("C3", "review_candidate"), ("V", "review_validity"), ("C5", "review_release")):
@@ -230,6 +231,16 @@ class Harness:
             item = queue.pop(0) if queue else PASS
             return review(checkpoint, item) if isinstance(item, str) else item
         return fn
+
+    def approve(self, *args, **kw):
+        """C5's independent approval (a5.approve_release), mocked like the other reviews here: bound to the bytes
+        it is shown (the coordinator checks the named hash). tests/test_paired.py exercises the real one."""
+        self.order.append(("approve_release",))
+        queue = self.reviews.get("C5A") or []
+        item = queue.pop(0) if queue else PASS
+        if isinstance(item, str):
+            return Review("C5A", item, "subject", evidence={"approval": {"sha256": kw.get("sha256")}})
+        return item
 
     # --- engine and Docker
     def evaluate(self, source, cases, *, slug, python, checker, workers=2, keep=None):
@@ -444,7 +455,8 @@ class BaselineTests(unittest.TestCase):
         self.assertEqual([c["name"] for c in kit["regression"]], ["stress-1"])
         self.assertIn("stress-1-fresh", [c["name"] for c in kit["stress"]])
         self.assertEqual(state["kit"]["regression"], ["stress-1"])
-        last_c2 = h.evaluations[-2][1] if h.evaluations[-1][0] == h.evaluations[-2][0] else h.evaluations[-1][1]
+        last_c2 = next(cases for _, cases in reversed(h.evaluations)  # C2 runs the sealed stress set
+                       if any(c.kind == STRESS and c.name.startswith("stress-") for c in cases))
         self.assertIn("stress-1", {c.name for c in last_c2 if c.kind == REGRESSION})
         self.assertEqual(state["status"], "released")
 

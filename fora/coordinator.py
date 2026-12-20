@@ -67,6 +67,7 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 import sys
 import threading
 import time
@@ -212,8 +213,18 @@ class _Run:
         self.final_problem = ""  # why the last C5 final suite was rejected or is short (a hold reason)
         self.pin = self._load_pin()  # a paired run's pinned incumbent (fora.paired; {} otherwise)
         self.exact: dict[str, str] = {}  # candidate id -> its exact released bytes (a historical version's C5)
-        self.pinned_token: str | None = None  # publish only against this registry token (a historical winner)
+        self.pinned_token: str | None = None  # publish only against this registry token (the comparison's token)
         self.lines: dict = {}  # a paired run's starting points (paired_parents)
+        # Release verification (C5): other kits whose regression cases every release must also pass (the other track
+        # of a paired run), the one required list of the current C5 attempt and its record, the authorship recovered
+        # for bytes written elsewhere (a paired winner, a historical version), explicit qualification evidence of a
+        # first release won elsewhere, and the provenance of bytes generated in another run (fora.submission).
+        self.regression_kits: list[tuple[str, Kit]] = []
+        self.required: tuple[Case, ...] | None = None
+        self.required_record: dict = {}
+        self.author_models: list[str] | None = None
+        self.qualification: dict | None = None
+        self.origin: dict | None = None
 
     # ----------------------------------------------------------------- records
 
@@ -262,9 +273,20 @@ class _Run:
             self._key = registry.key_of(self.p, self.ctx.settings)
         return self._key
 
+    @property
+    def actor(self) -> str:
+        """Who changes the registry: this run, by its path under runs/ (unique across runs; "final" alone is not)."""
+        return f"coordinator {self.run_key}"
+
     @staticmethod
     def sha_of(cand: Candidate) -> str:
         return releases.sha256(engine.compose(cand.solver, cand.strengthening))
+
+    def exact_sha(self, cand: Candidate) -> str:
+        """The SHA-256 of the bytes this run verifies for `cand`: its exact released bytes when it has them (a
+        historical version), else its composition."""
+        exact = self.exact.get(cand.id)
+        return releases.sha256(exact) if exact else self.sha_of(cand)
 
     def suspend_hash(self, sha: str, why: str, *, witnesses: list[Case] | None = None, candidate: str | None = None) -> None:
         """A confirmed blocking feasibility failure of these exact bytes: they lose submission eligibility in the
@@ -280,7 +302,7 @@ class _Run:
             return
         try:
             view = registry.suspend(self.ctx.settings, self.key, sha, why=why, witnesses=list(witnesses or []),
-                                    actor=f"coordinator {self.p.slug}/{self.ctx.run_dir.name}")
+                                    actor=self.actor)
             releases.note_suspension(self.ctx.settings, self.p.slug, sha, why)
         except Exception as error:  # noqa: BLE001 - recorded; the run's own gates still block the hash
             self.event("registry", "suspension failed", why=f"{type(error).__name__}: {error}")
@@ -300,7 +322,15 @@ class _Run:
             return None
         if registry.view(settings, self.key)["incumbent"] is not None:
             return None
-        extra = [c for c in (self.kit.regression if self.kit else []) if feasibility.known_feasible(c)]
+        # the same required list as this run's C5 (issue 07): every kit's regression cases plus the registry's suite,
+        # deduplicated by content; release.recheck adds the registry's suite itself, so only the rest is extra
+        required, record = self.required_set()
+        if record["problems"]:
+            self.event("registry", "rollback held", why="required regression evidence unavailable: "
+                       + "; ".join(record["problems"])[:400])
+            return None
+        extra = [c for c, entry in zip(required, record["cases"])
+                 if not any(str(s).startswith("registry:") for s in entry["sources"]) and feasibility.known_feasible(c)]
         for sha, _info in registry.eligible(settings, self.key):
             try:
                 text = registry.solver_bytes(settings, self.key, sha).decode()
@@ -320,7 +350,8 @@ class _Run:
                 self.event("registry", "fallback refused", why=str(error)[:300])
                 continue
             self.event("registry", "rolled back", why=f"{sha[:12]} ({entry['version']}) rechecked on {check['cases']} "
-                       f"case(s) incl. {check['regression']} registry regression case(s): {why[:200]}")
+                       f"case(s) incl. {check['regression']} registry regression case(s) (required list "
+                       f"{record['digest'][:12]}, {record['count']} case(s)): {why[:200]}")
             return entry
         reason = f"no eligible released solver: {why[:300]}"
         if reason not in self.st["unresolved"]:
@@ -723,6 +754,8 @@ class _Run:
         """Append a comparison decision to state.json "decisions" (the suite store retires used suites from it)."""
         entry = selection.record(decision, kind=kind, contenders=contenders, incumbent=incumbent, cases=cases,
                                  digests={c.name: _sha(c.path) for c in cases}, extra=extra)
+        # the contenders that passed every gate and qualified, best first, by hash (a first release's evidence)
+        entry["ranking_sha256"] = [contenders[n] for n in decision.get("ranking") or [] if n in contenders]
         with self.lock:
             self.st.setdefault("decisions", []).append(entry)
         self.save()
@@ -778,7 +811,9 @@ class _Run:
         if not reviewer:
             return "no reviewer model answered: the independent review is missing"
         allowed = list(pair.values())
-        outside = sorted({m for m in reviewer + authors if not any(m == a or m.startswith(a + "-") for a in allowed)})
+        # recovered authorship (bytes written before this experiment) may name any model; the reviewer may not
+        judged = reviewer if binding.get("authorship") == "recovered" else reviewer + authors
+        outside = sorted({m for m in judged if not any(m == a or m.startswith(a + "-") for a in allowed)})
         if outside:
             return (f"model(s) {outside} outside the pinned pair {allowed} answered: another model or pairing is a "
                     "separate experiment, never a fallback inside this one")
@@ -914,12 +949,17 @@ class _Run:
             self.ctx.log(f"suites: exposure record failed: {type(error).__name__}: {error}")
 
     def review(self, checkpoint: str, fn, /, *args, subject: str, author: str, version: int | None = None,
-               artifact: Candidate | None = None, **kw) -> Review:
+               artifact: Candidate | None = None, authors: list[str] | None = None, bind: dict | None = None,
+               **kw) -> Review:
         """Call an A5 review (retried once on an error; a review that cannot be obtained is a HOLD) and land the
         decision in the history. A5 writes the shareable record reviews/C<k>-<n>.json itself (next free n); the
         coordinator adds the binding beside it (C<k>-<n>.binding.json) and writes the record itself only when
-        A5 wrote none. `artifact`: the candidate reviewed (its composed SHA-256 and parent join the binding). In a
-        paired run a PASS that is not an independent review (self.independence) becomes HOLD."""
+        A5 wrote none. `artifact`: the candidate reviewed (its exact SHA-256 and parent join the binding);
+        `authors`: the models that really wrote it when they did not work in this run (recovered authorship);
+        `bind`: more facts the decision is bound to (environment, replay evidence). In a paired run a PASS that is
+        not an independent review (self.independence) becomes HOLD. C5's deterministic checks (checkpoint C5) are
+        never an approval: the guard applies to the separate approval (C5A), whose reviewer is only the model that
+        answered the approval call, and which must name exactly the artifact's SHA-256 in every mode."""
         folder = self.ctx.run_dir / "reviews"
         before = set(self._records(folder, checkpoint))
         started = time.time()
@@ -956,12 +996,34 @@ class _Run:
                    "formulation_version": version if version is not None else (self.reviewed.version if self.reviewed else None),
                    "phase": self.st.get("phase"), "time": _now()}
         binding |= tracks.binding_models(self.ctx.settings, self.ctx.run_dir, author, since=started)  # real models
+        approval = checkpoint == a5.APPROVAL
+        if approval:  # only the approval call itself answers for the approval: never an audit or a dispute's call
+            binding["reviewer_models_used"] = role_models(self.ctx.run_dir, a5.APPROVAL_ROLE, since=started)
+        if authors is not None:  # bytes written elsewhere (a paired winner, a historical version): their real authors
+            binding |= {"author_models_used": list(authors), "authorship": "recovered"}
+        if approval or authors is not None:
+            a_side = binding["author_models_used"] or author_models[:1]
+            r_side = binding["reviewer_models_used"] or a5_models[:1]
+            binding |= {"same_model": bool(set(a_side) & set(r_side)),
+                        "same_family": bool({tracks.family(m) for m in a_side} & {tracks.family(m) for m in r_side})}
         if artifact is not None:
-            binding |= {"artifact_sha256": self.sha_of(artifact), "parent": artifact.parent, "origin": artifact.origin}
-        if binding["track"] and binding["same_model"] and review.decision == PASS:
+            binding |= {"artifact_sha256": self.exact_sha(artifact), "parent": artifact.parent, "origin": artifact.origin}
+        binding |= dict(bind or {})
+        if checkpoint == "C5":  # the deterministic checks only: never an approval, so no reviewer is expected here
+            binding["deterministic"] = True
+        if approval and review.decision == PASS:
+            named = ((review.evidence or {}).get("approval") or {}).get("sha256") if isinstance(review.evidence, dict) \
+                else None
+            if named != binding.get("artifact_sha256"):  # the approval must name exactly these bytes
+                review = replace(review, decision=HOLD, findings=[*review.findings, Finding(
+                    observation=f"The release approval names {str(named)[:12] or 'no bytes'}, not the package "
+                                f"{str(binding.get('artifact_sha256'))[:12]}: it does not approve this release.",
+                    owner="A5", severity="major", confirmed=True)])
+                binding |= {"decision": HOLD, "unbound": True}
+        if binding["track"] and binding["same_model"] and review.decision == PASS and checkpoint != "C5":
             review = tracks.reject_same_model(review, binding)  # inside a track a same-model PASS cannot approve
             binding |= {"decision": review.decision, "same_model_rejected": True}
-        if self.paired_mode:
+        if self.paired_mode and checkpoint != "C5":
             why = self.independence(binding)
             binding |= {"independent": why is None, "experiment": (self.pin.get("experiment") or {}).get("id")}
             if why:
@@ -1083,6 +1145,8 @@ class _Run:
         self.st["phase"] = phase
         self.st["status"] = "running"
         self.st["clock"]["phase_started"] = _now()
+        # the code that generates this phase's candidates (provenance, issue 17): a commit, never a branch name
+        self.st.setdefault("code", {}).setdefault(phase, code_revision(self.ctx.settings.root) | {"time": _now()})
         if self.full is not None:
             self.st["clock"]["deadline"] = self.full
         self.event(phase, "start", why=f"{self.ctx.budget.remaining_s() / 60:.1f} min left")
@@ -2404,12 +2468,20 @@ class _Run:
                        why=f"A6 defeats kept as regression cases ({mode}): {[c.name for c in fresh]}")
         return fresh
 
-    def blocking_failures(self, report: Report) -> list[str]:
+    def required_set(self) -> tuple[tuple[Case, ...], dict]:
+        """The one required regression list of a release (required_regressions): the registry's suite, this run's
+        kit, then every kit in self.regression_kits (the other track of a paired run)."""
+        kits = [("kit", self.kit), *self.regression_kits]
+        return required_regressions(self.p, self.ctx.settings, kits, reserved={c.name for c in self.p.public})
+
+    def blocking_failures(self, report: Report, cases=None) -> list[str]:
         """Known-feasible regression cases (a planted witness, A5's enumeration, a disclosed witnessed stress
         case) on which the report shows a feasibility failure: empty or near-empty decisions, a checker
         rejection, a crash, a timeout or no usable output. Such a candidate cannot be promoted or released (it
-        would score 0 there). A regression case of unknown feasibility never blocks here."""
-        blocking = [c for c in (self.kit.regression if self.kit else []) if feasibility.known_feasible(c)]
+        would score 0 there). A regression case of unknown feasibility never blocks here. `cases`: the regression
+        list to judge (C5: the required list), default the kit's."""
+        source = list(cases) if cases is not None else (self.kit.regression if self.kit else [])
+        blocking = [c for c in source if feasibility.known_feasible(c)]
         return selection.feasibility_failures([report], blocking, known_feasible={c.name for c in blocking},
                                               direction=self.p.direction)
 
@@ -3153,10 +3225,17 @@ class _Run:
         # A5 HOLD) HOLDS it (hold). Either way the incumbent stays; C5 never reorders or ranks other candidates.
         gate: list[str] = []
         hold: list[str] = []
+        # ONE immutable list of required regressions (issue 07): the registry's suite and every kit's cases (both
+        # tracks' in a paired run), deduplicated by content, unique ids; the same list runs natively, in Docker and
+        # in a rollback's recheck. Required evidence that is unavailable holds the release.
+        required, required_record = self.required_set()
+        self.required, self.required_record = required, required_record
+        if required_record["problems"]:
+            hold.append("required regression evidence unavailable: " + "; ".join(required_record["problems"])[:600])
         final = self.final_stress(kit, attempt, candidate=sha)  # fresh and sealed, bound to this candidate
         if self.final_problem:
             hold.append(self.final_problem)
-        native = engine.evaluate(source, [*p.public, *final, *kit.regression], slug=p.slug, python=ctx.python,
+        native = engine.evaluate(source, [*p.public, *final, *required], slug=p.slug, python=ctx.python,
                                  checker=p.checker, workers=ctx.workers, keep=ctx.run_dir / folder / "native")
         ctx.save(str(folder / "native.json"), native.to_dict())
         self.exposed(final, native, label=f"C5-{attempt}-native", candidate=cand.id)
@@ -3170,7 +3249,7 @@ class _Run:
         if unjudged:
             hold.append(f"the published checker could not judge {len(unjudged)} answer(s) natively: a defective test "
                         "(a missing measurement), not a solver failure")
-        blocked = self.blocking_failures(native)
+        blocked = self.blocking_failures(native, cases=required)
         if blocked:
             gate.append(f"blocking regression cases failed for feasibility: {blocked}")
         docker, docker_info = None, {"status": "off"}
@@ -3182,7 +3261,7 @@ class _Run:
                 docker_info = {"status": "unavailable", "message": f"{type(error).__name__}: {error}"}
             if ready:
                 try:  # every public case, the whole final suite and every required regression case, in the image
-                    replayed = docker_gate.c5_cases(p.public, final, kit.regression, native,
+                    replayed = docker_gate.c5_cases(p.public, final, required, native,
                                                     final_cap=ctx.settings.run.get("docker_stress", "all"),
                                                     regression_cap=ctx.settings.run.get("docker_regressions", "all"),
                                                     features=self.feature_counts())
@@ -3210,14 +3289,28 @@ class _Run:
         deps = self.dependencies(source)
         if deps.get("problem"):
             gate.append(deps["problem"])
+        checks_record = None
         try:
-            review = self.review("C5", a5.review_release, p, kit, cand, native, docker, ctx, cases=final,
-                                 subject=cand.id, author=cand.origin)
+            review = self.review("C5", a5.review_release, p, kit, cand, native, docker, ctx, cases=[*final, *required],
+                                 subject=cand.id, author=cand.origin, artifact=cand, authors=self.author_models,
+                                 bind={"required_regressions": required_record.get("digest")})
+            checks_record = self.last_record
         except BudgetExceeded as error:
             review = Review("C5", HOLD, cand.id, findings=[Finding(f"No release review within budget: {error}", "A5",
                                                                     confirmed=False)])
         if review.decision == HOLD and not gate:
             hold.append("A5's release review is HOLD: " + "; ".join(f.observation[:160] for f in review.findings[:2]))
+        # Issue 01: the deterministic checks are not an approval. Only when they pass, the independent reviewer (this
+        # context's A5: the model opposite the authors in a track or a paired run) is asked to approve THESE bytes,
+        # bound to their hash, parent, authors, environment and replay evidence (its own record, C5A).
+        approval, approval_record = None, None
+        if review.decision == PASS and not gate and not hold:
+            approval, approval_record = self.approve(cand, source, sha, review, folder=folder, final_id=(
+                (final[0].expected or {}).get("suite_id") if final else None), docker_info=docker_info,
+                checks_record=checks_record)
+            if approval.decision != PASS:
+                hold.append(f"the independent release approval is {approval.decision}: "
+                            + "; ".join(f.observation[:200] for f in approval.findings[-2:]))
         passed = review.decision == PASS and not gate and not hold
         outcome = "pass" if passed else ("block" if gate or review.decision == REVISE else "hold")
         # The decision is closed: the final suite retires (one decision), then its failures are disclosed.
@@ -3242,7 +3335,10 @@ class _Run:
             "sha256": hashlib.sha256(source.encode()).hexdigest(), "passed": passed,
             "formulation_version": self.reviewed.version if self.reviewed else None,
             "selected_because": inc.get("why"), "models": {r: self._models(r) for r in ("a1", "a2", "a3", "a4", "a5")},
-            "review": review.decision, "review_record": self.last_record,
+            "review": review.decision, "review_record": checks_record or self.last_record,
+            "approval": {"decision": approval.decision if approval else None, "record": approval_record,
+                         "requested": approval is not None},
+            "required_regressions": {k: required_record.get(k) for k in ("digest", "count", "problems", "cases")},
             "outcome": outcome, "hold": hold,
             "gate": gate, "public": {r.case: (r.objective if r.ok else r.status) for r in native.of(PUBLIC)},
             "public_seconds": {r.case: r.seconds for r in native.of(PUBLIC)},
@@ -3258,8 +3354,9 @@ class _Run:
             record.update(self.publish(cand, source, record, folder=folder, final=final, native=native))
             passed, gate = record["passed"], list(record["gate"])
         self.st["releases"].append({k: record.get(k) for k in ("attempt", "time", "phase", "candidate", "origin",
-                                                               "passed", "outcome", "hold", "review", "gate", "docker", "why",
-                                                               "published", "version", "kept")})
+                                                               "passed", "outcome", "hold", "review", "approval", "gate",
+                                                               "docker", "why", "published", "version", "kept",
+                                                               "qualification")})
         if passed:
             target = ctx.settings.algorithms_dir / p.slug / "solve.py"
             (ctx.run_dir / "release").mkdir(parents=True, exist_ok=True)
@@ -3272,6 +3369,14 @@ class _Run:
             self.st["release"] = record
             if record.get("published"):
                 self.event("C5", "released", why=f"{cand.id} ({cand.origin}) -> {target} as {record['version']}")
+            elif record.get("registry_changed"):
+                self.event("C5", "publication held", why=f"{cand.id} ({cand.origin}) passed C5; not published: "
+                           f"{record.get('why_kept', '')[:400]}")
+            elif (record.get("qualification") or {}).get("qualified") is False:
+                inc["qualified"] = False  # a C5-verified first release without qualification: never eligible
+                self.event("C5", "first release not qualified", why=f"{cand.id} ({cand.origin}) passed C5 but is not "
+                           f"eligible: {record.get('why_kept', '')[:300]}; the guaranteed chain designates a flagged "
+                           "fallback")
             else:
                 self.event("C5", "verified, kept out", why=f"{cand.id} ({cand.origin}) verified as {record.get('version')}; "
                            f"{record.get('kept')} stays published: {record.get('why_kept', '')[:300]}")
@@ -3292,6 +3397,196 @@ class _Run:
                                                decision=PASS if passed else REVISE if outcome == "block" else HOLD),
                          "report_obj": self.visible(Report(native.results + (docker.results if docker else [])))}
 
+    def approve(self, cand: Candidate, source: str, sha: str, checks: Review, *, folder: Path, final_id: str | None,
+                docker_info: dict, checks_record: str | None) -> tuple[Review, str | None]:
+        """C5's second step (issue 01): ask the independent reviewer to approve these exact bytes (a5.approve_release,
+        role a5:release, this context's A5: in a track or a paired run the model opposite the authors), bound to the
+        full SHA-256, the parent, the authors (recovered when they worked elsewhere: self.author_models), the
+        environment and the replay evidence (digests of the native and Docker reports, the final suite, the required
+        regression list, the checks' record). A missing, unbound or non-independent approval is HOLD."""
+        run = self.ctx.run_dir
+        kit = self.kit or Kit(invariants=[], verifier="", tiny=[], stress=[])
+        environment = {"key_id": registry.key_id(self.key), **{k: self.key.get(k) for k in ("spec", "checker", "env")}}
+        replay = {"native": _sha_file(run / folder / "native.json"), "docker": _sha_file(run / folder / "docker.json"),
+                  "docker_status": docker_info.get("status"), "final_suite": final_id,
+                  "required_regressions": self.required_record.get("digest"), "checks_record": checks_record}
+        try:
+            review = self.review(a5.APPROVAL, a5.approve_release, self.p, kit, cand, checks, self.ctx, sha256=sha,
+                                 source=source, parent=cand.parent, author_role=cand.origin,
+                                 author_models=self.author_models, environment=environment, replay=replay,
+                                 subject=cand.id, author=cand.origin, artifact=cand, authors=self.author_models,
+                                 bind={"environment": environment, "replay": replay, "checks_record": checks_record})
+        except BudgetExceeded as error:
+            review = Review(a5.APPROVAL, HOLD, cand.id, findings=[Finding(
+                f"No independent release approval within budget: {error}", "A5", confirmed=False)])
+            return review, None
+        return review, self.last_record
+
+    # ----------------------------------------------------------------- first releases and provenance (issues 10, 17)
+
+    def run_mode(self) -> str:
+        """How the version under release was produced: "paired" (a paired run's tracks and finalize), "tracks" (the
+        two-track mode's cross step or a track), else "single". A historical re-release keeps its original mode in
+        its provenance and records the mode of the comparison that re-released it here."""
+        if (self.ctx.settings.run or {}).get("paired"):
+            return "paired"
+        if self.st.get("phase") == "cross" or self.track:
+            return "tracks"
+        return "single"
+
+    def generated_in(self) -> tuple[str, dict]:
+        """(run key, code revision) of the run that generated the incumbent: this run, or the track named by the
+        incumbent entry when this is a step without development of its own (a paired finalize, the cross step)."""
+        inc = self.st.get("incumbent") or {}
+        run, state = self.ctx.run_dir, self.st
+        if inc.get("track"):
+            sibling = self.ctx.run_dir.parent / str(inc["track"])
+            if (sibling / STATE).is_file():
+                run, state = sibling, load_state(sibling)
+        code = state.get("code") or {}
+        first = next((code[p] for p in ("baseline", "improve", "rescue") if code.get(p)), None) or \
+            next(iter(code.values()), None) or {}
+        try:
+            key = str(run.resolve().relative_to(Path(self.ctx.settings.runs_dir).resolve()))
+        except (ValueError, OSError):
+            key = run.name
+        return key, dict(first)
+
+    def provenance(self, cand: Candidate) -> dict:
+        """The version's provenance for the registry record and every manifest that carries it (issue 17): the
+        generating commit and run (never inferred from a branch name), the run mode, the comparison-protocol digest,
+        the review identities bound to it in this run, and (set by publish) its qualification. Bytes generated in
+        another run (a historical version) keep their original provenance under "original"."""
+        run_key, code = self.generated_in()
+        now = code_revision(self.ctx.settings.root)
+        out = {"generating_commit": code.get("commit"), "generating_dirty": code.get("dirty"), "generating_run": run_key,
+               "run_mode": self.run_mode(), "release_commit": now.get("commit"), "release_run": self.run_key,
+               "protocol_digest": protocol_digest(self.ctx.settings), "qualification": None, "reviews": []}
+        if self.origin:  # bytes generated elsewhere: their own provenance, as recorded with them
+            original = dict(self.origin.get("provenance") or {})
+            out |= {"original": original, "generating_commit": original.get("generating_commit"),
+                    "generating_dirty": original.get("generating_dirty"),
+                    "generating_run": original.get("generating_run") or self.origin.get("run"),
+                    "original_run_mode": original.get("run_mode"), "historical": True}
+        for entry in self.st.get("history") or []:
+            if entry.get("subject") != cand.id or not entry.get("record"):
+                continue
+            path = self.ctx.run_dir / entry["record"]
+            binding = path.with_name(path.stem + ".binding.json")
+            try:
+                data = json.loads(binding.read_text())
+            except (OSError, ValueError):
+                continue
+            out["reviews"].append({k: data.get(k) for k in ("record", "checkpoint", "decision", "author_models_used",
+                                                            "reviewer_models_used", "independent", "same_family")})
+        return out
+
+    def first_release(self, cand: Candidate, source: str, sha: str) -> dict:
+        """Issue 10: the qualification every first eligible release needs, in every run mode: the configured minimum
+        of independent validation cases (ordinary and adversarial) with verified references, every gate passed, its
+        reviews and C5. The evidence is a recorded comparison that ranked these exact bytes qualified (a paired run's
+        common comparison, the cross step, an improve-phase promotion, a historical winner's comparison), else a
+        fresh qualification run now (qualify). {"qualified", "source", "counts", "minimum", "scores", "why", ...}."""
+        found = self.qualifying_decision(sha)
+        if found is not None:
+            return found
+        return self.qualify(source, sha)
+
+    def qualifying_decision(self, sha: str) -> dict | None:
+        """A recorded comparison decision (state "decisions", newest first; or self.qualification) that ranked `sha`
+        among its qualified contenders (FIRST or PROMOTE), with the counts of referenced scored cases per group."""
+        minimum = {selection.ORDINARY: self.policy.min_ordinary, selection.ADVERSARIAL: self.policy.min_adversarial}
+        decisions = list(reversed(self.st.get("decisions") or []))
+        if self.qualification:
+            decisions.insert(0, self.qualification)
+        for d in decisions:
+            ranked = list(d.get("ranking_sha256") or []) or ([d["winner"]] if d.get("winner") else [])
+            if d.get("outcome") not in (selection.FIRST, selection.PROMOTE) or sha not in ranked:
+                continue
+            refs = d.get("references") or {}
+            counts = {g: sum(1 for c in d.get("cases") or [] if c.get("group") == g and c.get("name") in refs)
+                      for g in minimum}
+            short = [f"{counts[g]} {g} validation case(s) with a verified reference, {n} required"
+                     for g, n in minimum.items() if counts[g] < n]
+            scores = (d.get("scores") or {}).get(sha) or {}
+            return {"qualified": not short, "source": f"{d.get('kind')} decision {d.get('id')}", "decision": d.get("id"),
+                    "sha256": sha, "counts": counts, "minimum": minimum, "outcome": d.get("outcome"),
+                    "scores": {k: scores.get(k) for k in ("Q", "V", "A", "worst", "margin")},
+                    "protocol_digest": protocol_digest(self.ctx.settings),
+                    "why": "; ".join(short) if short else f"ranked qualified by {d.get('kind')} decision {d.get('id')}: "
+                                                         f"{str(d.get('why'))[:300]}"}
+        return None
+
+    def qualify(self, source: str, sha: str) -> dict:
+        """A fresh qualification of a first release (no comparison ranked it): one contender, no incumbent, under the
+        one comparison rule (fora.selection.head_to_head) on fresh frozen ordinary and adversarial suites drawn from
+        A5's generators (no model call; the suites frozen before search stay for the comparison they were made for).
+        C5 already verified the public, regression and final cases, so only the scored suites run here; their gates
+        (known-feasible cases, margins) apply. Too few referenced cases, an incomplete measurement, a failed gate or
+        too little time: not qualified. The suites retire with the decision; failures are disclosed after it."""
+        minimum = {selection.ORDINARY: self.policy.min_ordinary, selection.ADVERSARIAL: self.policy.min_adversarial}
+        base = {"qualified": False, "source": "first-release qualification", "sha256": sha, "minimum": minimum,
+                "counts": {g: 0 for g in minimum}, "scores": {}, "protocol_digest": protocol_digest(self.ctx.settings)}
+        frozen: list[Case] = []
+        opened: dict[str, str] = {}
+        with self.lock:  # its own draw numbers and seed blocks: the comparison's draws are never shifted
+            meta = self.st.setdefault("suites", {})
+            n = int(meta.get("qualification_draws", 0))
+            meta["qualification_draws"] = n + 1
+        for kind in suites.SCORED_KINDS:
+            try:
+                drawn, info = a5.draw_suite(self.p, self.kit, self.ctx, kind, draw=1000 + n, write=False,
+                                            label=f"qualification-{n}", prefix=f"q{n}-{a5.SUITES[kind]['prefix']}",
+                                            block=a5.SEED_BLOCKS[f"qualification_{kind}"])
+            except BudgetExceeded:
+                raise
+            except Exception as error:  # noqa: BLE001 - no cases: not qualified, recorded
+                drawn, info = [], {"error": f"{type(error).__name__}: {str(error)[:300]}"}
+            members = self.freeze_suite(kind, drawn, info, purpose="a first-release qualification") if drawn else []
+            if members:
+                opened[kind] = members[0].expected["suite_id"]
+            frozen += members
+        cases = self.labelled(frozen)
+        plan = selection.plan(cases, self.policy)
+        base["counts"] = dict(plan["counts"])
+        if plan["hold"]:
+            return base | {"why": f"hold: {plan['hold']}"}
+        repeats = self.policy.repeats if plan["repeat"] else 0
+        try:
+            self.need("first-release qualification", self.expect(cases) + repeats * self.expect(plan["repeat"]))
+        except BudgetExceeded as error:
+            return base | {"why": f"no time for the qualification: {error}"}
+        sealed = {c.name for c in cases}
+
+        def measure(name: str, batch: list[Case], label: str, seed: int | None) -> Report:
+            text = engine.seeded(source, seed) if seed is not None else source
+            report = engine.evaluate(text, batch, slug=self.p.slug, python=self.ctx.python, checker=self.p.checker,
+                                     workers=self.ctx.workers, keep=self.ctx.run_dir / "qualification" / sha[:12] / label)
+            self.exposed(batch, report, label=f"qualification-{label}", candidate=sha[:12])
+            return report
+
+        decision = selection.head_to_head(["new"], cases, measure, incumbent=None, direction=self.p.direction,
+                                          policy=self.policy, sealed=sealed,
+                                          seeded={"new": selection.takes_seed(source)}, rounds=repeats,
+                                          label="qualification")
+        entry = self.record_decision(decision, kind="qualification", contenders={"new": sha}, incumbent=None,
+                                     cases=cases, extra={"run": self.run_key, "first_release": True})
+        meta = self.st.setdefault("suites", {})
+        previous, previous_reports = dict(meta.get("open") or {}), self.reports
+        meta["open"], self.reports = opened, {n: rep[0] for n, rep in decision["runs"].items()}
+        try:  # one decision per suite: retired now, then its feasibility failures move into regression
+            self.close_suites()
+        finally:
+            meta["open"], self.reports = previous, previous_reports
+            self.save()
+        prof = (decision.get("profiles") or {}).get("new") or {}
+        qualified = decision["outcome"] == selection.FIRST and decision.get("winner") == "new"
+        self.event("release", "first-release qualification", why=f"{sha[:12]}: {'qualified' if qualified else 'NOT qualified'}"
+                   f": {decision['why'][:300]}")
+        return base | {"qualified": qualified, "decision": entry["id"], "outcome": decision["outcome"],
+                       "scores": {k: prof.get(k) for k in ("Q", "V", "A", "worst", "margin")},
+                       "why": decision["why"][:600]}
+
     # ----------------------------------------------------------------- release ledger (fora.release)
 
     def publish(self, cand: Candidate, source: str, record: dict, *, folder: Path, final: list[Case],
@@ -3300,7 +3595,17 @@ class _Run:
         after winning a head-to-head against it on the same evidence: the comparison of this run when the
         published version was its anchor, else a release contest now (self.contest). The submitted file is
         then checked (fora.release.post_check: its bytes, and a replay of the public cases); a failure rolls
-        the pointer back to the previous verified version. Returns the fields to merge into the C5 record."""
+        the pointer back to the previous verified version. Returns the fields to merge into the C5 record.
+
+        Issue 08: with a comparison token (self.pinned_token: a paired run's winner, a historical winner), any registry
+        change since that comparison (a new regression case, another eligible solver, another publication), even one
+        that keeps the incumbent hash, holds the publication: a new comparison is required (the reason is recorded).
+        Issue 10: with no eligible incumbent the version is a FIRST release and must be qualified (first_release:
+        the configured minimum of independent validation cases with verified references, every gate, its reviews and
+        C5); otherwise it is recorded but not eligible, and the guaranteed chain designates a flagged fallback. A
+        qualified first release records its absolute results and claims no gain. Issue 17: the record carries the
+        version's provenance (generating commit and run, run mode, protocol digest, review identities,
+        qualification)."""
         settings, slug, run = self.ctx.settings, self.p.slug, self.ctx.run_dir
         evidence = {"native.json": run / folder / "native.json", "docker.json": run / folder / "docker.json",
                     "release.json": {k: v for k, v in record.items() if not k.endswith("_obj")}}  # the C5 record
@@ -3308,17 +3613,33 @@ class _Run:
             evidence["comparison.json"] = run / "comparison.json"
         reviews = [run / e["record"] for e in self.st["history"] if e.get("subject") == cand.id and e.get("record")]
         info = {"candidate": cand.id, "origin": cand.origin, "method": cand.method, "parent": cand.parent,
-                "run": f"{slug}/{run.name}", "phase": self.st.get("phase"), "attempt": record["attempt"],
+                "run": self.run_key, "phase": self.st.get("phase"), "attempt": record["attempt"],
                 "why": record.get("selected_because"),
                 "scores": {"selection": (self.st.get("incumbent") or {}).get("selection"), "public": record["public"],
                            "public_seconds": record["public_seconds"], "final_stress": record["final_stress"],
                            "stress": record["stress"], "regression": record["regression"],
-                           "docker": record["docker"], "review": record["review"]}}
+                           "docker": record["docker"], "review": record["review"]},
+                "provenance": self.provenance(cand)}
         h2h = None
         parent = self.parent_artifacts(cand)
         defects = [{"source": "repair", "failing": r.get("failing"), "owner": r.get("owner")}
                    for r in self.st.get("repairs") or [] if r.get("outcome") == "unresolved" and r.get("incumbent") == cand.id]
         prob = self.p if self.shared else None  # inside a track: the track's own ledger only
+        if self.pinned_token and prob is not None:  # issue 08: the comparison's token must still hold
+            moved = registry_changes(settings, self.key, self.pinned_token)
+            if moved["changed"]:
+                why = (f"the registry changed since the comparison ({self.pinned_token} -> {moved['token']}: "
+                       f"{'; '.join(moved['events'])[:400] or 'eligibility changed'}): a new comparison is required on "
+                       "fresh evidence; the incumbent stays")
+                self.event("release", "publication held", why=why)
+                try:  # the frozen winner and its evidence are kept for the next comparison; never eligible from here
+                    registry.save_record(settings, self.key, source.encode(), info=info | {"why": why, "claim": None},
+                                         evidence=evidence, reviews=reviews, parent=parent, defects=defects)
+                except Exception as error:  # noqa: BLE001 - recorded in the run
+                    self.event("registry", "record failed", why=f"{type(error).__name__}: {error}")
+                return {"passed": True, "published": False, "version": None, "kept": None, "why_kept": why,
+                        "registry_changed": moved}
+        qual = None
         for _try in range(2):
             view = registry.view(settings, self.key)
             if record["sha256"] in view["suspended"]:
@@ -3348,7 +3669,9 @@ class _Run:
                     if h2h.get("historical_winner"):  # an earlier eligible version won: re-published (rechecked) against
                         now = registry.view(settings, self.key)["token"] if h2h.get("suspended") else token  # the token
                         self.republish(h2h["historical_winner"], h2h["why"], now,  # the contest saw, before the keep-out
-                                       anchor=published["sha256"])
+                                       anchor=published["sha256"], decision=h2h.get("decision_record"))
+                    info["provenance"]["qualification"] = {"qualified": False, "source": "lost the head-to-head against "
+                                                           f"{published['version']}", "why": str(h2h.get("why"))[:300]}
                     entry = releases.keep_out(settings, slug, source, info=info | {
                         "head_to_head": {k: h2h.get(k) for k in ("against", "decision", "why")},
                         "why": f"lost the head-to-head against {published['version']}"}, evidence=evidence, reviews=reviews,
@@ -3357,8 +3680,32 @@ class _Run:
                         self.fallback(f"the published version failed the head-to-head: {h2h['why'][:200]}")
                     return {"passed": True, "published": False, "version": entry["version"], "kept": published["version"],
                             "why_kept": h2h["why"], "head_to_head": {k: h2h.get(k) for k in ("against", "decision", "why")}}
+            elif prob is not None:  # issue 10: the first eligible release of this key must be qualified
+                if qual is None:
+                    qual = self.first_release(cand, source, record["sha256"])
+                info["provenance"]["qualification"] = qual
+                evidence["qualification.json"] = qual
+                if not qual["qualified"]:
+                    why = f"first release not qualified: {qual['why']}"[:600]
+                    try:  # the bytes and their evidence are kept, never eligible; the chain designates the fallback
+                        registry.save_record(settings, self.key, source.encode(), info=info | {"why": why, "claim": None},
+                                             evidence=evidence, reviews=reviews, parent=parent,
+                                             defects=defects + [{"source": "qualification", "why": why}])
+                    except Exception as error:  # noqa: BLE001 - recorded in the run; the chain still runs
+                        self.event("registry", "record failed", why=f"{type(error).__name__}: {error}")
+                    return {"passed": True, "published": False, "version": None, "kept": None, "why_kept": why,
+                            "qualification": qual}
+                scores = qual.get("scores") or {}
+                shown = ", ".join(f"{k} {scores[k]:.6f}" for k in ("Q", "V", "A") if isinstance(scores.get(k), (int, float)))
+                claim = (f"no eligible incumbent: a qualified first release ({qual['source']}; "
+                         f"{qual['counts'].get(selection.ORDINARY)} ordinary + {qual['counts'].get(selection.ADVERSARIAL)} "
+                         f"adversarial validation cases; absolute {shown or 'scores not recorded'}); no improvement "
+                         "claimed over a missing incumbent")
             else:
                 claim = "no eligible incumbent: published without claiming an improvement"
+            if h2h is not None and h2h.get("accept"):
+                info["provenance"]["qualification"] = {"qualified": True, "source": f"head-to-head against "
+                                                       f"{h2h.get('against')}", "why": str(h2h.get("why"))[:300]}
             try:
                 entry = releases.publish(settings, slug, source, info=info | {"head_to_head": h2h and {
                     k: h2h.get(k) for k in ("against", "decision", "why")}, "claim": claim}, evidence=evidence,
@@ -3368,13 +3715,15 @@ class _Run:
             except releases.Conflict as error:  # another run published meanwhile: contest the new one
                 self.event("release", "conflict", why=str(error))
                 if self.pinned_token:  # the comparison's token no longer holds: a new comparison is required
-                    return {"passed": True, "published": False, "version": None, "kept": None,
-                            "why_kept": f"the registry changed since the comparison: {error}"}
+                    moved = registry_changes(settings, self.key, self.pinned_token)
+                    return {"passed": True, "published": False, "version": None, "kept": None, "registry_changed": moved,
+                            "why_kept": f"the registry changed since the comparison: {error}; a new comparison is "
+                                        "required on fresh evidence"}
         else:
             return {"passed": True, "published": False, "version": None, "kept": None,
                     "why_kept": "the published version kept changing during the head-to-head"}
         out = {"passed": True, "published": True, "version": entry["version"],
-               "replaces": published["version"] if published else None,
+               "replaces": published["version"] if published else None, "qualification": qual,
                "head_to_head": h2h and {k: h2h.get(k) for k in ("against", "decision", "why")}}
         mode = str(selection.section(settings, "release").get("post_check", "public"))
         if mode == "off":
@@ -3424,7 +3773,8 @@ class _Run:
                         "origin": meta.get("origin"), "why": (info or {}).get("why")})
         return out
 
-    def republish(self, entry: dict, why: str, token: str | None, *, anchor: str | None) -> dict:
+    def republish(self, entry: dict, why: str, token: str | None, *, anchor: str | None,
+                  decision: dict | None = None) -> dict:
         """An earlier eligible version won a comparison: a winner like any other (amendment section 5). Its exact
         bytes go through C5 (historical_release: all public cases, the required regressions and a fresh final suite
         bound to it, natively and in Docker) and are re-published through the registry against `token`, the token the
@@ -3433,7 +3783,7 @@ class _Run:
         result = historical_release(self.p, self.ctx.settings, self.ctx.run_dir / "historical" / entry["sha256"][:12],
                                     entry, kit=kit, formulation=self.ctx.run_dir / FORMULATION, python=self.ctx.python,
                                     log=self.ctx.log, workers=self.ctx.workers, deadline=self.full, token=token,
-                                    anchor=anchor, why=why)
+                                    anchor=anchor, why=why, decision=decision)
         done = bool(result.get("passed") and result.get("published"))
         self.event("release", "historical version re-published" if done else "historical version not re-published",
                    why=f"{entry['name']}: " + (f"C5 PASS, {result.get('version')}" if done else
@@ -3534,12 +3884,12 @@ class _Run:
                          "historical_winner": historical[won_by] if won_by else None}
         if won_by:
             result["why"] = f"an earlier eligible version {won_by} won: {decision['why']}"
-        self.record_decision(decision, kind="release", contenders={"published": published["sha256"],
-                                                                     "new": releases.sha256(source),
-                                                                     **{n: h["sha256"] for n, h in historical.items()}},
-                             incumbent="published", cases=cases,
-                             extra={"run": f"{self.p.slug}/{self.ctx.run_dir.name}", "against": published["version"],
-                                    "historical": [h["sha256"] for h in historical.values()]})
+        result["decision_record"] = self.record_decision(
+            decision, kind="release", contenders={"published": published["sha256"], "new": releases.sha256(source),
+                                                  **{n: h["sha256"] for n, h in historical.items()}},
+            incumbent="published", cases=cases,
+            extra={"run": f"{self.p.slug}/{self.ctx.run_dir.name}", "against": published["version"],
+                   "historical": [h["sha256"] for h in historical.values()]})
         comparison_reports = self.reports  # the suites retire now; failures on them are disclosed after the decision
         self.reports = {n: rep[0] for n, rep in decision["runs"].items()}
         try:
@@ -3668,6 +4018,201 @@ def _sha(path: str) -> str:
         return ""
 
 
+def _sha_file(path) -> str | None:
+    """The full SHA-256 of a file's bytes, or None when it cannot be read."""
+    try:
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def code_revision(root) -> dict:
+    """The code running here: the worktree's git commit (full hash) and whether tracked files differ from it. Never
+    the branch name: provenance is a commit, not a label that moves. {"commit": None} outside a repository."""
+    try:
+        head = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, text=True, timeout=15)
+        commit = head.stdout.strip() if head.returncode == 0 else ""
+        if not re.fullmatch(r"[0-9a-f]{40,64}", commit):
+            return {"commit": None}
+        status = subprocess.run(["git", "-C", str(root), "status", "--porcelain", "--untracked-files=no"],
+                                capture_output=True, text=True, timeout=15)
+        return {"commit": commit, "dirty": bool(status.stdout.strip()) if status.returncode == 0 else None}
+    except (OSError, subprocess.SubprocessError):
+        return {"commit": None}
+
+
+def protocol_digest(settings) -> str:
+    """The comparison protocol a decision ran under: the selection rule's settings ([selection]: weights, gains,
+    margins, minimum case counts, repeats, retries), the suite minimums ([data.suites]) and the paired audit mode."""
+    policy = selection.Policy.from_settings(settings).record()
+    suites_ = dict(((settings.data or {}).get("suites")) or {})
+    audit = str((getattr(settings, "paired", None) or {}).get("audit", AUDIT_DEFAULT))
+    return hashlib.sha256(json.dumps({"selection": policy, "suites": suites_, "audit": audit}, sort_keys=True,
+                                     default=str).encode()).hexdigest()
+
+
+def role_models(run_dir: Path, role: str, *, since: float) -> list[str]:
+    """The models that ANSWERED calls of exactly `role` (a sub-role such as a5:release) in the run's call record
+    since `since`, first first. Another role's answer (an audit, a dispute) never counts for this one."""
+    found: list[str] = []
+    try:
+        lines = (Path(run_dir) / "calls.jsonl").read_text(errors="replace").splitlines()
+    except OSError:
+        return found
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(row, dict) or "error" in row or row.get("role") != role or not row.get("model"):
+            continue
+        if float(row.get("time") or 0.0) < since:
+            continue
+        model = str(row.get("answered") or row["model"])
+        if model not in found:
+            found.append(model)
+    return found
+
+
+def recorded_authors(settings, key: dict, sha: str) -> dict:
+    """Who wrote these exact bytes, recovered from the registry's record of them: the models that actually answered
+    the author roles, as stated by every review binding kept with the record (author_models_used of a binding bound to
+    these bytes or to the recorded candidate), else by the author calls of the run that made them (when its call
+    record is still readable). {"models": [...], "sources": [...]}; no models: authorship cannot be established."""
+    record = registry.record(settings, key, sha) or {}
+    info = record.get("info") or {}
+    candidate = info.get("candidate")
+    folder = registry.record_dir(settings, key, sha) / "reviews"
+    models: list[str] = []
+    sources: list[str] = []
+    for name in record.get("reviews") or []:
+        if not str(name).endswith(".binding.json"):
+            continue
+        try:
+            binding = json.loads((folder / name).read_text())
+        except (OSError, ValueError):
+            continue
+        bound = binding.get("artifact_sha256")
+        if bound and bound != sha:
+            continue
+        if not bound and candidate and binding.get("subject") != candidate:
+            continue
+        used = [str(m) for m in binding.get("author_models_used") or [] if m]
+        if used:
+            sources.append(f"review binding {name}")
+            models += [m for m in used if m not in models]
+    if not models and info.get("run") and record.get("worktree"):
+        run = Path(str(record["worktree"])) / "runs" / str(info["run"])
+        roles = [r for author in ("A1", "A2", "A3", "A4", "A6") for r in tracks.author_roles(author)]
+        try:
+            used = tracks.models_used(run, roles) if run.is_dir() else []
+        except Exception:  # noqa: BLE001 - an unreadable call record establishes nothing
+            used = []
+        if used:
+            sources.append(f"author calls of run {info['run']}")
+            models += used
+    return {"models": models, "sources": sources}
+
+
+def _changes_since(settings, key: dict, token: str) -> tuple[dict, list[dict]]:
+    """(the key's view, its eligibility-changing history events after `token`'s generation), read while holding the
+    key's lock, so the two are one consistent snapshot (no writer can come in between)."""
+    try:
+        generation = int(str(token).split(":", 1)[0])
+    except ValueError:
+        generation = -1
+    with registry.locked(settings, key):
+        view = registry.view(settings, key)
+        events = registry.history(settings, key)
+    return view, [e for e in events if isinstance(e.get("generation"), int) and e["generation"] > generation]
+
+
+def _event_text(event: dict) -> str:
+    return (f"{event.get('action')} {str(event.get('sha') or '')[:12]} (generation {event.get('generation')}, "
+            f"{event.get('actor')}): {str(event.get('why') or '')[:120]}")
+
+
+def registry_changes(settings, key: dict, token: str) -> dict:
+    """What changed in the registry since a comparison saw `token` (issue 08): {"changed" (the token moved), "token"
+    (now), "events" (each eligibility change since: publication, new eligible version, suspension, new regression
+    witnesses, rollback)}. Any change means the comparison no longer describes the registry: a new one is required."""
+    view, events = _changes_since(settings, key, token)
+    return {"changed": view["token"] != token, "token": view["token"], "events": [_event_text(e) for e in events]}
+
+
+def own_update_token(settings, key: dict, token: str, *, actor: str, sha: str) -> tuple[str | None, dict]:
+    """The token a comparison publishes against after ITS OWN suspension of its incumbent `sha` (issue 08). Read under
+    the key's lock: every eligibility change since `token` must be that very update (a suspension of `sha`, or its
+    witnesses joining the regression suite) by `actor`; the token after it is then the comparison's token. Any other
+    change (another eligible solver, a new regression case, a publication): (None, why) - a new comparison is
+    required, because the comparison no longer describes the registry."""
+    view, events = _changes_since(settings, key, token)
+    foreign = [e for e in events if not (e.get("action") in ("suspend", "regression") and e.get("sha") == sha
+                                         and e.get("actor") == actor)]
+    record = {"before": token, "token": view["token"], "own": [_event_text(e) for e in events if e not in foreign],
+              "foreign": [_event_text(e) for e in foreign]}
+    return (None, record) if foreign else (view["token"], record)
+
+
+def required_regressions(problem, settings, kits, *, reserved=()) -> tuple[tuple[Case, ...], dict]:
+    """ONE immutable list of the regression cases a release must run (C5 natively, its Docker replay, and a
+    rollback's recheck), built once per C5 attempt: the regression cases of each (label, kit) in `kits`, in order
+    (this run's kit, then another track's), then the registry's regression suite of the key. Deduplicated by canonical input content (fora.suites.hashes: key order, file name and integral floats
+    ignored): an identical input under another name runs once, keeping the strongest expectation (a known-feasible
+    one with its witness). Every case gets a unique id: a name already taken by other content (or a public case) is
+    suffixed with its content hash, so two same-name cases with different content both run. Required evidence that is
+    unavailable (a registry row or kit case whose input cannot be read, a witness an expectation names but that is
+    gone) is listed in record["problems"]: the caller HOLDS verification. The record (ids, contents, sources, digest)
+    is kept with the C5 record."""
+    rows: list[tuple[str, Case]] = []
+    problems: list[str] = []
+    for label, kit in kits:
+        rows += [(str(label), c) for c in (kit.regression if kit is not None else [])]
+    try:
+        key = registry.key_of(problem, settings)
+        listed = int(registry.view(settings, key).get("regression") or 0)
+        found = registry.regression_cases(settings, key)
+        if len(found) < listed:
+            problems.append(f"{listed - len(found)} of {listed} registry regression case(s) have no readable input")
+        rows += [("registry", c) for c in found]
+    except Exception as error:  # noqa: BLE001 - recorded: verification holds
+        problems.append(f"the registry's regression suite is unavailable: {type(error).__name__}: {error}")
+    taken = set(reserved)
+    index: dict[str, int] = {}  # canonical content -> position in out
+    out: list[Case] = []
+    entries: list[dict] = []
+    for source, case in rows:
+        hashed = suites.hashes(case.path) if case.path else None
+        if hashed is None:
+            problems.append(f"required regression {case.name} ({source}): its input {case.path} cannot be read")
+            continue
+        content = hashed[0]
+        expected = dict(case.expected or {})
+        witness = expected.get("witness")
+        if witness and not Path(str(witness)).is_file():
+            problems.append(f"required regression {case.name} ({source}): its expected result {witness} is missing")
+            continue
+        if content in index:
+            k = index[content]
+            entries[k]["sources"].append(f"{source}:{case.name}")
+            if feasibility.known_feasible(case) and not feasibility.known_feasible(out[k]):
+                out[k] = replace(out[k], expected=expected)  # the stronger expectation of the same input
+            continue
+        name, n = case.name, 1
+        while name in taken:
+            name = f"{case.name}~{content[:8]}" + (f"-{n}" if n > 1 else "")
+            n += 1
+        taken.add(name)
+        index[content] = len(out)
+        out.append(replace(case, name=name, kind=REGRESSION, expected=expected or None))
+        entries.append({"id": name, "content": content, "sources": [f"{source}:{case.name}"]})
+    for entry, case in zip(entries, out):
+        entry["known_feasible"] = feasibility.known_feasible(case)
+    record = {"count": len(out), "cases": entries, "problems": problems,
+              "digest": hashlib.sha256(json.dumps([[e["id"], e["content"]] for e in entries]).encode()).hexdigest()}
+    return tuple(out), record
+
+
 def _dataset(made_by: str, purpose: str, cases: list[Case]) -> dict:
     """A dataset's record in state.json: who made it, what it is for, its cases and their content hashes."""
     return {"made_by": made_by, "purpose": purpose, "cases": [c.name for c in cases],
@@ -3700,22 +4245,29 @@ def a4_applicable_safe(candidate: Candidate) -> bool:
 
 def historical_release(problem: Problem, settings, folder: Path, entry: dict, *, kit: Kit, formulation: Path | None,
                        python: str, log, workers: int, deadline: float | None, token: str | None, anchor: str | None,
-                       why: str, extra_regression: list[Case] = (), a5_calls: int = 6) -> dict:
+                       why: str, extra_regression: list[Case] = (), a5_calls: int = 6,
+                       regression_kits: list[tuple[str, Kit]] = (), decision: dict | None = None,
+                       authors: list[str] | None = None) -> dict:
     """C5 of a historical winner's EXACT bytes (amendment section 5: a winner like any other), in its own folder:
-    all public cases, the required regressions (the kit's, `extra_regression` and the registry's regression suite)
-    and a fresh final suite bound to these bytes, natively and in Docker, A5's release review, then publication
-    through the registry against `token` (the token the comparison saw; any change means a new comparison). `anchor`:
-    the published version the comparison was won against (no second contest). Returns the C5 record (no objects)."""
+    all public cases, the ONE required regression list (required_regressions: the registry's suite, `kit`'s,
+    `regression_kits`' and `extra_regression`, deduplicated by content) and a fresh final suite bound to these bytes,
+    natively and in Docker, A5's deterministic checks, then the independent approval by this context's A5 (the model
+    opposite the bytes' authors, recovered from the registry's record: recorded_authors, or `authors`; authorship that
+    cannot be established HOLDS before C5), then publication through the registry against `token` (the token the
+    comparison saw; any change means a new comparison). `anchor`: the published version the comparison was won against
+    (no second contest). `decision`: the comparison's decision record (qualifies a first release). Returns the C5
+    record (no objects)."""
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
-    regression = list(kit.regression)
-    names = {c.name for c in regression}
-    try:
-        regression += [c for c in [*extra_regression, *registry.regression_cases(settings, registry.key_of(problem, settings))]
-                       if c.name not in names and not names.add(c.name)]
-    except Exception as error:  # noqa: BLE001 - the kit's regressions still run
-        log(f"historical C5: registry regression suite unavailable: {type(error).__name__}: {error}")
-    kit = replace(kit, regression=regression)
+    key = registry.key_of(problem, settings)
+    found = {"models": list(authors), "sources": ["given"]} if authors else recorded_authors(settings, key, entry["sha256"])
+    if not found["models"]:
+        why_hold = (f"the authorship of {entry['sha256'][:12]} cannot be established from its registry record (no review "
+                    "binding names the models that wrote it, no readable call record of its run): no independent "
+                    "reviewer can be chosen, so its release holds")
+        log(f"historical C5: {why_hold}")
+        return {"passed": False, "outcome": "hold", "why": why_hold, "hold": [why_hold], "gate": [],
+                "sha256": entry["sha256"], "authorship": found}
     (folder / "a5_private").mkdir(parents=True, exist_ok=True)
     (folder / KIT).write_text(json.dumps(kit.to_dict(), indent=2))
     seed_file = folder / "a5_private" / "state.json"
@@ -3747,8 +4299,15 @@ def historical_release(problem: Problem, settings, folder: Path, entry: dict, *,
         run.anchor, run.comparison = ("published", None, anchor), {"winner": cand.id}
         run.decision, run.winner_why = {"outcome": selection.PROMOTE}, why
     run.pinned_token = token
+    run.author_models = list(found["models"])
+    run.qualification = decision
+    meta = (registry.record(settings, key, sha) or {}).get("info") or {}
+    run.origin = {"run": meta.get("run"), "provenance": meta.get("provenance") or {}}  # its own lineage, as recorded
+    extra = [(f"extra-{k}", Kit(invariants=[], verifier="", tiny=[], stress=[], regression=[c]))
+             for k, c in enumerate(extra_regression)]
+    run.regression_kits = [*regression_kits, *extra]
     result = run.release(grace=True)
-    return {k: v for k, v in result.items() if not k.endswith("_obj")}
+    return {k: v for k, v in result.items() if not k.endswith("_obj")} | {"authorship": found}
 
 
 # ---------------------------------------------------------------------------------------- public API

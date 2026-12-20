@@ -42,6 +42,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import sys
 from pathlib import Path
@@ -102,6 +103,51 @@ def check_entry(settings, slug: str, key: dict, sha: str | None) -> tuple[dict, 
     return row, []
 
 
+def provenance_of(settings, key: dict, sha: str) -> tuple[dict, list[str]]:
+    """(lineage, flags) of recorded bytes, from their registry record ALONE (never the current branch, worktree or
+    commit): the generating commit and run, the run mode, the comparison-protocol digest and the qualification
+    status the coordinator recorded at release (fora.coordinator._Run.provenance), and the review identities of
+    every review binding kept with the bytes (checkpoint, decision, the models that wrote and reviewed them,
+    independence). A record made before provenance was recorded is flagged, not guessed."""
+    entry = registry.record(settings, key, sha) or {}
+    info = entry.get("info") or {}
+    prov = dict(info.get("provenance") or {})
+    folder = registry.record_dir(settings, key, sha) / "reviews"
+    reviews = []
+    for name in sorted(entry.get("reviews") or []):
+        if not str(name).endswith(".binding.json"):
+            continue
+        binding = _json(folder / name)
+        reviews.append({"record": str(name)[: -len(".binding.json")] + ".json", "checkpoint": binding.get("checkpoint"),
+                        "decision": binding.get("decision"), "artifact_sha256": binding.get("artifact_sha256"),
+                        "author_models_used": binding.get("author_models_used"),
+                        "reviewer_models_used": binding.get("reviewer_models_used"),
+                        "independent": binding.get("independent"), "same_family": binding.get("same_family")})
+    qual = prov.get("qualification") if isinstance(prov.get("qualification"), dict) else None
+    out = {"generating_commit": prov.get("generating_commit"), "generating_dirty": prov.get("generating_dirty"),
+           "generating_run": prov.get("generating_run") or info.get("run"), "run_mode": prov.get("run_mode"),
+           "protocol_digest": prov.get("protocol_digest"), "release_commit": prov.get("release_commit"),
+           "release_run": prov.get("release_run"), "historical": bool(prov.get("historical")),
+           "original_run_mode": prov.get("original_run_mode"),
+           "qualification": {k: qual.get(k) for k in ("qualified", "source", "counts", "scores")} if qual else None,
+           "reviews": reviews}
+    flags = []
+    if not prov:
+        flags.append(f"provenance unknown for {sha[:12]}: its record carries no generating commit, run mode, protocol "
+                     "digest or qualification (recorded before provenance was kept); lineage is its run field only")
+    else:
+        missing = [k for k in ("generating_commit", "run_mode", "protocol_digest") if not out[k]]
+        if missing:
+            flags.append(f"provenance incomplete for {sha[:12]}: no {', '.join(missing)} recorded")
+        if prov.get("generating_dirty"):
+            flags.append(f"{sha[:12]} was generated from a worktree with uncommitted changes to tracked files")
+        if qual is None:
+            flags.append(f"qualification status of {sha[:12]} not recorded")
+        elif qual.get("qualified") is False:
+            flags.append(f"{sha[:12]} is NOT qualified: {str(qual.get('why') or qual.get('source'))[:200]}")
+    return out, flags
+
+
 def _row(settings, slug: str, key: dict, sha: str) -> tuple[dict, list[str]]:
     """The manifest row of recorded bytes and (refusals, flags): a missing record or tampered bytes refuse; every
     gap in the evidence (C5, Docker, reviews, defects, suspension) is a flag."""
@@ -138,15 +184,19 @@ def _row(settings, slug: str, key: dict, sha: str) -> tuple[dict, list[str]]:
     if sha in view["suspended"]:
         flags.append(f"SUSPENDED (not eligible): {view['suspended'][sha].get('why')}")
     info = entry.get("info") or {}
+    lineage, lineage_flags = provenance_of(settings, key, sha)
+    flags += lineage_flags
     row = {"problem": slug, "sha256": sha, "key": key, "key_id": registry.key_id(key), "environment": key.get("env"),
            "run": info.get("run"), "candidate": info.get("candidate"), "parent": info.get("parent"),
            "origin": info.get("origin"), "method": info.get("method"),
            "version": info.get("ledger_version") or info.get("version"), "recorded": entry.get("time"),
            "reviews": reviews, "parent_artifacts": entry.get("parent") or [],
-           "gates": {"c5_review": c5.get("review"), "c5_public": c5.get("public"), "regression": c5.get("regression"),
+           "gates": {"c5_review": c5.get("review"), "c5_approval": (c5.get("approval") or {}).get("decision"),
+                     "c5_public": c5.get("public"), "regression": c5.get("regression"),
+                     "required_regressions": (c5.get("required_regressions") or {}).get("digest"),
                      "final_stress": c5.get("final_stress"), "docker": (c5.get("docker") or {}).get("status"),
                      "docker_evidence": docker.get("status")},
-           "flags": flags, "unresolved": []}
+           "provenance": lineage, "flags": flags, "unresolved": []}
     return row, []
 
 
@@ -186,6 +236,14 @@ def choose(settings, slug: str, key: dict, snap_row: dict) -> tuple[dict, list[s
             return row, []
     return {}, [f"{slug}: no solver bytes are recorded for it under any key (it never produced code): run the "
                 "coordinator for it"] + skipped
+
+
+def packaging_revision(settings) -> dict:
+    """The commit of the code that builds the package (a commit hash and a dirty flag; never a branch name). It says
+    nothing about the solvers inside: each one's lineage is its own row's "provenance"."""
+    from fora.coordinator import code_revision
+
+    return code_revision(settings.root) | {"tool": "fora.submission build"}
 
 
 def _files(folder: Path) -> dict[str, str]:
@@ -250,6 +308,8 @@ def build(settings, slugs: list[str], out: Path, *, data_dir: Path, snapshot: di
             raise Refused("refused: the registry changed while staging: " + "; ".join(late))
         flagged = [r["problem"] for r in rows if r.get("status") != "incumbent"]
         manifest = {"package": str(out), "built": registry._now(), "registry": snap.get("registry"),
+                    # the code that PACKAGED, kept apart from each solver's generating commit (row "provenance")
+                    "packaging": packaging_revision(settings),
                     "snapshot": {"digest": snap.get("digest"), "time": snap.get("time"),
                                  "problems": {s: {k: snap["problems"][s].get(k) for k in ("key_id", "generation",
                                                                                           "incumbent", "fallback")}
@@ -301,11 +361,32 @@ def verify(settings, out: Path) -> dict:
     extra = sorted(set(staged) - set(manifest.get("files", {})))
     if extra:
         problems.append(f"unexpected files in the package: {extra}")
+    fallback_entries = set(manifest.get("fallback_entries") or [])
     for row in manifest.get("problems", []):
-        key = {"problem": row["problem"], **{k: v for k, v in _key_of_row(settings, row).items()}}
+        slug, sha = row["problem"], str(row.get("sha256") or "")
+        # the full SHA-256 of every solver, against the staged bytes (a prefix never identifies a solver)
+        if not re.fullmatch(r"[0-9a-f]{64}", sha):
+            problems.append(f"{slug}: the manifest's solver hash {sha[:16]!r} is not a full SHA-256")
+        elif staged.get(f"algorithms/{slug}/solve.py") != sha:
+            problems.append(f"{slug}: the staged solve.py is not {sha[:12]} (sha256 "
+                            f"{str(staged.get(f'algorithms/{slug}/solve.py'))[:12]})")
+        # fallback flags: every non-incumbent entry is listed and flagged loudly; an incumbent is not
+        status = row.get("status", "incumbent")
+        if status != "incumbent" and (slug not in fallback_entries or not any(
+                str(status).upper() in str(f) for f in row.get("flags") or [])):
+            problems.append(f"{slug}: a {status} entry that is not flagged as one")
+        if status == "incumbent" and slug in fallback_entries:
+            problems.append(f"{slug}: listed as a fallback entry but staged as the incumbent")
+        key = {"problem": slug, **{k: v for k, v in _key_of_row(settings, row).items()}}
         if not key.get("spec"):
-            problems.append(f"{row['problem']}: its registry key {row['key_id']} is gone")
+            problems.append(f"{slug}: its registry key {row['key_id']} is gone")
             continue
+        # lineage: what the manifest says about each solver must be what the registry recorded with its bytes
+        lineage, _flags = provenance_of(settings, key, sha)
+        if row.get("provenance") != json.loads(json.dumps(lineage, default=str)):
+            differ = sorted(k for k in set(lineage) | set(row.get("provenance") or {})
+                            if (row.get("provenance") or {}).get(k) != json.loads(json.dumps(lineage.get(k), default=str)))
+            problems.append(f"{slug}: the manifest's lineage of {sha[:12]} differs from its registry record ({differ})")
         view = registry.view(settings, key)
         if row.get("status", "incumbent") == "incumbent":
             if row["sha256"] in view["suspended"]:

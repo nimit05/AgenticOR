@@ -133,7 +133,10 @@ FINAL_KNOBS = [
 SEED_BLOCKS = {"stress": 50_000_000, "final": 60_000_000,  # disjoint from A6's blocks (fora/agents/a6_adversary.py)
                "cross": 70_000_000,  # the cross-track check's shared sealed cases (fora/tracks.py)
                VALIDATION: 80_000_000, ADV_VALIDATION: 90_000_000,  # A5's validation suites (fora/suites.py)
-               "final_typical": 100_000_000}  # the typical case of each C5 final suite
+               "final_typical": 100_000_000,  # the typical case of each C5 final suite
+               # a first release's qualification suites (fora.coordinator._Run.qualify): drawn apart from the
+               # comparison's suites, so the suites frozen before search stay for the comparison they were made for
+               f"qualification_{VALIDATION}": 110_000_000, f"qualification_{ADV_VALIDATION}": 120_000_000}
 
 # Validation suites (amendment P0·3). Two generators of A5's own, each written in a fresh context from the
 # specification alone, with a construction method of its own: independent of A6's training generator (another
@@ -280,6 +283,24 @@ Reply with one ```json block and nothing else:
  "feedback": "<the action for A4>"}
 "sound" requires a complete proof, covered=true (the assumptions hold here) and no gaps; "flawed" means a
 step is wrong (give the counterexample if you have one); otherwise "incomplete"."""
+
+RELEASE_TASK = """# Task: checkpoint C5, independent release approval
+The deterministic release checks above PASSED for exactly one frozen package (its full SHA-256 is given). You are
+the independent release reviewer: you did not write this solver. Approve or withhold THESE BYTES only, from the
+evidence shown: the replay of every public case natively and in the official Docker image, the required
+regression cases, the fresh sealed final suite (counts only), the dependency check and the package source.
+Approve (PASS) only when nothing in the evidence or the code contradicts a release: no unexplained failure,
+no sign that the answer is not recomputed from the returned decisions, no forbidden dependency, no missing
+time budget. HOLD when the evidence is incomplete for a release decision; REVISE when you see a concrete
+defect (name the case or the code line). A test pass alone is not your approval: you must state it.
+
+Reply with one ```json block and nothing else:
+{"decision": "PASS" | "HOLD" | "REVISE",
+ "sha256": "<the full 64-character SHA-256 of the package you approve, copied from above>",
+ "parent": "<the package's parent, copied from above, or null>",
+ "findings": [{"observation": "<what you see>", "severity": "critical" | "major" | "minor"}],
+ "untested": ["<an assumption the evidence did not test>"],
+ "summary": "<two sentences>"}"""
 
 MINIMIZE_TASK = """# Task: minimize a failing example
 The candidate fails on the instance above. Propose up to 2 SMALLER instances with exactly the same
@@ -2254,8 +2275,10 @@ def review_validity(problem: Problem, kit: Kit, formulation: Formulation, family
 
 def review_release(problem: Problem, kit: Kit, candidate: Candidate, native: Report, docker: Report | None,
                    ctx: Context, *, cases=()) -> Review:
-    """C5: clean rerun of the exact package: public tests (Docker), held-out tests (native), dependency
-    check. Mostly deterministic; PASS or REVISE (revert to the last verified version)."""
+    """C5, first step: clean rerun of the exact package: public tests (Docker), held-out tests (native),
+    dependency check. Deterministic (no model call except an audit of a verifier dispute): PASS or REVISE (revert
+    to the last verified version). A PASS here is NOT an approval: approve_release asks the independent reviewer
+    afterwards, as a separate step with its own record."""
     _, path = _reserve(ctx, "C5")
     rows, issues = _assess(problem, kit, native, ctx, owner="A2", cases=cases, label="[native] ")
     rows, issues, audit = _resolve_disputes(problem, kit, native, rows, issues, ctx, owner="A2", cases=cases,
@@ -2303,6 +2326,102 @@ def review_release(problem: Problem, kit: Kit, candidate: Candidate, native: Rep
     return _finish(ctx, problem, "C5", path, subject=candidate.id, issues=issues, critique=None, unavailable=None,
                    required=(), evidence=evidence, aliases=_aliases(kit, disclosed, cases), untested=untested,
                    private={"rows": rows}, deterministic_only=True)
+
+
+APPROVAL = "C5A"  # the record name of the independent release approval (reviews/C5A-<n>.json)
+APPROVAL_ROLE = "a5:release"  # the one model call of the approval: no other call (an audit, a dispute) can stand in
+
+
+def approve_release(problem: Problem, kit: Kit, candidate: Candidate, checks: Review, ctx: Context, *, sha256: str,
+                    source: str, parent: str | None, author_role: str, author_models: list[str] | None = None,
+                    environment: dict | None = None, replay: dict | None = None) -> Review:
+    """C5, second step: the independent approval of the exact bytes, requested only after the deterministic
+    checks (review_release, `checks`) passed. One model call, role a5:release, answered by this context's A5 (in a
+    track or a paired run: the model opposite the authors). The reply must name the full SHA-256 of these bytes
+    (and their parent when it names one): a missing, unparsable or other-bytes reply is HOLD, never PASS. The
+    model's REVISE is recorded but cannot block alone (the deterministic checks passed): HOLD. A5 records what the
+    approval is bound to: hash, parent, author and author models, environment and replay evidence. Record:
+    reviews/C5A-<n>.json."""
+    _, path = _reserve(ctx, APPROVAL)
+    sha256 = str(sha256).strip().lower()
+    bound_to = {"problem": problem.slug, "candidate": candidate.id, "sha256": sha256, "parent": parent,
+                "author": author_role, "author_models": list(author_models or []), "environment": environment or {},
+                "replay": replay or {}, "checks": {"decision": checks.decision, "subject": checks.subject}}
+
+    def finish(decision: str, findings: list[Finding], untested: list[str], extra: dict) -> Review:
+        review = Review(APPROVAL, decision, candidate.id, findings=findings,
+                        feedback={"A2": "; ".join(f.observation for f in findings)[:800]} if findings else {},
+                        untested=untested or ["Private instances may be larger or structurally different from every "
+                                              "tested case."], evidence=bound_to | extra)
+        path.write_text(json.dumps(review.to_dict(), indent=2, default=str))
+        _remember(ctx, problem, "experiments", {"type": "a5_review", "checkpoint": APPROVAL, "subject": candidate.id,
+                                                "decision": decision, "findings": len(findings)})
+        ctx.log(f"A5: {APPROVAL} {candidate.id}: {decision} ({len(findings)} finding(s))")
+        return review
+
+    if checks.decision != PASS:
+        return finish(HOLD, [Finding(observation=f"The deterministic release checks are {checks.decision}: no approval "
+                                                 "was requested.", owner="A5", severity="major", confirmed=True)],
+                      [], {"approval": {"requested": False}})
+    shown = {k: (checks.evidence or {}).get(k) for k in ("cases", "stress", "disclosed", "dependencies", "docker",
+                                                          "deterministic", "package_digest")}
+    prompt = (problem.spec_text()
+              + "\n\n# The package under release\n" + json.dumps(
+                  {"sha256": sha256, "parent": parent, "candidate": candidate.id, "origin": candidate.origin,
+                   "method": candidate.method, "author": author_role, "author_models": list(author_models or []),
+                   "environment": environment or {}, "replay": replay or {}}, indent=1, default=str)
+              + "\n\n# Deterministic release checks (PASSED)\n" + _clip(json.dumps(shown, indent=1, default=str), 12_000)
+              + "\n\nUntested by the checks: " + "; ".join(checks.untested[:6])
+              + "\n\n# Package source\n```python\n" + _clip(source, CODE_CHARS) + "\n```\n\n" + RELEASE_TASK)
+
+    def parse(reply: str) -> dict:
+        data = _json_of(reply)
+        decision = str(data.get("decision") or "").strip().upper()
+        if decision not in RANK:
+            raise ValueError('"decision" must be "PASS", "HOLD" or "REVISE"')
+        named = str(data.get("sha256") or "").strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", named):
+            raise ValueError('"sha256" must be the full 64-character SHA-256 of the package you approve')
+        findings = []
+        for item in data.get("findings") or []:
+            if isinstance(item, dict) and str(item.get("observation") or "").strip():
+                severity = str(item.get("severity") or "major").lower()
+                findings.append({"observation": str(item["observation"]).strip()[:600],
+                                 "severity": severity if severity in SEVERITIES else "major"})
+        return {"decision": decision, "sha256": named, "parent": _opt(data.get("parent")), "findings": findings,
+                "untested": [str(u) for u in data.get("untested") or [] if str(u).strip()][:8],
+                "summary": str(data.get("summary") or "").strip()[:600]}
+
+    try:
+        answer = _ask(ctx, APPROVAL_ROLE, [{"role": "system", "content": SYSTEM}, {"role": "user", "content": prompt}],
+                      parse)[0]
+    except _Unavailable as error:
+        return finish(HOLD, [Finding(observation=f"The independent release approval could not be obtained "
+                                                 f"({str(error)[:200]}); deterministic checks alone cannot approve a "
+                                                 "release.", owner="A5", severity="major", confirmed=True)],
+                      [], {"approval": {"requested": True, "answered": False, "why": str(error)[:300]}})
+    record = {"requested": True, "answered": True, "model_decision": answer["decision"], "sha256": answer["sha256"],
+              "parent": answer["parent"], "summary": answer["summary"]}
+    findings = [Finding(observation=f["observation"], owner="A2", severity=f["severity"], confirmed=False,
+                        hypothesis="raised by the release reviewer; not reproduced by a deterministic check")
+                for f in answer["findings"]]
+    problems = []
+    if answer["sha256"] != sha256:
+        problems.append(f"the approval names other bytes ({answer['sha256'][:12]}) than the package ({sha256[:12]})")
+    if parent and answer["parent"] and answer["parent"] != parent:
+        problems.append(f"the approval names another parent ({answer['parent']}) than the package's ({parent})")
+    record["bound"] = not problems
+    if problems:
+        decision = HOLD
+        findings.append(Finding(observation="The release approval is not bound to this package: " + "; ".join(problems)
+                                + ".", owner="A5", severity="major", confirmed=True))
+    elif answer["decision"] == PASS:
+        decision = PASS
+    else:
+        decision = HOLD  # a REVISE without a reproduced defect, or an explicit HOLD: the release waits
+        findings.append(Finding(observation=f"The release reviewer answered {answer['decision']}: "
+                                            f"{answer['summary'][:300]}", owner="A5", severity="major", confirmed=True))
+    return finish(decision, findings, answer["untested"], {"approval": record, "critique": "ok"})
 
 
 # ----------------------------------------------------------------------------------------- disclose
