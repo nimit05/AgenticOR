@@ -18,8 +18,10 @@ one winner (fora.coordinator._Run.release).
    regression suite); A2 may migrate it into a NEW candidate inside each track. No eligible incumbent: both tracks
    develop their fresh solver only.
 2. Budget (declare_budget): the problem's wall clock `compute_minutes` covers both tracks (in parallel) and both
-   starting points; before any search, the time of the common comparison (every possible contender on the scored
-   suites and gates, the repeats) and of C5 with Docker replay is reserved (`final_minutes` at least). The tracks get
+   starting points; before any search, the time of the common comparison (every possible contender: two nominees per
+   track, the control and every distinct eligible historical version of the registry, on the scored suites and gates
+   with the registry's required regressions, the repeats and retries) and of C5 with Docker replay is reserved
+   (`final_minutes` at least), and the rule that reduces the shortlist when time runs short is declared. The tracks get
    the rest as an absolute deadline ([run] deadline_at); each track splits its window, A3/A4 iterations and calls
    between its starting points, a line's unused share passing to the next (recorded per line). The clock starts when
    the problem's work starts: fora.run --paired pins every problem at launch, but declares a problem's budget only
@@ -31,8 +33,10 @@ one winner (fora.coordinator._Run.release).
    not independent (no reviewer model answered, a model outside the pinned pair, the authors' model family) is HOLD.
 4. finalize, after BOTH tracks closed: the shortlist (at most one reviewed nominee per starting point per track; its
    bytes, review binding, independence, experiment and audit re-checked; deduplicated by exact SHA-256; the unchanged
-   incumbent added once as the control), reduced by development evidence when the time left cannot hold the
-   comparison (never a case dropped); then ONE fora.selection.head_to_head on the scored suites both tracks' A5 froze
+   incumbent added once as the control), reduced by the declared rule when the time left cannot hold the comparison
+   (nominees by development gain, then historical versions, the longest-eligible first; never the control, never a
+   case; still too long: the comparison is held before any validation case runs, and the guaranteed fallback chain
+   keeps its own reserve); then ONE fora.selection.head_to_head on the scored suites both tracks' A5 froze
    before search (opened here for the first time; a missing one is drawn fresh from that track's A5 generator), with
    the control as the incumbent and every ELIGIBLE historical version of the registry as a contender too (amendment
    section 1; deduplicated by exact hash, suspended ones never; paired.json "historical"); the suites retire with the
@@ -187,31 +191,95 @@ def _limits(problem) -> list[int]:
     return [c.time_limit for c in problem.public] or [60]
 
 
-def final_estimate(settings, problem, *, contenders: int = 5, measured: float | None = None) -> dict:
-    """Seconds the common comparison and C5 need, fixed before search: `contenders` solvers on the scored suites of
-    both tracks (their [data] knob counts) and the gates (public, a few regression and tiny cases), the repeat subset
-    `repeats` more times, then C5 of one winner natively and in Docker. A case costs its limit plus start-up, or
-    3 x `measured` seconds (the incumbent's slowest public run) plus start-up when that is smaller."""
+RETRY_SHARE = 0.25  # rows assumed re-measured per allowed retry ([selection] retries: host sleep, an unavailable runner)
+REVIEW_S = 300.0  # the model reviews of the final step (the winner's C5 review and its re-asks)
+DOCKER_START_S = 30.0  # container start-up per case replayed in Docker
+KIT_REGRESSIONS = 4  # estimate at launch of the tracks' own required regressions (unknown until their kits exist)
+REDUCTION_RULE = (
+    "declared at launch (budget.json): when the time left cannot hold the common comparison and C5, the shortlist is "
+    "reduced BEFORE any validation case runs: the nominee with the smallest development gain leaves first (ties: the "
+    "smaller development runtime margin), down to one nominee; then the historical versions, the longest-eligible "
+    "first; the control never; when the control and one challenger still do not fit, the comparison is held (its "
+    "suites stay unopened for the next comparison). The guaranteed fallback chain is separate: with no eligible "
+    "incumbent its own [fallback] reserve_minutes is kept out of the comparison's time")
+
+
+def _cap(value, count: int) -> int:
+    """[run] docker_stress / docker_regressions: "all" (or absent) -> count, a number -> at most that many."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return max(0, min(count, int(value)))
+    return count
+
+
+def c5_seconds(settings, *, limit: float, public: int, final: int, regressions: int, workers: int) -> dict:
+    """C5 of one winner: its public cases, the fresh final suite and every required regression natively, and the
+    same cases replayed in the official Docker image (each with its limit plus the container start-up)."""
+    native = (public + final + regressions) * (float(limit) + 5.0) / max(1, workers)
+    replayed = 0
+    if settings.run.get("docker", True):
+        replayed = public + _cap(settings.run.get("docker_stress", "all"), final) \
+            + _cap(settings.run.get("docker_regressions", "all"), regressions)
+    return {"native_s": round(native, 1), "docker_s": round(replayed * (float(limit) + DOCKER_START_S), 1),
+            "docker_cases": replayed}
+
+
+def comparison_seconds(per_case: list[float], *, cases: int, repeat_cases: int, policy, workers: int) -> dict:
+    """The common comparison: every contender on every case, the repeat subset `repeats` more times, and the
+    retries of unmeasured rows (RETRY_SHARE of the rows per allowed retry)."""
+    first = sum(cases * p for p in per_case) / max(1, workers)
+    repeats = sum(policy.repeats * repeat_cases * p for p in per_case) / max(1, workers)
+    retries = RETRY_SHARE * policy.retries * (first + repeats)
+    return {"comparison_s": round(first, 1), "repeats_s": round(repeats, 1), "retries_s": round(retries, 1)}
+
+
+def per_case_seconds(limit: float, measured: float | None, *, factor: float = 3.0) -> float:
+    """One run of one case: its limit plus start-up, or `factor` x the measured seconds when that is smaller."""
+    return (float(limit) if measured is None else min(float(limit), factor * float(measured) + 2.0)) + 5.0
+
+
+def final_estimate(settings, problem, *, contenders: int = 5, measured: float | None = None, regressions: int = 0,
+                   historical: int = 0) -> dict:
+    """Seconds the common comparison and C5 need, fixed before search: `contenders` solvers (every possible nominee,
+    the control and the `historical` eligible versions of the registry) on the scored suites of both tracks (their
+    [data] knob counts) and the gates (public, the kits' tiny and regression cases, the registry's `regressions`), the
+    repeat subset `repeats` more times, the retries, then C5 of one winner natively and in Docker with every required
+    regression. A case costs its limit plus start-up, or 3 x `measured` seconds (the incumbent's slowest public run)
+    plus start-up when that is smaller."""
     data = settings.data or {}
     workers = max(1, int(settings.run.get("workers", 2)))
     limit = max(_limits(problem))
-    per = float(limit) + 5.0 if measured is None else min(float(limit), 3.0 * float(measured) + 2.0) + 5.0
+    per = per_case_seconds(limit, measured)
     n_val = 2 * max(int((data.get("suites") or {}).get("validation_min", 3)), len(data.get("validation") or []))
     n_adv = 2 * max(int((data.get("suites") or {}).get("adversarial_min", 2)), len(data.get("adversarial_validation") or []))
-    gates = len(problem.public) + 2 * (int(data.get("tiny_cases", 4)) + 2)
+    gates = len(problem.public) + 2 * (int(data.get("tiny_cases", 4)) + 2) + int(regressions)
     policy = selection.Policy.from_settings(settings)
-    comparison = contenders * (n_val + n_adv + gates) * per / workers
-    repeats = contenders * policy.repeats * 2 * per / workers
-    retries = 0.25 * comparison
+    repeat_cases = 2 + policy.repeat_cases  # one difficult case per group, plus repeat_cases
+    parts = comparison_seconds([per] * contenders, cases=n_val + n_adv + gates, repeat_cases=repeat_cases,
+                               policy=policy, workers=workers)
     final = int((data.get("suites") or {}).get("final_min", 2)) + int((data.get("suites") or {}).get("final_typical", 1))
-    c5_cases = len(problem.public) + final + 4
-    c5 = c5_cases * per / workers + (c5_cases * (float(limit) + 30.0) if settings.run.get("docker", True) else 0.0)
-    reviews = 300.0
-    total = comparison + repeats + retries + c5 + reviews
-    return {"seconds": round(total, 1), "contenders": contenders, "scored_cases": n_val + n_adv, "gate_cases": gates,
-            "per_case_s": round(per, 1), "comparison_s": round(comparison, 1), "repeats_s": round(repeats, 1),
-            "retries_s": round(retries, 1), "c5_s": round(c5, 1), "reviews_s": reviews,
+    c5 = c5_seconds(settings, limit=limit, public=len(problem.public), final=final,
+                    regressions=int(regressions) + KIT_REGRESSIONS, workers=workers)
+    total = sum(parts.values()) + c5["native_s"] + c5["docker_s"] + REVIEW_S
+    return {"seconds": round(total, 1), "contenders": contenders, "historical": historical,
+            "scored_cases": n_val + n_adv, "gate_cases": gates, "registry_regressions": int(regressions),
+            "per_case_s": round(per, 1), **parts, "c5_s": round(c5["native_s"] + c5["docker_s"], 1),
+            "c5_docker_s": c5["docker_s"], "reviews_s": REVIEW_S, "retries": policy.retries,
             "docker": bool(settings.run.get("docker", True))}
+
+
+def final_need(labels: list[str], *, seconds: dict, settings, problem, cases: int, repeat_cases: int, regressions: int,
+               policy, workers: int) -> float:
+    """What the common comparison of `labels` and the winner's C5 need NOW (finalize): each contender's measured
+    development time (1.5 x its slowest run, else its limit), the actual case counts, repeats, retries, C5 natively
+    and in Docker with every required regression, and the review allowance. The same model as final_estimate."""
+    limit = max(_limits(problem))
+    data = settings.data or {}
+    per = [per_case_seconds(limit, seconds.get(label), factor=1.5) for label in labels]
+    parts = comparison_seconds(per, cases=cases, repeat_cases=repeat_cases, policy=policy, workers=workers)
+    final = int((data.get("suites") or {}).get("final_min", 2)) + int((data.get("suites") or {}).get("final_typical", 1))
+    c5 = c5_seconds(settings, limit=limit, public=len(problem.public), final=final, regressions=regressions,
+                    workers=workers)
+    return sum(parts.values()) + c5["native_s"] + c5["docker_s"] + REVIEW_S
 
 
 def declare_budget(settings, problem, pin: dict, run_dir: Path, *, started: float | None = None) -> dict:
@@ -227,8 +295,16 @@ def declare_budget(settings, problem, pin: dict, run_dir: Path, *, started: floa
     if values:
         measured = max(values)
     names = track_names(settings)
-    contenders = 2 * len(names) + (1 if pin.get("sha256") else 0)
-    estimate = final_estimate(settings, problem, contenders=contenders, measured=measured)
+    try:  # every distinct eligible historical version joins the common comparison: its time is reserved too
+        key = registry.key_of(problem, settings)
+        historical = [sha for sha, _ in registry.eligible(settings, key) if sha != pin.get("sha256")]
+        regressions = int(registry.view(settings, key).get("regression") or 0)
+    except Exception:  # noqa: BLE001 - no readable registry: nothing historical to reserve for
+        historical, regressions = [], 0
+    nominees = 2 * len(names)
+    contenders = nominees + (1 if pin.get("sha256") else 0) + len(historical)
+    estimate = final_estimate(settings, problem, contenders=contenders, measured=measured, regressions=regressions,
+                              historical=len(historical))
     reserve = max(60.0 * float(cfg.get("final_minutes", 20)), estimate["seconds"])
     window = total - reserve
     share = float(cfg.get("calls_per_track", 1.0))
@@ -236,8 +312,12 @@ def declare_budget(settings, problem, pin: dict, run_dir: Path, *, started: floa
     budget = {"declared": _now(), "problem": problem.slug, "experiment": pin["experiment"]["id"],
               "compute_minutes": total / 60.0, "deadline": round(started + total, 3),
               "tracks_deadline": round(started + window, 3), "reserve_s": round(reserve, 1),
-              "reserve_rule": "max(final_minutes, estimate of the common comparison, its repeats and C5 with Docker "
-                              "replay), fixed before any search",
+              "reserve_rule": "max(final_minutes, estimate of the common comparison of every possible contender (the "
+                              "nominees, the control and the registry's eligible historical versions) with the required "
+                              "regressions, its repeats and retries, and C5 with Docker replay), fixed before any search",
+              "contenders": {"nominees": nominees, "control": 1 if pin.get("sha256") else 0,
+                             "historical": len(historical), "historical_hashes": historical, "total": contenders},
+              "reduction_rule": REDUCTION_RULE,
               "estimate": estimate, "incumbent_public_seconds": measured,
               "tracks": {n: {"window_s": round(window, 1), "calls": calls, "starting_points": list(LINES)
                              if pin.get("sha256") else ["fresh"]} for n in names},
@@ -527,15 +607,17 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
         meta = (registry.record(base, key, sha) or {}).get("info") or {}
         name = f"hist/{sha[:12]}"
         taken.add(sha)
+        timed = [float(v) for v in ((meta.get("scores") or {}).get("public_seconds") or {}).values()
+                 if isinstance(v, (int, float)) and not isinstance(v, bool)]
         historical[name] = {"name": name, "sha256": sha, "text": text, "version": meta.get("ledger_version")
                             or meta.get("version"), "candidate": meta.get("candidate"), "origin": meta.get("origin"),
                             "run": meta.get("run"), "eligible_since": (info or {}).get("since"),
-                            "why": (info or {}).get("why")}
+                            "why": (info or {}).get("why"), "public_seconds": max(timed) if timed else None}
         record["historical"].append({k: v for k, v in historical[name].items() if k != "text"})
     save()
 
-    # 3. Time: what the comparison and C5 need now (measured development times) against the time left; reduce the
-    #    shortlist by development evidence before any validation case runs. Cases are never dropped.
+    # 3. The contenders' texts and measured development times (the time check follows in 3b, once the cases are known;
+    #    cases are never dropped).
     workers = max(1, int(base.run.get("workers", 2)))
     texts: dict[str, str] = {}
     for label, entry in candidates.items():
@@ -594,31 +676,49 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
                                    "gates": sum(c.kind not in suites.SCORED_KINDS for c in cases)}
     policy = selection.Policy.from_settings(base)
     plan = selection.plan(cases, policy)
-    limit = max(_limits(problem))
+
+    # 3b. The time check (issue 13): every contender, the historical ones included, the required regressions,
+    #     repeats, retries and C5 with Docker; reduced by the rule declared at launch (budget.json) BEFORE any validation
+    #     case runs, or held. The guaranteed fallback chain keeps its own reserve when nothing is eligible.
+    seconds = {label: entry.get("dev_seconds") for label, entry in candidates.items()}
+    seconds[CONTROL] = budget.get("incumbent_public_seconds")
+    for name, entry in historical.items():
+        seconds[name] = entry.get("public_seconds")
+    regressions = sum(1 for c in cases if c.kind == REGRESSION)
+    fallback_s = 0.0 if control else 60.0 * float(selection.section(base, "fallback").get("reserve_minutes", 10))
 
     def need(labels: list[str]) -> float:
-        total = 0.0
-        for label in labels:
-            seconds = candidates[label].get("dev_seconds") if label in candidates else budget.get("incumbent_public_seconds")
-            per = float(limit) + 5.0 if seconds is None else min(float(limit), 1.5 * float(seconds) + 2.0) + 5.0
-            total += (len(cases) + policy.repeats * len(plan["repeat"])) * per / workers
-        c5 = (len(problem.public) + 6) * (float(limit) + 5.0) / workers
-        if base.run.get("docker", True):
-            c5 += (len(problem.public) + 6) * (float(limit) + 30.0)
-        return total * (1 + 0.25 * policy.retries) + c5 + 180.0
+        return final_need(labels, seconds=seconds, settings=base, problem=problem, cases=len(cases),
+                          repeat_cases=len(plan["repeat"]), regressions=regressions, policy=policy, workers=workers)
+
+    def left() -> float:
+        return deadline - time.time() - fallback_s
 
     def development(label: str) -> tuple:
         dev = candidates[label].get("development") or {}
         return (dev.get("gain") if isinstance(dev.get("gain"), (int, float)) else -1.0, dev.get("margin") or 0.0)
 
-    order = sorted(candidates, key=development, reverse=True)
-    contenders = ([CONTROL] if control else []) + order + list(historical)  # historical versions are never dropped
-    while len(order) > 1 and need(contenders) > deadline - time.time():
-        dropped = order.pop()
-        record["reductions"].append({"dropped": dropped, "why": f"{need(contenders):.0f} s needed, "
-                                     f"{deadline - time.time():.0f} s left: the lowest development evidence "
-                                     f"(gain {development(dropped)[0]}) leaves before validation opens"})
+    nominees = sorted(candidates, key=development, reverse=True)  # best development evidence first
+    older = list(historical)  # registry.eligible order: the most recently eligible first
+    contenders = ([CONTROL] if control else []) + nominees + older
+    before = list(contenders)
+    while need(contenders) > left():
+        if len(nominees) > 1 or (nominees and older):
+            dropped = nominees.pop() if len(nominees) > 1 else older.pop()
+        elif len(older) > 1:
+            dropped = older.pop()
+        else:
+            break
+        rule = (f"the lowest development evidence (gain {development(dropped)[0]})" if dropped in candidates
+                else "the longest-eligible historical version")
+        record["reductions"].append({"dropped": dropped, "why": f"{need(contenders):.0f} s needed, {left():.0f} s "
+                                     f"left: {rule} leaves before validation opens"})
         contenders.remove(dropped)
+    held = bool(contenders) and need(contenders) > left()
+    record["time_check"] = {"rule": budget.get("reduction_rule") or REDUCTION_RULE, "before": before,
+                            "after": contenders, "need_s": round(need(contenders), 1) if contenders else 0.0,
+                            "left_s": round(left(), 1), "fallback_reserve_s": fallback_s, "held": held,
+                            "historical_reserved": (budget.get("contenders") or {}).get("historical")}
     save()
 
     # 5. ONE comparison under fora.selection (the control is the incumbent; without one, the no-incumbent rule).
@@ -631,12 +731,21 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
         return report
 
     record["contenders"] = contenders
-    decision = selection.head_to_head(contenders, cases, measure, incumbent=CONTROL if control else None,
-                                      direction=problem.direction, policy=policy, sealed=sealed,
-                                      seeded={n: selection.takes_seed(texts[n]) for n in contenders},
-                                      label="paired") if contenders else {
-        "outcome": selection.UNRESOLVED, "winner": None, "ranking": [], "rows": {}, "why": "no contender",
-        "suspend": None, "plan": plan, "runs": {}, "profiles": {}, "blockers": {}, "incumbent_failures": []}
+    if held:  # nothing runs: the suites stay unopened (a decision without runs retires none of them)
+        decision = {"outcome": selection.HOLD, "winner": None, "ranking": [], "rows": {}, "suspend": None,
+                    "why": f"hold: insufficient time for the common comparison and C5 even after the declared reduction "
+                           f"({record['time_check']['need_s']:.0f} s needed for {contenders}, "
+                           f"{record['time_check']['left_s']:.0f} s left); no validation case was run",
+                    "plan": plan, "runs": {}, "profiles": {}, "blockers": {}, "incumbent_failures": [],
+                    "settings": policy.record()}
+    elif contenders:
+        decision = selection.head_to_head(contenders, cases, measure, incumbent=CONTROL if control else None,
+                                          direction=problem.direction, policy=policy, sealed=sealed,
+                                          seeded={n: selection.takes_seed(texts[n]) for n in contenders},
+                                          label="paired")
+    else:
+        decision = {"outcome": selection.UNRESOLVED, "winner": None, "ranking": [], "rows": {}, "why": "no contender",
+                    "suspend": None, "plan": plan, "runs": {}, "profiles": {}, "blockers": {}, "incumbent_failures": []}
     if decision.get("suspend") and control is not None:
         failing = [c for c in cases if c.name in decision["incumbent_failures"]]
         run.suspend_hash(pin["sha256"], "confirmed feasibility failure in the paired run's common comparison on "

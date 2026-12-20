@@ -11,12 +11,15 @@ the toy fixture with the mocked agents of tests.test_paired.
 """
 
 import json
+import time
 import unittest
 from dataclasses import replace
+from pathlib import Path
 from unittest import mock
 
 from fora import coordinator, engine, paired, registry
-from fora.types import HOST_SLEPT, PUBLIC, VALIDATION
+from fora.types import HOST_SLEPT, PUBLIC, VALIDATION, Case
+from tests.support import algo_python
 from tests.test_paired import Paired
 
 
@@ -97,6 +100,146 @@ class PairedComparisonReport(unittest.TestCase):
         scored = [c for c in coordinator.load_state(h.run_dir / "final")["decisions"][-1]["cases"] if c["group"]]
         text = json.dumps(report)
         self.assertFalse(any(c["name"] in text for c in scored))  # the scored suites are sealed
+
+
+def six_solvers(test: unittest.TestCase, *sets: str) -> tuple[Paired, dict]:
+    """An incumbent, one older eligible version and a suspended one with a witness (one registry regression case);
+    the mocked tracks nominate four improved candidates: the control, four nominees and one historical version."""
+    h = Paired(test, sets=list(sets))
+    shas = {"old": h.seed_incumbent("old")}
+    shas["bad"] = h.seed_incumbent("bad")
+    shas["inc"] = h.seed_incumbent("inc")
+    key = registry.key_of(h.problem, h.base)
+    witness = Case("bad-witness", h.variant("bad-witness"), 5, PUBLIC)
+    registry.suspend(h.base, key, shas["bad"], why="confirmed infeasible answer", witnesses=[witness])
+    h.values = {"inc-h": 11.0, "opus-author-m1-h": 12.0, "gpt-author-m1-h": 11.5, "old": 10.0}
+    return h, shas
+
+
+def finalize_with(h: Paired, seconds_left: float, ran: set | None = None):
+    """Patch paired.finalize: the problem's deadline is `seconds_left` away when finalize starts, and each contender
+    costs a flat 100 s (paired.final_need), so the reduction is exact. `ran` collects the contenders that ran a case
+    of the common comparison."""
+    original = paired.finalize
+
+    def late(problem, run_dir, **kw):
+        path = run_dir / "budget.json"
+        data = json.loads(path.read_text())
+        path.chmod(0o644)
+        data["deadline"] = time.time() + seconds_left
+        path.write_text(json.dumps(data))
+
+        def evaluate(source, cases, *, slug, python, checker, workers=2, keep=None):
+            where = Path(str(keep or ""))
+            if ran is not None and where.parent.parent.name == "runs" and where.parent.parent.parent.name == "final":
+                ran.add(where.parent.name)
+            return h.evaluate(source, cases, slug=slug, python=python, checker=checker, workers=workers, keep=keep)
+
+        with mock.patch.object(engine, "evaluate", side_effect=evaluate):
+            return original(problem, run_dir, **kw)
+
+    return [mock.patch.object(paired, "finalize", side_effect=late),
+            mock.patch.object(paired, "final_need", side_effect=lambda labels, **kw: 100.0 * len(labels))]
+
+
+class HistoricalCompetitorsReserve(unittest.TestCase):
+    """Issue 13: the reserve counts every possible contender of the common comparison, the registry's eligible
+    historical versions included, with the required regressions, retries and Docker replay."""
+
+    def test_the_reserve_counts_historical_hashes_required_regressions_retries_and_docker(self):
+        h, shas = six_solvers(self, "run.docker=true")
+        pin, budget = paired.prepare(h.base, h.problem, h.run_dir, python=algo_python(), log=lambda m: None)
+        self.assertEqual(budget["contenders"]["historical_hashes"], [shas["old"]])  # never the suspended one
+        self.assertEqual({k: v for k, v in budget["contenders"].items() if k != "historical_hashes"},
+                         {"nominees": 4, "control": 1, "historical": 1, "total": 6})
+        estimate = budget["estimate"]
+        self.assertEqual((estimate["contenders"], estimate["historical"], estimate["registry_regressions"]), (6, 1, 1))
+        self.assertGreater(estimate["retries_s"], 0)
+        self.assertGreater(estimate["c5_docker_s"], 0)
+        five = paired.final_estimate(h.base, h.problem, contenders=5, measured=budget["incumbent_public_seconds"])
+        self.assertGreater(estimate["seconds"], five["seconds"])  # the historical competitor and the regression
+        self.assertGreaterEqual(budget["reserve_s"], estimate["seconds"])
+        self.assertIn("longest-eligible", budget["reduction_rule"])
+
+    def test_a_six_solver_comparison_runs_whole_when_the_reserve_holds(self):
+        h, shas = six_solvers(self)
+        record = h.run()
+        self.assertEqual(len(record["contenders"]), 6, record["contenders"])
+        self.assertIn(f"hist/{shas['old'][:12]}", record["contenders"])
+        self.assertEqual(record["reductions"], [])
+        self.assertFalse(record["time_check"]["held"])
+        self.assertEqual(record["time_check"]["historical_reserved"], 1)
+        self.assertTrue(all(row["Q"] is not None for row in record["head_to_head"]))
+
+    def test_short_time_reduces_nominees_then_the_oldest_historical_version_before_validation_opens(self):
+        h, shas = six_solvers(self)
+        hist = f"hist/{shas['old'][:12]}"
+        for seconds, kept in ((380.0, 3), (280.0, 2)):
+            with self.subTest(seconds=seconds):
+                if seconds != 380.0:
+                    h, shas = six_solvers(self)
+                ran: set = set()
+                patches = finalize_with(h, seconds, ran)
+                for patch in patches:
+                    patch.start()
+                try:
+                    record = h.run()
+                finally:
+                    for patch in patches:
+                        patch.stop()
+                self.assertEqual(len(record["contenders"]), kept, record["reductions"])
+                self.assertIn("control", record["contenders"])
+                dropped = [r["dropped"] for r in record["reductions"]]
+                gains = {e["name"]: e["development"]["gain"] for e in record["shortlist"]}
+                nominees = [d for d in dropped if d in gains]
+                self.assertEqual(len(nominees), 3)  # down to one nominee first, the smallest development gain first
+                self.assertEqual([gains[d] for d in nominees], sorted(gains[d] for d in nominees))
+                survivor = next(c for c in record["contenders"] if c in gains)
+                self.assertTrue(all(gains[survivor] >= gains[d] for d in nominees))
+                self.assertEqual(hist in dropped, kept == 2)  # then the historical version
+                self.assertFalse(record["time_check"]["held"])
+                self.assertEqual(ran, {c.replace("/", "-") for c in record["contenders"]})  # dropped ones never ran
+
+    def test_when_even_the_control_and_one_challenger_do_not_fit_the_comparison_holds_unopened(self):
+        h, shas = six_solvers(self)
+        ran: set = set()
+        patches = finalize_with(h, 150.0, ran)
+        for patch in patches:
+            patch.start()
+        try:
+            record = h.run()
+        finally:
+            for patch in patches:
+                patch.stop()
+        self.assertTrue(record["time_check"]["held"])
+        self.assertEqual(record["outcome"]["outcome"], "hold")
+        self.assertIn("insufficient time", record["outcome"]["why"])
+        self.assertEqual(ran, set())  # no contender ran a single case of the comparison
+        decision = [d for d in coordinator.load_state(h.run_dir / "final")["decisions"] if d["kind"] == "paired"][-1]
+        self.assertEqual(decision["suite_ids"], [])  # the suites stay unopened: none retires
+        self.assertTrue(decision["suites_not_run"])
+        key = registry.key_of(h.problem, h.base)
+        self.assertEqual(registry.view(h.base, key)["incumbent"], shas["inc"])  # the eligible incumbent stays
+        self.assertIsNone(registry.fallback(h.base, key))  # the fallback chain is separate: not needed here
+        self.assertNotIn("fallback", record)
+
+    def test_a_held_first_run_keeps_the_fallback_chain_separate(self):
+        h = Paired(self)
+        h.values = {"opus-author-m1-h": 12.0}
+        patches = finalize_with(h, 650.0)  # 600 s are the fallback chain's own reserve: 50 s for the comparison
+        for patch in patches:
+            patch.start()
+        try:
+            record = h.run()
+        finally:
+            for patch in patches:
+                patch.stop()
+        self.assertEqual(record["time_check"]["fallback_reserve_s"], 600.0)
+        self.assertTrue(record["time_check"]["held"])
+        self.assertEqual(record["outcome"]["outcome"], "hold")
+        self.assertEqual(record["fallback"]["tier"], "fallback")  # decision 3 still designates a solver
+        key = registry.key_of(h.problem, h.base)
+        self.assertEqual(registry.fallback(h.base, key)["sha256"], record["fallback"]["sha256"])
 
 
 if __name__ == "__main__":
