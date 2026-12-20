@@ -327,6 +327,23 @@ class GateChoiceAndReleaseTest(unittest.TestCase):
         self.assertTrue(any("blocking regression cases failed for feasibility" in g for g in record["gate"]))
 
 
+class LoaderTest(unittest.TestCase):
+    def test_the_loader_never_rebinds_solver_globals(self):
+        """A solver helper named like a loader variable (here `_name`, `_file`, `_args`) must survive the fixed
+        loader: the old loader's `for _name in ...` turned such a helper into a string at run time."""
+        from fora import engine
+        from tests.support import algo_python
+
+        solver = ("_args = 'kept'\n\n\ndef _name(i):\n    return f'x[{i}]'\n\n\ndef _file():\n    return 1\n\n\n"
+                  "def solve(instance, time_limit_s):\n    names = [_name(it['id']) for it in instance['items']]\n"
+                  "    assert _args == 'kept' and _file() == 1 and names\n"
+                  "    return {'objective_value': 0, 'chosen': []}\n")
+        problem = toy_problem()
+        report = engine.evaluate(engine.compose(solver), [problem.public[0]], slug=problem.slug, python=algo_python(),
+                                 checker=problem.checker, workers=1)
+        self.assertEqual(report.results[0].status, OK, report.results[0].log)
+
+
 class AttributionTest(unittest.TestCase):
     """Who owns a failure on a blocking case, by ablation (A4 module, A3 change, else A1/A2 via A5)."""
 
