@@ -398,9 +398,9 @@ def declare_budget(settings, problem, pin: dict, run_dir: Path, *, started: floa
     if values:
         measured = max(values)
     names = track_names(settings)
-    try:  # every distinct eligible historical version joins the common comparison: its time is reserved too
-        key = registry.key_of(problem, settings)
-        historical = [sha for sha, _ in registry.eligible(settings, key) if sha != pin.get("sha256")]
+    try:  # every distinct historical version that may join the common comparison: its time is reserved too
+        key = registry.key_of(problem, settings)  # eligible, qualified and awaiting archived ones, each once (issue 03)
+        historical = [sha for sha, _ in registry.contenders(settings, key, exclude={pin.get("sha256")}, awaiting=True)]
         regressions = int(registry.view(settings, key).get("regression") or 0)
     except Exception:  # noqa: BLE001 - no readable registry: nothing historical to reserve for
         historical, regressions = [], 0
@@ -706,12 +706,13 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
     elif pin.get("sha256"):
         record["control_why"] = "the pinned copy is missing or changed"
     record["shortlist"] = list(candidates.values())
-    # Amendment section 1: every ELIGIBLE historical version of the problem (the registry's eligible hashes other than
-    # the incumbent; suspended ones never) joins the same comparison on the same fresh frozen suites, deduplicated by
-    # exact hash. One may win and be re-published through the registry.
+    # Amendment section 1 and issue 03: every ELIGIBLE historical version of the problem and every QUALIFIED archived
+    # candidate (registry.contenders: never the incumbent, a suspended hash or one with a recorded failure; each once)
+    # joins the same comparison on the same fresh frozen suites, deduplicated by exact hash. One may win and be
+    # re-published through the registry.
     historical: dict[str, dict] = {}
     taken = {e["sha256"] for e in candidates.values()} | ({pin["sha256"]} if control else set())
-    for sha, info in registry.eligible(base, key):
+    for sha, info in registry.contenders(base, key):
         if sha in view["suspended"]:
             continue
         if sha in taken:
@@ -817,7 +818,7 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
         return (dev.get("gain") if isinstance(dev.get("gain"), (int, float)) else -1.0, dev.get("margin") or 0.0)
 
     nominees = sorted(candidates, key=development, reverse=True)  # best development evidence first
-    older = list(historical)  # registry.eligible order: the most recently eligible first
+    older = list(historical)  # registry.contenders order: eligible (most recent first), then qualified
     contenders = ([CONTROL] if control else []) + nominees + older
     before = list(contenders)
     while need(contenders) > left():

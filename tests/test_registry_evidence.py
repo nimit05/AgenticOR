@@ -459,3 +459,26 @@ class SharedExposureTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReserveCountsArchivedOnce(unittest.TestCase):
+    """Issue 03 with issue 13: the paired reserve, fixed before search, counts every archived candidate that may be
+    qualified before the final step once each (registry.contenders(awaiting=True)), however many archives hold it;
+    the comparison itself lists only eligible and qualified versions."""
+
+    def test_an_archived_candidate_feeds_the_reserve_once_and_the_comparison_never_while_awaiting(self):
+        from fora import paired
+        from tests.test_paired_protocol import six_solvers
+
+        h, shas = six_solvers(self)
+        key = registry.key_of(h.problem, h.base)
+        archived = engine.compose(GREEDY + "\n# an earlier submission\n")
+        for source in ("submission 1", "submission 2"):  # the same bytes in two archives
+            registry.import_candidate(h.base, key, archived.encode(), provenance={"source": source, "label": source})
+        sha = release.sha256(archived)
+        self.assertEqual([s for s, _ in registry.contenders(h.base, key)], [shas["old"]])
+        listed = [s for s, _ in registry.contenders(h.base, key, awaiting=True)]
+        self.assertEqual(listed, [shas["old"], sha])
+        pin, budget = paired.prepare(h.base, h.problem, h.run_dir, python=algo_python(), log=lambda m: None)
+        self.assertEqual(budget["contenders"]["historical_hashes"], [shas["old"], sha])
+        self.assertEqual(budget["contenders"]["historical"], 2)

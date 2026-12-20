@@ -277,13 +277,16 @@ def eligible(settings, key: dict) -> list[tuple[str, dict]]:
     return sorted(rows, key=lambda row: -float((row[1] or {}).get("since") or 0.0))
 
 
-def contenders(settings, key: dict, *, exclude=()) -> list[tuple[str, dict]]:
+def contenders(settings, key: dict, *, exclude=(), awaiting: bool = False) -> list[tuple[str, dict]]:
     """The historical versions a comparison considers (amendment section 1; issue 03), each EXACTLY ONCE: every
     eligible hash that is not the incumbent (most recently eligible first), then every QUALIFIED archived candidate
     whose qualification saw the current regression suite (earliest qualified first). Never a suspended hash, never
     one with a recorded failure on the current regression suite, never one in `exclude` (e.g. the comparison's own
-    nominees and control). Candidates awaiting qualification are never listed. info: the eligibility or candidate
-    entry plus "status" ("eligible" | "qualified")."""
+    nominees and control). info: the eligibility or candidate entry plus "status" ("eligible" | "qualified").
+
+    `awaiting=True` is for SIZING a reserve fixed before search (issue 13): it also lists, once each and last, the
+    archived candidates awaiting qualification (and qualified ones whose qualification is stale), since either may be
+    qualified before the comparison runs. A comparison itself never runs an awaiting candidate (awaiting=False)."""
     folder = home(settings, key)
     data = _eligibility(folder)
     blocked = _failed_hashes(folder)
@@ -303,6 +306,11 @@ def contenders(settings, key: dict, *, exclude=()) -> list[tuple[str, dict]]:
             continue  # qualified against an older regression suite: requalify first
         taken.add(sha)
         out.append((sha, dict(entry) | {"status": "qualified", "why": entry.get("why")}))
+    if awaiting:
+        for sha, entry in sorted(_candidates(folder).items(), key=lambda r: float(r[1].get("since") or 0.0)):
+            if entry.get("status") in (AWAITING, QUALIFIED) and sha not in taken and sha not in data["eligible"]:
+                taken.add(sha)
+                out.append((sha, dict(entry) | {"status": entry.get("status")}))
     return out
 
 
@@ -724,8 +732,6 @@ def suspend(settings, key: dict, sha: str, *, why: str, witnesses: list | None =
     """A confirmed blocking failure of `sha`: it leaves the eligible set for good (an incumbent leaves its post:
     no incumbent until a new comparison or a rechecked rollback), its witnesses join the key's regression suite
     with `failed_by` = sha, and staged packages containing it are invalidated. Idempotent."""
-    if witnesses:
-        add_regressions(settings, key, list(witnesses), failed_by=sha, why=why, actor=actor)
     folder = home(settings, key)
     with locked(settings, key):
         data = _eligibility(folder)
@@ -744,7 +750,9 @@ def suspend(settings, key: dict, sha: str, *, why: str, witnesses: list | None =
                 _write_json(folder / CANDIDATES, cands)
     if record(settings, key, sha) is not None and fresh:
         attach(settings, key, sha, "suspension", {"why": why, "actor": actor})
-    invalidate_packages(settings, sha, why)
+    invalidate_packages(settings, sha, why)  # first: packages carrying these bytes say so
+    if witnesses:  # then the witnesses join the suite (other packages of the problem become stale too)
+        add_regressions(settings, key, list(witnesses), failed_by=sha, why=why, actor=actor)
     return view(settings, key)
 
 

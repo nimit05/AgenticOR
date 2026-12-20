@@ -212,7 +212,7 @@ failure keeps the eligible incumbent.
 | `regression_rows(settings, key)` | the stored rows: `name`, `path`, `time_limit`, `expected`, `canonical` (one row per canonical input), `aliases`, `checker`, `verified` (the published checker's verdict on the feasible solution), `origin`, `failed_by` [{`sha256`, `case`, `why`, `time`}] |
 | `failures(settings, key, sha)` | the recorded failures of exact bytes on the current suite; non-empty means never eligible |
 | `add_regressions(settings, key, cases, failed_by=, why=)` / `suspend(..., witnesses=)` | add cases deduplicated by canonical input and record `failed_by`; new cases move the generation and invalidate every staged package carrying the problem |
-| `contenders(settings, key, exclude=)` | the historical versions a comparison adds (above) |
+| `contenders(settings, key, exclude=, awaiting=False)` | the historical versions a comparison adds (above); `awaiting=True` (reserve sizing only, `paired.declare_budget`) also counts archived candidates awaiting qualification, each once |
 | `import_candidate`, `qualify(settings, key, sha, recheck=)`, `awaiting` | archived solvers awaiting qualification; `qualify` needs `release.recheck` of the exact bytes against the current suite and moves the generation; publish and add_eligible refuse an awaiting candidate |
 | `release.recheck` | also returns `regression_cases` (the names it ran); `rollback` and `qualify` require every current case among them |
 
