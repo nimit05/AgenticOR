@@ -197,7 +197,9 @@ non-incumbent entry; it refuses only changed, stale or tampered bytes and a prob
 
 Amendment section 1: the release contest and a paired run's common comparison add every ELIGIBLE historical version
 of the registry (`registry.eligible`, never a suspended one), deduplicated by exact hash, on the same fresh frozen
-suites under the same rule; a winning one is rechecked and re-published through the registry.
+suites under the same rule; a winning one goes through the same C5 as any winner (`coordinator.historical_release`: its
+exact bytes on all public cases, the required regressions and a fresh bound final suite, natively and in Docker) and
+is re-published through the registry against the comparison's token; a C5 failure keeps the eligible incumbent.
 
 ## Data separation (design section 7; amendment P0·3, dataset hygiene)
 

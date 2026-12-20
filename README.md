@@ -151,8 +151,8 @@ Every requested problem gets an entry: the eligible incumbent, else the registry
 best recorded solver by the fallback criteria; every non-incumbent entry is flagged (`!!!` on the console;
 `status`, `flags`, `unresolved` and `fallback_entries` in the manifest). The builder refuses only changed, stale or
 tampered bytes (and a problem that never produced code). The release contest and a paired run's common comparison
-also bring every eligible historical version of the registry into the same comparison; one that wins is rechecked
-and re-published.
+also bring every eligible historical version of the registry into the same comparison; one that wins goes through C5
+on its exact bytes (natively and in Docker) and is re-published.
 
 Two cross-model tracks per problem (design section 2; off by default). `opus-author`: Opus 5.5 writes the
 literature review, formulation, solver, searches and A6's cases while Astra (then Sol) is A5; `gpt-author`:

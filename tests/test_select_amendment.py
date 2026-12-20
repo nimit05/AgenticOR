@@ -282,9 +282,9 @@ class OneEvaluatorFlowTests(SelectFlowBase):
         self.assertNotIn(tagged("m1b1").splitlines()[0], h.released_source())
 
 
-    def test_an_older_eligible_version_wins_the_release_contest_and_is_republished(self):
+    def contest_with_history(self, docker_ok):
         """Amendment section 1 in the release contest: every eligible historical version joins it (suspended ones
-        never); an older version that beats both is re-published through the registry and the new one kept out."""
+        never); a winning one goes through C5 on its exact bytes (natively and in Docker, faked) like any winner."""
         h = self.h
         from fora import engine
         from tests.support import make_ctx
@@ -296,21 +296,35 @@ class OneEvaluatorFlowTests(SelectFlowBase):
             registry.add_eligible(h.ctx.settings, key, registry.sha256(text), why="an earlier verified version")
         registry.suspend(h.ctx.settings, key, registry.sha256(broken), why="confirmed infeasible answer")
         published = registry.view(h.ctx.settings, key)["incumbent"]
-        ctx2 = make_ctx(None, tmp=h.tmp / "runs" / "toyknap" / "r2")
+        ctx2 = make_ctx(None, tmp=h.tmp / "runs" / "toyknap" / "r2", overrides={"run": {"docker": True}})
         ctx2.settings.root = h.tmp
         ctx2.memory = mock.MagicMock()
+        h.docker_ready, h.docker_ok, h.docker_stress_ok = True, docker_ok, docker_ok
         values = {"hist-old": 14.0, "hist-bad": 20.0}
         h.outcome = lambda tag, c: (OK, values.get(tag, 12.0 if tag.startswith("m1b") and tag != "m1b1" else 10.0))
         state2 = coordinator.baseline_phase(h.problem, ctx2)
         contest = [d for d in state2["decisions"] if d["kind"] == "release"][-1]
         self.assertEqual(contest["historical"], [registry.sha256(older)])  # the suspended one never takes part
         self.assertEqual(contest["winner"], registry.sha256(older))
-        view = registry.view(h.ctx.settings, key)
-        self.assertEqual(view["incumbent"], registry.sha256(older))  # re-published
+        self.assertFalse(state2["release"]["published"])  # the new version was kept out
+        c5 = json.loads((ctx2.run_dir / "historical" / registry.sha256(older)[:12] / "state.json").read_text())
+        return h, state2, c5, registry.view(h.ctx.settings, key), published, registry.sha256(older)
+
+    def test_an_older_eligible_version_wins_the_release_contest_passes_c5_and_is_republished(self):
+        h, state2, c5, view, published, older = self.contest_with_history(lambda tag: True)
+        record = c5["releases"][-1]
+        self.assertEqual((record["passed"], record["docker"]["status"]), (True, "pass"))
+        self.assertTrue(c5["datasets"]["stress_c5"][-1]["suite"])  # a fresh final suite, bound to these bytes
+        self.assertEqual(view["incumbent"], older)  # re-published after C5
         self.assertIn(published, view["eligible"])
         self.assertTrue(any(e["event"] == "historical version re-published" for e in state2["history"]))
-        self.assertFalse(state2["release"]["published"])  # the new version was kept out
 
+    def test_a_historical_contest_winner_failing_c5_keeps_the_published_version(self):
+        h, state2, c5, view, published, older = self.contest_with_history(lambda tag: tag != "hist-old")
+        self.assertEqual((c5["releases"][-1]["passed"], c5["releases"][-1]["outcome"]), (False, "block"))
+        self.assertEqual(view["incumbent"], published)  # the eligible incumbent stays; no runner-up is ranked
+        self.assertIsNone(view["fallback"])
+        self.assertTrue(any(e["event"] == "historical version not re-published" for e in state2["history"]))
 
 if __name__ == "__main__":
     unittest.main()

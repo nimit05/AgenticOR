@@ -34,8 +34,8 @@ one winner (fora.coordinator._Run.release).
    the control as the incumbent and every ELIGIBLE historical version of the registry as a contender too (amendment
    section 1; deduplicated by exact hash, suspended ones never; paired.json "historical"); the suites retire with the
    decision; C5 on the one winner (its track's A5, the model opposite its authors; a fresh final suite bound to it;
-   Docker replay), or, when a historical version wins, a recheck of its exact bytes against the current regression
-   suite (_republish); publication through the registry, atomic against the token pinned at run start. With no
+   Docker replay; the same C5 on the exact bytes when a historical version wins, _republish); publication through
+   the registry, atomic against the token pinned at run start. With no
    eligible incumbent afterwards the guaranteed chain designates the best available solver (decision 3, paired.json
    "fallback"). Unused and reassigned compute is recorded (paired.json "budget").
 """
@@ -667,7 +667,9 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
     release_record = None
     if winner is not None and winner in historical:  # an earlier eligible version won: re-published (rechecked)
         record["decision"] = _republish(problem, base, key, historical[winner], decision, pin, kits, python=python,
-                                        workers=workers, folder=folder, log=log)
+                                        workers=workers, folder=folder, log=log, overrides=paired_overrides, root=root,
+                                        deadline=deadline, control=control)
+        record["release"] = record["decision"].get("c5")
         winner = None
     if winner is not None:
         entry = candidates[winner]
@@ -733,42 +735,43 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
 
 
 def _republish(problem, base, key: dict, entry: dict, decision: dict, pin: dict, kits: dict, *, python: str,
-               workers: int, folder: Path, log) -> dict:
-    """An earlier ELIGIBLE version won the common comparison (amendment section 1): its exact bytes are rechecked
-    against the public cases, the registry's current regression suite and both kits' known-feasible regression cases
-    (the rollback rule; its original C5 and Docker evidence stay in its record), then re-published through the
-    registry, atomically against the token pinned at run start (after our own suspension of a failing control)."""
-    from fora import feasibility
+               workers: int, folder: Path, log, overrides: dict, root, deadline: float, control: dict | None) -> dict:
+    """An earlier ELIGIBLE version won the common comparison (amendment section 1): a winner like any other
+    (section 5). Its EXACT bytes go through C5 (coordinator.historical_release: all public cases, the required
+    regressions of both kits and the registry's suite, a fresh final suite bound to these bytes, natively and in
+    Docker; A5 of the first track with a kit reviews) and are re-published through the registry atomically against
+    the token pinned at run start (after our own suspension of a failing control). A C5 failure keeps the eligible
+    incumbent; no runner-up is ranked on the opened suite."""
+    from fora import coordinator, feasibility, tracks
 
-    extra = [c for kit in kits.values() if kit for c in kit.regression if feasibility.known_feasible(c)]
-    check = releases.recheck(base, problem.slug, problem, python, entry["text"], extra=extra, workers=workers)
-    (folder / "republish-recheck.json").write_text(json.dumps(check, indent=2, default=str))
-    out = {"released": entry["name"], "historical": True, "sha256": entry["sha256"], "version": entry.get("version"),
-           "recheck": {k: check.get(k) for k in ("ok", "cases", "regression", "failed", "unmeasured")},
-           "why": decision.get("why")}
-    if not check["ok"]:
-        return {"released": None, "outcome": "block", "why": f"the historical winner {entry['name']} failed its recheck "
-                f"({check.get('failed') or check.get('unmeasured')})", "recheck": out["recheck"]}
-    expected = pin["token"]
-    if decision.get("suspend"):
-        expected = registry.view(base, key)["token"]
+    expected = registry.view(base, key)["token"] if decision.get("suspend") else pin["token"]
     now = registry.view(base, key)["token"]
     if now != expected:
         return {"released": None, "outcome": "hold", "why": f"the registry changed since the pin ({pin['token']} -> "
                 f"{now}): a concurrent update requires a new comparison"}
-    info = {"candidate": entry.get("candidate"), "origin": entry.get("origin"), "run": entry.get("run"),
-            "why": f"re-published: the earlier eligible version won the paired run's common comparison "
-                   f"({str(decision.get('why'))[:300]})", "republished_from": entry.get("version")}
-    try:
-        published = releases.publish(base, problem.slug, entry["text"], info=info,
-                                     evidence={"paired-decision.json": {k: decision.get(k) for k in (
-                                         "outcome", "winner", "ranking", "why")}, "recheck.json": check},
-                                     problem=problem, token=expected,
-                                     claim="historical version re-published after winning the common comparison")
-    except releases.Conflict as error:
-        return {"released": None, "outcome": "hold", "why": f"re-publication refused: {error}"}
-    log(f"paired: re-published the historical version {entry['sha256'][:12]} as {published['version']}")
-    return out | {"version": published["version"]}
+    names = [n for n in kits if kits[n] is not None]
+    if not names:
+        return {"released": None, "outcome": "hold", "why": f"no A5 kit to verify the historical winner {entry['name']}"}
+    n = names[0]
+    extra = [c for m in names[1:] for c in kits[m].regression if feasibility.known_feasible(c)]
+    final_overrides = {**overrides, "run": {**overrides.get("run", {}), "paired_final": True}}
+    rsettings = tracks._load(final_overrides, n, root)
+    rsettings.extra = dict(rsettings.extra, track=None)  # the coordinator's final step: the shared registry
+    why = f"{entry['name']}: {decision['outcome']} under the comparison rule: {decision.get('why')}"
+    result = coordinator.historical_release(
+        problem, rsettings, folder / "historical" / entry["sha256"][:12], entry, kit=kits[n], formulation=None,
+        python=python, log=log, workers=workers, deadline=deadline, token=expected,
+        anchor=pin["sha256"] if control is not None and decision.get("outcome") == selection.PROMOTE else None,
+        why=why, extra_regression=extra, a5_calls=int(rsettings.tracks.get("cross_calls", 6)))
+    out = {"historical": True, "sha256": entry["sha256"], "c5": {k: result.get(k) for k in (
+        "passed", "outcome", "review", "gate", "hold", "docker", "final_stress", "public")}}
+    if result.get("passed") and result.get("published"):
+        log(f"paired: re-published the historical version {entry['sha256'][:12]} as {result.get('version')} after C5")
+        return out | {"released": entry["name"], "version": result.get("version"), "why": decision.get("why")}
+    return out | {"released": None, "outcome": result.get("outcome") or "block",
+                  "why": f"the historical winner {entry['name']} did not pass C5: "
+                         f"{str(result.get('why_kept') or result.get('why'))[:400]}"
+                         + ("; the incumbent stays" if control and not decision.get("suspend") else "")}
 
 
 def _c5(problem, run_dir: Path, folder: Path, entry: dict, decision: dict, pin: dict, kits: dict, *, overrides: dict,

@@ -612,35 +612,62 @@ class IndependenceTests(unittest.TestCase):
 
 class HistoricalVersionTests(unittest.TestCase):
     """Amendment section 1: every eligible historical version joins the common comparison (deduplicated by exact hash,
-    suspended ones excluded); one can win and be re-published through the registry."""
+    suspended ones excluded); a winning one is a winner like any other (section 5): C5 on its exact bytes, natively
+    and in Docker (faked here), then re-published through the registry against the pinned token."""
 
-    def test_an_older_eligible_version_beats_the_incumbent_and_is_republished(self):
-        h = Paired(self)
-        old = h.seed_incumbent("old")  # v1, the version actually submitted once
-        current = h.seed_incumbent("inc")  # v2 promoted above it under the old rule; v1 stays eligible
-        bad = h.seed_incumbent("bad")  # v3, then suspended: never a contender again
+    def run_with(self, docker_ok) -> tuple[Paired, dict, dict]:
+        h = Paired(self, sets=["run.docker=true"])
+        shas = {"old": h.seed_incumbent("old")}  # v1, the version actually submitted once
+        shas["current"] = h.seed_incumbent("inc")  # v2 promoted above it under the old rule; v1 stays eligible
+        shas["bad"] = h.seed_incumbent("bad")  # v3, then suspended: never a contender again
         key = registry.key_of(h.problem, h.base)
-        registry.suspend(h.base, key, bad, why="confirmed infeasible answer")
-        view = registry.view(h.base, key)
-        registry.publish(h.base, key, current, expected=view["token"], why="v2 back in front")  # eligible: republishable
-        self.assertEqual(sorted(s for s, _ in registry.eligible(h.base, key)), [old])
+        registry.suspend(h.base, key, shas["bad"], why="confirmed infeasible answer")
+        registry.publish(h.base, key, shas["current"], expected=registry.view(h.base, key)["token"], why="v2 in front")
+        self.assertEqual(sorted(s for s, _ in registry.eligible(h.base, key)), [shas["old"]])
         h.values = {"old": 12.0}  # the old version is better on the fresh suites; everything else ties at 10
-        record = h.run()
-        self.assertEqual([x["sha256"] for x in record["historical"] if not x.get("duplicate")], [old])
-        self.assertIn(f"hist/{old[:12]}", record["contenders"])
-        self.assertNotIn(bad, [x["sha256"] for x in record["historical"]])
-        self.assertEqual(record["outcome"]["outcome"], "promote")
-        self.assertEqual(record["outcome"]["winner"], f"hist/{old[:12]}")
-        self.assertEqual((record["decision"]["released"], record["decision"]["historical"]), (f"hist/{old[:12]}", True))
-        self.assertTrue(record["decision"]["recheck"]["ok"])
+        replayed = []
+
+        def replay(problem, source, cases=None, *, root, keep=None, log=print):
+            tag = tag_of(source)
+            replayed.append((tag, sorted({c.kind for c in cases or []})))
+            ok = docker_ok(tag)
+            return Report([RunResult(case=c.name, kind=c.kind, status=OK if ok else "crash",
+                                     message="feasible" if ok else "ImportError in the image",
+                                     objective=12.0 if ok else None, claimed=12.0, seconds=1.0, limit=c.time_limit)
+                           for c in cases or []])
+
+        with mock.patch.object(docker_gate, "available", return_value=True), \
+                mock.patch.object(docker_gate, "replay", side_effect=replay):
+            record = h.run()
+        self.assertEqual([x["sha256"] for x in record["historical"] if not x.get("duplicate")], [shas["old"]])
+        self.assertNotIn(shas["bad"], [x["sha256"] for x in record["historical"]])
+        self.assertEqual((record["outcome"]["outcome"], record["outcome"]["winner"]), ("promote", f"hist/{shas['old'][:12]}"))
+        self.assertTrue(any(tag == "old" and "public" in kinds and "stress" in kinds for tag, kinds in replayed))
+        return h, record, shas
+
+    def test_an_older_eligible_version_beats_the_incumbent_passes_c5_and_is_republished(self):
+        h, record, shas = self.run_with(lambda tag: True)
+        self.assertEqual((record["decision"]["released"], record["decision"]["historical"]), (f"hist/{shas['old'][:12]}", True))
+        c5 = record["decision"]["c5"]
+        self.assertEqual((c5["passed"], c5["review"], c5["docker"]["status"]), (True, PASS, "pass"))
+        self.assertGreaterEqual(c5["final_stress"]["cases"], 1)  # a fresh final suite bound to these bytes
+        key = registry.key_of(h.problem, h.base)
         after = registry.view(h.base, key)
-        self.assertEqual(after["incumbent"], old)  # re-published through the registry
-        self.assertIn(current, after["eligible"])  # the replaced version stays eligible (a rollback target)
-        last = registry.history(h.base, key)[-1]
-        self.assertEqual((last["action"], last["sha"]), ("publish", old))
-        self.assertIn("re-published", last["claim"])
+        self.assertEqual(after["incumbent"], shas["old"])  # re-published through the registry
+        self.assertIn(shas["current"], after["eligible"])
+        self.assertEqual(registry.history(h.base, key)[-1]["action"], "publish")
         decisions = coordinator.load_state(h.run_dir / "final")["decisions"]
-        self.assertEqual(decisions[-1]["historical"], [old])
+        self.assertEqual([d for d in decisions if d["kind"] == "paired"][-1]["historical"], [shas["old"]])
+
+    def test_a_historical_winner_failing_c5_in_docker_keeps_the_eligible_incumbent(self):
+        h, record, shas = self.run_with(lambda tag: tag != "old")
+        self.assertIsNone(record["decision"]["released"])
+        self.assertEqual(record["decision"]["outcome"], "block")
+        self.assertIn("did not pass C5", record["decision"]["why"])
+        view = registry.view(h.base, registry.key_of(h.problem, h.base))
+        self.assertEqual(view["incumbent"], shas["current"])  # the eligible incumbent stays; no runner-up ranked
+        self.assertIn(shas["old"], view["eligible"])
+        self.assertNotIn("fallback", record)  # something is eligible: the fallback chain does not run
 
 
 class PairedFallbackTests(unittest.TestCase):

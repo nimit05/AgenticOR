@@ -211,6 +211,8 @@ class _Run:
         self._suite_store: suites.Store | None = None
         self.final_problem = ""  # why the last C5 final suite was rejected or is short (a hold reason)
         self.pin = self._load_pin()  # a paired run's pinned incumbent (fora.paired; {} otherwise)
+        self.exact: dict[str, str] = {}  # candidate id -> its exact released bytes (a historical version's C5)
+        self.pinned_token: str | None = None  # publish only against this registry token (a historical winner)
         self.lines: dict = {}  # a paired run's starting points (paired_parents)
 
     # ----------------------------------------------------------------- records
@@ -832,7 +834,8 @@ class _Run:
     def store(self, cand: Candidate) -> str:
         folder = f"solutions/{cand.id}"
         self.ctx.save(f"{folder}/candidate.json", cand.to_dict())
-        (self.ctx.run_dir / folder / "solve.py").write_text(engine.compose(cand.solver, cand.strengthening))
+        (self.ctx.run_dir / folder / "solve.py").write_text(self.exact.get(cand.id)
+                                                            or engine.compose(cand.solver, cand.strengthening))
         return f"{folder}/candidate.json"
 
     def entry(self, cand: Candidate, **extra) -> dict:
@@ -3140,7 +3143,7 @@ class _Run:
     def _release(self, inc: dict) -> dict:
         ctx, p = self.ctx, self.p
         cand = self.candidate(inc)
-        source = engine.compose(cand.solver, cand.strengthening)
+        source = self.exact.get(cand.id) or engine.compose(cand.solver, cand.strengthening)  # frozen exact bytes
         sha = hashlib.sha256(source.encode()).hexdigest()
         attempt = len(self.st["releases"]) + 1
         folder = Path("release") / "attempts" / str(attempt)
@@ -3324,7 +3327,7 @@ class _Run:
                 return {"passed": False, "published": False, "version": None, "why": why,
                         "gate": list(record["gate"]) + [why]}
             published = releases.current(settings, slug, problem=prob)  # the registry's eligible incumbent
-            token = (published or {}).get("registry_token") or (view["token"] if prob else None)
+            token = self.pinned_token or (published or {}).get("registry_token") or (view["token"] if prob else None)
             claim = None
             if published is not None and published["sha256"] == record["sha256"]:
                 return {"passed": True, "published": True, "version": published["version"],
@@ -3344,7 +3347,8 @@ class _Run:
                 if not h2h["accept"]:
                     if h2h.get("historical_winner"):  # an earlier eligible version won: re-published (rechecked) against
                         now = registry.view(settings, self.key)["token"] if h2h.get("suspended") else token  # the token
-                        self.republish(h2h["historical_winner"], h2h["why"], now)  # the contest saw, before the keep-out
+                        self.republish(h2h["historical_winner"], h2h["why"], now,  # the contest saw, before the keep-out
+                                       anchor=published["sha256"])
                     entry = releases.keep_out(settings, slug, source, info=info | {
                         "head_to_head": {k: h2h.get(k) for k in ("against", "decision", "why")},
                         "why": f"lost the head-to-head against {published['version']}"}, evidence=evidence, reviews=reviews,
@@ -3363,6 +3367,9 @@ class _Run:
                 break
             except releases.Conflict as error:  # another run published meanwhile: contest the new one
                 self.event("release", "conflict", why=str(error))
+                if self.pinned_token:  # the comparison's token no longer holds: a new comparison is required
+                    return {"passed": True, "published": False, "version": None, "kept": None,
+                            "why_kept": f"the registry changed since the comparison: {error}"}
         else:
             return {"passed": True, "published": False, "version": None, "kept": None,
                     "why_kept": "the published version kept changing during the head-to-head"}
@@ -3417,29 +3424,21 @@ class _Run:
                         "origin": meta.get("origin"), "why": (info or {}).get("why")})
         return out
 
-    def republish(self, entry: dict, why: str, token: str | None) -> dict | None:
-        """An earlier eligible version won a comparison: its exact bytes are rechecked against the public cases and
-        the registry's current regression suite (the rollback rule; its original C5 evidence stays in its record),
-        then re-published through the registry, atomically against `token`. Returns the ledger entry or None."""
-        extra = [c for c in (self.kit.regression if self.kit else []) if feasibility.known_feasible(c)]
-        check = releases.recheck(self.ctx.settings, self.p.slug, self.p, self.ctx.python, entry["text"], extra=extra,
-                                 workers=self.ctx.workers)
-        if not check["ok"]:
-            self.event("release", "historical version not re-published", why=f"{entry['name']} failed its recheck: "
-                       f"{check.get('failed') or check.get('unmeasured')}")
-            return None
-        info = {"candidate": entry.get("candidate"), "origin": entry.get("origin"), "run": entry.get("run"),
-                "why": f"re-published: the earlier eligible version won the release head-to-head ({why[:300]})",
-                "republished_from": entry.get("version")}
-        try:
-            published = releases.publish(self.ctx.settings, self.p.slug, entry["text"], info=info,
-                                         evidence={"recheck.json": check}, problem=self.p, token=token,
-                                         claim="historical version re-published after winning the head-to-head")
-        except releases.Conflict as error:
-            self.event("release", "historical re-publication refused", why=str(error)[:300])
-            return None
-        self.event("release", "historical version re-published", why=f"{entry['name']} as {published['version']}")
-        return published
+    def republish(self, entry: dict, why: str, token: str | None, *, anchor: str | None) -> dict:
+        """An earlier eligible version won a comparison: a winner like any other (amendment section 5). Its exact
+        bytes go through C5 (historical_release: all public cases, the required regressions and a fresh final suite
+        bound to it, natively and in Docker) and are re-published through the registry against `token`, the token the
+        comparison saw. A C5 failure keeps the eligible incumbent; no runner-up is ranked on the opened suite."""
+        kit = self.kit or Kit(invariants=[], verifier="", tiny=[], stress=[])
+        result = historical_release(self.p, self.ctx.settings, self.ctx.run_dir / "historical" / entry["sha256"][:12],
+                                    entry, kit=kit, formulation=self.ctx.run_dir / FORMULATION, python=self.ctx.python,
+                                    log=self.ctx.log, workers=self.ctx.workers, deadline=self.full, token=token,
+                                    anchor=anchor, why=why)
+        done = bool(result.get("passed") and result.get("published"))
+        self.event("release", "historical version re-published" if done else "historical version not re-published",
+                   why=f"{entry['name']}: " + (f"C5 PASS, {result.get('version')}" if done else
+                                               str(result.get("why_kept") or result.get("why"))[:300]))
+        return result
 
     def contest(self, published: dict, cand: Candidate, source: str, final: list[Case], *, folder: Path,
                 native: Report | None = None) -> dict:
@@ -3697,6 +3696,59 @@ def a4_applicable_safe(candidate: Candidate) -> bool:
         return bool(a4.applicable(candidate))
     except Exception:
         return False
+
+
+def historical_release(problem: Problem, settings, folder: Path, entry: dict, *, kit: Kit, formulation: Path | None,
+                       python: str, log, workers: int, deadline: float | None, token: str | None, anchor: str | None,
+                       why: str, extra_regression: list[Case] = (), a5_calls: int = 6) -> dict:
+    """C5 of a historical winner's EXACT bytes (amendment section 5: a winner like any other), in its own folder:
+    all public cases, the required regressions (the kit's, `extra_regression` and the registry's regression suite)
+    and a fresh final suite bound to these bytes, natively and in Docker, A5's release review, then publication
+    through the registry against `token` (the token the comparison saw; any change means a new comparison). `anchor`:
+    the published version the comparison was won against (no second contest). Returns the C5 record (no objects)."""
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    regression = list(kit.regression)
+    names = {c.name for c in regression}
+    try:
+        regression += [c for c in [*extra_regression, *registry.regression_cases(settings, registry.key_of(problem, settings))]
+                       if c.name not in names and not names.add(c.name)]
+    except Exception as error:  # noqa: BLE001 - the kit's regressions still run
+        log(f"historical C5: registry regression suite unavailable: {type(error).__name__}: {error}")
+    kit = replace(kit, regression=regression)
+    (folder / "a5_private").mkdir(parents=True, exist_ok=True)
+    (folder / KIT).write_text(json.dumps(kit.to_dict(), indent=2))
+    seed_file = folder / "a5_private" / "state.json"
+    if not seed_file.is_file():
+        seed_file.write_text(json.dumps({"seed": int(digest(f"{folder}/{time.time()}"), 16) % 1_000_000}))
+    if formulation is not None and Path(formulation).is_file():
+        (folder / FORMULATION).write_text(Path(formulation).read_text())
+    ctx = Context(run_dir=folder, settings=settings, python=python, workers=workers, log=log,
+                  budget=Budget({"a5": int(a5_calls)}, max(deadline or 0.0, time.time() + 600)))
+    state = load_state(folder) or new_state(problem.slug, folder.name)
+    state["phase"] = "historical"
+    run = _Run(problem, ctx, state)
+    text, sha = entry["text"], entry["sha256"]
+    cand = None
+    parent = registry.record_dir(settings, registry.key_of(problem, settings), sha) / "parent" / "candidate.json"
+    if parent.is_file():
+        try:
+            cand = Candidate.from_dict(json.loads(parent.read_text()))
+        except (OSError, ValueError, TypeError):
+            cand = None
+    if cand is None:  # no editable source: the exact bytes stand for themselves
+        cand = Candidate(solver=text, origin=entry.get("origin") or "historical", method="historical version",
+                         parent=sha[:12])
+    run.exact[cand.id] = text  # C5 runs and publishes these exact bytes, never a recomposition
+    state["incumbent"] = run.entry(cand, verified=True, released=False, checkpoint="historical", why=why,
+                                   historical=sha)
+    save_state(folder, state)
+    if anchor:
+        run.anchor, run.comparison = ("published", None, anchor), {"winner": cand.id}
+        run.decision, run.winner_why = {"outcome": selection.PROMOTE}, why
+    run.pinned_token = token
+    result = run.release(grace=True)
+    return {k: v for k, v in result.items() if not k.endswith("_obj")}
 
 
 # ---------------------------------------------------------------------------------------- public API
