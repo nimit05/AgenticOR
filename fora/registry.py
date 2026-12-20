@@ -589,6 +589,11 @@ def import_ledger(settings, source: Path, *, problems: dict, runs_dir: Path | No
                 evidence["ledger-entry.json"] = version_dir / "release.json"
             reviews = [version_dir / name for name in entry.get("reviews") or [] if ".binding" not in name]
             parent, _, defects = _run_artifacts(runs_dir, entry.get("run"), entry.get("candidate"))
+            if "release.json" not in evidence and runs_dir and entry.get("run"):
+                # an older coordinator kept its C5 record in the run folder: the run's passing release of these bytes
+                c5 = Path(runs_dir) / entry["run"] / "release" / "release.json"
+                if _read_json(c5, {}).get("sha256") == sha:
+                    evidence["release.json"] = c5
             info = {k: entry.get(k) for k in ("origin", "candidate", "method", "parent", "run", "phase", "why",
                                               "head_to_head", "scores")} | {
                 "imported_from": str(ledger_path), "ledger_version": entry["version"],

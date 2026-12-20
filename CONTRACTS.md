@@ -154,7 +154,10 @@ helpers), with its evolvable logic inside EVOLVE-BLOCKs, and is appended after t
 | `stress` | A5 via its private generator | A5 and the coordinator's gates only; never prompts, never shared memory |
 | `regression` | disclosed failures | everyone |
 
-Fixed references for comparisons are the frozen baseline's objectives on each case (set at C2). A held-out
+Fixed references for comparisons (amendment section 4) are each scored case's checker-verified witness objective
+(`expected["witness_objective"]`); only `validation` (70%) and `adversarial_validation` (30%) cases are scored,
+every other kind is a weight-0 feasibility gate (`fora.selection.head_to_head`). The frozen baseline's objectives
+(set at C2) remain the references of A3/A4's searches. A held-out
 failure disclosed for repair becomes a `regression` case and A5 replaces it with a fresh `stress` case. An A6
 feasibility defeat with a planted witness becomes a blocking `regression` case (`block-<name>`); its fresh
 twin stays in `validation`.

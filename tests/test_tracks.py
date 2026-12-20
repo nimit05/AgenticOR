@@ -409,6 +409,17 @@ class CrossTests(unittest.TestCase):
         self.assertEqual(len(self.ledger()["versions"]), 1)
         self.assertEqual(record["release_attempts"], [])
 
+    def test_a_track_incumbent_suspended_in_its_track_is_no_finalist(self):
+        self.track("opus-author", RATIO, authors=OPUS)
+        self.track("gpt-author", IN_ORDER, authors=ASTRA)
+        folder = self.run_dir / "opus-author"
+        state = coordinator.load_state(folder)
+        state["suspended"] = [{"candidate": state["incumbent"]["id"], "why": "unresolved repair of block-x"}]
+        coordinator.save_state(folder, state)
+        record = self.cross()
+        self.assertIn("is suspended", record["tracks"]["opus-author"]["unresolved"][0])
+        self.assertEqual(record["decision"]["track"], "gpt-author")
+
     def test_no_finalist_releases_nothing(self):
         self.track("opus-author", None, authors=OPUS)
         self.track("gpt-author", None, authors=ASTRA)

@@ -1,0 +1,214 @@
+"""Amendment P0-1: one comparison rule for every replacement (fora.selection.head_to_head), offline.
+
+    starter/.venv/bin/python -m unittest discover -s tests -t . -p 'test_select_amendment.py' -v
+"""
+
+import json
+import unittest
+from unittest import mock
+
+from fora import coordinator, selection
+from fora.types import (ADV_VALIDATION, CRASH, HOST_SLEPT, NO_OUTPUT, OK, PUBLIC, REGRESSION, TINY, TRAIN, VALIDATION,
+                        Case, Report, RunResult)
+from tests.test_coord_flow import tagged
+from tests.test_select_flow import SelectFlowBase
+
+REF = 100.0  # every scored case's checker-verified witness objective (maximization)
+
+
+def witnessed(name: str, kind: str = VALIDATION) -> Case:
+    return Case(name, "", 10, kind, expected={"feasible": True, "witness_objective": REF})
+
+
+# The pilot suite: three ordinary and two adversarial validation cases, plus the weight-0 required cases.
+CASES = [Case("public-1", "", 10, PUBLIC), witnessed("v1"), witnessed("v2"), witnessed("v3"),
+         witnessed("a1", ADV_VALIDATION), witnessed("a2", ADV_VALIDATION),
+         Case("tiny-1", "", 10, TINY, expected={"feasible": True, "objective": REF}),
+         Case("train-1", "", 10, TRAIN), Case("regression-1", "", 10, REGRESSION, expected={"feasible": True})]
+
+
+class Fake:
+    """run(name, cases, label, seed) for head_to_head: objectives per contender and case (100 = a tie with the
+    reference); a value may be a status (crash, no_output) or HOST_SLEPT (never measured). Records every call."""
+
+    def __init__(self, table: dict[str, dict[str, object]]):
+        self.table = table
+        self.calls: list[tuple[str, tuple[str, ...], str]] = []
+
+    def __call__(self, name, cases, label, seed):
+        self.calls.append((name, tuple(c.name for c in cases), label))
+        rows = []
+        for c in cases:
+            value = self.table[name].get(c.name, REF)
+            status = value if isinstance(value, str) else OK
+            rows.append(RunResult(case=c.name, kind=c.kind, status=status, message=status,
+                                  objective=None if isinstance(value, str) else float(value),
+                                  claimed=None, seconds=1.0, limit=c.time_limit, checked=True))
+        return Report(rows)
+
+
+def decide(table: dict, incumbent: str | None = "incumbent", policy: selection.Policy | None = None) -> dict:
+    return selection.head_to_head(list(table), CASES, Fake(table), incumbent=incumbent, direction="maximize",
+                                  policy=policy or selection.Policy())
+
+
+class AcceptanceTests(unittest.TestCase):
+    def test_public_gain_cannot_buy_an_ordinary_validation_loss(self):
+        """References 100 (maximize): objectives [104, 98] on public and ordinary validation cannot displace
+        [100, 100]; every other required case is a tie."""
+        table = {"incumbent": {}, "challenger": {"public-1": 104.0, "v1": 98.0}}
+        decision = decide(table)
+        self.assertEqual(decision["outcome"], selection.KEEP, decision["why"])
+        self.assertIsNone(decision["winner"])
+        verdict = decision["rows"]["challenger"]
+        self.assertFalse(verdict["accept"])
+        self.assertIn("no reproducible gain", verdict["why"])
+        self.assertLess(verdict["gain"]["V"], 0)  # the public 1.04 carries no weight; v1 0.98 is a loss
+        challenger = decision["profiles"]["challenger"]
+        self.assertAlmostEqual(challenger["V"], (0.98 + 1 + 1) / 3, places=6)
+        self.assertEqual(challenger["A"], 1.0)
+        # the old per-kind mean of the two differing cases would have preferred it: (1.04 + 0.98) / 2 > 1
+        self.assertGreater((1.04 + 0.98) / 2, 1.0)
+
+    def test_a_missing_measurement_cannot_win_on_a_smaller_denominator(self):
+        """[99, missing] cannot beat [100, 90]: never measured (host slept through every retry) -> hold."""
+        table = {"incumbent": {"v1": 100.0, "v2": 90.0}, "challenger": {"v1": 99.0, "v2": HOST_SLEPT}}
+        fake = Fake(table)
+        decision = selection.head_to_head(list(table), CASES, fake, incumbent="incumbent", direction="maximize",
+                                          policy=selection.Policy())
+        self.assertEqual(decision["outcome"], selection.HOLD)
+        self.assertIn("incomplete measurement", decision["why"])
+        self.assertIsNone(decision["winner"])
+        retried = decision["measurement"]["retried"]
+        self.assertTrue(retried and all("v2" in r["cases"] for r in retried))
+        # the retry reran the affected case for EVERY contender, under the same limits
+        reruns = [(n, cases) for n, cases, label in fake.calls if "retry" in label]
+        self.assertEqual({n for n, _ in reruns}, {"challenger", "incumbent"})
+        self.assertTrue(all(cases == ("v2",) for _, cases in reruns), reruns)
+
+    def test_a_missing_output_on_a_required_case_blocks(self):
+        """[99, missing] cannot beat [100, 90]: no output on a witnessed case is a measured failure -> blocked."""
+        for status in (NO_OUTPUT, CRASH):
+            table = {"incumbent": {"v1": 100.0, "v2": 90.0}, "challenger": {"v1": 99.0, "v2": status}}
+            decision = decide(table)
+            self.assertEqual(decision["outcome"], selection.KEEP, decision["why"])
+            self.assertIn("blocked", decision["rows"]["challenger"]["why"])
+            self.assertIn("v2", "; ".join(decision["blockers"]["challenger"]))
+
+    def test_a_real_improvement_is_promoted_and_ranked(self):
+        table = {"incumbent": {}, "small": {"v1": 101.0}, "large": {"v1": 103.0, "v2": 102.0, "a1": 104.0},
+                 "lopsided": {"v1": 120.0, "a2": 94.0}}
+        decision = decide(table)
+        self.assertEqual(decision["outcome"], selection.PROMOTE, decision["why"])
+        self.assertEqual(decision["ranking"], ["large", "small"])  # by Q; "lopsided" drops 0.06 on a2
+        self.assertIn("worst-case regression on a2", decision["rows"]["lopsided"]["why"])
+        self.assertEqual(decision["settings"]["weights"], {"ordinary": 0.7, "adversarial": 0.3})
+
+    def test_references_are_the_fixed_witnesses_and_missing_ones_hold_before_running(self):
+        unreferenced = [Case(c.name, c.path, c.time_limit, c.kind) if c.name == "v3" else c for c in CASES]
+        fake = Fake({"incumbent": {}, "challenger": {"v1": 110.0}})
+        decision = selection.head_to_head(["incumbent", "challenger"], unreferenced, fake, incumbent="incumbent",
+                                          direction="maximize", policy=selection.Policy())
+        self.assertEqual(decision["outcome"], selection.HOLD)
+        self.assertIn("insufficient independent cases: 2 ordinary", decision["why"])
+        self.assertIn("v3 (missing reference)", decision["why"])
+        self.assertEqual(fake.calls, [])  # nothing ran: the defective suite is held before results are opened
+        decision = decide({"incumbent": {"v1": 50.0}, "challenger": {"v1": 60.0}})
+        self.assertEqual(decision["plan"]["references"]["v1"], REF)  # never the incumbent's own objective
+        self.assertAlmostEqual(decision["profiles"]["challenger"]["per_case"]["v1"]["score"], 0.6)
+
+    def test_paired_measurement_alternates_and_repeats_a_difficult_case_per_group(self):
+        table = {"incumbent": {}, "challenger": {"v1": 101.0}}
+        fake = Fake(table)
+        decision = selection.head_to_head(list(table), CASES, fake, incumbent="incumbent", direction="maximize",
+                                          policy=selection.Policy(repeats=2))
+        self.assertEqual(decision["measurement"]["order"],
+                         [["incumbent", "challenger"], ["challenger", "incumbent"], ["incumbent", "challenger"]])
+        repeated = {c.name for c in decision["plan"]["repeat"]}
+        self.assertEqual(len(repeated & {"v1", "v2", "v3"}), 1)
+        self.assertEqual(len(repeated & {"a1", "a2"}), 1)
+        self.assertEqual(len(decision["runs"]["challenger"]), 3)  # the full round and two repeat rounds
+
+    def test_noise_is_half_the_largest_repeat_range_and_weighted_70_30(self):
+        cases = CASES
+        plan = selection.plan(cases, selection.Policy())
+        runs = [Report([RunResult(c.name, c.kind, OK, "", REF, REF, 1.0, 10) for c in cases]),
+                Report([RunResult("v1", VALIDATION, OK, "", 90.0, 90.0, 1.0, 10),
+                        RunResult("a1", ADV_VALIDATION, OK, "", 80.0, 80.0, 1.0, 10)])]
+        prof = selection.profile(runs, cases, plan, "maximize", selection.Policy())
+        self.assertEqual(prof["noise"], {"ordinary": 0.05, "adversarial": 0.1})
+        steady = selection.profile(runs[:1], cases, plan, "maximize", selection.Policy())
+        verdict = selection.judge(steady | {"blockers": []}, prof, selection.Policy())
+        self.assertEqual(verdict["noise"], {"V": 0.05, "Q": round(0.7 * 0.05 + 0.3 * 0.1, 6)})
+
+    def test_a_failing_incumbent_is_suspended_and_the_no_incumbent_rule_applies(self):
+        table = {"incumbent": {"v2": CRASH}, "weaker": {"v1": 97.0}, "broken": {"a1": CRASH}}
+        decision = decide(table)
+        self.assertEqual(decision["suspend"], "incumbent")
+        self.assertEqual(decision["incumbent_failures"], ["v2"])
+        self.assertEqual(decision["outcome"], selection.FIRST)  # sent to C5 without claiming an improvement
+        self.assertEqual(decision["winner"], "weaker")
+        self.assertIn("no improvement claimed", decision["rows"]["weaker"]["why"])
+        self.assertFalse(decision["rows"]["broken"]["accept"])
+        nobody = decide({"incumbent": {"v2": CRASH}, "broken": {"a1": CRASH}})
+        self.assertEqual(nobody["outcome"], selection.UNRESOLVED)
+
+    def test_no_incumbent_ranks_against_the_references(self):
+        decision = decide({"x": {"v1": 101.0}, "y": {"v1": 105.0}}, incumbent=None)
+        self.assertEqual((decision["outcome"], decision["ranking"]), (selection.FIRST, ["y", "x"]))
+
+
+class OneEvaluatorFlowTests(SelectFlowBase):
+    """The improve phase's comparison and the release contest both go through selection.head_to_head, and every
+    decision is recorded in state.json "decisions" with its pilot settings."""
+
+    def test_comparison_and_contest_use_the_one_rule_and_record_decisions(self):
+        h = self.h
+        build = h.a6_build
+
+        def suites(*args, **kw):
+            built = build(*args, **kw)
+            for c in built["validation"] + built["adversarial"]["validation"]:
+                c.expected["suite_id"] = "suite-7"
+            return built
+
+        h.mock_a6_build.side_effect = suites
+        h.evolved = [self.cand("H1")]
+        h.outcome = lambda tag, c: (OK, 12.0) if tag == "H1" else (OK, 10.0)
+        with mock.patch.object(selection, "head_to_head", wraps=selection.head_to_head) as rule:
+            state = coordinator.improve_phase(h.problem, h.ctx)
+        self.assertEqual(state["incumbent"]["origin"], "A3")
+        # one final comparison against the anchor B; it is the published version, so no separate contest
+        self.assertEqual([call.kwargs.get("incumbent") for call in rule.call_args_list], ["B"])
+        decision = state["decisions"][-1]
+        self.assertEqual((decision["kind"], decision["outcome"]), ("promotion", "promote"))
+        self.assertEqual(decision["suite_ids"], ["suite-7"])
+        self.assertTrue(all(len(h_) == 64 for h_ in decision["contenders"]))
+        self.assertEqual(decision["settings"]["weights"], {"ordinary": 0.7, "adversarial": 0.3})
+        kinds = {c["name"]: c["kind"] for c in decision["cases"]}
+        self.assertEqual((kinds["validation-0"], kinds["adv-validation-x"]), (VALIDATION, ADV_VALIDATION))
+        self.assertTrue(all(c.get("hash") for c in decision["cases"] if c["kind"] != PUBLIC))
+        comparison = json.loads((h.ctx.run_dir / "comparison.json").read_text())
+        self.assertEqual(comparison["plan"]["counts"], {"ordinary": 1, "adversarial": 1})
+        self.assertEqual(comparison["outcome"], "promote")
+
+    def test_a_new_run_contests_the_published_version_under_the_same_rule(self):
+        h = self.h
+        from tests.support import make_ctx
+
+        ctx2 = make_ctx(None, tmp=h.tmp / "runs" / "toyknap" / "r2",
+                        overrides={"selection": {"min_ordinary": 1, "min_adversarial": 0}})
+        ctx2.settings.root = h.tmp
+        ctx2.memory = mock.MagicMock()
+        h.outcome = lambda tag, c: (OK, 12.0) if tag.startswith("m1b") and tag != "m1b1" else (OK, 10.0)
+        with mock.patch.object(selection, "head_to_head", wraps=selection.head_to_head) as rule:
+            state2 = coordinator.baseline_phase(h.problem, ctx2)
+        self.assertEqual([call.kwargs.get("incumbent") for call in rule.call_args_list], ["published"])
+        self.assertEqual(state2["decisions"][-1]["kind"], "release")
+        self.assertEqual(state2["decisions"][-1]["outcome"], "promote")
+        self.assertEqual(state2["status"], "released")
+        self.assertNotIn(tagged("m1b1").splitlines()[0], h.released_source())
+
+
+if __name__ == "__main__":
+    unittest.main()

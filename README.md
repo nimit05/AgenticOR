@@ -131,6 +131,18 @@ starter/.venv/bin/python -m fora.release verify hoffman1993 --repair --run   # p
 starter/.venv/bin/python -m fora.release adopt hoffman1993 runs/hoffman1993/<id>/release/solve.py --run-dir runs/hoffman1993/<id>
 ```
 
+The shared registry (`fora/registry.py`) decides submission eligibility across worktrees: set
+`FORA_REGISTRY=/path/to/registry` (or `[registry] path`) in every worktree. A hash with a confirmed feasibility
+failure is suspended for good. Submission packages are built from it and never uploaded by fora:
+
+```sh
+starter/.venv/bin/python -m fora.registry import-ledger state/releases --runs runs   # migrate a worktree's ledger
+starter/.venv/bin/python -m fora.registry list                                       # incumbents, eligible, suspended
+starter/.venv/bin/python -m fora.submission snapshot hoffman1993 wang2019_lmts --out snap.json
+starter/.venv/bin/python -m fora.submission build hoffman1993 wang2019_lmts --snapshot snap.json --out submissions/<name>
+starter/.venv/bin/python -m fora.submission verify submissions/<name>            # recheck before you upload yourself
+```
+
 Two cross-model tracks per problem (design section 2; off by default). `opus-author`: Opus 5.5 writes the
 literature review, formulation, solver, searches and A6's cases while Astra (then Sol) is A5; `gpt-author`:
 the reverse. Both run the whole pipeline in parallel in `runs/<slug>/<run id>/<track>/`; then each finalist is

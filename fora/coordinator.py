@@ -275,12 +275,8 @@ class _Run:
         against the current regression suite (registry witnesses and this run's known-feasible regression cases)
         and the public cases; one that fails is suspended, the next is tried. None: unresolved."""
         settings, slug = self.ctx.settings, self.p.slug
-        if not self.shared:  # a track's own ledger: the previous track-local version, as before
-            try:
-                return releases.rollback(settings, slug, why=why)
-            except (releases.NoTarget, releases.Conflict) as error:
-                self.event("release", "no fallback", why=str(error)[:300])
-                return None
+        if not self.shared:  # inside a track the shared incumbent is never changed
+            return None
         if registry.view(settings, self.key)["incumbent"] is not None:
             return None
         extra = [c for c in (self.kit.regression if self.kit else []) if feasibility.known_feasible(c)]
@@ -2017,7 +2013,13 @@ class _Run:
         # A confirmed failure of the published bytes: suspended for good, then the most recent eligible earlier
         # version is proposed, rechecked against the current regression suite (fallback); none: unresolved.
         self.suspend_hash(entry["sha256"], problem, candidate=cand.id)
-        back = self.fallback(problem)
+        if self.shared:
+            back = self.fallback(problem)
+        else:  # a track's own ledger: back to its previous version, as before
+            try:
+                back = releases.rollback(settings, slug, why=problem, expected=entry["version"])
+            except (releases.NoTarget, releases.Conflict):
+                back = None
         if back is None:
             self.event("release", "post-release check failed", why=f"{problem}; no eligible fallback")
             return out | {"passed": False, "published": False, "why": problem, "gate": list(record["gate"]) + [problem]}

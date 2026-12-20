@@ -215,6 +215,9 @@ def _finalist(track_dir: Path) -> tuple[dict | None, dict, str]:
     if not inc.get("released"):
         last = (state.get("releases") or [{}])[-1]
         return None, state, f"incumbent {inc['id']} has no passing in-track release: {str(last.get('why'))[:300]}"
+    failed = [s for s in state.get("suspended") or [] if s.get("candidate") == inc["id"]]
+    if failed:  # a confirmed feasibility failure found in the track (e.g. an unresolved repair): never a finalist
+        return None, state, f"incumbent {inc['id']} is suspended: {str(failed[-1].get('why'))[:300]}"
     return inc, state, ""
 
 

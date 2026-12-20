@@ -272,10 +272,10 @@ the C1 contract of `a5.review_first_run` and the routing above.
 |---|---|
 | Four-way comparison on the same instances and limits from a clean state | `_Run.compare`, a progressive head-to-head (see "Selection, releases and scheduling"): the anchor (I, the incumbent, or B when the baseline is the incumbent) against B, every A3 candidate (H, H2, ...), C (`a2.integrate(baseline, module)`) and HC (`a2.integrate(H, module)`), on public + validation + tiny + regression (+ the sealed C2 set), identical limits and reruns, fresh temporary folders per run; skipped and screened-out variants keep their reason |
 | Correctness and reliability first | `selection.gates`: failed public case, failure on a known-feasible case (witnessed, baseline-solved, regression, tiny expected feasible, or solved by the anchor in the same comparison) in any run, a failed sealed case (counted, never named), missing output, a case feasible in some reruns but not others, a runtime margin below `min_margin`; plus a strengthening that is not the admitted module |
-| Fixed, direction-aware references; failures score zero | `references` = the frozen baseline's objectives on every case (`state.references`); a case without one is scored against the anchor's objective in the same comparison; failures 0; host-slept rows left out |
-| Rank: quality, then reliability, then time | `selection.judge` and `selection.order`: weighted mean gain (case-class weights) above `threshold` and the measured run-to-run noise, no per-case drop above `worst_drop` / class weight; within a `threshold` band: worst case, runtime margin, spread |
-| Verify the proposed replacement | A5 C3/C4 review, then C5 (`_Run.promote` -> `_Run.release`), then the release ledger's head-to-head against the published version and the post-release check |
-| Only the coordinator writes `algorithms/<slug>/solve.py` | `fora.release.publish` (from `_Run.publish`, after a C5 PASS and a won head-to-head), `rollback` (after a failed post-release check, or the CLI); a byte-identical copy of the ledger's current version, written atomically under a per-problem lock |
+| Fixed, direction-aware references; failures score zero | `selection.plan`, before any contender runs: each scored case's reference is its checker-verified witness objective (`expected["witness_objective"]`); a case without one is excluded with the reason (missing reference, unverified witness); fewer than `min_ordinary` / `min_adversarial` referenced cases hold the decision; failures 0; unmeasured rows retried for every contender, then hold |
+| Rank: quality, then reliability, then time | `selection.judge` and `selection.order` (amendment section 4): Q = 0.70 V (ordinary validation) + 0.30 A (adversarial validation), every other kind weight 0; the ordinary AND the combined gain above max(`min_gain`, noise), noise = half the largest repeat range per group; no scored case dropping more than `worst_drop`; ranking by Q (ties within `min_gain`), worst case, runtime margin; an eligible incumbent stays on an inconclusive result or a tie |
+| Verify the proposed replacement | A5 C3/C4 review, then C5 (`_Run.promote` -> `_Run.release`), then the release contest against the registry's eligible incumbent (the same `selection.head_to_head`) and the post-release check |
+| Only the coordinator updates the shared incumbent | `fora.release.publish(problem=, token=)` -> `fora.registry.publish`: atomic against the registry token the comparison saw (never from inside a track); `algorithms/<slug>/solve.py` stays a byte-identical local copy; submissions are built from the registry (`fora.submission`) |
 | Data separation | see below |
 
 Data separation as enforced by the coordinator:
@@ -335,21 +335,24 @@ legacy pointer, a candidate from another track). A loser is still verified: it e
 `kept_out`, and the published version stays the default. Candidates from other tracks join the same path
 (`compare` takes any number of challengers; a verified version of another run meets `contest` at its C5).
 
-**Reliability-aware selection (15)** (`fora/selection.py`, `[selection]`):
+**One comparison rule for every replacement (amendment section 4)** (`fora/selection.py`, `[selection]`).
+`selection.head_to_head` decides the improve phase's final comparison (`_Run.compare` / `_Run.choose`), the
+release contest (`_Run.contest`) and the cross-track head-to-head (`fora.tracks.cross`). Screens before it use
+development cases only (public, tiny, train, regression), never a validation case.
 
 | Step | Rule |
 |---|---|
-| Hard gates | every public case; every sealed case known to be feasible (the C2 stress set joins the full run; the C5 final set at C5); every known-feasible case (witnessed, baseline-solved, regression, tiny, or solved by the anchor in this comparison) in every run; no missing output on such cases; no case feasible in some reruns and not in others; runtime margin `1 - max(t/T)` at least `min_margin` (5%) |
-| Scores | per case: official score against the fixed reference (else the anchor's objective), mean over runs, failures 0; weighted mean with class weights `public 1, validation 1, adversarial 0.25, tiny 0.25, regression 0.5, stress 0.5` (feasibility always counts fully); worst case; runtime margin; spread = mean per-case max-min over reruns |
-| Variability | `repeats` reruns (1) of `repeat_cases` (2, public first, cheapest) per contender; with a new seed when solve() has a `seed` parameter (the fixed loader passes it, `engine.compose(seed=)`), otherwise as is (no generated solver takes a seed today, so reruns measure timing-driven variation) |
-| Acceptance | weighted mean gain > max(`threshold`, 0.5 x the larger spread), and no case drops by more than `worst_drop` / its class weight (5% on a public or validation case, 20% on an adversarial twin) |
-| Ranking | mean (within a `threshold` band), then worst case, runtime margin, spread; then A5's C3/C4 review in that order |
-| Explanation | every challenger's decision (screened out, gated, rejected with numbers, unreviewed, not chosen = eligible but ranked below the winner, promoted) is a history event `select` and a `comparison.json` decision |
+| Plan (before any contender runs) | scored: ordinary validation (kind `validation`) and adversarial validation (kind `adversarial_validation`) cases with a checker-verified witness objective, the fixed reference; others excluded with the reason; fewer than `min_ordinary` (3) / `min_adversarial` (2): HOLD, nothing runs; one difficult case per group preselected for the repeats |
+| Paired measurement | every contender on the same cases, limits, repeat schedule (`repeats` extra rounds) and seeds where solve() takes `seed`; the order alternates by round; times are the whole process (startup, imports, output, exit); unmeasured rows (host sleep, runner failure, missing row) rerun for every contender (`retries`), still incomplete: HOLD |
+| Hard gates | every case of every kind: failed public case, failure or missing output on a known-feasible case, empty decisions on one (fora.feasibility), inconsistent feasibility across repeats, runtime margin below `min_margin` (5%) |
+| Scores | official direction-aware score against the witness objective; repeats averaged per case, cases per group: V, A; Q = 0.70 V + 0.30 A (`weights`); noise per group = half the largest repeat range of either solver, combined 70/30 |
+| Acceptance | ordinary gain > max(`min_gain`, ordinary noise) and combined gain > max(`min_gain`, combined noise); no scored case drops more than `worst_drop` (0.05) |
+| Ranking | Q (differences within `min_gain` are ties), worst scored case, runtime margin; then A5's C3/C4 review in that order; the incumbent stays on an inconclusive result or a tie |
+| Incumbent failure | a confirmed feasibility failure of the incumbent (public or witnessed case) suspends its hash in the registry; the no-incumbent rule applies |
+| No eligible incumbent | the contenders passing every gate rank against the references; the best goes to C5 without claiming an improvement; none: unresolved (and a rechecked rollback is proposed, `_Run.fallback`) |
+| Record | every decision in `state.json` `decisions` (`selection.record`: kind promotion/release/cross, contender hashes, cases with kind and content hash, suite ids, outcome, why, excluded cases, references, scores, the pilot settings) |
 
-Default weights: the private instances are drawn like the public ones, so public and A6's ordinary
-validation cases carry full weight; A6's adversarial twins and the sealed stress cases are extreme by
-construction (all axes raised), so they gate feasibility fully but steer quality at a quarter / half; tiny
-cases are correctness checks that most solvers answer optimally (a quarter, so they do not dilute gains).
+The pilot numbers are fixed per experiment in `[selection]` and recorded in every decision.
 
 **Progressive evaluation (18).** In the comparison: stage 1 screens every challenger and the anchor on
 `screen_cases` (3) cheap cases, the smallest public case first, at `screen_share` (25%) of the limit (at
@@ -366,7 +369,8 @@ per case in the reference run (capped at the limit; the limit where unmeasured),
 limit: a solver that stops in a second no longer leaves its search without a window, and a slower challenger
 is skipped by the stage check rather than waited for past the deadline.
 
-**Release management (20)** (`fora/release.py`):
+**Release management (20)** (`fora/release.py`, the per-worktree history, and `fora/registry.py`, the shared
+registry; amendment section 5):
 
 | Item | Code |
 |---|---|
@@ -376,7 +380,12 @@ is skipped by the stage check rather than waited for past the deadline.
 | Publish | `release.publish(expected=)`: compare-and-swap on the current version under a per-problem file lock, so a concurrent run's publish is never overwritten unseen (the coordinator re-contests once) |
 | Post-release check | after publishing, `release.post_check` on the submitted file itself: its hash against the ledger and (`[release] post_check = "public"`) a replay of every public case with the published checker; a failure rolls back automatically to the previous verified version (the run's incumbent reverts too); host-slept rows make it inconclusive, never failed |
 | Legacy | a pointer written before the ledger existed is adopted as `v1 (legacy)` on first use, so it too must be beaten head-to-head |
-| CLI | `python -m fora.release list | show | rollback [--to] | verify [--repair] [--run] | adopt` |
+| CLI | `python -m fora.release list | show | rollback [--to] [--data] | verify [--repair] [--run] | adopt` |
+| Shared registry | `fora/registry.py` at `$FORA_REGISTRY` or `[registry] path`: immutable records keyed by problem, specification, checker, environment digest and SHA-256 (bytes, editable parent artifacts, reviews, C5/Docker/comparison evidence, defects at release); eligibility apart from history (incumbent, eligible, suspended), every change bumping a generation |
+| Suspension | `_Run.suspend_hash` where the coordinator confirms a blocking feasibility failure of the incumbent or published hash (the repair check of `repair_failures`, the comparison, the release contest, the cross step, the post-release check): never eligible again, witnesses join the registry's regression suite, staged packages containing it are invalidated |
+| Rollback | only to an eligible hash with a passing recheck of its bytes on the public cases and the registry's current regression suite (`release.recheck`, `registry.rollback`); `_Run.fallback` proposes the most recent eligible version, else the problem is unresolved |
+| Submission builder | `python -m fora.submission snapshot | build | verify`: one registry snapshot, only the requested problems, starter layout (`algorithms/<slug>/solve.py`, `frontieror.toml`), every SHA-256 checked against the reviewed, Docker-tested bytes, manifest beside the package; refuses incomplete, stale or suspended entries; never uploads |
+| Migration | `python -m fora.registry import-ledger <state/releases> --runs <runs>`: every version a record; current -> incumbent, kept out / superseded -> eligible, rolled back or with unresolved repairs -> suspended; idempotent, read-only on the source |
 
 **Barrier removal (16).** `fora.run.run_pipeline`: one job per problem (its phases in order), a thread pool of
 `concurrency` jobs. A problem's improve phase starts when its own baseline phase ends.
