@@ -302,7 +302,7 @@ Data separation as enforced by the coordinator:
 
 | Rule | Code |
 |---|---|
-| Algorithms produced by the workflow | solver text only from model replies; `engine.compose` concatenates fixed hooks and loader |
+| Algorithms produced by the workflow | solver text only from model replies; `engine.compose` concatenates fixed hooks and loader. The loader runs inside `_fora_main()` and binds no module global: the earlier loader's `for _name in ...` replaced a solver's own `_name()` helper by a string at run time (found 2026-12-20: both regenerated hoffman1993 and wang2019_lmts solvers answered `{}` on every non-trivial instance through the loader, while solve() itself worked) |
 | Sandbox: no network, 2 vCPU, 4 GB, per-instance limit | `engine.run_case` (thread caps, memory rlimit and peak measurement, kill at the limit), `docker_gate.replay` at C5 |
 | A public failure zeroes the problem | C5 gate: every public case natively and in Docker must pass before a release; a Docker sample of the fresh sealed final set must not crash or answer infeasibly either |
 | Stage 2 checkers private | A5's independent verifier and tests stay in the loop even with a published checker |
