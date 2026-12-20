@@ -871,10 +871,11 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
                          f"{selection.alias(decision['incumbent_failures'], sealed)}", witnesses=failing,
                          candidate=pin.get("candidate_id"))
     shas = {n: releases.sha256(texts[n]) for n in contenders}
-    run.record_decision(decision, kind="paired", contenders=shas, incumbent=CONTROL if control else None, cases=cases,
-                        extra={"run": f"{problem.slug}/{run_dir.name}", "experiment": pin["experiment"]["id"],
-                               "shortlist": [c for c in contenders if c != CONTROL and c not in historical],
-                               "historical": [historical[n]["sha256"] for n in contenders if n in historical]})
+    decision_record = run.record_decision(
+        decision, kind="paired", contenders=shas, incumbent=CONTROL if control else None, cases=cases,
+        extra={"run": f"{problem.slug}/{run_dir.name}", "experiment": pin["experiment"]["id"],
+               "shortlist": [c for c in contenders if c != CONTROL and c not in historical],
+               "historical": [historical[n]["sha256"] for n in contenders if n in historical]})
     run.sync_decisions()  # the suites retire with this decision (one comparison per suite)
     failing_scored = sorted({r.case for reps in (decision.get("observed") or decision.get("runs") or {}).values()
                              for rep in reps for r in rep.results
@@ -895,40 +896,49 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
                                           "excluded": plan["excluded"]}
     save()
 
-    # 6. C5 on the one winner and publication through the registry, atomic against the pinned token.
+    # 6. C5 on the one winner and publication through the registry, atomic against the comparison's token (issue 08):
+    #    the pin's token, carried through C5 into the publication. Our own suspension of the control is the one update
+    #    allowed in between, captured under the key's lock; any other change requires a new comparison.
     winner = decision.get("winner") if decision.get("outcome") in (selection.PROMOTE, selection.FIRST) else None
     if winner == CONTROL:
         winner = None
     release_record = None
+    token = pin["token"]
+    if winner is not None:
+        token, record["token"] = coordinator.own_update_token(base, key, pin["token"], actor=run.actor,
+                                                              sha=pin.get("sha256") or "")
+        if token is None:
+            record["decision"] = {"released": None, "outcome": "hold", "winner": winner,
+                                  "why": f"the registry changed since the comparison's pin ({pin['token']} -> "
+                                         f"{record['token']['token']}: {'; '.join(record['token']['foreign'])[:400]}): a "
+                                         "new comparison is required on fresh evidence; the incumbent stays"}
+            winner = None
     if winner is not None and winner in historical:  # an earlier eligible version won: re-published (rechecked)
         record["decision"] = _republish(problem, base, key, historical[winner], decision, pin, kits, python=python,
                                         workers=workers, folder=folder, log=log, overrides=paired_overrides, root=root,
-                                        deadline=deadline, control=control)
+                                        deadline=deadline, control=control, token=token,
+                                        decision_record=decision_record)
         record["release"] = record["decision"].get("c5")
         winner = None
     if winner is not None:
         entry = candidates[winner]
-        expected_token = pin["token"]
-        if decision.get("suspend"):
-            expected_token = registry.view(base, key)["token"]  # our own suspension moved it by one step
-        now_token = registry.view(base, key)["token"]
-        if now_token != expected_token:
-            record["decision"] = {"released": None, "outcome": "hold",
-                                  "why": f"the registry changed since the pin ({pin['token']} -> {now_token}): a "
-                                         "concurrent update requires a new comparison"}
+        release_record = _c5(problem, run_dir, folder, entry, decision, pin, kits, overrides=paired_overrides,
+                             root=root, python=python, log=log, deadline=deadline, control=control, token=token,
+                             decision_record=decision_record)
+        record["release"] = release_record
+        if release_record.get("passed") and release_record.get("published"):
+            record["decision"] = {"released": winner, "candidate": entry["candidate"], "sha256": entry["sha256"],
+                                  "track": entry["track"], "line": entry["line"], "variant": entry["variant"],
+                                  "version": release_record.get("version"), "why": decision.get("why")}
+        elif release_record.get("passed"):  # C5 passed but nothing was published: the registry moved, or unqualified
+            record["decision"] = {"released": None, "outcome": "hold", "winner": winner,
+                                  "why": f"the frozen winner {winner} passed C5 but was not published: "
+                                         f"{str(release_record.get('why_kept'))[:500]}"}
         else:
-            release_record = _c5(problem, run_dir, folder, entry, decision, pin, kits, overrides=paired_overrides,
-                                 root=root, python=python, log=log, deadline=deadline, control=control)
-            record["release"] = release_record
-            if release_record.get("passed") and release_record.get("published"):
-                record["decision"] = {"released": winner, "candidate": entry["candidate"], "sha256": entry["sha256"],
-                                      "track": entry["track"], "line": entry["line"], "variant": entry["variant"],
-                                      "version": release_record.get("version"), "why": decision.get("why")}
-            else:
-                record["decision"] = {"released": None, "outcome": release_record.get("outcome") or "block",
-                                      "why": f"the frozen winner {winner} did not pass C5: "
-                                             f"{str(release_record.get('why'))[:400]}"
-                                             + ("; the incumbent stays" if control and not decision.get("suspend") else "")}
+            record["decision"] = {"released": None, "outcome": release_record.get("outcome") or "block",
+                                  "why": f"the frozen winner {winner} did not pass C5: "
+                                         f"{str(release_record.get('why'))[:400]}"
+                                         + ("; the incumbent stays" if control and not decision.get("suspend") else "")}
     if record["decision"] is None:
         outcome = decision.get("outcome")
         if outcome == selection.HOLD:
@@ -971,49 +981,86 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
 
 
 def _republish(problem, base, key: dict, entry: dict, decision: dict, pin: dict, kits: dict, *, python: str,
-               workers: int, folder: Path, log, overrides: dict, root, deadline: float, control: dict | None) -> dict:
+               workers: int, folder: Path, log, overrides: dict, root, deadline: float, control: dict | None,
+               token: str | None = None, decision_record: dict | None = None) -> dict:
     """An earlier ELIGIBLE version won the common comparison (amendment section 1): a winner like any other
-    (section 5). Its EXACT bytes go through C5 (coordinator.historical_release: all public cases, the required
-    regressions of both kits and the registry's suite, a fresh final suite bound to these bytes, natively and in
-    Docker; A5 of the first track with a kit reviews) and are re-published through the registry atomically against
-    the token pinned at run start (after our own suspension of a failing control). A C5 failure keeps the eligible
-    incumbent; no runner-up is ranked on the opened suite."""
-    from fora import coordinator, feasibility, tracks
+    (section 5). Its EXACT bytes go through C5 (coordinator.historical_release: all public cases, the ONE required
+    regression list of both kits and the registry's suite, a fresh final suite bound to these bytes, natively and in
+    Docker) and the independent approval of the model OPPOSITE ITS AUTHORS (recovered from its registry record; the
+    track whose A5 is of the other family reviews; authorship that cannot be established, or no opposite reviewer in
+    the pair, holds). It is re-published through the registry atomically against the comparison's `token` (the pin's,
+    after our own suspension of a failing control). A C5 failure keeps the eligible incumbent; no runner-up is ranked
+    on the opened suite."""
+    from fora import coordinator, tracks
 
-    expected = registry.view(base, key)["token"] if decision.get("suspend") else pin["token"]
-    now = registry.view(base, key)["token"]
-    if now != expected:
-        return {"released": None, "outcome": "hold", "why": f"the registry changed since the pin ({pin['token']} -> "
-                f"{now}): a concurrent update requires a new comparison"}
+    token = pin["token"] if token is None else token
     names = [n for n in kits if kits[n] is not None]
     if not names:
         return {"released": None, "outcome": "hold", "why": f"no A5 kit to verify the historical winner {entry['name']}"}
-    n = names[0]
-    extra = [c for m in names[1:] for c in kits[m].regression if feasibility.known_feasible(c)]
+    found = coordinator.recorded_authors(base, key, entry["sha256"])
+    if not found["models"]:
+        return {"released": None, "outcome": "hold", "authorship": found,
+                "why": f"the authorship of the historical winner {entry['name']} cannot be established from its registry "
+                       "record: no independent reviewer can be chosen; the incumbent stays"}
+    families = {tracks.family(m) for m in found["models"]}
     final_overrides = {**overrides, "run": {**overrides.get("run", {}), "paired_final": True}}
-    rsettings = tracks._load(final_overrides, n, root)
+    chosen = None
+    for n in names:
+        rsettings = tracks._load(final_overrides, n, root)
+        if not ({tracks.family(m) for m in rsettings.models("a5")} & families):
+            chosen = (n, rsettings)
+            break
+    if chosen is None:
+        return {"released": None, "outcome": "hold", "authorship": found,
+                "why": f"no track's A5 is opposite the authors {found['models']} of the historical winner {entry['name']}: "
+                       "no independent release review is possible in this pair; the incumbent stays"}
+    n, rsettings = chosen
     rsettings.extra = dict(rsettings.extra, track=None)  # the coordinator's final step: the shared registry
     why = f"{entry['name']}: {decision['outcome']} under the comparison rule: {decision.get('why')}"
     result = coordinator.historical_release(
         problem, rsettings, folder / "historical" / entry["sha256"][:12], entry, kit=kits[n], formulation=None,
-        python=python, log=log, workers=workers, deadline=deadline, token=expected,
+        python=python, log=log, workers=workers, deadline=deadline, token=token,
         anchor=pin["sha256"] if control is not None and decision.get("outcome") == selection.PROMOTE else None,
-        why=why, extra_regression=extra, a5_calls=int(rsettings.tracks.get("cross_calls", 6)))
-    out = {"historical": True, "sha256": entry["sha256"], "c5": {k: result.get(k) for k in (
-        "passed", "outcome", "review", "gate", "hold", "docker", "final_stress", "public")}}
+        why=why, a5_calls=int(rsettings.tracks.get("cross_calls", 6)),
+        regression_kits=[(m, kits[m]) for m in names if m != n], decision=decision_record, authors=found["models"])
+    out = {"historical": True, "sha256": entry["sha256"], "reviewer_track": n, "authorship": found,
+           "c5": {k: result.get(k) for k in ("passed", "outcome", "review", "approval", "gate", "hold", "docker",
+                                             "final_stress", "public", "required_regressions", "qualification")}}
     if result.get("passed") and result.get("published"):
         log(f"paired: re-published the historical version {entry['sha256'][:12]} as {result.get('version')} after C5")
         return out | {"released": entry["name"], "version": result.get("version"), "why": decision.get("why")}
+    if result.get("passed"):  # C5 passed, nothing published: the registry moved since the comparison, or unqualified
+        return out | {"released": None, "outcome": "hold",
+                      "why": f"the historical winner {entry['name']} passed C5 but was not published: "
+                             f"{str(result.get('why_kept'))[:500]}"}
     return out | {"released": None, "outcome": result.get("outcome") or "block",
                   "why": f"the historical winner {entry['name']} did not pass C5: "
                          f"{str(result.get('why_kept') or result.get('why'))[:400]}"
                          + ("; the incumbent stays" if control and not decision.get("suspend") else "")}
 
 
+def nominee_authors(track_dir: Path, entry: dict) -> list[str]:
+    """The models that actually wrote a nominee: its review binding's author_models_used, else the author calls of its
+    track (the binding of a C3 names only A3's models; the track's A1/A2 calls wrote the rest)."""
+    from fora import tracks
+
+    found: list[str] = []
+    record = Path(track_dir) / str(entry.get("review_record") or "")
+    binding = _read(record.with_name(record.stem + ".binding.json"), {}) if entry.get("review_record") else {}
+    found += [str(m) for m in (binding or {}).get("author_models_used") or [] if m]
+    roles = [r for author in ("A1", "A2", "A3", "A4", "A6") for r in tracks.author_roles(author)]
+    found += [m for m in tracks.models_used(track_dir, roles) if m not in found]
+    return list(dict.fromkeys(found))
+
+
 def _c5(problem, run_dir: Path, folder: Path, entry: dict, decision: dict, pin: dict, kits: dict, *, overrides: dict,
-        root, python: str, log, deadline: float, control: dict | None) -> dict:
-    """C5 of the one frozen winner (fora.coordinator._Run.release) under its track's model map: its A5, the model
-    opposite its authors, reviews; a fresh final suite bound to it; Docker replay; then the registry."""
+        root, python: str, log, deadline: float, control: dict | None, token: str | None = None,
+        decision_record: dict | None = None) -> dict:
+    """C5 of the one frozen winner (fora.coordinator._Run.release) under its track's model map: the deterministic
+    checks on the ONE required regression list (the registry's suite and BOTH tracks' kits), a fresh final suite bound
+    to it, Docker replay; then the independent approval by its track's A5, the model opposite its authors (the
+    authors recovered from its track); then publication against the comparison's `token` (issue 08: any registry
+    change since the comparison holds it). `decision_record` qualifies a first release (issue 10)."""
     from fora import coordinator, tracks
 
     n = entry["track"]
@@ -1070,6 +1117,10 @@ def _c5(problem, run_dir: Path, folder: Path, entry: dict, decision: dict, pin: 
         rrun.comparison = {"winner": cand.id}
         rrun.decision = {"outcome": selection.PROMOTE}
         rrun.winner_why = why
+    rrun.pinned_token = pin["token"] if token is None else token
+    rrun.regression_kits = [(m, kits[m]) for m in kits if m != n and kits[m] is not None]
+    rrun.author_models = nominee_authors(run_dir / n, entry) or None
+    rrun.qualification = decision_record
     result = rrun.release(grace=True)
     return {k: v for k, v in result.items() if not k.endswith("_obj")}
 

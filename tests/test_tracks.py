@@ -5,6 +5,7 @@ toy fixture where the cross step runs solvers, no Docker.
 """
 
 import json
+import re
 import shutil
 import tempfile
 import time
@@ -257,6 +258,10 @@ class CrossTests(unittest.TestCase):
             raise urllib.error.HTTPError("http://proxy", 401, "unavailable", {}, None)
         if role.startswith("a5:x5"):
             return CRITIQUE_PASS
+        if role == "a5:release":  # the final C5's independent approval: it copies the package hash it was shown
+            named = re.search(r'"sha256": "([0-9a-f]{64})"', messages[-1]["content"]).group(1)
+            return as_json({"decision": "PASS", "sha256": named, "parent": None, "findings": [],
+                            "untested": ["larger instances"], "summary": "approved"})
         raise AssertionError(f"unexpected call {role}")
 
     def track(self, name: str, solver: str | None, *, authors: str):
@@ -309,7 +314,8 @@ class CrossTests(unittest.TestCase):
         self.assertTrue(opus["same_model"])  # a second opinion of the author's model, blocking only
         gpt = self.binding(record, "gpt-author")
         self.assertEqual(gpt["reviewer_models_used"], [ASTRA])
-        self.assertEqual(sorted(m for _, m in self.asked), sorted([ASTRA, OPUS]))
+        self.assertEqual(sorted(m for r, m in self.asked if r.startswith("a5:x5")), sorted([ASTRA, OPUS]))
+        self.assertEqual([m for r, m in self.asked if r == "a5:release"], [ASTRA])  # C5 approval: opposite its authors
         release = json.loads((self.run_dir / "cross" / "release" / "release.json").read_text())
         self.assertTrue(release["passed"])
         self.assertEqual(release["models"]["a1"], [OPUS])
@@ -342,7 +348,12 @@ class CrossTests(unittest.TestCase):
         self.assertTrue(record["reviews"]["opus-author"]["unreviewed"])
         self.assertFalse(record["reviews"]["opus-author"]["failed"])
         self.assertEqual(record["order"], ["gpt-author", "opus-author"])
-        self.assertEqual(record["decision"]["track"], "gpt-author")
+        # issue 01: the GPT finalist's release approval must come from the model opposite its authors, Opus, which
+        # is down: its C5 holds (deterministic checks alone never approve) and a flagged fallback is designated
+        self.assertEqual(record["release_attempts"][0]["track"], "gpt-author")
+        self.assertIsNone(record["decision"]["released"])
+        self.assertIn("independent release approval", record["decision"]["why"])
+        self.assertEqual(record["fallback"]["tier"], "fallback")
 
     def test_a_track_without_finalist_leaves_the_other_to_release(self):
         self.track("opus-author", None, authors=OPUS)

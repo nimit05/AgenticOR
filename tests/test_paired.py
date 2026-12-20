@@ -48,15 +48,31 @@ def tag_of(source: str) -> str:
     return "+".join(re.findall(r"# TAG:(\S+)", source))
 
 
-def responder(answered: dict | None = None, down: set | None = None):
-    """The fake model: every role answers; `answered` maps a requested model to the id the endpoint says answered
-    (an alias or a server-side fallback); a model in `down` is unavailable (HTTP 503)."""
+PACKAGE_SHA = re.compile(r'"sha256": "([0-9a-f]{64})"')
+
+
+def approval(messages, *, decision: str = "PASS", sha: str | None = None) -> str:
+    """The release reviewer's reply to a5.approve_release: it copies the package's full SHA-256 from the prompt."""
+    named = sha or PACKAGE_SHA.search(messages[-1]["content"]).group(1)
+    return as_json({"decision": decision, "sha256": named, "parent": None, "findings": [],
+                    "untested": ["larger private instances"], "summary": "the evidence supports this release"})
+
+
+def responder(answered: dict | None = None, down: set | None = None, release=None):
+    """The fake model (the transport): every role answers; `answered` maps a requested model to the id the endpoint
+    says answered (an alias or a server-side fallback); a model in `down` is unavailable (HTTP 503). The C5 approval
+    (role a5:release) is answered by the production prompt's own package hash unless `release(role, messages, model)`
+    answers instead."""
     answered, down = dict(answered or {}), set(down or ())
 
     def respond(role, messages, model):
         if model in down:
             raise urllib.error.HTTPError("http://proxy", 503, "unavailable", {}, None)
-        if role.startswith("audit"):
+        if role == a5.APPROVAL_ROLE and release is not None:
+            return release(role, messages, model)
+        if role == a5.APPROVAL_ROLE:
+            text = approval(messages)
+        elif role.startswith("audit"):
             text = as_json({"decision": "PASS", "findings": [], "summary": "the tests follow the statement"})
         else:
             text = "ok"
@@ -113,8 +129,11 @@ class Paired:
             (engine, "evaluate"): self.evaluate,
             (a6, "build"): self.a6_build, (a6, "challenge"): self.a6_challenge,
         }
+        # C0-C4 are mocked agent reviews that answer through the fake model (their critique call). C5 is NOT mocked:
+        # the production checks (a5.review_release) and the production approval (a5.approve_release) run, and only
+        # the transport (llm.set_responder) is faked, so the paired guard sees exactly what a real run produces.
         for name in ("review_formulation", "review_first_run", "review_baseline", "review_candidate",
-                     "review_validity", "review_release"):
+                     "review_validity"):
             patches[(a5, name)] = self.reviewer(name)
         for (module, name), fn in patches.items():
             patcher = mock.patch.object(module, name, side_effect=fn)
@@ -141,20 +160,30 @@ class Paired:
                        budget=Budget(dict(settings.budget["calls"])), memory=mock.MagicMock(), log=lambda m: None)
 
     # --- registry
-    def seed_incumbent(self, tag: str = "inc", *, editable: bool = True, loader: str = "current") -> str:
+    def seed_incumbent(self, tag: str = "inc", *, editable: bool = True, loader: str = "current",
+                       authors: tuple = (OPUS,)) -> str:
+        """A released solver in the scratch registry. `authors`: the models its kept review binding says wrote it
+        (its recoverable authorship); empty: no binding, so its authorship cannot be established."""
         cand = Candidate(solver=tagged(tag), origin="A2", method="m1")
         text = engine.compose(cand.solver, None, loader=loader)
         key = registry.key_of(self.problem, self.base)
         parent = {}
+        folder = self.tmp / "seed" / tag
+        folder.mkdir(parents=True, exist_ok=True)
         if editable:
-            folder = self.tmp / "seed"
-            folder.mkdir(exist_ok=True)
             (folder / "candidate.json").write_text(json.dumps(cand.to_dict()))
             (folder / "formulation.json").write_text(json.dumps(formulation().to_dict()))
             parent = {"candidate.json": folder / "candidate.json", "formulation.json": folder / "formulation.json"}
+        reviews = []
+        if authors:
+            (folder / "C2-1.json").write_text(json.dumps({"checkpoint": "C2", "decision": PASS, "subject": cand.id}))
+            (folder / "C2-1.binding.json").write_text(json.dumps({
+                "checkpoint": "C2", "decision": PASS, "subject": cand.id, "author": "A2",
+                "author_models_used": list(authors), "reviewer_models_used": [ASTRA if authors[0] == OPUS else OPUS]}))
+            reviews = [folder / "C2-1.json"]
         registry.save_record(self.base, key, text.encode(), info={"origin": "A2", "candidate": cand.id, "run": "old/run",
                                                                  "scores": {"public_seconds": {"x": 0.2}}},
-                             parent=parent)
+                             parent=parent, reviews=reviews)
         view = registry.view(self.base, key)
         registry.publish(self.base, key, releases.sha256(text), expected=view["token"], why="seeded")
         return releases.sha256(text)
@@ -362,10 +391,16 @@ class PairedAcceptanceTests(unittest.TestCase):
                        if p.name != "candidate.json"]
             self.assertFalse(any(r.get("kind") in (VALIDATION, ADV_VALIDATION) for rep in reports
                                  for r in rep.get("results") or []), runs)
-        # the C5 of the one winner: its own track's A5 (the model opposite its authors)
-        c5 = json.loads(next((h.run_dir / "final" / "reviews").glob("C5-*.binding.json")).read_text())
-        self.assertEqual(c5["reviewer_models_used"], [ASTRA])
+        # the C5 of the one winner: deterministic checks (no reviewer expected), then the approval by its own track's
+        # A5 (the model opposite its authors), bound to the full hash, its authors and the replay evidence
+        checks = json.loads(next((h.run_dir / "final" / "reviews").glob("C5-*.binding.json")).read_text())
+        self.assertTrue(checks["deterministic"])
+        c5 = json.loads(next((h.run_dir / "final" / "reviews").glob("C5A-*.binding.json")).read_text())
+        self.assertEqual((c5["decision"], c5["reviewer_models_used"], c5["author_models_used"]), (PASS, [ASTRA], [OPUS]))
         self.assertTrue(c5["independent"])
+        self.assertEqual(c5["artifact_sha256"], record["decision"]["sha256"])
+        self.assertTrue(c5["replay"]["native"] and c5["environment"]["env"] and c5["checks_record"])
+        self.assertTrue(any(r.startswith("C5A-") for r in stored["reviews"]))  # the approval travels with the bytes
 
     def test_one_declared_budget_reserved_before_search_and_split_between_starting_points(self):
         h = Paired(self, sets=["paired.compute_minutes=120", "paired.final_minutes=5"])
@@ -633,7 +668,8 @@ class HistoricalVersionTests(unittest.TestCase):
             ok = docker_ok(tag)
             return Report([RunResult(case=c.name, kind=c.kind, status=OK if ok else "crash",
                                      message="feasible" if ok else "ImportError in the image",
-                                     objective=12.0 if ok else None, claimed=12.0, seconds=1.0, limit=c.time_limit)
+                                     objective=12.0 if ok else None, claimed=12.0, seconds=1.0, limit=c.time_limit,
+                                     checked=ok)  # the image's answers are judged by the published checker
                            for c in cases or []])
 
         with mock.patch.object(docker_gate, "available", return_value=True), \

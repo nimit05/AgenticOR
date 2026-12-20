@@ -291,8 +291,14 @@ class OneEvaluatorFlowTests(SelectFlowBase):
 
         key = registry.key_of(h.problem, h.ctx.settings)
         older, broken = engine.compose(tagged("hist-old")), engine.compose(tagged("hist-bad"))
+        kept = h.tmp / "old-reviews" / "C2-1.json"  # a kept review binding: who wrote the old bytes (issue 01)
+        kept.parent.mkdir(parents=True, exist_ok=True)
+        kept.write_text(json.dumps({"checkpoint": "C2", "decision": "PASS", "subject": "old"}))
+        kept.with_name("C2-1.binding.json").write_text(json.dumps({"checkpoint": "C2", "subject": "old",
+                                                                   "author_models_used": ["gpt-6.3-astra"]}))
         for text in (older, broken):
-            registry.save_record(h.ctx.settings, key, text.encode(), info={"origin": "A2", "candidate": "old"})
+            registry.save_record(h.ctx.settings, key, text.encode(), info={"origin": "A2", "candidate": "old"},
+                                 reviews=[kept])
             registry.add_eligible(h.ctx.settings, key, registry.sha256(text), why="an earlier verified version")
         registry.suspend(h.ctx.settings, key, registry.sha256(broken), why="confirmed infeasible answer")
         published = registry.view(h.ctx.settings, key)["incumbent"]
