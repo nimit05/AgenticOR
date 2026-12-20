@@ -3,10 +3,13 @@
     starter/.venv/bin/python -m fora.run [SLUG ...] [--phase baseline|improve|all] [--concurrency N]
         [--data DIR] [--no-docker] [--python ALGO_PY] [--run-id ID] [--set section.key=value ...]
 
-Pass 1 runs the baseline phase for every problem (concurrently, one coordinator process each), pass 2
-the improve phase. Prints a summary table: per problem the released candidate, its public objectives,
-held-out results, Docker verdict, model calls and tokens (from the run records), minutes. The summary is
-also saved as runs/summary-<time>.json.
+Each problem runs as one pipeline, its baseline phase then its improve phase (one coordinator process per
+phase), and up to `--concurrency` problems run at once: a problem starts its improve phase as soon as its own
+baseline phase ends, and a free slot goes to the next waiting problem, so a slow or failed problem never
+delays another. Prints a summary table: per problem the released candidate, the published release (ledger
+version), its public objectives, held-out results, Docker verdict, model calls and tokens (from the run
+records), minutes. The summary is saved as runs/summary-<time>-<n>.json (never overwriting another one), and
+each problem's run folder is reserved exclusively (a second invocation in the same second gets "<time>-2").
 """
 
 from __future__ import annotations
@@ -158,20 +161,37 @@ def run_coordinator(slug: str, phase: str, *, root: Path, run_id: str, python: s
     return code
 
 
-def run_pass(phase: str, slugs: list[str], *, root: Path, runs_dir: Path, run_ids: dict[str, str], python: str,
-             data: str | None, sets: list[str], concurrency: int, settings=None) -> dict[str, int]:
-    def one(slug: str) -> int:
-        try:
-            run_dir = runs_dir / slug / run_ids[slug]
-            timeout = phase_timeout(settings, run_dir) if settings is not None else None
-            return run_coordinator(slug, phase, root=root, run_id=run_ids[slug], python=python, data=data, sets=sets,
-                                   out=run_dir / f"{phase}.out", timeout=timeout)
-        except Exception as error:  # a launcher failure for one problem never stops the others
-            _say(f"[{slug}] could not run the {phase} phase: {type(error).__name__}: {error}")
-            return -1
+def run_phase(slug: str, phase: str, *, root: Path, runs_dir: Path, run_id: str, python: str, data: str | None,
+              sets: list[str], settings=None) -> int:
+    """One phase of one problem (its own coordinator process, under the watchdog)."""
+    try:
+        run_dir = runs_dir / slug / run_id
+        timeout = phase_timeout(settings, run_dir) if settings is not None else None
+        return run_coordinator(slug, phase, root=root, run_id=run_id, python=python, data=data, sets=sets,
+                               out=run_dir / f"{phase}.out", timeout=timeout)
+    except Exception as error:  # a launcher failure for one problem never stops the others
+        _say(f"[{slug}] could not run the {phase} phase: {type(error).__name__}: {error}")
+        return -1
+
+
+def run_pipeline(phases: list[str], slugs: list[str], *, root: Path, runs_dir: Path, run_ids: dict[str, str],
+                 python: str, data: str | None, sets: list[str], concurrency: int, settings=None,
+                 phase_runner=None) -> dict[str, dict[str, int]]:
+    """Every problem's phases in order (baseline, then improve) as one job; up to `concurrency` jobs at once.
+    No barrier between problems: each one moves to its next phase when its own previous phase ends."""
+    runner = phase_runner or run_phase
+
+    def job(slug: str) -> dict[str, int]:
+        codes: dict[str, int] = {}
+        for phase in phases:
+            codes[phase] = runner(slug, phase, root=root, runs_dir=runs_dir, run_id=run_ids[slug], python=python,
+                                  data=data, sets=sets, settings=settings)
+            _say(f"[{slug}] {phase} phase done (exit {codes[phase]})"
+                 + (f"; next: {phases[phases.index(phase) + 1]}" if phase != phases[-1] else ""))
+        return codes
 
     with ThreadPoolExecutor(max_workers=max(1, concurrency)) as pool:
-        futures = [pool.submit(one, slug) for slug in slugs]
+        futures = [pool.submit(job, slug) for slug in slugs]
         try:
             return {slug: future.result() for slug, future in zip(slugs, futures, strict=True)}
         except KeyboardInterrupt:
@@ -180,6 +200,36 @@ def run_pass(phase: str, slugs: list[str], *, root: Path, runs_dir: Path, run_id
                 future.cancel()
             stop_all()
             raise
+
+
+def reserve_run_ids(runs_dir: Path, slugs: list[str], stamp: str) -> dict[str, str]:
+    """A fresh run folder per problem, created exclusively: "<stamp>", else "<stamp>-2", "<stamp>-3", ..."""
+    ids = {}
+    for slug in slugs:
+        (runs_dir / slug).mkdir(parents=True, exist_ok=True)
+        n = 1
+        while True:
+            run_id = stamp if n == 1 else f"{stamp}-{n}"
+            try:
+                (runs_dir / slug / run_id).mkdir()
+                ids[slug] = run_id
+                break
+            except FileExistsError:
+                n += 1
+    return ids
+
+
+def unique_path(folder: Path, stem: str, suffix: str = ".json") -> Path:
+    """folder/<stem><suffix>, or <stem>-2, -3, ...: created exclusively, so concurrent runs never collide."""
+    folder.mkdir(parents=True, exist_ok=True)
+    n = 1
+    while True:
+        path = folder / (f"{stem}{suffix}" if n == 1 else f"{stem}-{n}{suffix}")
+        try:
+            os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+            return path
+        except FileExistsError:
+            n += 1
 
 
 # ------------------------------------------------------------------------------------------- summary
@@ -238,9 +288,10 @@ def summarize_problem(runs_dir: Path, slug: str, run_id: str | None, exits: dict
     incumbent = state.get("incumbent") or {}
     row["status"] = state.get("status")
     if release:
-        row["released"] = {"candidate": release.get("candidate"), "origin": release.get("origin"),
-                           "method": release.get("method"), "phase": release.get("phase"),
-                           "sha256": release.get("sha256")}
+        if release.get("published", True):  # a verified version kept out of the ledger's pointer is not released
+            row["released"] = {"candidate": release.get("candidate"), "origin": release.get("origin"),
+                               "method": release.get("method"), "phase": release.get("phase"),
+                               "sha256": release.get("sha256"), "version": release.get("version")}
         row["public"] = release.get("public", {})
         row["held_out"] = {"stress": release.get("stress"), "regression": release.get("regression")}
         row["docker"] = (release.get("docker") or {}).get("status")
@@ -256,13 +307,25 @@ def summarize_problem(runs_dir: Path, slug: str, run_id: str | None, exits: dict
                 break
         row["selection"] = {"winner": comparison.get("winner"), "why": comparison.get("why"),
                             "skipped": {r["variant"]: r["skipped"] for r in comparison.get("rows", []) if r.get("skipped")}}
-    row["incumbent"] = {k: incumbent.get(k) for k in ("id", "origin", "method", "released")} if incumbent else None
+    row["incumbent"] = {k: incumbent.get(k) for k in ("id", "origin", "method", "released", "published",
+                                                      "version")} if incumbent else None
+    row["published"] = _published(runs_dir, slug)
     row["calls"] = usage(run_dir)
     row["tokens"] = sum(r.get("total_tokens", 0) for r in row["calls"].values())
     spent = (state.get("clock") or {}).get("spent_s")
     row["minutes"] = round(spent / 60, 1) if isinstance(spent, (int, float)) else None
     row["unresolved"] = list(state.get("unresolved") or [])
     return row
+
+
+def _published(runs_dir: Path, slug: str) -> dict | None:
+    """The problem's published version from the release ledger (state/releases, beside runs/)."""
+    try:
+        ledger = json.loads((runs_dir.parent / "state" / "releases" / slug / "ledger.json").read_text())
+    except (OSError, ValueError):
+        return None
+    entry = next((v for v in ledger.get("versions", []) if v.get("version") == ledger.get("current")), None)
+    return {k: entry.get(k) for k in ("version", "candidate", "origin", "run", "sha256")} if entry else None
 
 
 def summarize(runs_dir: Path, slugs: list[str], run_ids: dict[str, str | None] | str | None = None,
@@ -275,7 +338,8 @@ def summarize(runs_dir: Path, slugs: list[str], run_ids: dict[str, str | None] |
 
 
 def table(summary: dict) -> str:
-    head = ("problem", "status", "released", "public", "held-out", "docker", "calls", "tokens", "min", "unresolved")
+    head = ("problem", "status", "released", "published", "public", "held-out", "docker", "calls", "tokens", "min",
+            "unresolved")
     lines = [head]
     for p in summary["problems"]:
         rel = p["released"]
@@ -289,7 +353,9 @@ def table(summary: dict) -> str:
         if val and val.get("total"):
             held.append(f"validation {val['ok']}/{val['total']}")
         calls = sum(r.get("calls", 0) for r in p["calls"].values())
+        pub = p.get("published")
         lines.append((p["slug"], str(p["status"]), f"{rel['candidate']} ({rel['origin']})" if rel else "-",
+                      f"{pub['version']} {pub.get('candidate') or ''} ({pub.get('run') or pub.get('origin')})" if pub else "-",
                       public or "-", ", ".join(held) or "-", str(p["docker"] or "-"), str(calls), str(p["tokens"]),
                       "-" if p["minutes"] is None else f"{p['minutes']:.1f}", "; ".join(p["unresolved"])[:80] or "-"))
     widths = [max(len(row[i]) for row in lines) for i in range(len(head))]
@@ -338,21 +404,16 @@ def main(argv=None) -> None:
             _say(f"No baseline run for {missing}; they are skipped")
             slugs = [s for s in slugs if run_ids[s]]
     else:
-        run_ids = {slug: stamp for slug in slugs}
+        run_ids = reserve_run_ids(settings.runs_dir, slugs, stamp)
     concurrency = args.concurrency or int(settings.run.get("concurrency", 4))
-    _say(f"Run {stamp}: {len(slugs)} problems, phases {phases}, concurrency {concurrency}, python {python}")
-    exits: dict[str, dict] = {slug: {} for slug in slugs}
-    for phase in phases:
-        _say(f"=== pass: {phase} ===")
-        codes = run_pass(phase, slugs, root=root, runs_dir=settings.runs_dir, run_ids=run_ids, python=python,
+    _say(f"Run {stamp}: {len(slugs)} problems, phases {phases} per problem (pipelined), concurrency {concurrency}, "
+         f"python {python}")
+    exits = run_pipeline(phases, slugs, root=root, runs_dir=settings.runs_dir, run_ids=run_ids, python=python,
                          data=args.data, sets=sets, concurrency=concurrency, settings=settings)
-        for slug, code in codes.items():
-            exits[slug][phase] = code
     summary = summarize(settings.runs_dir, slugs, run_ids, exits)
     summary["run_ids"] = run_ids
     summary["phases"] = phases
-    path = settings.runs_dir / f"summary-{stamp}.json"
-    path.parent.mkdir(parents=True, exist_ok=True)
+    path = unique_path(settings.runs_dir, f"summary-{stamp}")
     path.write_text(json.dumps(summary, indent=2, default=str))
     _say(table(summary))
     _say(f"Summary saved to {path}")
