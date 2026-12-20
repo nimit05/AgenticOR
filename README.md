@@ -16,7 +16,7 @@ The build contracts between modules are in [CONTRACTS.md](CONTRACTS.md).
 | A3 algorithm evolution | `fora/agents/a3_evolution.py` + `fora/evolve_*.py` | OpenEvolve search over the solver's EVOLVE-BLOCKs |
 | A4 OR researcher | `fora/agents/a4_research.py` + `fora/agents/cut_validator.py` | OpenEvolve search over cut separation, with a fixed validator |
 | A5 independent checker | `fora/agents/a5_checker.py` | Its own verifier, tiny cases, sealed C2 stress and a fresh C5 stress set per release, reviews C0-C5 |
-| A6 adversarial generator | `fora/agents/a6_adversary.py` + `fora/instances.py`, `fora/coverage.py` | Feature list from the statement and schema, a knob-based generator (size, density, tightness, hardness), TRAIN and VALIDATION with planted witnesses, cases that defeat the incumbent, `coverage.json` |
+| A6 adversarial generator | `fora/agents/a6_adversary.py` + `fora/instances.py`, `fora/coverage.py` | Feature list from the statement and schema, a knob-based generator (size, density, tightness, hardness), TRAIN with planted witnesses, cases that defeat the incumbent and their twins (all training data, 0% of the promotion score), `coverage.json`; the scored validation suites are A5's (`a5_checker.draw_suite`, `fora/suites.py`) |
 | Coordinator | `fora/coordinator.py`, `fora/run.py` | Checkpoints, routing, budgets, incumbent, selection, release |
 
 ## Setup
@@ -148,7 +148,7 @@ Track definitions, the cross reviewer (`other-track` or `opposite`) and the cros
 `fora.toml [tracks]`. Each track spends the whole `[budget]`, so a two-track run costs about twice a single
 one in calls and tokens, half of them on Claude.
 
-A6's datasets for one problem on their own (analysis, generator, TRAIN and VALIDATION, coverage report; with
+A6's datasets for one problem on their own (analysis, generator, TRAIN, coverage report; with
 `--incumbent`, the adversarial loop against that solver, which is run but never shown to A6):
 
 ```sh
@@ -194,7 +194,8 @@ runs/<slug>/<run id>/
   reviews/C<k>-<n>.json   every review (written by A5; by the coordinator when A5 could not answer)
   reviews/C<k>-<n>.binding.json   the coordinator's binding: subject, author, reviewer, models, formulation
   solutions/<id>/         candidate.json, solve.py, reports and kept solutions per evaluation (C1-1, reference, ...)
-  cases/train/ cases/validation/    A6's instances, witnesses, generator and records.json (knobs, measures)
+  cases/train/ cases/adversarial/   A6's instances (TRAIN), witnesses, generator and records.json (knobs, measures, checker cost)
+  a5_private/suites/                A5's validation generators and draws (sealed; frozen in state/suites/<slug>/store.json)
   cases/a6/               A6's feature list (spec.json) and detector; cases/adversarial/: probes, outcomes, kept defeats
   coverage.json           features exercised per dataset, scale reached, witness rate, coverage gaps (counts only)
   evolution/ research/    the A3 and A4 searches (OpenEvolve output, certified modules)
@@ -215,7 +216,8 @@ runs/summary-<time>.json     the summary of a fora.run invocation
 method, path, verified, released, why), `verified` (earlier incumbents, for revert), `held` (candidates on
 HOLD), `references` (the frozen baseline's objectives per case), `known` (kept solution paths), `cases`
 (train and validation), `datasets` (every dataset's maker, purpose, cases and content hashes: train,
-validation, adversarial, stress_c2, stress_c5 per release attempt), `coverage` (summary and gaps), `comparison`, `release` (the last passing C5 record), `releases` (every attempt),
+validation and adversarial_validation (A5's suites), adversarial, stress_c2, stress_c5 per release attempt), `suites` (open
+suite ids, draws, freeze log), `coverage` (summary and gaps), `comparison`, `release` (the last passing C5 record), `releases` (every attempt),
 `hypotheses` (A4 families kept out of the solver), `unresolved` (reasons), `gate` (A2's feasibility-gate
 cases), `repairs` (every failure-driven repair: failing cases, their sources, owner, attempts, outcome) and
 `history` (every review and decision with its time, phase and reason).

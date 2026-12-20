@@ -112,23 +112,27 @@ witness, ignores `size`, or leaves a required feature unexercised gets a repair 
 up to `[data.adversary] repairs`). Contract 1 (`generate(seed, scale)`) still runs (a generator whose second
 parameter is not `knobs` receives the size multiplier as `scale`).
 
-**Datasets** (`fora.toml [data]`, all knob levels), disjoint by construction and by check:
+**Datasets** (`fora.toml [data]`, all knob levels), disjoint by construction and by check (amendment P0·3: see
+[Dataset hygiene](#dataset-hygiene-amendment-p03)):
 
-| Dataset | Made by | Seed block, names | Used by |
-|---|---|---|---|
-| TRAIN | A6 generator | 10,000,000 + run seed, `train-k<i>-<seed>`; adversarial defeats `adv-train-*` | A3/A4 searches, the reference run |
-| VALIDATION | the same A6 generator | 20,000,000 + run seed, `validation-k<i>-<seed>`; twins of the defeats `adv-validation-*` (40,000,000 block) | selection (comparison, C3/C4), never the searches |
-| C2 stress | A5's private generator (role `a5:stress`, contract 2) | 50,000,000 + A5's seed, `stress-k<i>-<seed>` | C2 only (sealed) |
-| C5 final stress | A5's private generator, **fresh for every C5 attempt** (no model call) | 60,000,000 + A5's seed + 1000 x attempt, `final<attempt>-k<i>-<seed>` | that C5 only (sealed), and its Docker sample |
+| Dataset | Made by | Seed block, names | Used by | Weight |
+|---|---|---|---|---|
+| TRAIN | A6 generator | 10,000,000 + run seed, `train-k<i>-<seed>`; optional holdout `holdout-*` (20,000,000); adversarial defeats `adv-train-*`; their twins `adv-twin-*` (40,000,000) | A3/A4 searches, A2's gate, the reference run | 0% |
+| VALIDATION | A5's ordinary generator (`a5:validation`) | 80,000,000 + A5's suite seed + 1000 x draw, `val-k<i>-<seed>` | the comparison only | 70% |
+| ADV_VALIDATION | A5's adversarial generator (`a5:adversarial`) | 90,000,000 + ..., `hard-k<i>-<seed>` | the comparison only | 30% |
+| C2 stress | A5's private generator (role `a5:stress`, contract 2) | 50,000,000 + A5's seed, `stress-k<i>-<seed>` | C2 and the comparison's feasibility gate (sealed) | 0% |
+| C5 final suite | A5's private generator, fresh for every C5 attempt (no model call), plus `[data.suites] final_typical` typical case(s) from A5's ordinary generator | 60,000,000 + A5's seed + 1000 x attempt, `final<attempt>-k<i>-<seed>`; 100,000,000 + ..., `final<attempt>-t-k0-<seed>` | that C5 only (sealed), native and in Docker | 0% |
 
-The coordinator drops any generated case whose name or content hash repeats another dataset (`_disjoint`) and
-records each dataset in `state.json` `datasets` (maker, purpose, case names, content hashes, witness count; the
-adversarial loop's probes, kept defeats, minutes and calls; every C5 final set). `coverage.json` (rewritten at
+The coordinator drops any generated case whose name or content hash repeats another dataset (`_disjoint`), and the
+suite store rejects any input it has seen before under any role, run or track (canonical hashes). Each dataset is
+recorded in `state.json` `datasets` (maker, purpose, case names, content hashes, witness count; the adversarial
+loop's probes, kept defeats, twins, minutes and calls; every suite and C5 final set with its suite id).
+`coverage.json` (rewritten at
 the start of the improve phase and at every C5) reports per dataset the cases, witness rate, size range
 relative to the largest public instance (entities), largest dimensions, knob ranges and how many cases exercise
 each feature, plus **gaps**: a required constraint family or optional field that a generated dataset (train,
-validation, stress, final stress) never exercises. It holds counts only, so sealed names stay out of it; the
-per-case measurements are kept in `a5_private/coverage-rows.json`.
+validation, adversarial validation, stress, final stress) never exercises. It holds counts only, so sealed names
+stay out of it; the per-case measurements are kept in `a5_private/coverage-rows.json`.
 
 **Adversarial loop** (`a6.challenge`, start of the improve phase, `[data.adversary]`):
 
@@ -141,7 +145,8 @@ per-case measurements are kept in `a5_private/coverage-rows.json`.
    new settings, optionally a revised generator (adopted only if it passes the safety filter and produces a
    witnessed case).
 5. Up to `keep` defeats (failures before gaps, at most half per axis) join TRAIN; a fresh twin of each (same
-   knobs, new seed) joins VALIDATION, so selection is measured on unseen cases of the same difficulty.
+   knobs, new seed) joins TRAIN too, as a repair test (a new seed of a failed template is not independent
+   validation; `[data.adversary] twins`).
 
 Bounds: `minutes` (default 10) of wall clock, `rounds` A6 calls, and A6's call budget (`[budget] calls.a6`).
 A round starts only when an A6 reply plus one probe run still fits, and the A6 call's deadline is the loop's
@@ -213,6 +218,22 @@ training evidence only: nothing sent them back to an author.
 | Blocking | `_Run.block_defeats`, `fora.selection.feasibility_failures` (used by `selection.gates(direction=)`, `_Run.blocking_failures`, `_Run.enforce_blocking`), `[data.adversary] block` (default `"feasibility"`) | The user's open question, as a switch. Default: an A6 defeat with a planted witness that is a feasibility failure (empty, failed, timeout) becomes regression case `block-<name>`; a feasibility failure on any known-feasible regression case overrules a C1/C2 PASS or HOLD (REVISE, A2), fails the hard gate of every selection and release head-to-head (`fora.selection.gates`: known-feasible cases may not fail, miss an output or answer with empty decisions) and fails the C5 gate, because such a solver scores 0 on a feasible instance. Quality-only (gap) defeats stay TRAIN/VALIDATION evidence; `"all"` adds them as regression cases that never block on quality; `"none"` is the old behaviour. A regression case of unknown feasibility never blocks here (it could be infeasible and stall every candidate) |
 | Repair loop | `_Run.repair_failures`, `_Run.attribute`, `develop(start=, repair=)` | After A6's loop, the incumbent runs every known-feasible regression case. On a feasibility failure the owner is found by ablation: A4 when the failure disappears without the strengthening module (the module is excluded, recorded as a hypothesis with the witness), A3 when the frozen baseline passes (the A3 change is reverted to the baseline line; the cases are A3 training evidence), otherwise A1/A2 as A5's C2 review attributes. The C1/C2 loop then runs in repair mode from that candidate: owner routing, `same_failure_limit`, back to the model, and up to `[budget] repair_switches` (default 1) other methods. Every repaired candidate reruns all regression cases (C2 includes them, plus stress and the gate). A candidate that passes C2 and C5 becomes the new baseline and incumbent (the searches then start from it; the old ones stay in `verified`); otherwise the previous incumbent is restored and the failure is recorded in `unresolved`. Every routed attempt is recorded in `state.json` `repairs` (failing cases, sources, owner, checkpoint, decision) and the history (stage `repair`) |
 
+## Dataset hygiene (amendment P0·3)
+
+The amendment ([FrontierOR-Agent-Architecture-Modifications.md](FrontierOR-Agent-Architecture-Modifications.md),
+sections 3 and 5) separates development, ranking and final verification. Its dataset side:
+
+| Part | Code | Rule |
+|---|---|---|
+| Roles | `fora/suites.py` (table in its docstring), `_Run.a6_cases`, `a2_prompts.HIDDEN_KINDS`, `_Run.visible` | A6 output is always `train` (A2-A4 diagnostics); regression and C2 stress are A5's checks; only `validation` (70%) and `adversarial_validation` (30%) are scored; the C5 final suite verifies one frozen winner. Scored rows never reach an author |
+| Independent generators | `a5_checker.draw_suite` (`SUITES`, `CONSTRUCTIONS`), `instances.write_generator(construction=)` | Two A5 generators in fresh contexts: ordinary ("sample, then construct") and adversarial ("several planted solutions and decoys"), each repaired when it leaves a schema feature unexercised. Later draws run them on fresh seeds without a model call |
+| Suite store | `fora.suites.Store` (`state/suites/<slug>/store.json`, file-locked, shared by runs and tracks) | Canonical input hashes (key order, file name and integral floats ignored; a loose hash ignores list order), roles, generator version and construction family, seeds, knobs, limits, references (witness objectives), the checker's time and memory on each witness, features exercised, exposure history, disclosures, defective tests. `freeze` rejects unwitnessed, duplicate and previously seen inputs and empty suites |
+| Minimum sizes | `[data.suites]` | 3 ordinary and 2 adversarial verified cases (one spare knob each), 2 final cases (+ 1 typical). A short suite is recorded `sufficient: false` (the comparison holds); an empty or short final suite holds C5 |
+| Freeze, retire, disclose | `_Run.validation_cases`, `close_suites`, `sync_decisions`, `Store.available` | Suites are drawn in baseline step 1 and frozen after A6's TRAIN is registered; a suite is handed to one comparison, retired after it (or when a state.json `decisions` entry lists it), and only then are its feasibility failures copied into regression. A used, retired, bound or overlapping suite is never handed out again: the next comparison draws a fresh one |
+| Label check | `suites.honest`, `_Run.labelled` | A scored case survives only as a member of a frozen, unretired suite of its kind whose input was never seen in an unscored role |
+| Checker cost | `instances.timed_check`, `checker_allowance`, `[data] checker_share` | Every generated witness is judged by the published checker within half its 120 s and 4 GB (measured; recorded per case); a case above it is drawn once more at a smaller size, then dropped, never left for C5. A checker failure on a contender's answer later is a defective test (store `defects`; C5 holds), never a solver failure |
+| C5 | `_Run._release`, `_Run.final_stress`, `docker_gate.c5_cases`, `docker_gate.verdict` | See the C5 row of the checkpoint table |
+
 ## Section 4 · Independent checking
 
 | Design item | Code |
@@ -235,7 +256,7 @@ Checkpoint table:
 | C2 | C1 passed, a repair of a C2 failure, or the incumbent in a failure-driven repair | PASS: freeze, release (in a repair: the new baseline and incumbent after C5). REVISE (or HOLD with an A1/A2 finding, or a feasibility failure on a known-feasible regression case): routing below. HOLD without an owner: candidate held, next method. `evidence["disclosed"]` -> `a5.disclose` |
 | C3 | the proposed winner of the comparison without an A4 module | PASS and gain > `threshold`: promote. Otherwise rejected (recorded), next eligible candidate |
 | C4 | each A4 family left `open` by certification; a proposed winner with an A4 module | Family PASS -> `proved`; otherwise the module stays a hypothesis. Winner: as C3 |
-| C5 | every release (the baseline early, then each promoted winner) | A fresh sealed final stress set is drawn (`a5.final_stress`). PASS + gate (public natively, Docker replay of the public cases and of a sample of the final set, dependencies): write the release. Otherwise: baseline -> back to A2 (failed final-set cases disclosed as regression cases); promoted winner -> revert to the last verified version |
+| C5 | every release (the baseline early, then each promoted winner): one frozen candidate | A fresh final suite is drawn, frozen in the suite store and bound to the candidate. PASS + gate (public, regression and final cases natively; Docker replay of every public case, every required regression and the whole final suite; dependencies): write the release. Outcome `block` (a confirmed failure): baseline -> back to A2 (failed final-set cases disclosed as regression cases after the decision); promoted winner -> revert. Outcome `hold` (an empty or short final suite, Docker unavailable or failing to run, a test the checker cannot judge, an unmeasured public case, an A5 HOLD): the incumbent stays, nothing goes back to A2. C5 never ranks or reorders other candidates |
 
 C1/C2 routing (`_Run.develop`), from the owners of the review's confirmed findings (`_Run.owners`; not the
 feedback keys, since A5 writes feedback for both A1 and A2 at every C1):
@@ -548,8 +569,9 @@ the CPU, so the same `--concurrency` finishes about half as many problems at a t
    contexts do not cross-check each other's cases before search (deviation 4).
 2. **A6, within limits.** A6 is a separate role, but: (a) A5 does not review A6's generator or families
    (each case's feasibility rests on its planted witness and the published checker; coverage and difficulty
-   are measured, not reviewed); (b) VALIDATION comes from the same A6 generator as TRAIN, on other seeds and
-   knobs (distributional independence comes from A5's own generator for the sealed sets); (c) the adversarial
+   are measured, not reviewed); (b) since the amendment (P0·3) A6 makes training data only: the scored
+   validation suites come from A5's two own generators (independent role, context, prompt and construction
+   method); (c) the adversarial
    loop runs once per improve phase against the incumbent, not per candidate; (d) its feasibility defeats
    become blocking REGRESSION cases and trigger the failure-driven repair (`[data.adversary] block`); its
    quality-only defeats stay TRAIN and VALIDATION evidence; (e) C2 has no "weak tests -> A6" branch;
@@ -571,9 +593,9 @@ the CPU, so the same `--concurrency` finishes about half as many problems at a t
 8. **Time accounting.** Only time spent inside a phase counts against `compute_minutes` (there is no
    longer a wait between passes: each problem's phases run back to back).
 9. **Memory is written as events happen** (there is no "both tracks closed" moment in one track).
-10. **Docker replay covers the public cases and a sample of the fresh final stress set** (`[run]
-    docker_stress`, default 2 cases; `docker_gate.pick`: cases that passed natively, most optional features
-    first, then the fastest native runs). Each case keeps its time limit: on this Mac the amd64 image runs
+10. **Docker replay covers every public case, every required regression case and the whole fresh final
+    suite** (`[run] docker_stress` and `docker_regressions`, default "all"; a number caps them, chosen by
+    `docker_gate.pick`: cases that passed natively, most optional features first, then the fastest native runs). Each case keeps its time limit: on this Mac the amd64 image runs
     under emulation, so the replay judges correctness only, and a stress-case TIMEOUT under emulation is
     recorded but does not block (it does on a native amd64 host); a crash, memory kill, missing, invalid or
     infeasible answer blocks. The checker container has the same 4 GB cap and, under emulation, was killed
