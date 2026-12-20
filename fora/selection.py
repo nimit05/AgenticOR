@@ -16,7 +16,10 @@ Order of a decision (head_to_head):
      takes `seed`), the execution order alternating by round. Times are the engine's wall time of the whole
      process (startup, imports, output, exit). A row the host slept through, a runner that failed or a missing
      row is retried for EVERY contender under identical limits (`retries`); still incomplete: HOLD (never
-     compare different denominators).
+     compare different denominators). Every attempt is kept, append-only (issue 05): the quality averages use the
+     matched attempt every contender ran, the failure checks every valid observation, so a retry never erases a
+     measured failure; host sleep, an unavailable runner, a missing row and a checker error are infrastructure
+     failures, retried and then held, never counted against the solver.
   3. Hard gates (feasibility first), every case of every kind: an invalid answer, crash, timeout, missing or
      oversized output, or empty decisions on a case known to be feasible blocks the contender; inconsistent
      feasibility across repeats blocks; less than `min_margin` of the limit left on any timed run blocks. A
@@ -70,6 +73,26 @@ def measured(row: RunResult) -> bool:
     HOST_SLEPT), and an answer the published checker could not judge (CHECKER_ERROR: a defective test, never the
     solver's failure; amendment section 4: replace the test or hold)."""
     return row.measured and row.status != CHECKER_ERROR
+
+
+# The cause of one attempt (issue 05): a measured answer, a measured failure of the SOLVER (it blocks, whatever a
+# later retry shows), or an INFRASTRUCTURE failure (no measurement of the solver at all: retried, then the decision
+# holds; it never penalizes the solver).
+OK_ATTEMPT, SOLVER_FAILURE, INFRASTRUCTURE = "ok", "solver", "infrastructure"
+
+
+def cause(row: RunResult) -> tuple[str, str]:
+    """(class, detail) of one attempt: ("ok", "ok"); ("solver", its status: crash, timeout, memory, no or invalid or
+    oversized output, an answer the checker rejected); ("infrastructure", what was missing: "host sleep", "runner
+    unavailable", "missing measurement", "checker error (defective test)")."""
+    if row.status == CHECKER_ERROR:
+        return INFRASTRUCTURE, "checker error (defective test)"
+    if not row.measured:
+        text = str(row.message or "")
+        detail = ("runner unavailable" if "runner unavailable" in text else
+                  "missing measurement" if "missing measurement" in text else "host sleep")
+        return INFRASTRUCTURE, detail
+    return (OK_ATTEMPT, OK_ATTEMPT) if row.ok else (SOLVER_FAILURE, str(row.status))
 # Decision outcomes
 PROMOTE, KEEP, HOLD, FIRST, UNRESOLVED = "promote", "keep", "hold", "first", "unresolved"
 FALLBACK = "fallback"  # no eligible incumbent and nothing qualifies: the best available solver by the fallback criteria
@@ -325,26 +348,44 @@ def measure(names: list[str], cases: list[Case], repeat: list[Case], run: Callab
     every case; rounds 1..`rounds`: the repeat subset, with seed k for a contender whose solve() takes one. The
     order of the contenders alternates by round. Rows not measured (host slept, runner failed, row missing, an
     answer the published checker could not judge) are rerun for EVERY contender under identical limits and seeds,
-    up to `retries` times. Returns {"runs": {name:
-    [Report per round]}, "order": [[names]], "retried": [...], "incomplete": [[round, case], ...]}."""
+    up to `retries` times.
+
+    Two views of the same evidence (issue 05). "runs" holds, per contender and round, the MATCHED attempt of each
+    case (the latest attempt, which every contender ran): the quality averages use it, so no two contenders are ever
+    compared on different denominators. "observed" holds every Report in the order it was produced, and "attempts"
+    an append-only row per attempt (contender, round, attempt, case, status, cause): a retry never replaces an
+    earlier measured failure there, so the failure checks (gates, the incumbent's suspension, the fallback ranking)
+    see every valid observation. An infrastructure failure (host sleep, unavailable runner, missing row, checker
+    error) is retried and then held, never counted against the solver.
+
+    Returns {"runs": {name: [Report per round]}, "observed": {name: [Report, ...]}, "attempts": [...], "order":
+    [[names]], "retried": [...], "incomplete": [[round, case], ...], "superseded": [solver failures a retry
+    re-measured]}."""
     seeded = seeded or {}
     schedule = [(0, list(cases), None)] + [(k, list(repeat), k) for k in range(1, rounds + 1) if repeat]
     runs: dict[str, list[Report]] = {n: [] for n in names}
+    observed: dict[str, list[Report]] = {n: [] for n in names}
+    attempts: list[dict] = []
     order: list[list[str]] = []
 
-    def one(name: str, batch: list[Case], seed: int | None, tag: str) -> Report:
+    def one(name: str, batch: list[Case], seed: int | None, tag: str, k: int, attempt: int) -> Report:
         try:
-            report = run(name, batch, tag, seed if seeded.get(name) else None)
+            report = _complete(run(name, batch, tag, seed if seeded.get(name) else None), batch)
         except Exception as error:  # noqa: BLE001 - an unavailable runner is a missing measurement, never a failure
-            return Report([_unmeasured(c, f"runner unavailable: {type(error).__name__}: {str(error)[:200]}")
-                           for c in batch])
-        return _complete(report, batch)
+            report = Report([_unmeasured(c, f"runner unavailable: {type(error).__name__}: {str(error)[:200]}")
+                             for c in batch])
+        observed[name].append(report)  # append-only: nothing below ever removes or rewrites an observation
+        for r in report.results:
+            klass, detail = cause(r)
+            attempts.append({"contender": name, "round": k, "attempt": attempt, "case": r.case, "status": r.status,
+                             "cause": klass, "detail": detail, "seconds": round(float(r.seconds or 0.0), 3)})
+        return report
 
     for k, batch, seed in schedule:
         turn = list(names) if k % 2 == 0 else list(reversed(names))
         order.append(turn)
         tag = label if k == 0 else f"{label}-repeat-{k}"
-        reports = {n: one(n, batch, seed, tag) for n in turn}
+        reports = {n: one(n, batch, seed, tag, k, 0) for n in turn}
         for n in names:
             runs[n].append(reports[n])
     retried = []
@@ -359,13 +400,17 @@ def measure(names: list[str], cases: list[Case], repeat: list[Case], run: Callab
         for k, batch, seed in todo:
             turn = list(names) if (k + attempt) % 2 == 0 else list(reversed(names))
             tag = (label if k == 0 else f"{label}-repeat-{k}") + f"-retry-{attempt}"
-            fresh = {n: {r.case: r for r in one(n, batch, seed, tag).results} for n in turn}
-            for n in names:
+            fresh = {n: {r.case: r for r in one(n, batch, seed, tag, k, attempt).results} for n in turn}
+            for n in names:  # the matched view moves to the attempt every contender ran; "observed" keeps both
                 runs[n][k] = Report([fresh[n].get(r.case, r) for r in runs[n][k].results])
             retried.append({"round": k, "cases": [c.name for c in batch], "attempt": attempt})
     incomplete = sorted({(k, r.case) for n in names for k, rep in enumerate(runs[n]) for r in rep.results
                          if not measured(r)})
-    return {"runs": runs, "order": order, "retried": retried, "incomplete": [list(x) for x in incomplete]}
+    matched = {(n, k, r.case): r.status for n in names for k, rep in enumerate(runs[n]) for r in rep.results}
+    superseded = [a for a in attempts if a["cause"] == SOLVER_FAILURE
+                  and matched.get((a["contender"], a["round"], a["case"])) != a["status"]]
+    return {"runs": runs, "observed": observed, "attempts": attempts, "order": order, "retried": retried,
+            "incomplete": [list(x) for x in incomplete], "superseded": superseded}
 
 
 # ---------------------------------------------------------------------------------------------- scoring
@@ -389,10 +434,14 @@ def combine(values: dict[str, float | None], weights: dict) -> tuple[float, dict
     return sum(applied[g] * values[g] for g in applied), applied
 
 
-def profile(runs: list[Report], cases: list[Case], plan_: dict, direction: str, policy: Policy) -> dict:
+def profile(runs: list[Report], cases: list[Case], plan_: dict, direction: str, policy: Policy,
+            observed: list[Report] | None = None) -> dict:
     """One contender's evidence: per scored case the mean score over its measured runs (failures 0) and the
     range across them; per group the mean over its cases and the noise (half the largest range); Q; the worst
-    scored case; the runtime margin over every timed run; failure, timeout and unmeasured counts."""
+    scored case; the runtime margin over every timed run; failure, timeout and unmeasured counts. `runs` are the
+    matched attempts (quality); `observed`, when given, every attempt (the failure and timeout counts and the
+    runtime margin: a retry never hides an earlier measured failure)."""
+    seen = rows_by_case(observed) if observed is not None else rows_by_case(runs)
     by_case = rows_by_case(runs)
     refs, groups = plan_["references"], plan_["groups"]
     per_case: dict[str, dict] = {}
@@ -413,8 +462,8 @@ def profile(runs: list[Report], cases: list[Case], plan_: dict, direction: str, 
         means[g] = sum(e["score"] for e in members) / len(members) if members else None
         noise[g] = 0.5 * max((e["range"] for e in members), default=0.0)
     combined, applied = combine(means, policy.weights)
-    shares = [min(r.seconds / r.limit, 1.0) for rows in by_case.values() for r in rows if measured(r) and r.ok and r.limit]
-    peaks = [r.peak_mb for rows in by_case.values() for r in rows if r.peak_mb is not None]
+    shares = [min(r.seconds / r.limit, 1.0) for rows in seen.values() for r in rows if measured(r) and r.ok and r.limit]
+    peaks = [r.peak_mb for rows in seen.values() for r in rows if r.peak_mb is not None]
     scored_values = [e["score"] for e in per_case.values() if "score" in e]
     return {
         "Q": round(combined, 6), "mean": round(combined, 6),
@@ -427,9 +476,10 @@ def profile(runs: list[Report], cases: list[Case], plan_: dict, direction: str, 
         "spread": round(max(noise.values()) * 2, 6),
         "seconds": round(sum(r.seconds for rows in by_case.values() for r in rows if measured(r) and r.ok), 1),
         "peak_mb": max(peaks) if peaks else None,
-        "failures": sum(1 for rows in by_case.values() if any(measured(r) and not r.ok for r in rows)),
-        "timeouts": sum(1 for rows in by_case.values() for r in rows if r.status == TIMEOUT),
+        "failures": sum(1 for rows in seen.values() if any(measured(r) and not r.ok for r in rows)),
+        "timeouts": sum(1 for rows in seen.values() for r in rows if r.status == TIMEOUT),
         "unmeasured": sum(1 for rows in by_case.values() for r in rows if not measured(r)),
+        "infrastructure": sum(1 for rows in seen.values() for r in rows if not measured(r)),
         "per_case": per_case,
     }
 
@@ -664,41 +714,51 @@ def head_to_head(names: list[str], cases: list[Case], run: Callable, *, incumben
     `run(name, cases, label, seed)` -> Report. Nothing runs when the plan holds. Returns decide()'s result plus
     "plan", "runs", "profiles", "blockers", "measurement" and "incumbent_failures"."""
     plan_ = plan(cases, policy)
-    base = {"plan": plan_, "runs": {}, "profiles": {}, "blockers": {}, "measurement": {}, "incumbent_failures": []}
+    base = {"plan": plan_, "runs": {}, "observed": {}, "profiles": {}, "blockers": {}, "measurement": {},
+            "incumbent_failures": []}
     if plan_["hold"]:
         return decide({}, {}, incumbent=incumbent, plan_=plan_, policy=policy) | base
     rounds = policy.repeats if rounds is None else rounds
     measurement = measure(list(names), cases, plan_["repeat"], run, rounds=rounds if plan_["repeat"] else 0,
                        retries=policy.retries, seeded=seeded, label=label)
-    runs = measurement["runs"]
+    runs = measurement["runs"]  # matched attempts: quality
+    observed = measurement["observed"]  # every attempt: failures (a retry never erases a measured failure)
     required = required_feasible(cases) | set(known_feasible)
     failures = []
-    if incumbent in runs:  # the incumbent's own feasibility: only cases feasible independently of it
+    if incumbent in observed:  # the incumbent's own feasibility: only cases feasible independently of it
         own = required_feasible(cases, strict=True)
-        failures = sorted(set(feasibility_failures(runs[incumbent], cases, known_feasible=own, direction=direction))
-                          | {r.case for rep in runs[incumbent] for r in rep.results
+        failures = sorted(set(feasibility_failures(observed[incumbent], cases, known_feasible=own, direction=direction))
+                          | {r.case for rep in observed[incumbent] for r in rep.results
                              if measured(r) and not r.ok and r.case in own})
     solved = set()
-    if incumbent in runs and not failures:  # a case the incumbent solves is feasible: a challenger failing it is blocked
-        solved = {r.case for rep in runs[incumbent] for r in rep.results if r.ok}
-    blockers = {n: ([] if n == incumbent else gates(runs[n], cases, known_feasible=required | solved, sealed=set(sealed),
-                                                     policy=policy, direction=direction))
+    if incumbent in observed and not failures:  # a case the incumbent solves is feasible: a challenger failing it is blocked
+        solved = {r.case for rep in observed[incumbent] for r in rep.results if r.ok}
+    blockers = {n: ([] if n == incumbent else gates(observed[n], cases, known_feasible=required | solved,
+                                                     sealed=set(sealed), policy=policy, direction=direction))
                 + list((extra_blockers or {}).get(n) or []) for n in names}
-    profiles = {n: profile(runs[n], cases, plan_, direction, policy) for n in names}
+    profiles = {n: profile(runs[n], cases, plan_, direction, policy, observed=observed[n]) for n in names}
     decision = decide(profiles, blockers, incumbent=incumbent, plan_=plan_, policy=policy,
                       incomplete=measurement["incomplete"], incumbent_failures=failures, sealed=set(sealed))
     if decision["outcome"] == UNRESOLVED and runs:  # decision 3: never unresolved while a contender ran
         from fora import fallback
 
-        ranked = [r for r in fallback.from_decision({"runs": runs, "profiles": profiles}, cases, direction=direction,
-                                                    known_feasible=required, sealed=set(sealed))]
+        ranked = [r for r in fallback.from_decision({"runs": observed, "profiles": profiles}, cases,
+                                                    direction=direction, known_feasible=required, sealed=set(sealed))]
         best = ranked[0]
         decision = decision | {"outcome": FALLBACK, "winner": best["name"], "fallback": ranked,
                                "why": f"{decision['why']}; FALLBACK: {best['name']} ({best['tier']}: "
                                       + ("; ".join(best["unresolved"]) or "no unresolved failure") + ")"}
-    return decision | {"plan": plan_, "runs": runs, "profiles": profiles, "blockers": blockers,
+    shown = set(sealed)
+    attempts = [a | {"case": "a sealed case" if a["case"] in shown else a["case"]} for a in measurement["attempts"]]
+    superseded = [a | {"case": "a sealed case" if a["case"] in shown else a["case"]} for a in measurement["superseded"]]
+    infra: dict[str, int] = {}
+    for a in measurement["attempts"]:
+        if a["cause"] == INFRASTRUCTURE:
+            infra[a["detail"]] = infra.get(a["detail"], 0) + 1
+    return decision | {"plan": plan_, "runs": runs, "observed": observed, "profiles": profiles, "blockers": blockers,
                        "incumbent_failures": failures,
-                       "measurement": {k: measurement[k] for k in ("order", "retried", "incomplete")}}
+                       "measurement": {k: measurement[k] for k in ("order", "retried", "incomplete")}
+                       | {"attempts": attempts, "superseded": superseded, "infrastructure": infra}}
 
 
 def record(decision: dict, *, kind: str, contenders: dict[str, str], incumbent: str | None, cases: list[Case],

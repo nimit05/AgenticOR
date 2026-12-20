@@ -541,11 +541,12 @@ class _Run:
 
         measured = selection.measure(list(texts), cases, [], measure, rounds=0, retries=policy.retries, label="fallback")
         runs = measured["runs"]
-        profiles = {n: selection.profile(runs[n], cases, plan, self.p.direction, policy) for n in runs}
+        profiles = {n: selection.profile(runs[n], cases, plan, self.p.direction, policy, observed=measured["observed"][n])
+                    for n in runs}
         known = selection.required_feasible(cases)
         rows = []
         for c in pool:
-            row = fallbacks.row_of(c["name"], runs[c["name"]], cases, direction=self.p.direction,
+            row = fallbacks.row_of(c["name"], measured["observed"][c["name"]], cases, direction=self.p.direction,
                                    profile=profiles.get(c["name"]), known_feasible=known, sealed=sealed,
                                    sha256=c["sha256"])
             rows.append(row | {"source": c["source"], "candidate": c.get("candidate"), "origin": c.get("origin")})
