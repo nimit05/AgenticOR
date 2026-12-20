@@ -338,7 +338,11 @@ candidates enter, instead of only the best one. In A3/A4's evaluator (`fora/evol
 runs on the job's smallest cases at reduced limits against the seed's screen run; a screened-out child gets
 half its paired screen score as fitness (below every program that ran in full without failing) with the
 reason and any crash output as artifacts. The screen is skipped where it would not save at least 40% of the
-time (e.g. 5-second limits). When there is no challenger at all, the anchor is not rerun.
+time (e.g. 5-second limits). When there is no challenger at all, the anchor is not rerun. The time reserved
+for the comparison before the searches, and its stage checks, use 1.5 x the frozen baseline's measured time
+per case in the reference run (capped at the limit; the limit where unmeasured), not every case at its full
+limit: a solver that stops in a second no longer leaves its search without a window, and a slower challenger
+is skipped by the stage check rather than waited for past the deadline.
 
 **Release management (20)** (`fora/release.py`):
 
