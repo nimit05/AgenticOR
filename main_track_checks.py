@@ -56,6 +56,32 @@ ACCOUNT = {
 
 
 class WeeklyBudgetTests(unittest.TestCase):
+    def test_december_fifteen_point_increase_expires_without_transferring(self):
+        self.clock.return_value = budget.DEC22_RESET - 3600
+        path = self.root / "codex-weekly.json"
+        saved = {
+            "account": "user",
+            "reset": budget.DEC22_RESET,
+            "start": 4,
+            "peak": 24,
+            "extra_points": 10,
+            "overlap": {"base": 22, "peak": 2},
+        }
+        path.write_text(json.dumps(saved))
+        self.meter.return_value = ("user", 2, budget.DEC27_RESET)
+        for _ in range(2):
+            self.assertEqual(
+                budget._snapshot(extra_points=25), (24, 39, budget.DEC22_RESET)
+            )
+        with self.assertRaises(budget.BudgetStop):
+            budget._snapshot(extra_points=30)
+        self.meter.return_value = ("user", 17, budget.DEC27_RESET)
+        with self.assertRaises(budget.BudgetStop), budget.guard(self.url):
+            self.fail()
+        self.clock.return_value = budget.DEC22_RESET + 1
+        self.assertEqual(budget._snapshot(), (17, 10, budget.DEC27_RESET))
+        self.assertEqual(json.loads(path.read_bytes())["extra_points"], 0)
+
     def test_early_december_change_charges_both_windows(self):
         self.clock.return_value = budget.DEC22_RESET - 1000
         path = self.root / "codex-weekly.json"

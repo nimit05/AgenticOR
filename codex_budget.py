@@ -116,7 +116,7 @@ def _snapshot(*, initialize=False, extra_points=None):
                 base = overlap["base"]
                 if (
                     saved["start"] != 4
-                    or saved.get("extra_points") not in (10, 15)
+                    or saved.get("extra_points") not in (10, 15, 25)
                     or not 22 <= base <= saved["peak"] <= 100
                     or not 0 <= overlap["peak"] <= 100
                     or min(100, base + overlap["peak"]) != saved["peak"]
@@ -130,7 +130,8 @@ def _snapshot(*, initialize=False, extra_points=None):
                     extra = saved["extra_points"]
                     if extra_points is not None and not (
                         extra_points == extra
-                        or (extra_points == 15 and 24 <= used < 29)
+                        or (extra == 10 and extra_points == 15 and 24 <= used < 29)
+                        or (extra == 10 and extra_points == 25 and 24 <= used < 39)
                     ):
                         raise BudgetStop("Outside approved December extension")
                 else:
@@ -174,7 +175,11 @@ def _snapshot(*, initialize=False, extra_points=None):
         cutoff = min(start + WEEKLY_POINTS + extra, 100)
         if overlap is not None:
             record["overlap"] = overlap
-            cutoff = min(cutoff, overlap["base"] + WEEKLY_POINTS)
+            # The new 15-point authorization replaces the unused five points.
+            # It expires at DEC22_RESET. Retain the full second-window peak
+            # even if it already exceeds that window's normal 10% ceiling.
+            if extra != 25:
+                cutoff = min(cutoff, overlap["base"] + WEEKLY_POINTS)
         with tempfile.NamedTemporaryFile(mode="w", dir=STATE_DIR, delete=False) as temp:
             json.dump(record, temp)
         os.replace(temp.name, path)
