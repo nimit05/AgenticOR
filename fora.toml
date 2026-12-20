@@ -87,3 +87,26 @@ workers = 2          # concurrent case runs per problem
 literature = true    # A1's literature stage builds the dossier (settings in [literature])
 docker = true        # C5 replays the exact package in the official image
 docker_stress = 2    # C5 also replays this many sealed final-stress cases in Docker (0: public cases only)
+
+[tracks]
+# Parallel cross-model tracks (design section 2; fora/tracks.py). Off by default: `python -m fora.run --tracks`
+# (or --set tracks.enabled=true) runs every track below for each problem, each in its own run folder
+# runs/<slug>/<run id>/<track>/ with the full [budget], then the cross-track verification in .../cross/.
+# A track replaces the model lists of the author roles (a1..a4, a6, generator, literature) with `authors` and
+# A5's with `checker` (tried in order: retry, then the next model of the list; the two lists may not share a
+# model). `models = { a3 = [...] }` overrides single roles of a track.
+enabled = false
+order = ["opus-author", "gpt-author"]
+cross_reviewer = "other-track"  # who re-checks each finalist: "other-track" (the other track's A5 model and kit)
+                                # or "opposite" (the model opposite its authors, with the other track's kit)
+cross_stress = 2                # fresh sealed cases drawn from EACH track's A5 generator for the head-to-head
+cross_minutes = 40              # wall clock of the cross-track step per problem (evaluations, reviews, release)
+cross_calls = 6                 # a5 model calls per cross review (critique and its re-asks, audits, minimization)
+
+[tracks.opus-author]
+authors = ["claude-opus-5-5"]
+checker = ["gpt-6.3-astra", "gpt-6.2-sol"]
+
+[tracks.gpt-author]
+authors = ["gpt-6.3-astra", "gpt-6.2-sol"]
+checker = ["claude-opus-5-5"]
