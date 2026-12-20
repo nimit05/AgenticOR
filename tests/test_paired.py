@@ -587,16 +587,76 @@ class IndependenceTests(unittest.TestCase):
         missing_audit = dict(rec, audit={"decision": a5_audit.UNAVAILABLE})
         self.assertTrue(any("audit" in r for r in paired.check_nominee(
             h.run_dir / "gpt-author", nominee, pin=h.pin, settings=settings, track_rec=missing_audit)))
-        # a confirmed defect is recorded with the nominee ("hold-missing", the default) or holds it ("hold")
+        # decision 1: a confirmed defect holds the nominee by default ("hold") until A5's tests are corrected;
+        # "hold-missing" only records it with the nominee
+        self.assertEqual(settings.paired.get("audit"), "hold")
         failed_audit = dict(rec, audit={"decision": "REVISE", "confirmed": 1})
+        held = paired.check_nominee(h.run_dir / "gpt-author", nominee, pin=h.pin, settings=settings,
+                                    track_rec=failed_audit)
+        self.assertTrue(any("audit confirmed" in r and "until A5's tests are corrected" in r for r in held), held)
+        corrected = dict(rec, audit={"decision": PASS, "audit_decision": "REVISE", "confirmed": 1, "corrected": True})
         self.assertEqual(paired.check_nominee(h.run_dir / "gpt-author", nominee, pin=h.pin, settings=settings,
+                                              track_rec=corrected), [])
+        overrides["paired"] = {"audit": "hold-missing"}
+        lenient = tracks._load(overrides, "gpt-author", h.tmp)
+        self.assertEqual(paired.check_nominee(h.run_dir / "gpt-author", nominee, pin=h.pin, settings=lenient,
                                               track_rec=failed_audit), [])
-        overrides["paired"] = {"audit": "hold"}
-        strict = tracks._load(overrides, "gpt-author", h.tmp)
+        overrides["paired"] = {}  # no setting at all: the code default is "hold" too
+        bare = tracks._load(overrides, "gpt-author", h.tmp)
+        bare.extra["paired"] = {k: v for k, v in bare.paired.items() if k != "audit"}
         self.assertTrue(any("audit confirmed" in r for r in paired.check_nominee(
-            h.run_dir / "gpt-author", nominee, pin=h.pin, settings=strict, track_rec=failed_audit)))
+            h.run_dir / "gpt-author", nominee, pin=h.pin, settings=bare, track_rec=failed_audit)))
         self.assertTrue(record["shortlist"])
         self.assertTrue(all(s["tests_audit"]["decision"] == PASS for s in record["shortlist"]))
+
+
+class AuditHoldTests(unittest.TestCase):
+    """Decision 1 in a paired run: "hold" is the default; a confirmed defect in A5's tests holds the track's nominees
+    until the tests are corrected (a5_audit.correct), and a correction lifts the hold."""
+
+    CONFIRMED = {"decision": "REVISE", "confirmed": [{"target": "verifier", "problem": "capacity not checked"}],
+                 "hypotheses": [], "summary": "one defect"}
+
+    def run_with(self, corrected: bool) -> tuple[Paired, dict]:
+        h = Paired(self)
+        h.seed_incumbent("inc")
+        h.values = {"inc-h": 11.0}
+        fixes = []
+
+        def correct(problem, kit, result, ctx, *, out_dir):
+            fixes.append(ctx.run_dir.name)
+            return {"corrected": corrected, "kit": replace(kit, notes="corrected") if corrected else kit,
+                    "fixed": ["verifier"] if corrected else [], "still": [] if corrected else [{"target": "verifier"}],
+                    "why": "corrected" if corrected else "still disagrees"}
+
+        def audit(problem, kit, ctx, *, out_dir):
+            ctx.ask("audit", [{"role": "user", "content": "audit"}])  # the opposite model answers (independent)
+            return dict(self.CONFIRMED)
+
+        with mock.patch.object(a5_audit, "audit", side_effect=audit), \
+                mock.patch.object(a5_audit, "correct", side_effect=correct):
+            record = h.run()
+        self.assertEqual(sorted(fixes), sorted(NAMES))  # A5 of each track was asked to correct its tests
+        return h, record
+
+    def test_an_uncorrected_defect_holds_every_nominee_of_the_track(self):
+        h, record = self.run_with(corrected=False)
+        for name in NAMES:
+            audit = h.state(name)["paired"]["audit"]
+            self.assertEqual((audit["mode"], audit["decision"], audit["correction"]["corrected"]), ("hold", "REVISE", False))
+        self.assertEqual(record["shortlist"], [])
+        self.assertTrue(record["held"])
+        self.assertTrue(all(any("until A5's tests are corrected" in r for r in e["why"]) for e in record["held"]))
+
+    def test_corrected_tests_lift_the_hold(self):
+        h, record = self.run_with(corrected=True)
+        for name in NAMES:
+            audit = h.state(name)["paired"]["audit"]
+            self.assertEqual((audit["decision"], audit["audit_decision"], audit["corrected"]), (PASS, "REVISE", True))
+            self.assertEqual(coordinator.Kit.from_dict(json.loads((h.run_dir / name / coordinator.KIT).read_text())).notes,
+                             "corrected")
+        self.assertTrue(record["shortlist"])
+        self.assertFalse([e for e in record["held"] if any("audit" in r for r in e["why"])])
 
 
 class AuditTests(unittest.TestCase):
@@ -639,6 +699,49 @@ class AuditTests(unittest.TestCase):
         self.assertEqual(sorted(f["target"] for f in result["confirmed"]), ["tiny", "verifier"])
         self.assertEqual([f["target"] for f in result["hypotheses"]], ["invariant"])
         self.assertTrue((self.tmp / "audit" / "audit.json").is_file())
+
+    DEFECTS = {"decision": "REVISE", "summary": "two defects", "findings": [
+        {"target": "tiny", "name": "tiny-1", "requirement": "maximize value", "problem": "the optimum is 10",
+         "instance": None, "solution": {"objective_value": 10.0, "chosen": [1, 2]}, "feasible": True, "objective": 10},
+        {"target": "verifier", "name": "", "requirement": "capacity", "problem": "capacity is not checked",
+         "instance": {"capacity": 5, "items": [{"id": 0, "weight": 6, "value": 6}]},
+         "solution": {"objective_value": 6.0, "chosen": [0]}, "feasible": False, "objective": None}]}
+    FIXED = ("def verify(instance, solution):\n"
+             "    items = {it['id']: it for it in instance['items']}\n"
+             "    chosen = solution.get('chosen') or []\n"
+             "    weight = sum(items[c]['weight'] for c in chosen)\n"
+             "    value = float(sum(items[c]['value'] for c in chosen))\n"
+             "    ok = weight <= instance['capacity']\n"
+             "    return {'feasible': ok, 'objective': value if ok else None, 'violations': [] if ok else ['capacity']}\n")
+
+    def scripted(self, replies: dict) -> Context:
+        llm.set_responder(lambda role, messages, model: replies[role.split(":")[0]])
+        settings = config.load(overrides={"run": {"literature": False}})
+        return Context(run_dir=self.tmp, settings=settings, python=algo_python(), budget=Budget({"audit": 2, "a5": 2}),
+                       log=lambda m: None)
+
+    def test_a_confirmed_defect_is_corrected_by_a5_and_reproduced_again(self):
+        """Decision 1: the hold lasts until the tests are corrected. A5 corrects its verifier (adopted only when it
+        agrees with the published checker); the refuted tiny expectation is corrected from the checker's verdict."""
+        ctx = self.scripted({"audit": as_json(self.DEFECTS), "a5": "```python\n" + self.FIXED + "```"})
+        result = a5_audit.audit(self.problem, self.kit, ctx, out_dir=self.tmp / "audit")
+        self.assertEqual(len(result["confirmed"]), 2)
+        fixed = a5_audit.correct(self.problem, self.kit, result, ctx, out_dir=self.tmp / "audit" / "correction")
+        self.assertTrue(fixed["corrected"], fixed)
+        self.assertEqual(fixed["still"], [])
+        self.assertEqual(fixed["kit"].verifier, self.FIXED)
+        tiny = fixed["kit"].tiny[0].expected
+        self.assertEqual((tiny["feasible"], tiny["objective"], tiny["best_known"]), (True, None, 10.0))
+        self.assertEqual(self.kit.verifier.count("weight"), 0)  # the input kit is never edited in place
+
+    def test_a_correction_that_still_disagrees_keeps_the_hold(self):
+        wrong = "```python\n" + self.kit.verifier + "```"  # A5 returns the same verifier: it still disagrees
+        ctx = self.scripted({"audit": as_json(self.DEFECTS), "a5": wrong})
+        result = a5_audit.audit(self.problem, self.kit, ctx, out_dir=self.tmp / "audit")
+        fixed = a5_audit.correct(self.problem, self.kit, result, ctx, out_dir=self.tmp / "audit" / "correction")
+        self.assertFalse(fixed["corrected"])
+        self.assertEqual([f["target"] for f in fixed["still"]], ["verifier"])
+        self.assertIn("still disagrees", fixed["why"])
 
     def test_an_unreproduced_claim_is_a_hypothesis_and_a_silent_auditor_is_missing(self):
         reply = as_json({"decision": "REVISE", "summary": "", "findings": [

@@ -92,6 +92,7 @@ MISSING = frozenset({CRASH, TIMEOUT, MEMORY, NO_OUTPUT, INVALID_JSON, TOO_LARGE}
 REVIEW_TRIES = 2
 SEARCH_MIN_S = 120  # a search window shorter than this is not worth starting
 DECISION_ALLOWANCE_S = 600  # certification, integration and reviews after the searches
+AUDIT_DEFAULT = "hold"  # [paired] audit: a confirmed defect in A5's tests holds the track's nominees until corrected
 # Knob levels of the harder TRAIN cases made after a flat A3 search (fora.toml [plateau] harder overrides).
 # Size levels stay below 1.0: a generator may reject SIZE_MAX ** 1.0 after rounding (seen live: 166.667).
 HARDER = [{"size": 0.75, "density": 0.8, "tightness": 0.95, "hardness": 0.9, "features": "all"},
@@ -1581,9 +1582,12 @@ class _Run:
     def test_audit(self) -> None:
         """The opposite-model audit of A5's test logic (fora.agents.a5_audit): once per track, in a fresh context of
         the model opposite A5 (role "audit"). Recorded in state "paired" "audit" with its binding; [paired] audit
-        decides what a confirmed defect or a missing audit does to the track's nominees (fora.paired.finalize)."""
+        decides what a confirmed defect or a missing audit does to the track's nominees (fora.paired.finalize). Under
+        "hold" (the default) a confirmed defect holds them UNTIL A5's tests are corrected: a5_audit.correct (A5 corrects
+        its verifier once; refuted tiny expectations are corrected from the checker's verdict); the corrected kit is
+        adopted and the audit counts as passed only when no confirmed finding still reproduces."""
         rec = self.st.setdefault("paired", {})
-        mode = str(self.ctx.settings.paired.get("audit", "hold-missing")).lower()
+        mode = str(self.ctx.settings.paired.get("audit", AUDIT_DEFAULT)).lower()
         if mode == "off" or rec.get("audit"):
             return
         kit = self.kit
@@ -1604,6 +1608,17 @@ class _Run:
         decision = result.get("decision")
         if decision != a5_audit.UNAVAILABLE and not independent:
             decision = a5_audit.UNAVAILABLE
+        correction = None
+        if decision == REVISE and mode == "hold" and result.get("confirmed"):
+            try:
+                correction = a5_audit.correct(self.p, kit, result, self.ctx, out_dir=self.ctx.run_dir / "audit" / "correction")
+            except BudgetExceeded:
+                raise
+            except Exception as error:  # noqa: BLE001 - uncorrected: the nominees stay held
+                correction = {"corrected": False, "why": f"{type(error).__name__}: {str(error)[:300]}"}
+            if correction.get("corrected") and correction.get("kit") is not None:
+                self.set_kit(correction["kit"])
+                self.event("audit", "A5's tests corrected", why=correction.get("why") or "")
         folder = self.ctx.run_dir / "reviews"
         record = self._reserve(folder, "AUDIT")
         record.write_text(json.dumps(result, indent=2, default=str))
@@ -1615,6 +1630,10 @@ class _Run:
         rec["audit"] = {"decision": decision, "mode": mode, "record": binding["record"], "auditor": auditor,
                         "a5": checker, "independent": independent, "confirmed": len(result.get("confirmed") or []),
                         "hypotheses": len(result.get("hypotheses") or []), "error": result.get("error")}
+        if correction is not None:
+            rec["audit"]["correction"] = {k: correction.get(k) for k in ("corrected", "fixed", "still", "why")}
+            if correction.get("corrected"):  # the tests were corrected: the audit no longer holds the nominees
+                rec["audit"] |= {"decision": PASS, "audit_decision": decision, "corrected": True}
         self.event("audit", "A5's tests audited", why=f"{decision} by {auditor or 'nobody'}: "
                    f"{rec['audit']['confirmed']} confirmed, {rec['audit']['hypotheses']} hypothesis(es)")
 

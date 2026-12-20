@@ -61,6 +61,7 @@ PINNED = "pinned"
 CONTROL = "control"
 LINES = ("incumbent", "fresh")
 SHORT = {"opus-author": "O", "gpt-author": "G"}
+AUDIT_DEFAULT = "hold"  # [paired] audit (decision 1): a confirmed defect in A5's tests holds the nominees until corrected
 
 
 def _now() -> float:
@@ -315,12 +316,14 @@ def check_nominee(track_dir: Path, nominee: dict, *, pin: dict, settings, track_
         why = _independence(binding, pin["experiment"]["pair"], config.family(authors[0]) if authors else None)
         if why:
             reasons.append(why)
-    mode = str(settings.paired.get("audit", "hold-missing")).lower()
+    mode = str(settings.paired.get("audit", AUDIT_DEFAULT)).lower()
     audit = track_rec.get("audit") or {}
     if mode in ("hold", "hold-missing") and audit.get("decision") not in (PASS, "REVISE"):
         reasons.append(f"the audit of its track's A5 tests is missing ({audit.get('decision') or 'not run'})")
     elif mode == "hold" and audit.get("decision") == "REVISE":
-        reasons.append(f"the opposite-model audit confirmed {audit.get('confirmed')} defect(s) in its track's A5 tests")
+        reasons.append(f"the opposite-model audit confirmed {audit.get('confirmed')} defect(s) in its track's A5 tests, "
+                       "not corrected: held until A5's tests are corrected"
+                       + (f" ({(audit.get('correction') or {}).get('why')})" if audit.get("correction") else ""))
     if cand.strengthening and nominee.get("module"):
         from fora.types import Strengthening
 

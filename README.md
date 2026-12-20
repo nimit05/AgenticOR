@@ -165,7 +165,8 @@ one in calls and tokens, half of them on Claude.
 Paired runs (amendment section 2, rollout P1·4; `fora.toml [paired]`): the same two tracks, each improving TWO
 starting solvers, a copy of the registry's eligible incumbent (bytes and SHA-256 pinned at run start) and a fresh
 solver built without seeing it. One GPT model is pinned for the pair (Astra 6.3; no fallback list); every review must
-be by the other model family. Both tracks close before one common comparison (fora.selection) on the suites their A5
+be by the other model family; a defect the opposite-model audit confirms in A5's tests holds that track's nominees
+until A5's tests are corrected (`[paired] audit = "hold"`, the default). Both tracks close before one common comparison (fora.selection) on the suites their A5
 froze before search; C5 runs on the one winner; the registry publishes it (record:
 `runs/<slug>/<run id>/final/paired.json`; details in
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#paired-runs-amendment-p14-forapairedpy)):

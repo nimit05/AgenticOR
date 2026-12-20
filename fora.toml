@@ -222,8 +222,10 @@ final_minutes = 20         # at least this is reserved before search for the com
 nominate_minutes = 8       # reserved in each track for its development comparisons and nominee reviews
 calls_per_track = 1.0      # each track's model calls = this x [budget] calls (one declaration for the problem)
 migrate = true             # a legacy solve.py without editable source: A2 may migrate it into a new candidate
-audit = "hold-missing"     # the opposite-model audit of A5's test logic (a defect counts only when reproduced against
-                           # the published checker): "hold-missing" (a missing or non-independent audit holds the
-                           # track's nominees; confirmed defects are recorded with each nominee), "hold" (a confirmed
-                           # defect holds them too), "record" (never holds) or "off"
+audit = "hold"             # the opposite-model audit of A5's test logic (a defect counts only when reproduced against
+                           # the published checker): "hold" (default: a confirmed defect, or a missing or non-independent
+                           # audit, holds the track's nominees until A5's tests are corrected: A5 corrects its verifier
+                           # once, refuted tiny expectations are corrected from the checker's verdict, and the hold lifts
+                           # only when no confirmed finding still reproduces), "hold-missing" (only a missing audit holds;
+                           # confirmed defects are recorded with each nominee), "record" (never holds) or "off"
 audit_calls = 2            # model calls of the audit per track (role "audit")
