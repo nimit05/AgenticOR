@@ -14,7 +14,14 @@ from frontieror.config import Project
 from frontieror.data import Problem
 from frontieror.tools import Tools
 
-from adaptive import ModelUnavailable, Study, diagnosis, scale_notes, scoring_notes
+from adaptive import (
+    SOURCE_RULES,
+    ModelUnavailable,
+    Study,
+    diagnosis,
+    scale_notes,
+    scoring_notes,
+)
 from codex_budget import BudgetStop, guard
 from docker_replay import previous_failures, regression_cases
 from incumbents import choose, comparison_cases, measure
@@ -287,7 +294,9 @@ including in fallback paths. Avoid double underscore names and identifiers such 
 requests, open, input, vars and getattr even for ordinary variables. Keep JSON field names intact.
 """
     )
-    if not generic and extended and problem.slug in ROUND_GUIDANCE:
+    if generic:
+        prompt += SOURCE_RULES
+    elif extended and problem.slug in ROUND_GUIDANCE:
         prompt += "\n" + ROUND_GUIDANCE[problem.slug] + "\n"
         prompt += (
             "The provided Python environment includes SciPy 1.18.1, NumPy 2.5.3, "

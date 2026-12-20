@@ -198,7 +198,10 @@ def model_source(reply):
             }:
                 raise Rejected("Commercial solver backend")
         if isinstance(node, ast.Attribute) and node.attr in {"load", "save"}:
-            raise Rejected("Unsupported file access")
+            raise Rejected(
+                f"Unsupported file access or method name .{node.attr} at line {node.lineno}. "
+                "Rename in-memory methods and remove all file access."
+            )
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             modules = (
                 [i.name for i in node.names]

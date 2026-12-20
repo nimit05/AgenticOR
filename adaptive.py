@@ -13,6 +13,7 @@ from frontieror.data import Image, Problem
 import probes
 from codex_budget import BudgetStop
 from policy import (
+    FORBIDDEN,
     MODULES,
     Rejected,
     VerificationUnavailable,
@@ -32,11 +33,19 @@ Include every constraint, using unique IDs. Propose at least three genuinely dif
 algorithm families suited to the time and memory limits. Put a reliable baseline first.
 """
 
+SOURCE_RULES = f"""
+The source check rejects any double-underscore access, even for sorting.
+Use lambda i: values[i] as a sort key. Avoid methods named load or save, even
+for in-memory data. Do not use these Python names or attributes (JSON field
+strings are fine): {", ".join(sorted(FORBIDDEN))}.
+"""
+
 HELPER = f"""
 Return only a complete Python 3.14 file defining solve(instance, time_limit_s).
 No CLI, file or network access, double underscore names or hardcoded instances.
 A fixed loader handles JSON. Use only these modules: {", ".join(sorted(MODULES))}. Do not mix highspy and
 OR-Tools. Use at most two threads and finish within 8 seconds.
+{SOURCE_RULES}
 """
 
 

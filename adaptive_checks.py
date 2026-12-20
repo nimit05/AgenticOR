@@ -299,6 +299,12 @@ class AdaptiveTests(unittest.TestCase):
             with self.assertRaises(Rejected):
                 adaptive.parse_plan(reply, "maximize")
 
+    def test_restricted_method_guidance_and_rejection(self):
+        self.assertIn("load or save", harness.task(self.p, generic=True))
+        self.assertIn("load or save", adaptive.HELPER)
+        with self.assertRaisesRegex(Rejected, r"\.load at line 1"):
+            probes.model_source("problem.load(data)\n" + FIRST)
+
     def test_generation_does_not_use_practice_hints(self):
         for slug, guidance in harness.ROUND_GUIDANCE.items():
             self.assertNotIn(
