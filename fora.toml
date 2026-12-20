@@ -40,6 +40,39 @@ evolve_population = 40
 validator_seconds = 60       # A4 cut validator, per run on known solutions
 certify_seconds = 60         # A4 exact certification, per instance
 
+[selection]
+# Reliability-aware, progressive head-to-head (fora/selection.py) for every replacement: the comparison of the
+# improve phase and the release contest against the published version. Feasibility on public, sealed and
+# known-feasible cases is a hard gate in every run; then the weighted mean score, the worst case and the
+# runtime margin decide. A challenger must gain more than budget.threshold and the run-to-run noise.
+weights = { public = 1.0, validation = 1.0, adversarial = 0.25, tiny = 0.25, regression = 0.5, stress = 0.5 }
+repeats = 1            # reruns of the variability subset per contender (new seed if solve() takes `seed`)
+repeat_cases = 2       # the subset: public first, cheapest
+worst_drop = 0.05      # largest per-case score drop at weight 1 (an adversarial case at 0.25 may drop 0.20)
+min_margin = 0.05      # every run must leave at least 5% of its time limit unused
+screen = true          # screen on cheap cases at reduced limits first (comparison and A3/A4 evaluator)
+screen_cases = 3       # the smallest public case, then the smallest weighted others
+screen_share = 0.25    # screen limit = max(screen_min_s, share x limit)
+screen_min_s = 5
+screen_tolerance = 0.02  # paired screen score below 1 - tolerance (the incumbent scores 1) is out
+finalists = 2          # screened challengers that get the full evaluation
+max_challengers = 6    # A3 candidates (all rounds) entering the screen
+sealed = true          # the sealed C2 stress set joins the full evaluation as a feasibility gate
+
+[plateau]
+# Unused A3 budget (fora/plateau.py): restart from the best with a new seed, restart on harder TRAIN cases
+# when every program tied the seed, or stop (spare time goes to selection reruns).
+restarts = 2
+harder = [
+  { size = 0.75, density = 0.8, tightness = 0.95, hardness = 0.9, features = "all" },
+  { size = 0.9,  density = 0.6, tightness = 0.85, hardness = 0.8, features = "all" },
+]
+
+[release]
+# Release ledger (fora/release.py, state/releases/<slug>/). post_check after publishing the submitted file:
+# "public" (bytes + replay of the public cases; a failure rolls back), "bytes" (hash only) or "off".
+post_check = "public"
+
 [data]
 # Generated datasets (architecture section 7), disjoint by construction (own generator run, seed block and
 # name prefix each; content hashes checked). Each entry is one case's difficulty knobs, as LEVELS:
@@ -98,3 +131,26 @@ workers = 2          # concurrent case runs per problem
 literature = true    # A1's literature stage builds the dossier (settings in [literature])
 docker = true        # C5 replays the exact package in the official image
 docker_stress = 2    # C5 also replays this many sealed final-stress cases in Docker (0: public cases only)
+
+[tracks]
+# Parallel cross-model tracks (design section 2; fora/tracks.py). Off by default: `python -m fora.run --tracks`
+# (or --set tracks.enabled=true) runs every track below for each problem, each in its own run folder
+# runs/<slug>/<run id>/<track>/ with the full [budget], then the cross-track verification in .../cross/.
+# A track replaces the model lists of the author roles (a1..a4, a6, generator, literature) with `authors` and
+# A5's with `checker` (tried in order: retry, then the next model of the list; the two lists may not share a
+# model). `models = { a3 = [...] }` overrides single roles of a track.
+enabled = false
+order = ["opus-author", "gpt-author"]
+cross_reviewer = "other-track"  # who re-checks each finalist: "other-track" (the other track's A5 model and kit)
+                                # or "opposite" (the model opposite its authors, with the other track's kit)
+cross_stress = 2                # fresh sealed cases drawn from EACH track's A5 generator for the head-to-head
+cross_minutes = 40              # wall clock of the cross-track step per problem (evaluations, reviews, release)
+cross_calls = 6                 # a5 model calls per cross review (critique and its re-asks, audits, minimization)
+
+[tracks.opus-author]
+authors = ["claude-opus-5-5"]
+checker = ["gpt-6.3-astra", "gpt-6.2-sol"]
+
+[tracks.gpt-author]
+authors = ["gpt-6.3-astra", "gpt-6.2-sol"]
+checker = ["claude-opus-5-5"]

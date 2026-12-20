@@ -43,6 +43,7 @@ Stdlib-only modules must also import under `.venv-evolve/bin/python`.
 | A5 | `fora/agents/a5_checker.py` (+ any `fora/agents/a5_*.py` helper scripts), `tests/test_a5_*.py` |
 | SEARCH | `fora/agents/a3_evolution.py`, `fora/agents/a4_research.py`, `fora/evolve_worker.py`, `fora/agents/cut_validator.py`, `tests/test_search_*.py` |
 | COORD | `fora/coordinator.py`, `fora/run.py`, `docs/ARCHITECTURE.md`, `README.md`, `tests/test_coord_*.py` |
+| TRACKS | `fora/tracks.py` (two-track runs, cross step, model bindings), track resolution in `fora/config.py`, `fora.toml [tracks]`, `tests/test_tracks.py` |
 
 The stub of every module states its signatures and behaviour. Keep the signatures. You may add private
 helpers and optional keyword arguments.
@@ -132,7 +133,8 @@ helpers), with its evolvable logic inside EVOLVE-BLOCKs, and is appended after t
   planted witness whose failure is a feasibility failure becomes a regression case. A candidate with a
   feasibility failure on any known-feasible regression case (A6 defeats, A5's reproduced witnesses with an
   enumerated outcome, disclosed witnessed stress cases) is never frozen, promoted or released
-  (`_Run.blocking_failures`: C1/C2 decisions, selection blockers, the C5 gate). Quality-only (`gap`) defeats
+  (one definition, `fora.selection.feasibility_failures`: C1/C2 decisions, the hard gate of every selection and
+  release head-to-head `fora.selection.gates(direction=)`, and the C5 gate). Quality-only (`gap`) defeats
   stay non-blocking evidence (`"all"` makes them regression cases that block only on a feasibility failure;
   `"none"` restores the evidence-only behaviour).
 - **Failure-driven repair** (`_Run.repair_failures`, improve phase): when the incumbent fails a blocking case,

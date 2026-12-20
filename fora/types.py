@@ -80,6 +80,9 @@ class Problem:
 OK, CRASH, TIMEOUT, MEMORY, NO_OUTPUT, INVALID_JSON, TOO_LARGE, INFEASIBLE, CHECKER_ERROR = (
     "ok", "crash", "timeout", "memory", "no_output", "invalid_json", "too_large", "infeasible", "checker_error",
 )
+# The host was suspended during every attempt of the run (fora.engine reruns a run that slept): the outcome
+# says nothing about the solver. Never a failure, a timeout or a defect; excluded from quality and time share.
+HOST_SLEPT = "host_slept"
 
 
 @dataclass
@@ -96,10 +99,17 @@ class RunResult:
     log: str = ""  # tail of stdout+stderr
     peak_mb: float | None = None
     checked: bool = False  # the published checker ran
+    slept: float = 0.0  # seconds the host was suspended during the discarded attempts and this one
+    attempts: int = 1  # runs made (a run during which the host slept is repeated, see fora.engine)
 
     @property
     def ok(self) -> bool:
         return self.status == OK
+
+    @property
+    def measured(self) -> bool:
+        """False when the host slept through every attempt: the row is evidence of nothing."""
+        return self.status != HOST_SLEPT
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -139,8 +149,8 @@ class Report:
 
     def quality(self, direction: str, references: dict[str, float], *kinds: str) -> float:
         """Mean official score against fixed references; a failure scores 0. A feasible case without a
-        reference scores 1."""
-        rows = self.of(*kinds)
+        reference scores 1. Rows the host slept through are not measurements and are left out."""
+        rows = [r for r in self.of(*kinds) if r.measured]
         if not rows:
             return 0.0
         total = 0.0
@@ -151,8 +161,8 @@ class Report:
         return total / len(rows)
 
     def time_share(self, *kinds: str) -> float:
-        """Mean min(t/T, 1); a failure counts 1 (white paper eq. 4)."""
-        rows = self.of(*kinds)
+        """Mean min(t/T, 1); a failure counts 1 (white paper eq. 4). Rows the host slept through are left out."""
+        rows = [r for r in self.of(*kinds) if r.measured]
         return sum(min(r.seconds / r.limit, 1.0) if r.ok else 1.0 for r in rows) / len(rows) if rows else 1.0
 
     def objectives(self) -> dict[str, float]:

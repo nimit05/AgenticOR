@@ -130,7 +130,8 @@ FINAL_KNOBS = [
     {"size": 0.85, "density": 0.7, "tightness": 0.95, "hardness": 0.8, "features": "all"},
     {"size": 1.0, "density": 0.9, "tightness": 0.8, "hardness": 0.7, "features": "all"},
 ]
-SEED_BLOCKS = {"stress": 50_000_000, "final": 60_000_000}  # disjoint from A6's blocks (fora/agents/a6_adversary.py)
+SEED_BLOCKS = {"stress": 50_000_000, "final": 60_000_000,  # disjoint from A6's blocks (fora/agents/a6_adversary.py)
+               "cross": 70_000_000}  # the cross-track check's shared sealed cases (fora/tracks.py)
 
 FORMAT = """Reply with one ```json block and nothing else:
 {{
@@ -858,6 +859,25 @@ def final_stress(problem: Problem, kit: Kit, ctx: Context, *, attempt: int) -> l
             f"{sum(1 for c in cases if (c.expected or {}).get('feasible'))} with a witness")
     return cases
 
+
+def draw_sealed(problem: Problem, kit: Kit, ctx: Context, *, out_dir: Path, seed: int, prefix: str,
+                knobs: list[dict] | None = None) -> list[Case]:
+    """Fresh sealed cases from A5's private generator for evidence outside the kit's own run (the cross-track
+    check, fora/tracks.py): seeds in the "cross" block (never C2's or a C5's), the `final_stress` knobs by
+    default, witnesses checked by the published checker (else A5's verifier). No model call. Empty when the
+    kit has no generator."""
+    if not kit.generator:
+        return []
+    try:
+        cases, problems = instances.generate(problem, kit.generator, ctx, kind=STRESS,
+                                             knobs=knobs or stress_knobs(ctx, "final_stress"), out_dir=Path(out_dir),
+                                             seed=SEED_BLOCKS["cross"] + int(seed), prefix=prefix,
+                                             verifier=None if problem.checker else _witness_verifier(ctx, kit.verifier))
+    except Exception as error:  # noqa: BLE001 - no cases from this generator: the caller records the gap
+        cases, problems = [], [f"{type(error).__name__}: {error}"]
+    if problems:
+        _write_json(Path(out_dir) / "problems.json", problems)
+    return _stress_expectations(problem, ctx, list(cases), kit.verifier)
 
 def prepare(problem: Problem, ctx: Context) -> Kit:
     """Build the independent kit (saved under <run>/a5_private/). Verifies its own verifier against the

@@ -124,8 +124,11 @@ def _exports(code: str) -> bool:
 
 def build_job(problem: Problem, baseline: Candidate, formulation: Formulation, train: list[Case],
               references: dict[str, float], ctx: Context, *, out_dir: Path, iterations: int, top: int,
-              max_calls: int) -> dict:
-    """The evolve-worker job for A3 (see fora.evolve_worker for the fields)."""
+              max_calls: int, seed_offset: int = 0, start_level: str | None = None) -> dict:
+    """The evolve-worker job for A3 (see fora.evolve_worker for the fields). A restart (the coordinator's
+    plateau decision) passes a `seed_offset` and may start at a later level (`start_level`)."""
+    levels = [name for name, *_ in PHASES]
+    first = levels.index(start_level) if start_level in levels else 0
     budget = ctx.settings.budget
     cases = sorted(train, key=lambda c: (Path(c.path).stat().st_size, c.name))
     workers = max(1, int(ctx.workers))
@@ -139,12 +142,13 @@ def build_job(problem: Problem, baseline: Candidate, formulation: Formulation, t
         "phases": [{"name": name, "share": share, "when": when,
                     "system": system_message(problem, formulation, baseline, cases, text, i,
                                              ideas if name in LITERATURE_PHASES else "")}
-                   for i, (name, share, when, text) in enumerate(PHASES)],
+                   for i, (name, share, when, text) in enumerate(PHASES) if i >= first],
         "iterations": int(iterations), "patience": int(budget.get("patience", 6)),
         "threshold": float(budget.get("threshold", 0.0)),
         "models": ctx.settings.models("a3"), "reasoning": ctx.settings.reasoning,
         "calls_file": str(ctx.record), "max_calls": int(max_calls),
-        "seed": evolve_run.search_seed(ctx, "a3"), "islands": int(budget.get("evolve_islands", 2)),
+        "seed": evolve_run.search_seed(ctx, "a3") + 7919 * int(seed_offset),
+        "islands": int(budget.get("evolve_islands", 2)),
         "population": int(budget.get("evolve_population", 40)),
         "eval_timeout": evolve_run.eval_timeout(cases, workers),
         "max_code_length": max(100_000, 3 * len(baseline.solver)),
@@ -154,7 +158,7 @@ def build_job(problem: Problem, baseline: Candidate, formulation: Formulation, t
 
 def evolve(problem: Problem, baseline: Candidate, formulation: Formulation, train: list[Case],
            references: dict[str, float], ctx: Context, *, out_dir: Path, iterations: int,
-           top: int = 3) -> list[Candidate]:
+           top: int = 3, seed_offset: int = 0, start_level: str | None = None) -> list[Candidate]:
     """Fitness = mean official score on `train` (public + TRAIN cases) against the fixed `references`
     (the baseline's objectives), a failure scores 0; checker messages return to the model as artifacts.
     Early stop after settings.budget["patience"] children without a gain above settings.budget["threshold"].
@@ -170,7 +174,8 @@ def evolve(problem: Problem, baseline: Candidate, formulation: Formulation, trai
                 f"{seconds:.0f} s left)")
         return []
     job = build_job(problem, baseline, formulation, train, references, ctx, out_dir=out_dir,
-                    iterations=iterations, top=top, max_calls=max_calls)
+                    iterations=iterations, top=top, max_calls=max_calls, seed_offset=seed_offset,
+                    start_level=start_level)
     result = evolve_run.run_job(job, ctx, timeout=seconds)
     picked = select(result, baseline, top, min_gain=float(ctx.settings.budget.get("threshold", 0.0)))
     evolve_store.write_json(out_dir / "candidates.json", [c.to_dict() for c in picked])

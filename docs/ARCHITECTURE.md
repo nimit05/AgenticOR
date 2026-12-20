@@ -4,17 +4,22 @@ This maps every section, checkpoint and table of the design
 ([FrontierOR-Agent-Architecture.md](FrontierOR-Agent-Architecture.md)) to the code that implements it, and
 lists where this build deliberately differs. The module contracts are in [../CONTRACTS.md](../CONTRACTS.md).
 
-The design describes **two parallel tracks** (O and G) with **six agents** each. This build runs **one
-track with six agents**: A6 is a separate role (`fora/agents/a6_adversary.py`, its own models and call budget)
-that writes the TRAIN and VALIDATION generators and challenges the incumbent; A5 keeps its own private
-generator for the sealed stress sets; cross-model review is a configuration choice (see deviations 1 and 2).
+The design describes **two parallel tracks** (O and G) with **six agents** each. By default this build runs
+**one track with six agents** (every role on the `[models]` lists); `python -m fora.run --tracks` runs the
+**two cross-model tracks** of `fora.toml [tracks]` (Opus authors and Astra/Sol checks in `opus-author`, the
+reverse in `gpt-author`) and then a cross-track verification that releases one finalist per problem (see
+[Two-track mode](#two-track-mode-foratrackspy) and deviation 1). A6 is a separate role
+(`fora/agents/a6_adversary.py`, its own models and call budget) that writes the TRAIN and VALIDATION
+generators and challenges the incumbent; A5 keeps its own private generator for the sealed stress sets.
 
 ## Components
 
 | Design component | Code |
 |---|---|
-| Coordinator (starts work, retries, budgets, freezes versions, compares, preserves the incumbent) | `fora/coordinator.py` (one process per problem and phase), `fora/run.py` (all problems, two passes, summary) |
-| Evaluation engine (isolated runs, fixed checks, measurements; tests and scoring outside the search space) | `fora/engine.py` (`compose`, `evaluate`, `check`, `run_helper`), `fora/docker_gate.py` (official image replay) |
+| Coordinator (starts work, retries, budgets, freezes versions, compares, preserves the incumbent) | `fora/coordinator.py` (one process per problem and phase), `fora/run.py` (a baseline-then-improve pipeline per problem under one concurrency limit, summary) |
+| Selection and release management | `fora/selection.py` (progressive, reliability-aware head-to-head), `fora/release.py` (release ledger, pointer, rollback, CLI), `fora/plateau.py` (unused search budget) |
+| Two concurrent tracks per problem, cross-track comparison and release | `fora/tracks.py` (track runs, the cross step, bindings to the models actually used), `fora/config.py` (track model maps), `fora.toml [tracks]` |
+| Evaluation engine (isolated runs, fixed checks, measurements; tests and scoring outside the search space) | `fora/engine.py` (`compose`, `evaluate`, `check`, `run_helper`; host-sleep reruns), `fora/docker_gate.py` (official image replay) |
 | Research memory | `fora/memory.py` (`state/memory/*.jsonl`, A5's `state/memory_private/`) |
 | Static rules for generated code | `fora/safety.py` |
 | Generated instances and their coverage | `fora/instances.py` (generator contracts, witnesses checked by the published checker), `fora/infra_genrunner.py` (runs generators in the algorithm environment), `fora/coverage.py` + `fora/infra_detect.py` (schema features, measurements, `coverage.json`) |
@@ -51,13 +56,14 @@ code changes outside the searches; A4 owns its modules and their arguments.
 | Failures go back to their owner until resolved | `_Run.block_defeats` (A6 feasibility defeats -> blocking regression cases), `_Run.repair_failures` (ablation owner, `develop` in repair mode, state `repairs`); see "Feasibility first and failure-driven repair" |
 | A3 evolves the method; A4 explores mathematics when useful | `_Run.searches`: `a3.evolve` and `a4.research` in two threads from the same frozen baseline; A4 only if `a4.applicable`, else A3 gets A4's iterations and calls |
 | C3 · A5 reviews proposed changes; A2 integrates; C4 | `_Run.admit` (certify, `a5.review_validity` per open family), `_Run.integrate` (`a2.integrate`), `_Run.choose` (`a5.review_candidate`, C3 or C4) |
-| Compare B, H, C and HC | `_Run.compare`, `_Run.measure` -> `comparison.json` |
+| Compare B, H, C and HC | `_Run.compare` (`fora.selection`: screen, full runs, reruns, gates, profiles) -> `comparison.json` |
 | Compare with the incumbent; C5; promote or keep | `_Run.choose`, `_Run.promote`, `_Run.release` / `_release`, `_Run.revert` |
 
-Process model: `fora.run` starts `python -m fora.coordinator <slug> --phase baseline` for every problem
-(`[run] concurrency` at once), then the improve phase for every problem. Inside a coordinator, parallel
+Process model: `fora.run` runs every problem as one pipeline, `python -m fora.coordinator <slug> --phase
+baseline` then `--phase improve`, with `[run] concurrency` pipelines at once; a problem starts its improve
+phase as soon as its own baseline phase ends (no barrier between problems). Inside a coordinator, parallel
 steps are threads; A3 and A4 each start their own OpenEvolve process with its own folder, population,
-seeds and checkpoints. Each problem has its own run folder.
+seeds and checkpoints. Each problem has its own run folder, reserved exclusively (`<time>`, `<time>-2`, ...).
 
 ## Section 3 · From literature to a baseline
 
@@ -204,7 +210,7 @@ training evidence only: nothing sent them back to an author.
 | A1's methods | `Method.feasibility`, `a1_formulation._feasibility`, shown in `Formulation.text()` (A2, A5) | Required, and it must name at least one constraint requirement id: the strategy is tied to the requirement list A5 reviews at C0. A revision that omits it keeps the earlier one. The dossier's construction and repair ideas go to A1 (whole dossier) and to A2 (`dossier.for_a2` now adds repair ideas) |
 | Failure classes | `fora/feasibility.py` (`classify`, `emptiness`, `FEASIBILITY`) | `empty` (no decision entry, or fewer than 5% of the witness's when it has at least 20) is its own class, apart from `infeasible`, because its fix is a construction, not a model correction. A5's `_classify` reports it (`outcome` "empty", finding "EMPTY decisions", locked, witness = the case), A6's `classify` and the coordinator's failure signature use the same function, so a repeated empty answer and a repeated infeasible answer count as different failures. An empty answer the checker accepts is a failure only when the case has a witness and the answer scores below 1 - gap against it |
 | Feasibility gate | `a2._run_gate`, `a2_prompts.gate_message`, `_Run.choose_gate`, `[data] gate` (default 2) | A6's datasets move into baseline step 1 (in parallel with A1 and A5, no extra calls: the improve phase reuses them, `a6.build(existing=)`). The gate is the `gate` witnessed TRAIN cases with every optional feature active, smallest first (they run at every A2 attempt). A feasibility failure there goes back to A2 at once (a2:fix) with the class, the checker message, the witness objective and the case's structure; a candidate still failing is only the fallback, and C1/C2 run the same cases so A5 attributes it. A2 now sees TRAIN results and structure (never VALIDATION or stress) |
-| Blocking | `_Run.block_defeats`, `_Run.blocking_failures`, `_Run.enforce_blocking`, `[data.adversary] block` (default `"feasibility"`) | The user's open question, as a switch. Default: an A6 defeat with a planted witness that is a feasibility failure (empty, failed, timeout) becomes regression case `block-<name>`; a feasibility failure on any known-feasible regression case overrules a C1/C2 PASS or HOLD (REVISE, A2), blocks selection (`measure`) and fails the C5 gate, because such a solver scores 0 on a feasible instance. Quality-only (gap) defeats stay TRAIN/VALIDATION evidence; `"all"` adds them as regression cases that never block on quality; `"none"` is the old behaviour. A regression case of unknown feasibility never blocks here (it could be infeasible and stall every candidate) |
+| Blocking | `_Run.block_defeats`, `fora.selection.feasibility_failures` (used by `selection.gates(direction=)`, `_Run.blocking_failures`, `_Run.enforce_blocking`), `[data.adversary] block` (default `"feasibility"`) | The user's open question, as a switch. Default: an A6 defeat with a planted witness that is a feasibility failure (empty, failed, timeout) becomes regression case `block-<name>`; a feasibility failure on any known-feasible regression case overrules a C1/C2 PASS or HOLD (REVISE, A2), fails the hard gate of every selection and release head-to-head (`fora.selection.gates`: known-feasible cases may not fail, miss an output or answer with empty decisions) and fails the C5 gate, because such a solver scores 0 on a feasible instance. Quality-only (gap) defeats stay TRAIN/VALIDATION evidence; `"all"` adds them as regression cases that never block on quality; `"none"` is the old behaviour. A regression case of unknown feasibility never blocks here (it could be infeasible and stall every candidate) |
 | Repair loop | `_Run.repair_failures`, `_Run.attribute`, `develop(start=, repair=)` | After A6's loop, the incumbent runs every known-feasible regression case. On a feasibility failure the owner is found by ablation: A4 when the failure disappears without the strengthening module (the module is excluded, recorded as a hypothesis with the witness), A3 when the frozen baseline passes (the A3 change is reverted to the baseline line; the cases are A3 training evidence), otherwise A1/A2 as A5's C2 review attributes. The C1/C2 loop then runs in repair mode from that candidate: owner routing, `same_failure_limit`, back to the model, and up to `[budget] repair_switches` (default 1) other methods. Every repaired candidate reruns all regression cases (C2 includes them, plus stress and the gate). A candidate that passes C2 and C5 becomes the new baseline and incumbent (the searches then start from it; the old ones stay in `verified`); otherwise the previous incumbent is restored and the failure is recorded in `unresolved`. Every routed attempt is recorded in `state.json` `repairs` (failing cases, sources, owner, checkpoint, decision) and the history (stage `repair`) |
 
 ## Section 4 · Independent checking
@@ -216,7 +222,7 @@ training evidence only: nothing sent them back to an author.
 | Checks disagree: investigate before accepting; a wrong test is corrected against its requirement | The checker judges A5's enumerated tiny solutions with the verifier's recomputed `objective_value` (decisions, not brute-force arithmetic); a brute force whose objective still disagrees with checker and verifier gets one repair (`a5._fix_tiny`). Disagreements are audited at prepare time on those solutions, and again in any review whose evidence shows a verifier-vs-checker disagreement (`a5._resolve_disputes`, role `a5:audit`): each kind of disagreement (its form plus the invariant ids A5's verifier cites, `a5._dispute_kind`) is audited once per verifier version, at most 4 audits per run. A corrected verifier is adopted only if it agrees with the checker on the disputed solutions and on every enumerated tiny solution; the kit is updated (`I-AUDIT` invariant, notes) and the evidence reassessed. The verifier compares numbers with a 1e-6 relative tolerance and reads an omitted entry of an id-to-quantity map as zero unless the statement requires every entry. **Deviation:** the published checker defines feasibility for scoring in the Main track, so a solution it accepts, to which only A5's own checks object, blocks nothing and is routed to no author unless an audit of that kind found the checker lax (a stated requirement it does not test); otherwise the objection is recorded as an unconfirmed A5 hypothesis (`a5._settle_accepted`). A checker rejection still always blocks |
 | Revise means a reproducible defect | A critique finding about the candidate that the run evidence does not show must carry a counterexample `instance`; `a5._reproduce` runs the candidate, the checker, A5's verifier and A5's enumeration on it. A reproduced failure confirms the finding and becomes a permanent `regression` case (`_Run.keep_witnesses`); an unreproduced one is recorded as a hypothesis (`untested`) and cannot make the decision REVISE |
 | Cross-review of each deliverable | C0 `review_formulation` (A1), C1/C2 `review_first_run`/`review_baseline` (A2), C3 `review_candidate` (A3), C4 `review_validity` + `review_candidate` with a module (A4, A2+A4), C5 `review_release` |
-| Bind each decision to part, version, hash, author, reviewer, tests | A5 writes the review record `reviews/C<k>-<n>.json` (next free number, held-out names aliased); `_Run.review` finds it and writes `reviews/C<k>-<n>.binding.json` (checkpoint, subject id, author, author and reviewer models, `same_model`, formulation version, phase, time) and a history entry; when A5 wrote no record (an error), the coordinator writes it |
+| Bind each decision to part, version, hash, author, reviewer, tests | A5 writes the review record `reviews/C<k>-<n>.json` (next free number, held-out names aliased); `_Run.review` finds it and writes `reviews/C<k>-<n>.binding.json` (checkpoint, subject id, author, the configured author and reviewer models, the models that actually answered (`author_models_used`: every call of the author's roles in the run so far; `reviewer_models_used`: A5's calls during this review; read from the run's `calls*.jsonl` by `tracks.binding_models`), `same_model` (any model in both), `same_family`, `track`, formulation version, phase, time) and a history entry; when A5 wrote no record (an error), the coordinator writes it. Inside a track a same-model PASS is rejected (becomes HOLD) |
 | A changed artifact needs a new review | Every new candidate id (hash of solver + module) goes through C1/C2 or C3/C4 and C5 again |
 | Reviewer unavailable: never mark an unchecked version verified | A review that fails twice becomes HOLD (never PASS); a budget-exhausted release review is HOLD |
 
@@ -264,12 +270,12 @@ the C1 contract of `a5.review_first_run` and the routing above.
 
 | Design item | Code |
 |---|---|
-| Four-way comparison on the same instances and limits from a clean state | `_Run.compare`: B (frozen baseline), I (the incumbent, if it is no longer the baseline), H (A3's best), C (`a2.integrate(baseline, module)`), HC (`a2.integrate(H, module)`), each on public + validation + tiny + regression with `engine.evaluate` (fresh temporary folders per run); skipped variants keep their reason |
-| Correctness and reliability first | `_Run.measure` blockers: failed public case, failure on a known-feasible case (baseline-solved, regression, tiny expected feasible), missing output (crash, timeout, memory, no output, invalid JSON, too large), a strengthening that is not the admitted module |
-| Fixed, direction-aware references; failures score zero | `references` = the frozen baseline's objectives on every case (`state.references`); `Report.quality` (official score, failures 0) |
-| Rank: quality, then reliability, then time | `_Run.choose`: quality gain over the incumbent above `threshold`; within a `threshold` band: failures, timeouts, worst per-case regression, peak memory, time share |
-| Verify the proposed replacement | A5 C3/C4 review, then C5 (`_Run.promote` -> `_Run.release`) |
-| Only the coordinator writes `algorithms/<slug>/solve.py` | `_Run._release`, on PASS only, atomically; `release/release.json` records the source hash, review, gate, versions and reason |
+| Four-way comparison on the same instances and limits from a clean state | `_Run.compare`, a progressive head-to-head (see "Selection, releases and scheduling"): the anchor (I, the incumbent, or B when the baseline is the incumbent) against B, every A3 candidate (H, H2, ...), C (`a2.integrate(baseline, module)`) and HC (`a2.integrate(H, module)`), on public + validation + tiny + regression (+ the sealed C2 set), identical limits and reruns, fresh temporary folders per run; skipped and screened-out variants keep their reason |
+| Correctness and reliability first | `selection.gates`: failed public case, failure on a known-feasible case (witnessed, baseline-solved, regression, tiny expected feasible, or solved by the anchor in the same comparison) in any run, a failed sealed case (counted, never named), missing output, a case feasible in some reruns but not others, a runtime margin below `min_margin`; plus a strengthening that is not the admitted module |
+| Fixed, direction-aware references; failures score zero | `references` = the frozen baseline's objectives on every case (`state.references`); a case without one is scored against the anchor's objective in the same comparison; failures 0; host-slept rows left out |
+| Rank: quality, then reliability, then time | `selection.judge` and `selection.order`: weighted mean gain (case-class weights) above `threshold` and the measured run-to-run noise, no per-case drop above `worst_drop` / class weight; within a `threshold` band: worst case, runtime margin, spread |
+| Verify the proposed replacement | A5 C3/C4 review, then C5 (`_Run.promote` -> `_Run.release`), then the release ledger's head-to-head against the published version and the post-release check |
+| Only the coordinator writes `algorithms/<slug>/solve.py` | `fora.release.publish` (from `_Run.publish`, after a C5 PASS and a won head-to-head), `rollback` (after a failed post-release check, or the CLI); a byte-identical copy of the ledger's current version, written atomically under a per-problem lock |
 | Data separation | see below |
 
 Data separation as enforced by the coordinator:
@@ -280,7 +286,7 @@ Data separation as enforced by the coordinator:
 | Tiny cases | A5 | evaluations at C1, C2, references, comparison |
 | TRAIN | A6 (`a6.build`, in the baseline phase when the gate is on), incl. adversarial defeats | A3 and A4 (with references and known solutions for public + train only); A2's feasibility gate (`gate` cases: results and structure) |
 | VALIDATION | A6 (`a6.build`), incl. the defeats' fresh twins | the reference run, the comparison and A5's C3/C4 evidence; never A3/A4 (`search_refs`, `known_visible` exclude them) |
-| STRESS (C2) | A5's private generator | C2 runs and A5's C2 reviews only; `_Run.visible` strips them from every report given to A2; stress results never enter memory or prompts (findings naming them go to A5's private memory) |
+| STRESS (C2) | A5's private generator | C2 runs and A5's C2 reviews, and the coordinator's head-to-head as a feasibility gate (rows in `a5_private/comparison-sealed.json`, blockers count them without names); `_Run.visible` strips them from every report given to A2; stress results never enter memory or prompts (findings naming them go to A5's private memory) |
 | STRESS (C5 final) | A5's private generator, fresh per C5 attempt | that C5's native run, Docker sample and review only; never C2's cases |
 | REGRESSION | `a5.disclose` of failed stress or final-set cases; A5's reproduced witnesses; A6 feasibility defeats (`block-*`) | everyone; part of C1, C2, the comparison and C5; known-feasible ones block on a feasibility failure |
 
@@ -295,7 +301,7 @@ Data separation as enforced by the coordinator:
 | One budget per problem; reserve for validation, stress and Docker replay | `Budget(calls, deadline)`; `state.clock` spans both phases; development stops `final_testing_minutes` before the deadline (`_Run.dev_deadline`); the search window also leaves room for the four-way comparison and the decisions (`_Run.searches`); `_Run.need` checks the time before each evaluation stage |
 | Redirect A4's allocation when it cannot help | `a4.applicable` false -> A3 |
 | Repeated failure | `same_failure_limit` -> back to the reviewed model -> next method; incumbent preserved |
-| Plateau | A3/A4 `patience` (early stop inside the searches) |
+| Plateau | A3/A4 `patience` (early stop inside the searches); then `fora.plateau.decide` on A3's unused budget: restart from the best with a new seed, restart on harder TRAIN cases when every program tied the seed, or stop (spare time to selection reruns); recorded in `search_decisions` |
 | Deadline | `BudgetExceeded` in any stage stops generation; the incumbent is verified and released if it has not been; a problem without a verified baseline is `unresolved`. Model calls end at the budget deadline (`llm.chat(deadline=)`: no attempt starts after it, each request times out at it), and `fora.run` kills a coordinator still running `compute_minutes` (unspent) + `final_testing_minutes` + 15 min after its start, with every process below it and the Docker containers working on its run folder (`docker_gate.cleanup`); the kill is recorded in `state.json` |
 
 ## Section 9 · Main Track boundary
@@ -312,13 +318,234 @@ Data separation as enforced by the coordinator:
 Not code: run `python -m fora.run barnhart2000 hoffman1993` and read `comparison.json`, `reviews/` and the
 summary.
 
+## Selection, releases and scheduling
+
+Evidence from the run of 2026-12-20 (8 problems, all released, two A3 promotions): four A3 searches stopped
+after about 20 children in ~13 minutes of a 100-minute budget because every program scored exactly the seed
+(the solvers finished the tiny training cases in under 1% of the limit); the others spent 2-3 minutes per
+child on full 60-second evaluations (12-23 children); one slow baseline held every improve phase back; two
+`fora.run` invocations in the same second overwrote one summary; a lid-closed Mac produced runs whose
+solvers saw the sleep as elapsed time.
+
+**Incumbent preservation (5).** Every replacement is a head-to-head on the same evidence (cases, limits,
+reruns), with the version that would stay as the anchor: the improve phase's comparison (anchor = the
+incumbent), and the release contest (`_Run.contest`, anchor = the published version) when the version to
+publish was not already compared with the published one (a rebuild in a new run, another run's release, a
+legacy pointer, a candidate from another track). A loser is still verified: it enters the ledger as
+`kept_out`, and the published version stays the default. Candidates from other tracks join the same path
+(`compare` takes any number of challengers; a verified version of another run meets `contest` at its C5).
+
+**Reliability-aware selection (15)** (`fora/selection.py`, `[selection]`):
+
+| Step | Rule |
+|---|---|
+| Hard gates | every public case; every sealed case known to be feasible (the C2 stress set joins the full run; the C5 final set at C5); every known-feasible case (witnessed, baseline-solved, regression, tiny, or solved by the anchor in this comparison) in every run; no missing output on such cases; no case feasible in some reruns and not in others; runtime margin `1 - max(t/T)` at least `min_margin` (5%) |
+| Scores | per case: official score against the fixed reference (else the anchor's objective), mean over runs, failures 0; weighted mean with class weights `public 1, validation 1, adversarial 0.25, tiny 0.25, regression 0.5, stress 0.5` (feasibility always counts fully); worst case; runtime margin; spread = mean per-case max-min over reruns |
+| Variability | `repeats` reruns (1) of `repeat_cases` (2, public first, cheapest) per contender; with a new seed when solve() has a `seed` parameter (the fixed loader passes it, `engine.compose(seed=)`), otherwise as is (no generated solver takes a seed today, so reruns measure timing-driven variation) |
+| Acceptance | weighted mean gain > max(`threshold`, 0.5 x the larger spread), and no case drops by more than `worst_drop` / its class weight (5% on a public or validation case, 20% on an adversarial twin) |
+| Ranking | mean (within a `threshold` band), then worst case, runtime margin, spread; then A5's C3/C4 review in that order |
+| Explanation | every challenger's decision (screened out, gated, rejected with numbers, unreviewed, not chosen = eligible but ranked below the winner, promoted) is a history event `select` and a `comparison.json` decision |
+
+Default weights: the private instances are drawn like the public ones, so public and A6's ordinary
+validation cases carry full weight; A6's adversarial twins and the sealed stress cases are extreme by
+construction (all axes raised), so they gate feasibility fully but steer quality at a quarter / half; tiny
+cases are correctness checks that most solvers answer optimally (a quarter, so they do not dilute gains).
+
+**Progressive evaluation (18).** In the comparison: stage 1 screens every challenger and the anchor on
+`screen_cases` (3) cheap cases, the smallest public case first, at `screen_share` (25%) of the limit (at
+least `screen_min_s`); a challenger that fails a case the anchor solved, or scores more than
+`screen_tolerance` (2%) below the anchor (paired: the anchor's screen objective is the reference) is out;
+the best `finalists` (2) go to stage 2 (full limits, sealed set, reruns). Up to `max_challengers` (6) A3
+candidates enter, instead of only the best one. In A3/A4's evaluator (`fora/evolve_eval.py`), each child first
+runs on the job's smallest cases at reduced limits against the seed's screen run; a screened-out child gets
+half its paired screen score as fitness (below every program that ran in full without failing) with the
+reason and any crash output as artifacts. The screen is skipped where it would not save at least 40% of the
+time (e.g. 5-second limits). When there is no challenger at all, the anchor is not rerun. The time reserved
+for the comparison before the searches, and its stage checks, use 1.5 x the frozen baseline's measured time
+per case in the reference run (capped at the limit; the limit where unmeasured), not every case at its full
+limit: a solver that stops in a second no longer leaves its search without a window, and a slower challenger
+is skipped by the stage check rather than waited for past the deadline.
+
+**Release management (20)** (`fora/release.py`):
+
+| Item | Code |
+|---|---|
+| Versions on disk | `state/releases/<slug>/v<N>/solve.py` (the exact composed source), `release.json` (candidate, origin, run, scores, head-to-head, post-checks), `evidence/` (native and Docker C5 reports, comparison, head-to-head), `reviews/` (the version's C1-C5 records and bindings) |
+| Ledger | `ledger.json`: every verified version with status `current`, `superseded`, `kept_out` or `rolled_back`; the lineage of current versions; every publish, keep-out, rollback, repair and post-check event |
+| Pointer | `algorithms/<slug>/solve.py`, a regular file (the Main-track archive skips symbolic links) byte-identical to the current version; kept outside `algorithms/` are all other files (the archive zips the whole folder) |
+| Publish | `release.publish(expected=)`: compare-and-swap on the current version under a per-problem file lock, so a concurrent run's publish is never overwritten unseen (the coordinator re-contests once) |
+| Post-release check | after publishing, `release.post_check` on the submitted file itself: its hash against the ledger and (`[release] post_check = "public"`) a replay of every public case with the published checker; a failure rolls back automatically to the previous verified version (the run's incumbent reverts too); host-slept rows make it inconclusive, never failed |
+| Legacy | a pointer written before the ledger existed is adopted as `v1 (legacy)` on first use, so it too must be beaten head-to-head |
+| CLI | `python -m fora.release list | show | rollback [--to] | verify [--repair] [--run] | adopt` |
+
+**Barrier removal (16).** `fora.run.run_pipeline`: one job per problem (its phases in order), a thread pool of
+`concurrency` jobs. A problem's improve phase starts when its own baseline phase ends.
+
+**Unused search budget** (`fora/plateau.py`, `[plateau]`): after A3 stops with time and calls left,
+`restart` (signal but plateau or iterations used: from the best program, new seed, at the level not yet
+tried, else components), `harder` (every feasible program tied the seed exactly: harder TRAIN cases from
+A6's generator with `[plateau] harder` knobs, no model call, references from the frozen baseline, recorded
+as dataset `train_hard<k>`; never validation), or `stop` (window used, calls spent, `restarts` used up, less
+time left than `patience` children need, or no signal even on harder cases). A stop with a quarter of the
+window left gives the time to selection: one more rerun per contender. A4 is not restarted.
+
+**Summary collision.** `runs/summary-<time>.json` is created exclusively (`-2`, `-3`, ... on a clash), and
+each problem's run folder too.
+
+**Host sleep** (`fora/engine.py`). A run whose wall-clock duration exceeds its monotonic duration by more
+than `HOST_SLEEP_S` (2 s) was suspended: on macOS the monotonic clock stops while the lid is closed, but a
+solver reading the wall clock stops early, and a timer measured on the wall clock can fire on wake. The
+engine reruns it, at most `HOST_SLEEP_RERUNS` (2) times; if every attempt slept, the row is `host_slept`
+(`RunResult.slept`, `attempts`), which is never a timeout or a defect: it is left out of `Report.quality`
+and `time_share`, of every selection gate and score (pairwise), of A3/A4 fitness denominators (and not
+reused from the evaluation cache); a public case not measured at C5 blocks the release with that reason.
+
+Measured live (2026-12-20, `--no-docker`, small budgets, 37 model calls in all): **stocksim2026**, with the
+earlier run's release adopted as v1: the new baseline won its release contest against v1 on 9 cases (4 sealed,
+one rerun subset; weighted mean 1.154 vs 1.000) and became v2; A3 was flat on the public case (every program
+scored the seed, which used 0.6% of the limit), so the coordinator made 2 harder TRAIN cases and restarted it,
+which found 3 candidates; all 3 were screened (3 cases at 15/5/5 s), 2 ran in full with 2 reruns each
+(the A3 stop gave its spare time to selection), and H2 won (1.0053 vs 1.0000, A5 C3 PASS), passed C5 and the
+post-release check, and became v3. **toyknap**: v1 published and post-checked; A3 flat, harder cases,
+restart, stop; the CLI adopted an earlier run's release (kept out), put it in front, detected and repaired a
+hand-edited pointer, and rolled back to v1 (pointer byte-identical to the run's release).
+
+## Two-track mode (`fora/tracks.py`)
+
+`python -m fora.run --tracks [SLUG ...]` (or `[tracks] enabled = true`) runs the design's two tracks per
+problem; without it nothing changes. The choices below are this build's; the reasons follow each one.
+
+**Tracks are model maps** (`fora.toml [tracks.<name>]`, `config.track_models`). `authors` replaces the model
+list of every author role (A1, A2, A3, A4, A6, `generator`, the literature stage), `checker` replaces A5's;
+`models = {role = [...]}` overrides single roles. `opus-author`: authors `claude-opus-5-5`, checker
+`gpt-6.3-astra` then `gpt-6.2-sol`; `gpt-author`: the reverse. A track whose checker list shares a model with
+an author list is refused when it loads, so a fallback can never turn a review into a same-model one. Why a
+map and not new code paths: every model call already goes through `Settings.models(role)` (`Context.ask`,
+the A3/A4 OpenEvolve jobs, the bindings), so a track runs the unchanged pipeline.
+
+**One run folder per track, nothing sealed shared.** A track is the ordinary coordinator with
+`--set run.track=<name>` and run id `<run id>/<track>`: `runs/<slug>/<run id>/<track>/`. Each has its own
+calls, literature dossier, formulation, A5 kit (verifier, tiny cases, private generator, C2 and C5 sealed
+sets), A6 datasets, OpenEvolve populations, reviews and C5. Shared, by design: the public data, the
+literature HTTP cache and reusable dossiers (`state/literature/`), the usage ledger, and research memory
+across problems (A1 and the literature stage read memory with `exclude_problem`, so neither track sees the
+other's records of the same problem). A track's C5 only freezes its finalist: inside a track
+`Settings.algorithms_dir` is `runs/_tracks/<track>/algorithms/`; only the cross step writes
+`algorithms/<slug>/solve.py`. The run id is the parent folder, so `latest_run` and the single-track
+commands never pick a track folder.
+
+**Budgets and scheduling.** Each track gets the whole `[budget]` (calls per role, `compute_minutes`), as the
+design asks for comparable allowances. `fora.run --tracks` schedules (problem, track) units on the same
+pipeline as single-track runs (`fora.run.pipeline`): each unit runs its baseline then its improve phase as
+one job, at most `--concurrency` jobs at once, no barrier between units; a problem's cross step (its own
+process, `python -m fora.tracks cross`, `cross_minutes` of wall clock and `cross_calls` A5 calls per review)
+starts as soon as both of its tracks have ended, within the same limit. Inside a track the release ledger is
+the track's own (`runs/_tracks/<track>/releases/`, beside its redirected `algorithms_dir`).
+
+**Bindings record the models that answered.** `_Run.review` adds `tracks.binding_models`: the models the
+author's roles used in the run (`A1` = a1 + literature, `A2+A4` = a2 + a4, ...) and the models A5 used during
+this review, both read from `calls*.jsonl` (incrementally); without call records (mocked agents) the first
+configured model stands in. `same_model` is any overlap, `same_family` the same for providers (claude, gpt).
+Inside a track a PASS with `same_model` true becomes HOLD (`tracks.reject_same_model`): the design's "reject a
+review by the authoring model, even through an alias or a fallback".
+
+**Fallback when a model is unavailable** (`fora/llm.py`). Each model of a role's list is tried three times
+(5, 10 and 20 s apart) on a transient error (timeout, connection, 429, 5xx) before the next one is tried. A 429 sets a per-process cool-down from its `Retry-After`; a
+cooling model is tried after the others in later calls; a `Retry-After` longer than 90 s moves to the next
+model at once, a shorter one is waited (at most 90 s, never past the deadline). Claude requests carry an
+explicit output cap (`max_tokens` 32,000; `FORA_CLAUDE_MAX_TOKENS`) and every call records its
+`finish_reason`. When a track's author model stays unavailable, its agents fail and the track ends
+unresolved as any failed run does (no verified baseline, or the incumbent kept); the cross step then works
+with the other track's finalist. Limit: each model plays a role in both tracks (Opus authors O and checks
+G), so a full outage of one model from the start also leaves the other track's reviews on HOLD and it has no
+finalist either; an outage that starts after a track froze its baseline does not stop that track.
+
+**Cross step** (`tracks.cross`, record `runs/<slug>/<run id>/cross/cross.json`):
+
+1. *Finalists.* A track's finalist is its incumbent with a passing in-track C5 (verified and released by its
+   own cross-model A5). Without one the track is recorded as unresolved with its reasons; the design's "if
+   only one track has a finalist" case follows.
+2. *Shared sealed evidence.* The public instances plus `cross_stress` (default 2) fresh cases drawn from
+   **each** track's A5 generator (`a5.draw_sealed`: the `final_stress` knobs, seeds in a separate block, so
+   never a C2 or C5 case of either track), witnesses checked by the published checker, content-disjoint from
+   both kits. Both generators are used so that neither finalist is judged only on the distribution its own
+   A5 tested.
+3. *Head-to-head* (`fora.selection`, as in the improve phase). Every finalist, and the version published now
+   (the release ledger's current `algorithms/<slug>/solve.py`, unless it is one of the finalists), runs the
+   same cases from a clean state with the same reruns of the variability subset. Scores: the official score
+   against the best objective any contestant reached, mean over runs, failures 0, case-class weights (public
+   1, the shared sealed cases 0.5). Hard gates (`selection.gates`): public cases, witnessed shared cases and
+   cases the published version solves, in every run; no case feasible in some reruns only; runtime margin. A
+   case solved only by the other finalist lowers the score but blocks neither, so two finalists that fail
+   different cases do not block each other.
+4. *Cross review.* Each finalist is re-checked by the **other track's A5**: its kit (verifier, invariants,
+   tiny cases; the other track's sealed sets are left out) and, by default (`cross_reviewer =
+   "other-track"`), its model. That is `a5.review_candidate` at checkpoint `X5`, in a fresh folder
+   (`cross/review-<track>/`), with the published checker and the reviewer's verifier on the shared evidence,
+   the anonymised head-to-head and per-case table, an empty solver diff and the A5 critique. The binding
+   (`X5-<n>.binding.json`) records the models that answered. With the default the reviewer is the finalist's
+   author model in a fresh reviewing context (Opus re-checks the Opus finalist with the Opus-written kit of
+   `gpt-author`), so that binding has `same_model: true`. That is deliberate: the finalist's approval is its
+   in-track C2/C3/C5 by the opposite model (`same_model: false`); the cross review can only block, and a
+   released solver has then passed both models. `cross_reviewer = "opposite"` keeps the other track's kit but
+   asks the model opposite the finalist's authors (`same_model: false` everywhere).
+5. *Failure.* A cross review fails on REVISE, or on HOLD backed by evidence (a dispute or a blocking
+   unverified result). An objection of A5's own to a solution the published checker accepts is settled as a
+   non-blocking hypothesis before the decision (`a5._settle_accepted`), so it never fails a finalist. A
+   reviewer that could not answer (HOLD with only "critique unavailable") leaves the finalist **unreviewed**,
+   not failed: it stays eligible behind every reviewed one.
+6. *Release.* Eligible finalists (no gate blocker, review not failed) are ordered reviewed first, then in
+   `selection.order` (mean within `threshold`, then worst case, runtime margin, spread). With a published
+   version, a finalist stays in the order only if it beats it (`selection.judge`: weighted mean gain above
+   the threshold and the run-to-run noise, no per-case drop beyond `worst_drop` / class weight); the finalist
+   that is the published version stays and is re-checked. The first passes a final C5 (`_Run.release` in
+   `cross/`: a fresh sealed set from the reviewer kit's generator, the reviewer kit's regression cases,
+   Docker replay, dependency check, under the finalist's own model map) and is published through the
+   release ledger (`fora.release`: `algorithms/<slug>/solve.py`, the post-release check, automatic rollback;
+   the cross head-to-head is its evidence, so no second contest); a failure tries the next. With no eligible
+   finalist, or none that beats the published version, nothing is written and the published version stays
+   (`decision.kept`).
+
+`cross.json` holds per track the authors and checker models, the models used, status, finalist (id,
+origin, method, in-track release record) or the unresolved reasons; the shared evidence (cases per
+generator, witnesses, dropped duplicates); the head-to-head rows; per review the record, decision, reviewer,
+models used, `same_model`, failed/unreviewed, findings; the order, rejections, release attempts, the
+decision and why, and calls and tokens per model. `fora.run --tracks` prints and saves
+`runs/summary-<time>-tracks.json` (per problem and track: status, finalist, head-to-head quality, cross
+review, calls, tokens; calls and tokens per model).
+
+**Cost.** Each track spends what a single-track run spends, so two tracks cost about twice as much, split
+evenly between the two providers: Opus is the author of one track and the A5 of the other.
+
+| Measured on 2026-12-20 | Calls | Tokens |
+|---|---|---|
+| Single track, default `[budget]`, 8 portal problems (GPT only, before A6 and the literature stage) | 28 per problem (A3 17, A5 7, A1 2, generator 2, A2 1) | 0.76 M per problem (A3 0.64 M) |
+| Two tracks, toyknap (small caps; A3 search skipped for lack of time, literature off) | 25: Opus 12, GPT 13 | Opus 128 k, GPT 99 k |
+| Two tracks, hoffman1993 (small caps; one opus-author retry after a too-small A1 cap; A3 2 GPT calls) | 29: Opus 13, GPT 16 | Opus 217 k, GPT 186 k |
+| Cross step (hoffman1993: 2 finalists, 3 shared cases, Docker off) | 2: one X5 critique per finalist | 32 k; 36 s |
+| A3 with Opus inside OpenEvolve (toyknap, 2 iterations) | 2 | 26 k |
+
+Claude counted 1.3 to 2.3 times the prompt tokens GPT counted for the same A5 prompts, and Opus answered
+faster (A5: 136 s against 224 s for the same six calls on toyknap). Estimate for one portal problem with the
+default `[budget]` and both tracks: about 33 calls per track (the single-track profile plus about 2
+literature and 3 to 5 A6 calls), so about 68 to 70 calls per problem, 34 or so per provider; about 0.8 M GPT
+tokens and 1.1 to 1.6 M Claude tokens, 2.0 to 2.4 M in all; the cross step adds 2 to 4 calls. The call caps
+bound it at 2 x 138 + 2 x 6 = 288 calls. The eight portal problems would take about 270 Opus calls and 9 to 13 M
+Claude tokens. Wall clock per problem is unchanged (the tracks run in parallel), but each problem needs twice
+the CPU, so the same `--concurrency` finishes about half as many problems at a time.
+
 ## Deliberate deviations
 
-1. **One track, not two.** No O/G pair of tracks and no paired finalist comparison across tracks. Each
-   problem runs a single track; the "finalist" is the comparison's winner, compared directly with the
-   incumbent. Cross-model review is configured, not enforced: `fora.toml [models]` lists one model order
-   for every role, so author and reviewer share a model unless `a5` is changed; each review record carries
-   `same_model` so this stays visible. A review by the authoring model is not rejected.
+1. **One track by default; two tracks on request.** Without `--tracks` each problem runs a single track:
+   the "finalist" is the comparison's winner, compared directly with the incumbent, and `fora.toml [models]`
+   lists one model order for every role, so author and reviewer share a model (`same_model: true` in every
+   binding; not rejected outside a track). With `--tracks` the O/G pair runs as described in
+   [Two-track mode](#two-track-mode-foratrackspy), with these differences from the design: the GPT model is
+   not fixed once per comparison (A5 of `opus-author` may fall back from Astra to Sol, and `gpt-author`'s
+   authors likewise; the bindings record which answered); the cross-track comparison does not include the
+   previously released solver (`algorithms/<slug>/solve.py` of an earlier run) as an incumbent; research
+   memory across problems is still written as events happen, not after both tracks close; and the two A5
+   contexts do not cross-check each other's cases before search (deviation 4).
 2. **A6, within limits.** A6 is a separate role, but: (a) A5 does not review A6's generator or families
    (each case's feasibility rests on its planted witness and the published checker; coverage and difficulty
    are measured, not reviewed); (b) VALIDATION comes from the same A6 generator as TRAIN, on other seeds and
@@ -341,8 +568,8 @@ summary.
    baseline did not solve has no reference, and a feasible result there scores 1.
 7. **Progress over blocking at C0 and C1.** C0 still on REVISE after `formulation_revisions` revisions, and
    a C0 or C1 HOLD, proceed with the open points recorded; C2 and C5 are the gates that decide.
-8. **Time accounting.** Only time spent inside a phase counts against `compute_minutes`, so the wait
-   between the two passes of `fora.run` does not eat a problem's improvement time.
+8. **Time accounting.** Only time spent inside a phase counts against `compute_minutes` (there is no
+   longer a wait between passes: each problem's phases run back to back).
 9. **Memory is written as events happen** (there is no "both tracks closed" moment in one track).
 10. **Docker replay covers the public cases and a sample of the fresh final stress set** (`[run]
     docker_stress`, default 2 cases; `docker_gate.pick`: cases that passed natively, most optional features
@@ -358,4 +585,18 @@ summary.
 11. **C uses A2's integration check** even though the module was searched on the baseline itself, so C and
     HC go through the same compatibility check; HC is skipped when A3 found nothing.
 12. **Fast-agreement rule not implemented** (design section 8: ask A6 for contrasting cases when both
-    tracks agree quickly); with one track there is nothing to agree.
+    tracks agree quickly), in either mode.
+13. **The sealed C2 stress set joins the improve phase's head-to-head** as a feasibility gate (requirement 15:
+    feasibility on sealed cases is a hard gate), beyond the design's "C2 only": its rows stay in
+    `a5_private/`, blockers count them without names, and nothing about them reaches an author or memory.
+14. **Screened-out candidates are not reviewed and not run in full.** The screen runs at reduced limits, so it
+    can reject a candidate that would have caught up at the full limit; the 2% tolerance and the paired
+    reference (the anchor at the same reduced limit) keep that rare, and the decision is recorded.
+15. **Variability reruns are as-is today.** No generated solver takes a seed; reruns measure timing-driven
+    variation only. A solver whose `solve()` declares `seed` gets a new seed per rerun.
+16. **A release contest needs time inside the C5 reserve.** When the head-to-head against another run's
+    published version does not fit, the new version is kept out and the published one stays.
+17. **Restarts are for A3 only.** A4's search keeps its single run (its budget is small and its fitness
+    already includes the validator).
+18. **Post-release check without a previous version** (the first release) cannot roll back: the version
+    stays published, the failure is recorded and treated as a failed C5 (A2 repairs in the baseline phase).

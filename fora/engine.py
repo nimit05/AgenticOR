@@ -6,6 +6,12 @@ Native runs approximate the official sandbox (2 vCPU, 4 GB, no network, time lim
 thread counts are capped through the environment, memory is limited with an rlimit where the OS honours
 it and peak memory is measured, and a run still going at its time limit is killed and scores 0. The
 release check (C5) replays the exact package in the official Docker image (fora.docker_gate).
+
+Host sleep: the engine's timers are monotonic, which on macOS stops while the host is suspended, but a solver
+that reads the wall clock sees the sleep as elapsed time and stops early (and a lock timeout measured on the
+wall clock can fire on wake). A run whose wall-clock duration exceeds its monotonic duration by more than
+HOST_SLEEP_S is therefore repeated (at most HOST_SLEEP_RERUNS times); a run the host slept through every time
+is returned with status HOST_SLEPT, which is never a timeout or a defect and never enters a score.
 """
 
 from __future__ import annotations
@@ -24,14 +30,16 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Sequence
 
-from fora.types import (CHECKER_ERROR, CRASH, INFEASIBLE, INVALID_JSON, MEMORY, NO_OUTPUT, OK, TIMEOUT,
-                        TOO_LARGE, Case, Report, RunResult)
+from fora.types import (CHECKER_ERROR, CRASH, HOST_SLEPT, INFEASIBLE, INVALID_JSON, MEMORY, NO_OUTPUT, OK,
+                        TIMEOUT, TOO_LARGE, Case, Report, RunResult)
 
 MEMORY_MB = 4096
 MAX_SOLUTION_BYTES = 16 * 1024 * 1024
 CHECKER_TIMEOUT_S = 120
 LOG_TAIL = 4000
 MAX_VIOLATIONS, MAX_VIOLATION_CHARS = 20, 200
+HOST_SLEEP_S = 2.0  # wall-clock minus monotonic seconds over one run above this: the host slept during it
+HOST_SLEEP_RERUNS = 2  # extra attempts for a run the host slept through
 
 # Hooks every composed program starts with. A strengthening module appended after the solver overrides
 # them (Python resolves module globals at call time).
@@ -71,12 +79,26 @@ if __name__ == "__main__":
 '''
 
 
-def compose(solver: str, strengthening: str | None = None) -> str:
-    """The exact solve.py: default hooks, solver body, optional A4 module, fixed loader."""
+SOLVE_CALL = "        solution = solve(instance, int(args.time_limit))"  # the loader's call (seeded() rewrites it)
+
+
+def compose(solver: str, strengthening: str | None = None, *, seed: int | None = None) -> str:
+    """The exact solve.py: default hooks, solver body, optional A4 module, fixed loader.
+
+    `seed` (evaluation only, never released): for a solver whose solve() takes a `seed` parameter, the
+    loader passes seed=<seed>, so repeated runs can differ by seed (fora.selection's variability reruns)."""
     parts = [DEFAULT_HOOKS, solver.rstrip(), "\n"]
     if strengthening:
         parts += ["\n\n", strengthening.rstrip(), "\n"]
-    return "".join(parts) + LOADER
+    return seeded("".join(parts) + LOADER, seed)
+
+
+def seeded(source: str, seed: int | None) -> str:
+    """A composed source whose fixed loader passes seed=<seed> to solve() (evaluation reruns only)."""
+    if seed is None:
+        return source
+    head, found, tail = source.rpartition(SOLVE_CALL)  # the loader comes last: never touch the solver body
+    return head + SOLVE_CALL[:-1] + f", seed={int(seed)})" + tail if found else source
 
 
 def _limits() -> None:  # runs in the child before exec
@@ -106,11 +128,16 @@ def _last_line(text: str) -> str:
     return next((line.strip() for line in reversed(text.strip().splitlines()) if line.strip()), "")
 
 
+def _wall() -> float:  # the wall clock, separate so tests can simulate a suspended host
+    return time.time()
+
+
 def run_process(command: list[str], *, cwd: Path, env: dict, limit: float, log: Path) -> dict:
-    """Run until exit or `limit` seconds (then kill the process group). Returns code, signal, seconds,
-    timed_out, peak_mb."""
+    """Run until exit or `limit` seconds (then kill the process group). Returns code, signal, seconds
+    (monotonic), timed_out, peak_mb and slept (wall-clock minus monotonic seconds: > 0 when the host was
+    suspended during the run)."""
     with log.open("wb") as out:
-        start = time.monotonic()
+        start, wall = time.monotonic(), _wall()
         process = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=out,
                                    stderr=subprocess.STDOUT, start_new_session=True, preexec_fn=_limits)
         timed_out = threading.Event()
@@ -130,13 +157,14 @@ def run_process(command: list[str], *, cwd: Path, env: dict, limit: float, log: 
             timer.cancel()
             process.returncode = 0  # reaped by wait4; keep Popen from waiting again
         seconds = time.monotonic() - start
+        slept = max(0.0, (_wall() - wall) - seconds)
         try:
             os.killpg(process.pid, signal.SIGKILL)  # stray children
         except (ProcessLookupError, PermissionError):
             pass
     code = os.waitstatus_to_exitcode(status)
     return {"code": code if code >= 0 else None, "signal": -code if code < 0 else None, "seconds": seconds,
-            "timed_out": timed_out.is_set() or seconds >= limit, "peak_mb": _peak_mb(rusage)}
+            "timed_out": timed_out.is_set() or seconds >= limit, "peak_mb": _peak_mb(rusage), "slept": slept}
 
 
 def candidate_env(python: str, slug: str, limit: int, home: Path) -> dict:
@@ -183,7 +211,27 @@ def check(python: str, checker: str, instance: str, solution: Path) -> tuple[str
 
 def run_case(program: Path, case: Case, *, slug: str, python: str, checker: str | None,
              keep: Path | None = None) -> RunResult:
-    """Run one case. `program` is a composed solve.py on disk."""
+    """Run one case. `program` is a composed solve.py on disk. A run during which the host slept is repeated
+    (HOST_SLEEP_RERUNS times at most); after that the row is HOST_SLEPT (not measured)."""
+    slept, attempts = 0.0, 0
+    while True:
+        attempts += 1
+        result = _attempt(program, case, slug=slug, python=python, checker=checker, keep=keep)
+        slept += result.slept
+        if result.slept <= HOST_SLEEP_S:
+            result.slept, result.attempts = round(slept, 1), attempts
+            return result
+        if attempts > HOST_SLEEP_RERUNS:
+            return RunResult(case=result.case, kind=result.kind, status=HOST_SLEPT,
+                             message=(f"The host slept {slept:.0f} s during {attempts} attempts; not measured "
+                                      f"(last attempt: {result.status})"),
+                             objective=None, claimed=None, seconds=result.seconds, limit=result.limit,
+                             solution=None, log=result.log, peak_mb=result.peak_mb, slept=round(slept, 1),
+                             attempts=attempts)
+
+
+def _attempt(program: Path, case: Case, *, slug: str, python: str, checker: str | None,
+             keep: Path | None = None) -> RunResult:
     with tempfile.TemporaryDirectory(prefix="fora-run-") as scratch:
         root = Path(scratch)
         algorithm, out, home = root / "algorithm", root / "out", root / "home"
@@ -204,7 +252,8 @@ def run_case(program: Path, case: Case, *, slug: str, python: str, checker: str 
                 kept = keep / f"{case.name}.json"
                 shutil.copyfile(output, kept)
         base = dict(case=case.name, kind=case.kind, seconds=round(run["seconds"], 3), limit=case.time_limit,
-                    solution=str(kept) if kept else None, log=tail, peak_mb=round(run["peak_mb"], 1))
+                    solution=str(kept) if kept else None, log=tail, peak_mb=round(run["peak_mb"], 1),
+                    slept=round(run.get("slept", 0.0), 3))
 
         def result(status, message, objective=None, claimed=None, checked=False):
             return RunResult(status=status, message=message, objective=objective, claimed=claimed,

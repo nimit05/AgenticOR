@@ -517,7 +517,12 @@ class ImproveTests(unittest.TestCase):
         state = h.state()
         self.assertIn("validation-0", state["references"])
         compare = [cases for tag, cases in h.evaluations][1:]
-        self.assertTrue(all(STRESS not in {c.kind for c in cases} for cases in compare))
+        sealed = {c.name for c in h.kit.stress}
+        # the sealed C2 set joins the head-to-head as a feasibility gate (coordinator only); no other stress case
+        self.assertTrue(all({c.name for c in cases if c.kind == STRESS} <= sealed for cases in compare))
+        self.assertTrue(any(sealed & {c.name for c in cases} for cases in compare))
+        shared = (h.ctx.run_dir / "comparison.json").read_text()
+        self.assertFalse(any(name in shared for name in sealed))  # sealed names stay out of shared records
         datasets = state["datasets"]
         self.assertEqual(datasets["train"]["cases"], ["train-0", "train-1", "adv-train-x"])
         self.assertEqual(datasets["validation"]["cases"], ["validation-0", "adv-validation-x"])

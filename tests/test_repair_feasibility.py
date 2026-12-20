@@ -238,8 +238,8 @@ class RepairLoopTest(unittest.TestCase):
         self.assertIn(self.base_id, [v["id"] for v in state["verified"]])
         self.assertIn("r", h.released_source().splitlines()[0])
         self.assertTrue(any(e["event"] == "blocked" for e in state["history"]))  # A5's PASS was overruled
-        # every repaired candidate reran every regression case
-        repaired = [cases for tag, cases in h.evaluations if "r" in tag]
+        # every repaired candidate reran every regression case at its checkpoint (C2: the runs with sealed cases)
+        repaired = [cases for tag, cases in h.evaluations if "r" in tag and any(c.kind == "stress" for c in cases)]
         self.assertTrue(repaired and all("block-adv-train-x" in [c.name for c in cases] for cases in repaired))
 
     def test_unresolved_repair_keeps_the_released_incumbent(self):
@@ -295,6 +295,27 @@ class BlockingUnitTest(unittest.TestCase):
         self.assertEqual(revised.decision, REVISE)
         self.assertEqual(revised.findings[-1].owner, "A2")
         self.assertEqual(revised.findings[-1].witness, case.path)
+
+
+class SelectionGateTest(unittest.TestCase):
+    def test_empty_answer_on_a_known_feasible_case_fails_the_hard_gate(self):
+        from fora import selection
+
+        files = Files(self)
+        witness = files.json("w.json", {"objective_value": 50, "chosen": [1, 2]})
+        case = Case("block-x", files.json("x.json", {}), 5, REGRESSION,
+                    expected={"feasible": True, "witness": witness, "witness_objective": 50.0})
+        empty = files.json("s.json", {"objective_value": 0, "chosen": []})
+        runs = [Report([result("block-x", OK, empty, 0.0, REGRESSION)])]
+        policy = selection.Policy()
+        blockers = selection.gates(runs, [case], known_feasible=set(), sealed=set(), policy=policy, margin=False,
+                                   direction="maximize")
+        self.assertTrue(any("empty decisions on known-feasible cases ['block-x']" in b for b in blockers), blockers)
+        self.assertEqual(selection.gates(runs, [case], known_feasible=set(), sealed=set(), policy=policy,
+                                         margin=False), [])  # without a direction: the earlier gates only
+        sealed = selection.gates(runs, [case], known_feasible=set(), sealed={"block-x"}, policy=policy, margin=False,
+                                 direction="maximize")
+        self.assertTrue(any("1 sealed case(s)" in b for b in sealed) and not any("block-x" in b for b in sealed))
 
 
 class GateChoiceAndReleaseTest(unittest.TestCase):
