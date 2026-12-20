@@ -875,8 +875,9 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
                                "shortlist": [c for c in contenders if c != CONTROL and c not in historical],
                                "historical": [historical[n]["sha256"] for n in contenders if n in historical]})
     run.sync_decisions()  # the suites retire with this decision (one comparison per suite)
-    failing_scored = sorted({r.case for reps in (decision.get("runs") or {}).values() for rep in reps for r in rep.results
-                             if r.case in sealed and r.measured and not r.ok})
+    failing_scored = sorted({r.case for reps in (decision.get("observed") or decision.get("runs") or {}).values()
+                             for rep in reps for r in rep.results
+                             if r.case in sealed and selection.measured(r) and not r.ok})  # every attempt (issue 05)
     for entry in record["evidence"]["suites"]:  # failures are disclosed only now, after the decision
         if entry.get("suite") and failing_scored:
             members = {row["name"] for row in (store.suite(entry["suite"]) or {}).get("cases") or []}
