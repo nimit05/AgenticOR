@@ -125,6 +125,7 @@ def provenance_of(settings, key: dict, sha: str) -> tuple[dict, list[str]]:
                         "independent": binding.get("independent"), "same_family": binding.get("same_family")})
     qual = prov.get("qualification") if isinstance(prov.get("qualification"), dict) else None
     out = {"generating_commit": prov.get("generating_commit"), "generating_dirty": prov.get("generating_dirty"),
+           "generating_code_digest": prov.get("generating_code_digest"), "protocol_source": prov.get("protocol_source"),
            "generating_run": prov.get("generating_run") or info.get("run"), "run_mode": prov.get("run_mode"),
            "protocol_digest": prov.get("protocol_digest"), "release_commit": prov.get("release_commit"),
            "release_run": prov.get("release_run"), "historical": bool(prov.get("historical")),

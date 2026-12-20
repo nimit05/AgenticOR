@@ -522,7 +522,8 @@ class SubmissionLineageTests(unittest.TestCase):
         self.assertEqual((prov["run_mode"], prov["generating_run"], prov["release_run"], prov["generating_commit"]),
                          ("paired", "toyknap/R1/opus-author", "toyknap/R1/final", "a" * 40))
         self.assertTrue(prov["qualification"]["qualified"])
-        self.assertEqual(prov["protocol_digest"], coordinator.protocol_digest(h.base))
+        frozen = json.loads((h.run_dir / "protocol.json").read_text())["digest"]  # issue 14's protocol, frozen at launch
+        self.assertEqual((prov["protocol_digest"], prov["protocol_source"]), (frozen, "frozen at launch (protocol.json)"))
 
     def test_a_mixed_archive_records_and_verifies_each_solvers_lineage(self):
         h = Harness(self)

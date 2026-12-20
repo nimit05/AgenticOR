@@ -67,7 +67,6 @@ import hashlib
 import json
 import os
 import re
-import subprocess
 import sys
 import threading
 import time
@@ -174,6 +173,19 @@ def parse_sets(items: list[str] | None, toml_path: Path | None = None) -> dict:
 
 
 # ------------------------------------------------------------------------------------------- the run
+
+
+def _proof_of(review: Review, record: str) -> dict:
+    """A C4 review of an A4 family's general proof: accepted only on PASS with the proof's assumptions checked (A5's
+    verdict "sound", "covered" true, no gaps, when the review carries its verdict)."""
+    verdict = (review.evidence or {}).get("verdict") if isinstance(review.evidence, dict) else None
+    verdict = verdict if isinstance(verdict, dict) else {}
+    checked = not verdict or (verdict.get("verdict") == "sound" and verdict.get("covered") is True
+                              and not verdict.get("gaps"))
+    return {"kind": "general proof (reviewed)", "review": record, "decision": review.decision,
+            "accepted": review.decision == PASS and checked,
+            "assumptions": list(verdict.get("assumptions") or []) or list(review.untested or []),
+            "covered": verdict.get("covered") if verdict else None, "gaps": list(verdict.get("gaps") or [])}
 
 
 class _Run:
@@ -572,11 +584,12 @@ class _Run:
 
         measured = selection.measure(list(texts), cases, [], measure, rounds=0, retries=policy.retries, label="fallback")
         runs = measured["runs"]
-        profiles = {n: selection.profile(runs[n], cases, plan, self.p.direction, policy) for n in runs}
+        profiles = {n: selection.profile(runs[n], cases, plan, self.p.direction, policy, observed=measured["observed"][n])
+                    for n in runs}
         known = selection.required_feasible(cases)
         rows = []
         for c in pool:
-            row = fallbacks.row_of(c["name"], runs[c["name"]], cases, direction=self.p.direction,
+            row = fallbacks.row_of(c["name"], measured["observed"][c["name"]], cases, direction=self.p.direction,
                                    profile=profiles.get(c["name"]), known_feasible=known, sealed=sealed,
                                    sha256=c["sha256"])
             rows.append(row | {"source": c["source"], "candidate": c.get("candidate"), "origin": c.get("origin")})
@@ -2841,8 +2854,10 @@ class _Run:
         return made, refs
 
     def admit(self, base: Candidate, modules: list, known: dict, *, folder: str = "research"):
-        """Certify A4's modules (best first) on small cases; A5 reviews the proof of each family left open.
-        Only a module whose every family is certified or proved enters the comparison."""
+        """Check A4's modules (best first) with the fixed validator on small cases (every cut generated there is
+        certified), then A5 reviews the general proof of every family that was not refuted (C4). Only a module whose
+        every family is "proved" enters the comparison (issue 15): the validator's sample checks and per-instance
+        certificates are recorded as evidence apart from the proof and never approve a family on their own."""
         small = [self.p.public[0], *self.kit.tiny]
         small_known = {k: v for k, v in known.items() if k in {c.name for c in small}}
         for index, module in enumerate(modules):
@@ -2856,14 +2871,17 @@ class _Run:
             statuses = {f: module.admission.get(f, {}).get("status", "open") for f in module.families}
             if "refuted" not in statuses.values():
                 for family, status in statuses.items():
-                    if status != "open":
+                    if status == "proved":
                         continue
+                    row = dict(module.admission.get(family, {}))
+                    if status != "open":  # e.g. a per-family "certified" from an older validator: evidence only
+                        row = {**row, "status": "open", "validator_status": status}
                     review = self.review("C4", a5.review_validity, self.p, self.kit, self.reviewed, family,
-                                         module.arguments.get(family, ""), dict(module.admission.get(family, {})),
-                                         self.ctx, subject=f"family {family}", author="A4")
-                    if review.decision == PASS:
-                        module.admission[family] = {**module.admission.get(family, {}), "status": "proved",
-                                                    "review": self.last_record}
+                                         module.arguments.get(family, ""), row, self.ctx, subject=f"family {family}",
+                                         author="A4")
+                    proof = _proof_of(review, self.last_record)
+                    module.admission[family] = {**row, "status": "proved" if proof["accepted"] else "open",
+                                                "proof": proof, "review": self.last_record}
             statuses = {f: module.admission.get(f, {}).get("status", "open") for f in module.families}
             self.ctx.save(f"{folder}/module-{index + 1}.json", module.to_dict())
             if module.admitted():
@@ -3047,7 +3065,7 @@ class _Run:
                                     "hold": plan["hold"]},
                            "measurement": decision["measurement"] | {"incomplete": len(decision["measurement"].get("incomplete") or [])},
                            "baseline_objectives": references, "threshold": policy.min_gain, "rows": rows,
-                           "per_case": public_rows}
+                           "per_case": public_rows, "report": decision.get("report")}
         if sealed:
             self.ctx.save("a5_private/comparison-sealed.json", {k: [r.to_dict() for r in v.results if r.case in sealed]
                                                                  for k, v in reports.items()})
@@ -3459,13 +3477,24 @@ class _Run:
         another run (a historical version) keep their original provenance under "original"."""
         run_key, code = self.generated_in()
         now = code_revision(self.ctx.settings.root)
-        out = {"generating_commit": code.get("commit"), "generating_dirty": code.get("dirty"), "generating_run": run_key,
+        frozen = None  # a paired run judges by the protocol frozen at launch (fora.paired protocol.json, issue 14)
+        pin = (self.ctx.settings.run or {}).get("paired")
+        if pin:
+            try:
+                frozen = json.loads((Path(str(pin)).parent / "protocol.json").read_text()).get("digest")
+            except (OSError, ValueError, AttributeError):
+                frozen = None
+        out = {"generating_commit": code.get("commit"), "generating_dirty": code.get("dirty"),
+               "generating_code_digest": code.get("code_digest"), "generating_run": run_key,
                "run_mode": self.run_mode(), "release_commit": now.get("commit"), "release_run": self.run_key,
-               "protocol_digest": protocol_digest(self.ctx.settings), "qualification": None, "reviews": []}
+               "protocol_digest": frozen or protocol_digest(self.ctx.settings),
+               "protocol_source": "frozen at launch (protocol.json)" if frozen else "the resolved settings",
+               "qualification": None, "reviews": []}
         if self.origin:  # bytes generated elsewhere: their own provenance, as recorded with them
             original = dict(self.origin.get("provenance") or {})
             out |= {"original": original, "generating_commit": original.get("generating_commit"),
                     "generating_dirty": original.get("generating_dirty"),
+                    "generating_code_digest": original.get("generating_code_digest"),
                     "generating_run": original.get("generating_run") or self.origin.get("run"),
                     "original_run_mode": original.get("run_mode"), "historical": True}
         for entry in self.st.get("history") or []:
@@ -4026,19 +4055,15 @@ def _sha_file(path) -> str | None:
         return None
 
 
-def code_revision(root) -> dict:
-    """The code running here: the worktree's git commit (full hash) and whether tracked files differ from it. Never
-    the branch name: provenance is a commit, not a label that moves. {"commit": None} outside a repository."""
+def code_revision(root=None) -> dict:
+    """The code running here, as fora.config.code_revision states it (issue 14): the digest of every fora/**/*.py and
+    the git commit and dirty flag of the package's worktree. Never a branch name: provenance is a commit and a code
+    digest, not a label that moves. `root` is accepted for callers that name a worktree; the package is what runs."""
     try:
-        head = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, text=True, timeout=15)
-        commit = head.stdout.strip() if head.returncode == 0 else ""
-        if not re.fullmatch(r"[0-9a-f]{40,64}", commit):
-            return {"commit": None}
-        status = subprocess.run(["git", "-C", str(root), "status", "--porcelain", "--untracked-files=no"],
-                                capture_output=True, text=True, timeout=15)
-        return {"commit": commit, "dirty": bool(status.stdout.strip()) if status.returncode == 0 else None}
-    except (OSError, subprocess.SubprocessError):
-        return {"commit": None}
+        found = config.code_revision()
+    except Exception:  # noqa: BLE001 - provenance is then unknown, never guessed
+        return {"commit": None, "dirty": None, "code_digest": None}
+    return {"commit": found.get("commit"), "dirty": found.get("dirty"), "code_digest": found.get("digest")}
 
 
 def protocol_digest(settings) -> str:
