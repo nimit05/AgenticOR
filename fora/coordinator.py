@@ -6,7 +6,10 @@ Run as `starter/.venv/bin/python -m fora.coordinator <slug> --phase baseline|imp
 State persists in runs/<slug>/<run id>/state.json between phases.
 
 Baseline phase (secure a verified baseline for as many problems as possible first):
-  1. In parallel: A1 formulates (consulting memory); A5 prepares its independent kit.
+  1. In parallel: A1 formulates (consulting memory); A5 prepares its independent kit; A6 builds the TRAIN and
+     VALIDATION datasets ([data] gate > 0). Up to `gate` witnessed TRAIN cases with every optional feature
+     active form A2's feasibility gate (improvement 6): A2 must answer them feasibly before C1, and they run
+     at C1 and C2 as well.
   2. C0: A5 reviews the formulation; REVISE -> A1 revises (<= budget formulation_revisions).
   3. A2 builds the first runnable candidate for the top-ranked method.
   4. C1: run the first public case + A5's tiny cases; A5's first-run report goes to both A1 and A2.
@@ -17,8 +20,16 @@ Baseline phase (secure a verified baseline for as many problems as possible firs
   6. C5 release of the baseline (algorithms/<slug>/solve.py), so a verified solver exists early.
 Improve phase:
   7. A6 (fora/agents/a6_adversary.py): feature analysis, TRAIN and VALIDATION cases from its knob-based
-     generator, then the adversarial loop against the incumbent (defeats join TRAIN, fresh twins join
-     VALIDATION). Datasets checked disjoint and recorded (state "datasets"); coverage report (coverage.json).
+     generator (reused when the baseline phase made them), then the adversarial loop against the incumbent
+     (defeats join TRAIN, fresh twins join VALIDATION). Datasets checked disjoint and recorded (state
+     "datasets"); coverage report (coverage.json).
+  7b. Failure-driven repair (improvement 14): A6 defeats with a planted witness whose failure is a
+     feasibility failure (empty, infeasible, crash, timeout) become BLOCKING regression cases
+     ([data.adversary] block). When the incumbent fails a blocking regression case (A6 defeats, A5's
+     reproduced witnesses, disclosed stress failures), the counterexamples go back to their author (A4 when
+     the failure disappears without its module, A3 when the frozen baseline passes them, else A1/A2 as A5's
+     C2 review attributes) through the C1/C2 loop of steps 3-6, until resolved or the budget is spent; a
+     repaired candidate becomes the new baseline and incumbent only after C2 and C5 (state "repairs").
      Fixed references = the frozen baseline's objectives.
   8. A3 and A4 start separate searches from the same frozen baseline, in parallel (A4 only if applicable;
      else its budget goes to A3). A4's best module is certified; A5 reviews each family's argument.
@@ -59,7 +70,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 
-from fora import config, coverage, docker_gate, engine, evolve_store, instances, plateau, selection, tracks
+from fora import config, coverage, docker_gate, engine, evolve_store, feasibility, instances, plateau, selection, tracks
 from fora import problem as problem_loader
 from fora import release as releases
 from fora.agents import a1_formulation as a1
@@ -112,7 +123,7 @@ def new_state(slug: str, run_id: str) -> dict:
         "calls_used": {}, "formulation": None, "kit": None, "methods": {"tried": [], "current": None},
         "baseline": None, "incumbent": None, "verified": [], "held": [], "references": {}, "known": {},
         "cases": {}, "datasets": {}, "coverage": None, "comparison": None, "release": None, "releases": [],
-        "hypotheses": [], "unresolved": [], "counters": {}, "history": [],
+        "hypotheses": [], "unresolved": [], "counters": {}, "history": [], "gate": [], "repairs": [],
     }
 
 
@@ -496,10 +507,12 @@ class _Run:
         ctx = self.ctx
         # 1. A1 formulates while A5 prepares its independent kit from the specification alone.
         formulation, kit = None, None
-        if self.reviewed is None or self.kit is None:
-            with ThreadPoolExecutor(max_workers=2) as pool:
+        early = self.gate_size() > 0 and not (self.st.get("cases") or {}).get(TRAIN)
+        if self.reviewed is None or self.kit is None or early:
+            with ThreadPoolExecutor(max_workers=3) as pool:
                 f1 = pool.submit(self._retry, "A1 formulate", a1.formulate, self.p, ctx) if self.reviewed is None else None
                 f5 = pool.submit(self._retry, "A5 prepare", a5.prepare, self.p, ctx) if self.kit is None else None
+                f6 = pool.submit(self._a6_datasets) if early else None
                 formulation = f1.result() if f1 else None
                 try:
                     kit = f5.result() if f5 else self.kit
@@ -509,8 +522,13 @@ class _Run:
                     kit = Kit(invariants=[], verifier="", tiny=[], stress=[],
                               notes=f"A5 prepare failed: {type(error).__name__}: {error}")
                     self.event("A5", "prepare failed", why=kit.notes)
-            self.set_kit(kit)
-            self.event("A5", "kit", why=f"{len(kit.tiny)} tiny, {len(kit.stress)} stress, {len(kit.invariants)} invariants")
+                built = f6.result() if f6 else None
+            if kit is not self.kit:
+                self.set_kit(kit)
+                self.event("A5", "kit", why=f"{len(kit.tiny)} tiny, {len(kit.stress)} stress, {len(kit.invariants)} invariants")
+            if built is not None:
+                self.record_datasets(built["train"], built["validation"], {})
+                self.choose_gate(built["train"])
             self.coverage()
         # 2. C0
         if self.reviewed is None:
@@ -595,24 +613,25 @@ class _Run:
 
     def build(self, method: Method) -> Candidate | None:
         try:
-            cand = a2.build(self.p, self.reviewed, method, self.ctx)
+            cand = a2.build(self.p, self.reviewed, method, self.ctx, gate=self.gate_cases())
         except BudgetExceeded:
             raise
         except Exception as error:
             self.event("A2", "build failed", why=f"{method.name}: {type(error).__name__}: {str(error)[:300]}")
             return None
-        self.event("A2", "built", why=f"{cand.id} for {method.name}")
+        self.event("A2", "built", why=f"{cand.id} for {method.name}" + self._gate_note(cand))
         return cand
 
     def repair(self, cand: Candidate, review: Review, report: Report) -> Candidate | None:
         try:
-            new = a2.repair(self.p, self.reviewed, cand, self.visible_review(review), self.ctx, self.visible(report))
+            new = a2.repair(self.p, self.reviewed, cand, self.visible_review(review), self.ctx, self.visible(report),
+                            gate=self.gate_cases())
         except BudgetExceeded:
             raise
         except Exception as error:
             self.event("A2", "repair failed", why=f"{type(error).__name__}: {str(error)[:300]}")
             return None
-        self.event("A2", "repaired", why=f"{cand.id} -> {new.id}")
+        self.event("A2", "repaired", why=f"{cand.id} -> {new.id}" + self._gate_note(new))
         return new
 
     @staticmethod
@@ -627,29 +646,41 @@ class _Run:
         findings when every case passed."""
         rows = [] if report is None else [r for r in report.results if not r.ok]
         if rows:
-            return tuple(sorted((r.case, r.status, re.sub(r"\d+", "#", r.message)[:48]) for r in rows))
+            return tuple(sorted((r.case, _failure_class(r), re.sub(r"\d+", "#", r.message)[:48]) for r in rows))
         return tuple(sorted((f.owner, f.requirement or "", re.sub(r"\d+", "#", f.observation)[:48])
                             for f in review.findings if f.confirmed))
 
-    def develop(self, method: Method) -> bool:
-        """Steps 3-6 for one method. True once a baseline is frozen (released or not)."""
+    def develop(self, method: Method, *, start: Candidate | None = None, repair: str | None = None) -> bool:
+        """Steps 3-6 for one method: build, C1, C2, freeze, release, with C1/C2 routing. True once a baseline
+        is frozen (released or not).
+
+        Failure-driven repair (`repair` = why; improve phase): start from `start` at C2 (or from a fresh build
+        of `method` at C1 when start is None). Every repaired candidate reruns its checkpoint's full set (C2:
+        public, tiny, every regression case, stress and the gate cases); a PASS freezes it as the new baseline
+        and incumbent and releases it without grace (the caller restores the previous incumbent unless that
+        release passed)."""
         repair_limit = int(self.b.get("repairs", 3))
         same_limit = max(1, int(self.b.get("same_failure_limit", 2)))
         revision_limit = int(self.b.get("formulation_revisions", 2))
-        cand = self.build(method)
-        if cand is None:
-            return False
+        gate = self.gate_cases()
+        if start is None:
+            cand = self.build(method)
+            if cand is None:
+                return False
+            stage = "C1"
+        else:
+            cand, stage = start, "C2"
         repairs = revisions = rebuilds = 0
         seen: Counter = Counter()
-        stage = "C1"
         frozen = False
         for _step in range(4 * (repair_limit + revision_limit + 3)):
             if stage == "C1":
-                cases = [self.p.public[0], *self.kit.tiny, *self.kit.regression]
+                cases = [self.p.public[0], *self.kit.tiny, *self.kit.regression, *gate]
                 self.need("C1", self.estimate(cases))
                 report = self.evaluate(cand, cases, f"C1-{self.st['counters'].get('C1', 0) + 1}")
                 review = self.review("C1", a5.review_first_run, self.p, self.kit, self.reviewed, cand, report, self.ctx,
-                                     subject=cand.id, author="A2")
+                                     cases=gate, subject=cand.id, author=cand.origin if repair else "A2")
+                review = self.enforce_blocking(review, report)
                 self.route_feedback(review, "C1")
                 if review.decision in (PASS, HOLD):
                     if review.decision == HOLD:
@@ -657,18 +688,19 @@ class _Run:
                     stage = "C2"
                     continue
             else:
-                cases = [*self.p.public, *self.kit.tiny, *self.kit.regression, *self.kit.stress]
+                cases = [*self.p.public, *self.kit.tiny, *self.kit.regression, *self.kit.stress, *gate]
                 self.need("C2", self.estimate(cases))
                 report = self.evaluate(cand, cases, f"C2-{self.st['counters'].get('C2', 0) + 1}")
                 review = self.review("C2", a5.review_baseline, self.p, self.kit, self.reviewed, cand, report, self.ctx,
-                                     subject=cand.id, author="A2")
+                                     cases=gate, subject=cand.id, author=cand.origin if repair else "A2")
+                review = self.enforce_blocking(review, report)
                 disclosed = [n for n in (review.evidence.get("disclosed") or []) if isinstance(n, str)]
                 if disclosed:
                     self.disclose(disclosed)
                 if review.decision == PASS:
-                    self.freeze(cand, review)
+                    self.freeze(cand, review, why=f"C2 PASS after failure-driven repair ({repair})" if repair else None)
                     frozen = True
-                    record = self.release(grace=True)
+                    record = self.release(grace=not repair)
                     if record["passed"]:
                         return True
                     if repairs >= repair_limit:
@@ -700,6 +732,7 @@ class _Run:
                     stage = "C1"
                     break
                 owners = self.owners(review) or {"A2"}
+                self.note_attempt(repair, owners, cand, review, report)
                 if "A1" in owners and revisions < revision_limit and not frozen:
                     revisions += 1
                     try:
@@ -740,10 +773,10 @@ class _Run:
         self.set_kit(kit)
         self.event("A5", "disclosed", why=f"{len(names)} stress failures became regression tests")
 
-    def freeze(self, cand: Candidate, review: Review) -> None:
+    def freeze(self, cand: Candidate, review: Review, why: str | None = None) -> None:
         previous = self.st.get("incumbent")
         entry = self.entry(cand, verified=True, released=False, checkpoint="C2",
-                           untested=review.untested[:10], why="C2 PASS: frozen baseline")
+                           untested=review.untested[:10], why=why or "C2 PASS: frozen baseline")
         self.st["baseline"] = entry
         self.st["incumbent"] = entry
         self.event("C2", "baseline frozen", why=f"{cand.id} ({cand.method})"
@@ -789,6 +822,12 @@ class _Run:
         incumbent = self.candidate(self.st["incumbent"])
         # 7. A6's datasets (and its adversarial loop against the incumbent); fixed references from the baseline.
         train, validation = self.synthetic(incumbent)
+        # 7b. Failure-driven repair: feasibility defeats become blocking regression cases; failures go back to
+        # their author until resolved or the budget is spent (a resolved repair is the new baseline).
+        self.block_defeats()
+        repaired = self.repair_failures(incumbent)
+        if repaired.id != incumbent.id:
+            base, incumbent = self.candidate(self.st["baseline"]), repaired
         kit = self.kit
         reference_cases = [*p.public, *train, *validation, *kit.tiny, *kit.regression]
         self.need("references", self.estimate(reference_cases))
@@ -816,34 +855,61 @@ class _Run:
 
     def synthetic(self, incumbent: Candidate) -> tuple[list[Case], list[Case]]:
         """A6: TRAIN (A3/A4 search) and VALIDATION (selection) cases plus the adversarial loop against the
-        incumbent (its source is run by the engine, never shown to A6). Disjointness is checked by content
+        incumbent (its source is run by the engine, never shown to A6). Datasets the baseline phase made (for
+        A2's feasibility gate) are reused, so only the adversarial loop runs. Disjointness is checked by content
         against every other dataset; datasets and coverage are recorded."""
-        seed = int(digest(f"{self.p.slug}/{self.ctx.run_dir.name}"), 16) % 1_000_000
         source = engine.compose(incumbent.solver, incumbent.strengthening)
+        stored = self.st.get("cases") or {}
+        existing = {kind: [Case.from_dict(c) for c in stored.get(kind, [])] for kind in (TRAIN, VALIDATION)} \
+            if stored.get(TRAIN) else None
         cases: dict[str, list[Case]] = {TRAIN: [], VALIDATION: []}
         adversarial: dict = {}
         try:
-            built = a6.build(self.p, self.ctx, out_dir=self.ctx.run_dir / "cases", seed=seed, incumbent=source)
+            built = a6.build(self.p, self.ctx, out_dir=self.ctx.run_dir / "cases", seed=self._a6_seed(),
+                             incumbent=source, **({"existing": existing} if existing else {}))
         except BudgetExceeded as error:
             if self.out_of_time():
                 raise
             self.event("cases", "A6 skipped", why=str(error))
+            cases = existing or cases
         except Exception as error:
             self.event("cases", "A6 failed", why=f"{type(error).__name__}: {str(error)[:300]}")
+            cases = existing or cases
         else:
             adversarial = built["adversarial"]
             cases[TRAIN] = built["train"] + adversarial.get("train", [])
             cases[VALIDATION] = built["validation"] + adversarial.get("validation", [])
-            self.event("A6", "datasets", why=f"{len(built['train'])} train, {len(built['validation'])} validation, "
+            self.event("A6", "datasets", why=f"{len(built['train'])} train, {len(built['validation'])} validation"
+                       + (" (made in the baseline phase)" if existing else "") + ", "
                        f"{len(adversarial.get('train', []))} adversarial defeat(s) of {len(adversarial.get('rows', []))} "
                        f"probes in {built['seconds']:.0f} s")
-        others = [*self.p.public, *self.kit.tiny, *self.kit.regression, *self.kit.stress]
-        cases[TRAIN], dropped = _disjoint(cases[TRAIN], others)
-        cases[VALIDATION], dropped2 = _disjoint(cases[VALIDATION], others + cases[TRAIN])
-        self.st["cases"] = {kind: [c.to_dict() for c in rows] for kind, rows in cases.items()}
+        train, validation = self.record_datasets(cases[TRAIN], cases[VALIDATION], adversarial)
+        return train, validation
+
+    def _a6_seed(self) -> int:
+        return int(digest(f"{self.p.slug}/{self.ctx.run_dir.name}"), 16) % 1_000_000
+
+    def _a6_datasets(self) -> dict | None:
+        """Baseline step 1 (thread): A6's analysis, generator, TRAIN and VALIDATION without an incumbent, so A2's
+        feasibility gate has feature-rich witnessed cases before C1. Never fatal."""
+        try:
+            return a6.build(self.p, self.ctx, out_dir=self.ctx.run_dir / "cases", seed=self._a6_seed(), incumbent=None)
+        except BudgetExceeded as error:
+            self.event("cases", "A6 skipped", why=f"baseline datasets: {error}")
+        except Exception as error:
+            self.event("cases", "A6 failed", why=f"baseline datasets: {type(error).__name__}: {str(error)[:300]}")
+        return None
+
+    def record_datasets(self, train: list[Case], validation: list[Case], adversarial: dict) -> tuple[list[Case], list[Case]]:
+        """Drop cases repeating another dataset (name or content), record TRAIN and VALIDATION in state.json, write
+        coverage.json. Returns the kept (train, validation)."""
+        others = [*self.p.public, *self.kit.tiny, *self.kit.regression, *self.kit.stress] if self.kit else list(self.p.public)
+        train, dropped = _disjoint(train, others)
+        validation, dropped2 = _disjoint(validation, others + train)
+        self.st["cases"] = {TRAIN: [c.to_dict() for c in train], VALIDATION: [c.to_dict() for c in validation]}
         datasets = self.st.setdefault("datasets", {})
-        datasets["train"] = _dataset("A6", "A3/A4 search only", cases[TRAIN])
-        datasets["validation"] = _dataset("A6", "selection (C3/C4) only, never the searches", cases[VALIDATION])
+        datasets["train"] = _dataset("A6", "A3/A4 search; A2's feasibility gate (feature-rich witnessed cases)", train)
+        datasets["validation"] = _dataset("A6", "selection (C3/C4) only, never the searches", validation)
         datasets["adversarial"] = {"probes": len(adversarial.get("rows", [])),
                                    "kept": [c.name for c in adversarial.get("train", [])],
                                    "twins": [c.name for c in adversarial.get("validation", [])],
@@ -851,10 +917,233 @@ class _Run:
                                    "record": "cases/adversarial/adversarial.json"}
         if dropped or dropped2:
             datasets["overlaps_dropped"] = dropped + dropped2
-        self.event("cases", "synthetic", why=f"{len(cases[TRAIN])} train, {len(cases[VALIDATION])} validation"
+        self.event("cases", "synthetic", why=f"{len(train)} train, {len(validation)} validation"
                    + (f"; dropped duplicates {dropped + dropped2}" if dropped or dropped2 else ""))
         self.coverage()
-        return cases[TRAIN], cases[VALIDATION]
+        return train, validation
+
+    # ----------------------------------------------------------------- feasibility gate (improvement 6)
+
+    def gate_size(self) -> int:
+        try:
+            return max(0, int((self.ctx.settings.data or {}).get("gate", 0)))
+        except (TypeError, ValueError):
+            return 0
+
+    def choose_gate(self, train: list[Case]) -> None:
+        """A2's feasibility gate: up to [data] gate witnessed TRAIN cases, those with every optional feature
+        active first (A6's records), then the smallest (they run at every A2 attempt, C1 and C2)."""
+        records = instances.records(self.ctx.run_dir / "cases" / "train")
+
+        def rich(case: Case) -> bool:
+            levels = (records.get(case.name) or {}).get("levels") or {}
+            return levels.get("features", "all") != "none"
+
+        def size(case: Case) -> int:
+            try:
+                return Path(case.path).stat().st_size
+            except OSError:
+                return 1 << 62
+
+        witnessed = [c for c in train if feasibility.known_feasible(c)]
+        chosen = sorted(witnessed, key=lambda c: (not rich(c), size(c)))[:self.gate_size()]
+        self.st["gate"] = [c.name for c in chosen]
+        self.event("gate", "feasibility gate", why=f"{len(chosen)} feature-rich witnessed TRAIN case(s) for A2 before "
+                   f"C1: {self.st['gate']}" if chosen else "no witnessed TRAIN case: A2 builds without the gate")
+
+    def gate_cases(self) -> list[Case]:
+        names = list(self.st.get("gate") or [])
+        stored = {c["name"]: c for c in (self.st.get("cases") or {}).get(TRAIN, [])}
+        return [Case.from_dict(stored[n]) for n in names if n in stored and Path(stored[n]["path"]).is_file()]
+
+    @staticmethod
+    def _gate_note(cand: Candidate) -> str:
+        gate = (cand.metrics or {}).get("gate") or {}
+        if not gate.get("cases"):
+            return ""
+        failed = gate.get("failed") or []
+        return f"; feasibility gate {len(gate['cases']) - len(failed)}/{len(gate['cases'])}" + (
+            f" (failed {failed})" if failed else "")
+
+    # ----------------------------------------------------------------- blocking regression cases (improvement 14)
+
+    def block_mode(self) -> str:
+        mode = str(((self.ctx.settings.data or {}).get("adversary") or {}).get("block", "feasibility")).lower()
+        return mode if mode in ("feasibility", "all", "none") else "feasibility"
+
+    def block_defeats(self) -> list[Case]:
+        """A6 defeats with a planted witness become regression cases ([data.adversary] block): "feasibility"
+        (default) keeps the empty, failed and timeout defeats (an answer that scores 0 on a feasible instance),
+        "all" also the quality-only gap defeats (which never block: only a feasibility failure on a regression
+        case does), "none" keeps them as TRAIN/VALIDATION evidence only."""
+        mode = self.block_mode()
+        if mode == "none" or self.kit is None:
+            return []
+        taken = {c.name for c in (*self.kit.tiny, *self.kit.regression, *self.kit.stress)}
+        hashes = {_sha(c.path) for c in self.kit.regression}
+        fresh = []
+        for row in (self.st.get("cases") or {}).get(TRAIN, []):
+            case = Case.from_dict(row)
+            expected = dict(case.expected or {})
+            defeat = expected.get("defeat")
+            if expected.get("feasible") is not True or not defeat:
+                continue
+            if mode == "feasibility" and defeat not in a6.FEASIBILITY_DEFEATS:
+                continue
+            name = f"block-{case.name}"
+            if name in taken or _sha(case.path) in hashes:
+                continue
+            expected |= {"blocking": defeat in a6.FEASIBILITY_DEFEATS, "source": "A6",
+                         "why": f"A6 defeat ({defeat}) with a planted witness: {str(expected.get('why', ''))[:200]}"}
+            fresh.append(replace(case, name=name, kind=REGRESSION, expected=expected))
+            taken.add(name)
+        if fresh:
+            self.set_kit(replace(self.kit, regression=[*self.kit.regression, *fresh]))
+            self.event("repair", "blocking regression cases",
+                       why=f"A6 defeats kept as regression cases ({mode}): {[c.name for c in fresh]}")
+        return fresh
+
+    def blocking_failures(self, report: Report) -> list[str]:
+        """Known-feasible regression cases (a planted witness, A5's enumeration, a disclosed witnessed stress
+        case) on which the report shows a feasibility failure: empty or near-empty decisions, a checker
+        rejection, a crash, a timeout or no usable output. Such a candidate cannot be promoted or released (it
+        would score 0 there). A regression case of unknown feasibility never blocks here."""
+        blocking = [c for c in (self.kit.regression if self.kit else []) if feasibility.known_feasible(c)]
+        return selection.feasibility_failures([report], blocking, known_feasible={c.name for c in blocking},
+                                              direction=self.p.direction)
+
+    def enforce_blocking(self, review: Review, report: Report) -> Review:
+        """A PASS or HOLD cannot stand while a regression case fails for feasibility (deterministic, A2-owned
+        unless A5 attributed it otherwise)."""
+        blocked = self.blocking_failures(report)
+        if not blocked or review.decision == REVISE:
+            return review
+        rows = {r.case: r for r in report.results}
+        index = {c.name: c for c in self.kit.regression}
+        findings = list(review.findings)
+        for name in blocked:
+            r = rows[name]
+            info = feasibility.classify(r, index[name], direction=self.p.direction)
+            findings.append(Finding(observation=f"{name} [regression]: {feasibility.describe(info['class'])} "
+                                                f"(status {r.status}: {r.message[:200]}) on a known-feasible blocking "
+                                                "regression case.", owner="A2", severity="critical",
+                                    witness=index[name].path, retest=f"Rerun {name} and all regression cases."))
+        feedback = dict(review.feedback)
+        feedback["A2"] = (feedback.get("A2", "") + "\n" if feedback.get("A2") else "") + \
+            f"Blocking regression cases fail for feasibility: {blocked}. Feasibility first (contract point 4a)."
+        self.event(review.checkpoint, "blocked", why=f"{review.decision} overruled: feasibility failures on blocking "
+                   f"regression cases {blocked}")
+        return replace(review, decision=REVISE, findings=findings, feedback=feedback)
+
+    def note_attempt(self, repair: str | None, owners: set[str], cand: Candidate, review: Review, report: Report) -> None:
+        """Every routed attempt of a failure-driven repair is recorded (state "repairs", last entry)."""
+        if not repair or not self.st.get("repairs"):
+            return
+        failing = sorted({r.case for r in report.results if not r.ok} | set(self.blocking_failures(report)))
+        self.st["repairs"][-1].setdefault("attempts", []).append(
+            {"time": _now(), "candidate": cand.id, "checkpoint": review.checkpoint, "decision": review.decision,
+             "owners": sorted(owners), "failing": [n for n in failing if n in self._shareable()][:20]})
+        self.save()
+
+    def _shareable(self) -> set[str]:
+        """Case names that may appear in shared records (never undisclosed stress names)."""
+        kit = self.kit or Kit(invariants=[], verifier="", tiny=[], stress=[])
+        stored = self.st.get("cases") or {}
+        return {c.name for c in (*self.p.public, *kit.tiny, *kit.regression)} | \
+            {c["name"] for c in stored.get(TRAIN, [])}
+
+    def attribute(self, incumbent: Candidate, failing: list[Case]) -> tuple[str, Candidate]:
+        """Who owns the incumbent's failures on blocking cases, by ablation: A4 when they disappear without its
+        strengthening module; A3 when the frozen baseline (its parent line) passes them; else A1/A2, whom A5's
+        C2 review attributes. Returns (owner, the candidate the repair loop starts from)."""
+        if incumbent.strengthening:
+            plain = replace(incumbent, strengthening=None, origin="A2", parent=incumbent.id, metrics={})
+            report = self.evaluate(plain, failing, "repair-ablation-a4")
+            if not self.blocking_failures(report) and report.all_ok():
+                return "A4", plain
+        base = self.st.get("baseline") or {}
+        if "A3" in (incumbent.origin or "") and base.get("id") and base["id"] != incumbent.id:
+            baseline = self.candidate(base)
+            report = self.evaluate(baseline, failing, "repair-ablation-a3")
+            if not self.blocking_failures(report) and report.all_ok():
+                return "A3", baseline
+        return "A1/A2", incumbent
+
+    def repair_failures(self, incumbent: Candidate) -> Candidate:
+        """Improvement 14: when the incumbent fails a blocking regression case (A6 defeats with a planted witness,
+        A5's reproduced witnesses, disclosed stress failures), route the counterexamples to their author and loop
+        (develop in repair mode: C2 review, owner routing, same_failure_limit, back to the model, then up to
+        [budget] repair_switches other methods) until a repaired candidate passes C2 and C5 or the budget is spent.
+        A resolved repair replaces the baseline and the incumbent (the old ones stay in "verified"); otherwise the
+        previous incumbent is restored and the failure is recorded as unresolved. Returns the incumbent."""
+        cases = [c for c in (self.kit.regression if self.kit else []) if feasibility.known_feasible(c)]
+        if not cases:
+            return incumbent
+        self.need("repair check", self.estimate(cases))
+        report = self.evaluate(incumbent, cases, "repair-check")
+        failing_names = self.blocking_failures(report)
+        if not failing_names:
+            self.event("repair", "nothing to repair", why=f"incumbent {incumbent.id} passes {len(cases)} regression case(s)")
+            return incumbent
+        failing = [c for c in cases if c.name in failing_names]
+        owner, start = self.attribute(incumbent, failing)
+        sources = sorted({(c.expected or {}).get("source") or ("A5" if "reproduced" in str((c.expected or {}).get("why"))
+                                                                  else "regression") for c in failing})
+        why = f"incumbent {incumbent.id} fails blocking cases {failing_names} (owner {owner})"
+        entry = {"time": _now(), "incumbent": incumbent.id, "failing": failing_names, "sources": sources,
+                 "owner": owner, "start": start.id, "attempts": [], "outcome": "running"}
+        self.st.setdefault("repairs", []).append(entry)
+        self.event("repair", "start", why=why)
+        if owner == "A4":
+            self.st["hypotheses"].append({"module": "strengthening of " + incumbent.id, "families": {},
+                                          "why": f"excluded: the solver fails {failing_names} only with the module",
+                                          "witness": [c.path for c in failing][:3]})
+            self.remember("mathematics", {"event": "module excluded", "candidate": incumbent.id, "conjecture": True,
+                                          "witness": [c.path for c in failing][:3],
+                                          "reason": "feasibility failure on blocking regression cases"})
+        elif owner == "A3":
+            self.remember("experiments", {"event": "repair", "candidate": incumbent.id, "origin": incumbent.origin,
+                                          "decision": "reverted to the baseline line",
+                                          "reason": f"A3 change fails {failing_names}; the cases are A3 training evidence"})
+        previous = {"baseline": self.st.get("baseline"), "incumbent": self.st.get("incumbent")}
+        released = lambda: (self.st.get("incumbent") or {}).get("id") != previous["incumbent"]["id"] and \
+            bool((self.st.get("incumbent") or {}).get("released")) and \
+            (self.st.get("incumbent") or {}).get("published") is not False  # noqa: E731  (kept out: lost the release head-to-head)
+        method = next((m for m in (self.reviewed.methods if self.reviewed else []) if m.name == start.method), None) or \
+            Method(name=start.method or "incumbent", family="", plan="", applies="", resources="", reproducible="",
+                   experiment="", uses_mip=start.uses_mip)
+        switches = max(0, int(self.b.get("repair_switches", 1)))
+        try:
+            frozen = self.develop(method, start=start, repair=why)
+            while not released() and not frozen and switches > 0 and not self.out_of_time():
+                switches -= 1
+                nxt = self.next_method(self.st["methods"]["tried"])
+                if nxt is None:
+                    break
+                self.st["methods"]["tried"].append(nxt.name)
+                self.event("repair", "method switch", why=f"next method {nxt.name} for the failing cases")
+                frozen = self.develop(nxt, repair=why)
+        except BudgetExceeded as error:
+            self.event("repair", "budget", why=str(error))
+        if released():
+            entry["outcome"] = "resolved"
+            entry["candidate"] = self.st["incumbent"]["id"]
+            self.st["verified"].append(previous["incumbent"])
+            self.event("repair", "resolved", why=f"{incumbent.id} -> {entry['candidate']}: passes every regression case, "
+                       "C2 and C5")
+            self.remember("failures", {"event": "repair", "owner": owner, "failing": failing_names,
+                                       "candidate": entry["candidate"], "outcome": "resolved"})
+        else:
+            entry["outcome"] = "unresolved"
+            self.st["baseline"], self.st["incumbent"] = previous["baseline"], previous["incumbent"]
+            reason = f"failure-driven repair unresolved: {why}"
+            if reason not in self.st["unresolved"]:
+                self.st["unresolved"].append(reason)
+            self.event("repair", "unresolved", why=f"{why}; incumbent {incumbent.id} kept (candidates failing the "
+                       "blocking cases cannot be promoted)")
+        entry["finished"] = _now()
+        self.save()
+        return self.candidate(self.st["incumbent"])
 
     def coverage(self, final: list[Case] | None = None) -> None:
         """Write coverage.json (features exercised per dataset, scale reached, witness rate, gaps). Advisory:
@@ -1207,7 +1496,7 @@ class _Run:
             prof = selection.profile(runs[name], full_cases, references, fallback, direction, policy)
             self.profiles[name] = prof
             blockers = [] if name == anchor_name else selection.gates(
-                runs[name], full_cases, known_feasible=known, sealed=sealed, policy=policy)
+                runs[name], full_cases, known_feasible=known, sealed=sealed, policy=policy, direction=direction)
             cand = row["_cand"]
             if cand.strengthening and (module is None or cand.strengthening.strip() != module.code.strip()
                                        or not module.admitted()):
@@ -1382,6 +1671,9 @@ class _Run:
             slept = all(r.ok or not r.measured for r in native.of(PUBLIC))
             gate.append(("public case not measured (the host slept through every attempt): " if slept else
                          "public case failed natively: ") + Report(native.of(PUBLIC)).summary()[:400])
+        blocked = self.blocking_failures(native)
+        if blocked:
+            gate.append(f"blocking regression cases failed for feasibility: {blocked}")
         docker, docker_info = None, {"status": "off"}
         if ctx.settings.run.get("docker", False):
             try:
@@ -1588,7 +1880,8 @@ class _Run:
             | {r.case for rep in runs["published"] for r in rep.results if r.ok}
         anchor = selection.profile(runs["published"], cases, references, fallback, direction, policy)
         mine = selection.profile(runs["new"], cases, references, fallback, direction, policy)
-        mine["blockers"] = selection.gates(runs["new"], cases, known_feasible=known, sealed=sealed, policy=policy)
+        mine["blockers"] = selection.gates(runs["new"], cases, known_feasible=known, sealed=sealed, policy=policy,
+                                           direction=direction)
         verdict = selection.judge(mine, anchor, policy, sealed)
         summary = lambda prof: {k: prof[k] for k in ("mean", "worst", "margin", "spread", "failures", "unmeasured")}
         result = base | {"accept": verdict["accept"], "decision": "won" if verdict["accept"] else "lost",
@@ -1647,6 +1940,13 @@ class _Run:
         elif {"highspy", "ortools"} <= names:
             info["problem"] = "imports both highspy and ortools (cannot load together in the official image)"
         return info
+
+
+def _failure_class(r) -> str:
+    """The engine status, or "empty" when a rejected answer's decisions are empty (fora.feasibility)."""
+    if r.status == "infeasible" and r.solution and feasibility.emptiness(r.solution)["empty"]:
+        return feasibility.EMPTY
+    return r.status
 
 
 def _sha(path: str) -> str:

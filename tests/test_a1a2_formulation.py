@@ -127,6 +127,23 @@ class ValidationTest(unittest.TestCase):
         self.assertRejected("uses_mip", methods=[dict(methods[1], uses_mip="yes")])
         self.assertRejected("title", literature=[{"year": 2000}])
 
+    def test_feasibility_strategy_is_required_and_names_constraint_ids(self):
+        methods = FORMULATION["methods"]
+        self.assertRejected('"feasibility" must state',
+                            methods=[{k: v for k, v in methods[1].items() if k != "feasibility"}])
+        self.assertRejected("names no constraint requirement id",
+                            methods=[dict(methods[1], feasibility="a greedy construction that always works")])
+        parsed = self.parse()
+        self.assertIn("R1", parsed.methods[0].feasibility)
+        self.assertIn("Feasibility first:", parsed.text())  # A2 and A5 see the strategy in the formulation
+
+    def test_revision_without_feasibility_keeps_the_earlier_strategy(self):
+        first = self.parse()
+        data = formulation_json(methods=[{k: v for k, v in m.items() if k != "feasibility"}
+                                         for m in FORMULATION["methods"]])
+        revised = a1.parse_formulation(data, version=2, previous=first)
+        self.assertEqual([m.feasibility for m in revised.methods], [m.feasibility for m in first.methods])
+
     def test_paper_hint(self):
         self.assertEqual(a1.paper_hint("smith1999"), "Smith 1999")
         self.assertEqual(a1.paper_hint("lee2019_abc"), "Lee 2019")

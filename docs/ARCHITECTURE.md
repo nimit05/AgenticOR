@@ -46,13 +46,14 @@ code changes outside the searches; A4 owns its modules and their arguments.
 | Design step (track flowchart, "inside each track") | Code |
 |---|---|
 | Freeze the problem, limits and incumbent | `build_context` (problem, settings, budget, deadline from `state.json` clock), `_Run` (state, kit, reviewed formulation) |
-| A1 proposes a formulation; A5 records independent expectations (in parallel) | `_Run._baseline_body` step 1: `a1.formulate` (literature stage first, then the formulation) and `a5.prepare` in two threads; A5 sees only `Problem.spec_text()` |
+| A1 proposes a formulation; A5 records independent expectations (in parallel) | `_Run._baseline_body` step 1: `a1.formulate` (literature stage first, then the formulation), `a5.prepare` and, with `[data] gate > 0`, A6's datasets (`_Run._a6_datasets` -> `a6.build` without an incumbent) in three threads; A5 sees only `Problem.spec_text()` |
 | C0 · A5 accepts the formulation? Revise -> A1 | `_Run.c0` (bounded by `formulation_revisions`) |
-| A2 builds a runnable solver | `_Run.build` -> `a2.build` for the rank-1 method (`a1.next_method`) |
-| C1 · first run; model defect -> A1, code defect -> A2 | `_Run.develop`, stage C1: first public case + tiny + regression, `a5.review_first_run`, routing by owner |
-| C2 · baseline passes reviewed tests? Repair -> A2 | `_Run.develop`, stage C2: public + tiny + regression + stress, `a5.review_baseline`, `a5.disclose` |
+| A2 builds a runnable solver | `_Run.build` -> `a2.build(gate=)` for the rank-1 method (`a1.next_method`); the build must answer the feasibility gate (feature-rich witnessed TRAIN cases) before C1 |
+| C1 · first run; model defect -> A1, code defect -> A2 | `_Run.develop`, stage C1: first public case + tiny + regression + gate cases, `a5.review_first_run`, routing by owner |
+| C2 · baseline passes reviewed tests? Repair -> A2 | `_Run.develop`, stage C2: public + tiny + regression + stress + gate cases, `a5.review_baseline`, `a5.disclose` |
 | Freeze the reviewed baseline | `_Run.freeze` (state `baseline` = `incumbent`), then an early C5 release |
-| A6 builds training cases; A5 verifies them | `_Run.synthetic` -> `a6.build`: analysis, generator, TRAIN and VALIDATION, then `a6.challenge` against the incumbent; witnesses checked by the published checker inside `fora.instances`; datasets checked disjoint (`_disjoint`) and recorded; `coverage.json` (deviation 2) |
+| A6 builds training cases; A5 verifies them | `_Run.synthetic` -> `a6.build`: analysis, generator, TRAIN and VALIDATION (reused from the baseline phase when the gate made them), then `a6.challenge` against the incumbent; witnesses checked by the published checker inside `fora.instances`; datasets checked disjoint (`_disjoint`) and recorded; `coverage.json` (deviation 2) |
+| Failures go back to their owner until resolved | `_Run.block_defeats` (A6 feasibility defeats -> blocking regression cases), `_Run.repair_failures` (ablation owner, `develop` in repair mode, state `repairs`); see "Feasibility first and failure-driven repair" |
 | A3 evolves the method; A4 explores mathematics when useful | `_Run.searches`: `a3.evolve` and `a4.research` in two threads from the same frozen baseline; A4 only if `a4.applicable`, else A3 gets A4's iterations and calls |
 | C3 · A5 reviews proposed changes; A2 integrates; C4 | `_Run.admit` (certify, `a5.review_validity` per open family), `_Run.integrate` (`a2.integrate`), `_Run.choose` (`a5.review_candidate`, C3 or C4) |
 | Compare B, H, C and HC | `_Run.compare` (`fora.selection`: screen, full runs, reruns, gates, profiles) -> `comparison.json` |
@@ -195,6 +196,23 @@ Limits: claims about a paper's content come from abstracts (Crossref has them fo
 rarely for Elsevier) or model knowledge, never from full texts, so "verified" means the work exists, not
 that the claim is right; the labels say so in every prompt.
 
+## Feasibility first and failure-driven repair
+
+Why: the released hoffman1993 solver answered A6's cases with active base constraints with empty
+`selected_rotations`, and the wang2019_lmts solver answered all four adversarial cases and a final-set case
+with empty trips; both were rejected as infeasible (score 0; on a public instance, 0 for the problem). The old
+small datasets never activated these constraint families, C2 never saw such a case, and A6's defeats were
+training evidence only: nothing sent them back to an author.
+
+| Part | Code | Decision and reason |
+|---|---|---|
+| Contract | CONTRACTS.md (generated solver contract), `a2_prompts.CONTRACT` point 4a, `a2_prompts.SYSTEM`, `a1_prompts.SYSTEM`/`FORMAT` | A solver always answers in time; its first phase reaches a feasible solution with a construction that honours every hard constraint family, optional ones included (exact feasibility model, constraint-aware greedy with repair, or a feasibility search), with reserved time; it never returns empty decisions without a proof of infeasibility. Stated once for the generated code and once for each author, so no agent has to infer it |
+| A1's methods | `Method.feasibility`, `a1_formulation._feasibility`, shown in `Formulation.text()` (A2, A5) | Required, and it must name at least one constraint requirement id: the strategy is tied to the requirement list A5 reviews at C0. A revision that omits it keeps the earlier one. The dossier's construction and repair ideas go to A1 (whole dossier) and to A2 (`dossier.for_a2` now adds repair ideas) |
+| Failure classes | `fora/feasibility.py` (`classify`, `emptiness`, `FEASIBILITY`) | `empty` (no decision entry, or fewer than 5% of the witness's when it has at least 20) is its own class, apart from `infeasible`, because its fix is a construction, not a model correction. A5's `_classify` reports it (`outcome` "empty", finding "EMPTY decisions", locked, witness = the case), A6's `classify` and the coordinator's failure signature use the same function, so a repeated empty answer and a repeated infeasible answer count as different failures. An empty answer the checker accepts is a failure only when the case has a witness and the answer scores below 1 - gap against it |
+| Feasibility gate | `a2._run_gate`, `a2_prompts.gate_message`, `_Run.choose_gate`, `[data] gate` (default 2) | A6's datasets move into baseline step 1 (in parallel with A1 and A5, no extra calls: the improve phase reuses them, `a6.build(existing=)`). The gate is the `gate` witnessed TRAIN cases with every optional feature active, smallest first (they run at every A2 attempt). A feasibility failure there goes back to A2 at once (a2:fix) with the class, the checker message, the witness objective and the case's structure; a candidate still failing is only the fallback, and C1/C2 run the same cases so A5 attributes it. A2 now sees TRAIN results and structure (never VALIDATION or stress) |
+| Blocking | `_Run.block_defeats`, `fora.selection.feasibility_failures` (used by `selection.gates(direction=)`, `_Run.blocking_failures`, `_Run.enforce_blocking`), `[data.adversary] block` (default `"feasibility"`) | The user's open question, as a switch. Default: an A6 defeat with a planted witness that is a feasibility failure (empty, failed, timeout) becomes regression case `block-<name>`; a feasibility failure on any known-feasible regression case overrules a C1/C2 PASS or HOLD (REVISE, A2), fails the hard gate of every selection and release head-to-head (`fora.selection.gates`: known-feasible cases may not fail, miss an output or answer with empty decisions) and fails the C5 gate, because such a solver scores 0 on a feasible instance. Quality-only (gap) defeats stay TRAIN/VALIDATION evidence; `"all"` adds them as regression cases that never block on quality; `"none"` is the old behaviour. A regression case of unknown feasibility never blocks here (it could be infeasible and stall every candidate) |
+| Repair loop | `_Run.repair_failures`, `_Run.attribute`, `develop(start=, repair=)` | After A6's loop, the incumbent runs every known-feasible regression case. On a feasibility failure the owner is found by ablation: A4 when the failure disappears without the strengthening module (the module is excluded, recorded as a hypothesis with the witness), A3 when the frozen baseline passes (the A3 change is reverted to the baseline line; the cases are A3 training evidence), otherwise A1/A2 as A5's C2 review attributes. The C1/C2 loop then runs in repair mode from that candidate: owner routing, `same_failure_limit`, back to the model, and up to `[budget] repair_switches` (default 1) other methods. Every repaired candidate reruns all regression cases (C2 includes them, plus stress and the gate). A candidate that passes C2 and C5 becomes the new baseline and incumbent (the searches then start from it; the old ones stay in `verified`); otherwise the previous incumbent is restored and the failure is recorded in `unresolved`. Every routed attempt is recorded in `state.json` `repairs` (failing cases, sources, owner, checkpoint, decision) and the history (stage `repair`) |
+
 ## Section 4 · Independent checking
 
 | Design item | Code |
@@ -213,8 +231,8 @@ Checkpoint table:
 | Checkpoint | Trigger in code | What the coordinator does with the decision |
 |---|---|---|
 | C0 | after `formulate`, and after every A1 revision (also inside C1/C2 routing) | PASS: proceed. REVISE: `a1.revise`, re-review, at most `formulation_revisions` times, then proceed carrying the findings as open points. HOLD: proceed with the reviewed model, untested assumptions recorded in `state.formulation.untested` |
-| C1 | first runnable candidate of a build or a rebuild | Report written to `a1/feedback-C1-<n>.json` and `a2/feedback-C1-<n>.json` even on PASS. PASS or HOLD: go to C2. REVISE: routing below |
-| C2 | C1 passed, or a repair of a C2 failure | PASS: freeze, release. REVISE (or HOLD with an A1/A2 finding): routing below. HOLD without an owner: candidate held, next method. `evidence["disclosed"]` -> `a5.disclose` |
+| C1 | first runnable candidate of a build or a rebuild | Report written to `a1/feedback-C1-<n>.json` and `a2/feedback-C1-<n>.json` even on PASS. PASS or HOLD: go to C2 (a feasibility failure on a known-feasible regression case makes it REVISE). REVISE: routing below |
+| C2 | C1 passed, a repair of a C2 failure, or the incumbent in a failure-driven repair | PASS: freeze, release (in a repair: the new baseline and incumbent after C5). REVISE (or HOLD with an A1/A2 finding, or a feasibility failure on a known-feasible regression case): routing below. HOLD without an owner: candidate held, next method. `evidence["disclosed"]` -> `a5.disclose` |
 | C3 | the proposed winner of the comparison without an A4 module | PASS and gain > `threshold`: promote. Otherwise rejected (recorded), next eligible candidate |
 | C4 | each A4 family left `open` by certification; a proposed winner with an A4 module | Family PASS -> `proved`; otherwise the module stays a hypothesis. Winner: as C3 |
 | C5 | every release (the baseline early, then each promoted winner) | A fresh sealed final stress set is drawn (`a5.final_stress`). PASS + gate (public natively, Docker replay of the public cases and of a sample of the final set, dependencies): write the release. Otherwise: baseline -> back to A2 (failed final-set cases disclosed as regression cases); promoted winner -> revert to the last verified version |
@@ -229,8 +247,8 @@ feedback keys, since A5 writes feedback for both A1 and A2 at every C1):
 | A1 and A2 | model first: `a1.revise` -> C0 -> `a2.repair` against the corrected model -> C1 |
 | Same failure signature `same_failure_limit` times, or `repairs` repairs used | first time: back to the reviewed model (a fresh `a2.build`); second time: next method (`a1.next_method`); a frozen baseline whose release keeps failing stays the unreleased incumbent |
 
-A failure signature is the status plus the message prefix (digits normalised) of every failed case, or the
-confirmed findings when every case passed. A repair or build that returns nothing counts as a repeated
+A failure signature is the failure class (`empty` apart from `infeasible`) plus the message prefix (digits
+normalised) of every failed case, or the confirmed findings when every case passed. A repair or build that returns nothing counts as a repeated
 failure.
 
 ## Section 5 · Worked example
@@ -266,11 +284,11 @@ Data separation as enforced by the coordinator:
 |---|---|---|
 | Public instances | portal | everyone, via the engine |
 | Tiny cases | A5 | evaluations at C1, C2, references, comparison |
-| TRAIN | A6 (`a6.build`), incl. adversarial defeats | A3 and A4 (with references and known solutions for public + train only) |
+| TRAIN | A6 (`a6.build`, in the baseline phase when the gate is on), incl. adversarial defeats | A3 and A4 (with references and known solutions for public + train only); A2's feasibility gate (`gate` cases: results and structure) |
 | VALIDATION | A6 (`a6.build`), incl. the defeats' fresh twins | the reference run, the comparison and A5's C3/C4 evidence; never A3/A4 (`search_refs`, `known_visible` exclude them) |
 | STRESS (C2) | A5's private generator | C2 runs and A5's C2 reviews, and the coordinator's head-to-head as a feasibility gate (rows in `a5_private/comparison-sealed.json`, blockers count them without names); `_Run.visible` strips them from every report given to A2; stress results never enter memory or prompts (findings naming them go to A5's private memory) |
 | STRESS (C5 final) | A5's private generator, fresh per C5 attempt | that C5's native run, Docker sample and review only; never C2's cases |
-| REGRESSION | `a5.disclose` of failed stress or final-set cases | everyone; part of C1, C2, the comparison and C5 |
+| REGRESSION | `a5.disclose` of failed stress or final-set cases; A5's reproduced witnesses; A6 feasibility defeats (`block-*`) | everyone; part of C1, C2, the comparison and C5; known-feasible ones block on a feasibility failure |
 
 ## Section 8 · Feedback, memory, stopping
 
@@ -290,7 +308,7 @@ Data separation as enforced by the coordinator:
 
 | Rule | Code |
 |---|---|
-| Algorithms produced by the workflow | solver text only from model replies; `engine.compose` concatenates fixed hooks and loader |
+| Algorithms produced by the workflow | solver text only from model replies; `engine.compose` concatenates fixed hooks and loader. The loader runs inside `_fora_main()` and binds no module global: the earlier loader's `for _name in ...` replaced a solver's own `_name()` helper by a string at run time (found 2026-12-20: both regenerated hoffman1993 and wang2019_lmts solvers answered `{}` on every non-trivial instance through the loader, while solve() itself worked) |
 | Sandbox: no network, 2 vCPU, 4 GB, per-instance limit | `engine.run_case` (thread caps, memory rlimit and peak measurement, kill at the limit), `docker_gate.replay` at C5 |
 | A public failure zeroes the problem | C5 gate: every public case natively and in Docker must pass before a release; a Docker sample of the fresh sealed final set must not crash or answer infeasibly either |
 | Stage 2 checkers private | A5's independent verifier and tests stay in the loop even with a published checker |
@@ -532,17 +550,20 @@ the CPU, so the same `--concurrency` finishes about half as many problems at a t
    (each case's feasibility rests on its planted witness and the published checker; coverage and difficulty
    are measured, not reviewed); (b) VALIDATION comes from the same A6 generator as TRAIN, on other seeds and
    knobs (distributional independence comes from A5's own generator for the sealed sets); (c) the adversarial
-   loop runs once per improve phase against the incumbent, not per candidate; (d) its defeats become TRAIN and
-   VALIDATION evidence, not blocking REGRESSION cases (a regression case the incumbent fails would block every
-   challenger that also fails it; see the decisions in the report); (e) C2 has no "weak tests -> A6" branch;
+   loop runs once per improve phase against the incumbent, not per candidate; (d) its feasibility defeats
+   become blocking REGRESSION cases and trigger the failure-driven repair (`[data.adversary] block`); its
+   quality-only defeats stay TRAIN and VALIDATION evidence; (e) C2 has no "weak tests -> A6" branch;
    (f) the generator role `generator` (contract 1) is kept only for compatibility.
-3. **Training cases after the baseline.** TRAIN, VALIDATION and the adversarial loop run at the start of the
-   improve phase (the loop needs a verified incumbent), not concurrently with the baseline; C2 relies on
-   public, tiny, regression and A5's sealed stress cases.
+3. **Training cases with the baseline, the adversarial loop after it.** With `[data] gate > 0` (default) A6's
+   TRAIN and VALIDATION are built in baseline step 1, concurrently with A1 and A5, for A2's feasibility gate;
+   the adversarial loop still runs at the start of the improve phase (it needs a verified incumbent). With
+   `gate = 0` everything A6 does runs in the improve phase.
 4. **Validation suite by the coordinator alone.** No cross-checking of validation cases by two A5 contexts.
 5. **C3 for the proposed winner only.** A5 reviews the candidate the selection proposes (then the next
    eligible one if rejected), not every A3 child; "surprising results" are not detected separately. Rejected
-   A3/A4 work is recorded, but there is no automatic A3/A4 repair loop on A5's feedback.
+   A3/A4 work is recorded. The failure-driven repair routes an A3 or A4 feasibility failure on a blocking
+   case deterministically (revert to the baseline line, exclude the module) rather than by a new A3/A4
+   search; the failing cases are A3/A4 training evidence for their next search.
 6. **References** are the frozen baseline's objectives per case (never official references); a case the
    baseline did not solve has no reference, and a feasible result there scores 1.
 7. **Progress over blocking at C0 and C1.** C0 still on REVISE after `formulation_revisions` revisions, and

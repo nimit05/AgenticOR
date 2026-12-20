@@ -34,7 +34,7 @@ import math
 import time
 from pathlib import Path
 
-from fora import coverage, engine, instances, llm, safety
+from fora import coverage, engine, feasibility, instances, llm, safety
 from fora.types import (CRASH, INFEASIBLE, INVALID_JSON, MEMORY, NO_OUTPUT, OK, TIMEOUT, TOO_LARGE, TRAIN,
                         VALIDATION, BudgetExceeded, Case, Context, Problem, score)
 
@@ -264,32 +264,55 @@ def analyse(problem: Problem, ctx: Context, *, out_dir: Path) -> Spec:
 # -------------------------------------------------------------------------------------------- datasets
 
 
+def load_spec(folder: Path) -> Spec | None:
+    """The Spec analyse() saved in `folder` (spec.json), or None."""
+    path = Path(folder) / "spec.json"
+    try:
+        data = json.loads(path.read_text())
+        return Spec(**{k: v for k, v in data.items() if k in {f.name for f in dataclasses.fields(Spec)}})
+    except (OSError, ValueError, TypeError):
+        return None
+
+
 def build(problem: Problem, ctx: Context, *, out_dir: Path, seed: int, incumbent: str | None = None,
-          spec: Spec | None = None) -> dict:
+          spec: Spec | None = None, existing: dict | None = None) -> dict:
     """The full A6 stage: analysis, generator, TRAIN and VALIDATION, then the adversarial loop against the
     incumbent's composed source (run by the engine, never shown to A6). Returns
         {"spec", "generator", "train": [Case], "validation": [Case], "adversarial": {...}, "records", "seconds"}
-    Raises instances.GeneratorFailed when no usable generator is obtained."""
+    Raises instances.GeneratorFailed when no usable generator is obtained.
+
+    `existing` = {"train": [Case], "validation": [Case]}: datasets this run made earlier (the baseline phase
+    builds them before C1 for A2's feasibility gate). They are reused with the generator saved in
+    <out_dir>/train/generator.py and the spec in <out_dir>/a6/spec.json, so only the adversarial loop runs
+    (no analysis or generator call)."""
     start = time.time()
     out_dir = Path(out_dir)
     cfg = settings(ctx)
-    spec = spec or analyse(problem, ctx, out_dir=out_dir / "a6")
     train_dir, validation_dir = out_dir / "train", out_dir / "validation"
+    saved = train_dir / "generator.py"
+    if existing is not None and existing.get("train") and saved.is_file():
+        spec = spec or load_spec(out_dir / "a6") or Spec(features=list(coverage.schema_features(problem)))
+        code = saved.read_text()
+        train, validation = list(existing["train"]), list(existing.get("validation") or [])
+        ctx.log(f"A6: reusing {len(train)} train and {len(validation)} validation case(s) made earlier in this run")
+    else:
+        spec = spec or analyse(problem, ctx, out_dir=out_dir / "a6")
 
-    def assess(cases: list[Case]) -> list[str]:
-        return coverage.gaps_for(problem, ctx, cases, [f for f in spec.features if f["source"] == "statement"],
-                                 spec.detector or None)
+        def assess(cases: list[Case]) -> list[str]:
+            return coverage.gaps_for(problem, ctx, cases, [f for f in spec.features if f["source"] == "statement"],
+                                     spec.detector or None)
 
-    train = instances.make(problem, ctx, role=ROLE, kind=TRAIN, knobs=cfg["train"], out_dir=train_dir,
-                           seed=SEEDS["train"] + seed, repairs=int(cfg.get("repairs", 2)),
-                           purpose=("diverse, realistic training instances that exercise every optional feature "
-                                    "and span the four difficulty axes"),
-                           features=spec.feature_text(), guidance=spec.guidance(), assess=assess, prefix="train")
-    code = (train_dir / "generator.py").read_text()
-    validation, problems = instances.generate(problem, code, ctx, kind=VALIDATION, knobs=cfg["validation"],
-                                              out_dir=validation_dir, seed=SEEDS["validation"] + seed, prefix="validation")
-    if problems:
-        ctx.log(f"A6: validation generation problems: {problems[:3]}")
+        train = instances.make(problem, ctx, role=ROLE, kind=TRAIN, knobs=cfg["train"], out_dir=train_dir,
+                               seed=SEEDS["train"] + seed, repairs=int(cfg.get("repairs", 2)),
+                               purpose=("diverse, realistic training instances that exercise every optional feature "
+                                        "and span the four difficulty axes"),
+                               features=spec.feature_text(), guidance=spec.guidance(), assess=assess, prefix="train")
+        code = saved.read_text()
+        validation, problems = instances.generate(problem, code, ctx, kind=VALIDATION, knobs=cfg["validation"],
+                                                  out_dir=validation_dir, seed=SEEDS["validation"] + seed,
+                                                  prefix="validation")
+        if problems:
+            ctx.log(f"A6: validation generation problems: {problems[:3]}")
     built = {"spec": spec, "generator": code, "train": list(train), "validation": list(validation),
              "adversarial": {"train": [], "validation": [], "rows": [], "skipped": "no incumbent"}}
     if incumbent:
@@ -304,54 +327,47 @@ def build(problem: Problem, ctx: Context, *, out_dir: Path, seed: int, incumbent
 # --------------------------------------------------------------------------------------- adversarial
 
 
-def _empty(solution: str | None) -> bool:
-    """A solution whose decisions are all empty, null or zero (objective_value aside)."""
+def _empty(solution: str | None, reference: str | None = None) -> bool:
+    """A solution whose decisions are all empty, null or zero (objective_value aside), or near-empty against a
+    known solution of the same instance (fora.feasibility); an unreadable or missing file counts as empty."""
     if not solution or not Path(solution).is_file():
         return True
-    try:
-        data = json.loads(Path(solution).read_text())
-    except (OSError, ValueError):
-        return True
-    if not isinstance(data, dict):
-        return True
-
-    def blank(value) -> bool:
-        if isinstance(value, dict):
-            return all(blank(v) for v in value.values())
-        if isinstance(value, list):
-            return all(blank(v) for v in value)
-        return value in (None, 0, 0.0, False, "")
-
-    rest = {k: v for k, v in data.items() if k != "objective_value"}
-    return not rest or blank(rest)
+    info = feasibility.emptiness(solution, reference)
+    return not info["readable"] or info["empty"] or info["near_empty"]
 
 
 def classify(problem: Problem, case: Case, result, gap: float) -> dict:
-    """One probe's outcome. A defeat needs an accepted witness (otherwise the instance may be infeasible)."""
+    """One probe's outcome. A defeat needs an accepted witness (otherwise the instance may be infeasible).
+    `defeat` is "empty" | "failed" | "timeout" (feasibility defeats: the instance is feasible and the answer
+    scores 0) or "gap" (quality only); `class` is the fora.feasibility failure class."""
     expected = case.expected or {}
     witness = expected.get("feasible") is True
     target = expected.get("witness_objective")
     row = {"case": case.name, "witness": witness, "witness_objective": target, "status": result.status,
            "objective": result.objective, "seconds": result.seconds, "limit": result.limit,
            "message": (result.message or "").splitlines()[-1][:160] if result.message else "", "score": None,
-           "defeat": None, "empty": False}
+           "defeat": None, "empty": False, "class": None}
     if result.ok and isinstance(target, (int, float)) and result.objective is not None:
         row["score"] = round(score(result.objective, float(target), problem.direction), 4)
     if not result.ok:
-        row["empty"] = _empty(result.solution)
+        row["empty"] = _empty(result.solution, expected.get("witness"))
     if not witness:
         return row
+    row["class"] = feasibility.classify(result, case, direction=problem.direction, gap=gap)["class"]
     if result.status == TIMEOUT:
         row["defeat"] = "timeout"
     elif result.status != OK:
         row["defeat"] = "empty" if row["empty"] and result.status in FAILED else "failed"
-    elif _empty(result.solution):
+    elif _empty(result.solution, expected.get("witness")):
         row["empty"] = True
         if row["score"] is not None and row["score"] < 1 - gap:
             row["defeat"] = "empty"
     elif row["score"] is not None and row["score"] < 1 - gap:
         row["defeat"] = "gap"
     return row
+
+
+FEASIBILITY_DEFEATS = ("empty", "failed", "timeout")  # the answer scores 0 on a feasible instance
 
 
 def _table(rows: list[dict]) -> str:
@@ -565,6 +581,8 @@ def _twins(problem: Problem, ctx: Context, code: str, cases: list[Case], rows: l
             witness.write_bytes(Path(expected["witness"]).read_bytes())
             expected["witness"] = str(witness.resolve())
         expected["why"] = f"A6 adversarial case ({row['defeat']} by the incumbent); " + str(expected.get("why", ""))
+        expected["defeat"] = row["defeat"]
+        expected["class"] = row.get("class")
         train.append(dataclasses.replace(case, name=name, path=str(target.resolve()), kind=TRAIN, expected=expected))
         source[name] = row
     instances._merge_records(out_dir, {c.name: {"levels": source[c.name].get("levels"), "knobs": source[c.name].get("knobs"),

@@ -161,7 +161,7 @@ class SelectionTests(unittest.TestCase):
         seeded = "def solve(instance, time_limit_s, seed=0):\n    return {}\n"
         self.assertTrue(selection.takes_seed(seeded))
         text = engine.compose(seeded, seed=3)
-        self.assertIn("solve(_instance, int(_args.time_limit), seed=3)", text)
+        self.assertIn("solve(instance, int(args.time_limit), seed=3)", text)
         self.assertEqual(engine.compose(seeded), engine.seeded(engine.compose(seeded), None))
 
 

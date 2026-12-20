@@ -248,7 +248,10 @@ def for_a2(dossier: dict, method=None, *, top: int = 2) -> str:
     ideas = dossier.get("ideas") or {}
     construction = _items(dossier, ideas.get("construction") or [], ("text",), 400)[:3]
     if construction:
-        lines.append("Construction ideas:\n" + "\n".join(construction))
+        lines.append("Construction ideas (for the feasibility-first phase):\n" + "\n".join(construction))
+    repair = _items(dossier, ideas.get("repair") or [], ("text",), 400)[:3]
+    if repair:
+        lines.append("Repair of infeasible or partial solutions (when the construction fails):\n" + "\n".join(repair))
     if dossier.get("preprocessing"):
         lines.append("Preprocessing:\n" + "\n".join(_items(dossier, dossier["preprocessing"], ("text",), 400)[:3]))
     if not lines:

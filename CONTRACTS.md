@@ -82,6 +82,15 @@ A solver body is Python source that:
 - keeps one monotonic deadline from the start of `solve`: finish by `time_limit_s - max(3, 0.15 * time_limit_s)`
   (imports and output count), returns the best feasible solution found so far, and never raises: every
   phase is guarded and a feasible fallback is kept throughout;
+- **is feasibility-first**: it always writes a schema-valid answer within the limit, and its first phase
+  obtains a feasible solution by a construction that honours **every** hard constraint family of the
+  statement, optional ones included (flags, nullable blocks, side or base constraints that the public
+  examples may leave out): an exact feasibility model (CP-SAT, HiGHS MIP with a simple objective), a
+  constraint-aware greedy with repair, or a dedicated feasibility search. It reserves time for this phase
+  and improves only afterwards. It never returns empty decisions unless the instance is proven infeasible
+  (with no proof it returns the best attempt). A1's methods state their feasibility strategy
+  (`Method.feasibility`, naming the constraint requirement ids it honours); A2's prompt carries the rule as
+  contract point 4a, with the dossier's construction and repair ideas;
 - limits solver threads to 2 (HiGHS `threads`, CP-SAT `num_workers`);
 - does not import both `highspy` and `ortools` (the pinned Linux wheels cannot be loaded together in the
   official image; `scipy.optimize.milp` uses its own bundled HiGHS and is fine with either);
@@ -109,19 +118,46 @@ An **A4 strengthening module** defines only `separate(instance, point, round_ind
 helpers), with its evolvable logic inside EVOLVE-BLOCKs, and is appended after the solver by
 `engine.compose(solver, strengthening)`.
 
+## Feasibility failures and repair (improvements 6 and 14)
+
+- **Failure classes** (`fora.feasibility.classify`): `empty` (empty or near-empty decisions, fewer than 5% of
+  a known solution's decision entries, rejected by the checker or far below a known feasible solution) is
+  reported apart from `infeasible` (a non-empty answer the checker rejects); then the engine's no-answer
+  statuses (crash, timeout, memory, no_output, invalid_json, too_large) and `gap` (feasible, quality only).
+  Every class but `gap` is a **feasibility failure**: it scores 0 on a feasible instance.
+- **Feasibility gate**: with `[data] gate > 0`, A6 builds TRAIN and VALIDATION during the baseline phase; up to
+  `gate` witnessed TRAIN cases with every optional feature active run after the first public case at every A2
+  build and repair. A feasibility failure there is A2's own defect with a witness (the case), repaired like a
+  crash within `[budget] repairs`; the same cases run at C1 and C2.
+- **Blocking regression cases** (`[data.adversary] block`, default `"feasibility"`): an A6 defeat with a
+  planted witness whose failure is a feasibility failure becomes a regression case. A candidate with a
+  feasibility failure on any known-feasible regression case (A6 defeats, A5's reproduced witnesses with an
+  enumerated outcome, disclosed witnessed stress cases) is never frozen, promoted or released
+  (one definition, `fora.selection.feasibility_failures`: C1/C2 decisions, the hard gate of every selection and
+  release head-to-head `fora.selection.gates(direction=)`, and the C5 gate). Quality-only (`gap`) defeats
+  stay non-blocking evidence (`"all"` makes them regression cases that block only on a feasibility failure;
+  `"none"` restores the evidence-only behaviour).
+- **Failure-driven repair** (`_Run.repair_failures`, improve phase): when the incumbent fails a blocking case,
+  the owner is found by ablation (A4: the failure disappears without its module; A3: the frozen baseline passes;
+  else A1/A2 as A5's C2 review attributes) and the C1/C2 loop runs in repair mode (same_failure_limit, back to
+  the model, then `[budget] repair_switches` other methods). A repaired candidate reruns every regression case
+  and becomes baseline and incumbent only after C2 and C5. Attempts are recorded in `state.json` `repairs`.
+
 ## Data separation (design section 7)
 
 | Kind | Made by | Seen by |
 |---|---|---|
 | `public` | portal | everyone, via the evaluator |
 | `tiny` | A5 (with `expected`) | A5 designs; results shared as regression evidence |
-| `train` | coordinator via `fora.instances` (role `generator`) | A3 and A4 searches |
+| `train` | A6 (`fora.agents.a6_adversary`, role `a6`) | A3 and A4 searches; A2's feasibility gate (`[data] gate` feature-rich witnessed cases, results and structure) |
 | `validation` | coordinator via `fora.instances` | coordinator and A5 only (selection), never the searches |
 | `stress` | A5 via its private generator | A5 and the coordinator's gates only; never prompts, never shared memory |
 | `regression` | disclosed failures | everyone |
 
 Fixed references for comparisons are the frozen baseline's objectives on each case (set at C2). A held-out
-failure disclosed for repair becomes a `regression` case and A5 replaces it with a fresh `stress` case.
+failure disclosed for repair becomes a `regression` case and A5 replaces it with a fresh `stress` case. An A6
+feasibility defeat with a planted witness becomes a blocking `regression` case (`block-<name>`); its fresh
+twin stays in `validation`.
 
 ## Run layout
 

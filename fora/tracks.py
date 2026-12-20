@@ -389,7 +389,8 @@ def cross(problem, run_dir: Path, *, python: str, sets: list[str] | None = None,
 
     rows = []
     for n, (cand, track_dir, _) in finalists.items():
-        blockers = selection.gates(runs[n], cases, known_feasible=known, sealed=sealed, policy=policy)
+        blockers = selection.gates(runs[n], cases, known_feasible=known, sealed=sealed, policy=policy,
+                                   direction=problem.direction)
         module = _module(track_dir, cand)
         if cand.strengthening and (module is None or not module.admitted()):
             blockers.append("invalid or unverified cuts: the strengthening is not an admitted module of its track")

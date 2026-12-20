@@ -51,30 +51,35 @@ DEFAULT_HOOKS = '''def separate(instance, point, round_index):
 
 # The fixed command-line wrapper, the same for every problem: official sandbox invocation
 #   python solve.py --problem <slug> --instance <path> --output <path> --time-limit <seconds>
+# Its names are local to one function: a loader that bound module globals (it once looped `for _name in ...`)
+# silently replaced solver helpers of the same name (a `_name()` variable-naming function became a string).
 LOADER = '''
 
 if __name__ == "__main__":
-    import argparse as _argparse
-    import json as _json
+    def _fora_main():
+        import argparse
+        import json
 
-    def _plain(value):
-        if hasattr(value, "tolist"):  # numpy arrays and scalars
-            return value.tolist()
-        raise TypeError(f"{type(value).__name__} is not JSON serializable")
+        def plain(value):
+            if hasattr(value, "tolist"):  # numpy arrays and scalars
+                return value.tolist()
+            raise TypeError(f"{type(value).__name__} is not JSON serializable")
 
-    _parser = _argparse.ArgumentParser()
-    for _name in ("--problem", "--instance", "--output", "--time-limit"):
-        _parser.add_argument(_name, required=True)
-    _args = _parser.parse_args()
-    with open(_args.instance) as _file:
-        _instance = _json.load(_file)
-    _solution = solve(_instance, int(_args.time_limit))
-    with open(_args.output, "w") as _file:
-        _json.dump(_solution, _file, default=_plain, allow_nan=False)
+        parser = argparse.ArgumentParser()
+        for option in ("--problem", "--instance", "--output", "--time-limit"):
+            parser.add_argument(option, required=True)
+        args = parser.parse_args()
+        with open(args.instance) as file:
+            instance = json.load(file)
+        solution = solve(instance, int(args.time_limit))
+        with open(args.output, "w") as file:
+            json.dump(solution, file, default=plain, allow_nan=False)
+
+    _fora_main()
 '''
 
 
-SOLVE_CALL = "_solution = solve(_instance, int(_args.time_limit))"
+SOLVE_CALL = "        solution = solve(instance, int(args.time_limit))"  # the loader's call (seeded() rewrites it)
 
 
 def compose(solver: str, strengthening: str | None = None, *, seed: int | None = None) -> str:
@@ -92,7 +97,8 @@ def seeded(source: str, seed: int | None) -> str:
     """A composed source whose fixed loader passes seed=<seed> to solve() (evaluation reruns only)."""
     if seed is None:
         return source
-    return source.replace(SOLVE_CALL, SOLVE_CALL[:-1] + f", seed={int(seed)})")
+    head, found, tail = source.rpartition(SOLVE_CALL)  # the loader comes last: never touch the solver body
+    return head + SOLVE_CALL[:-1] + f", seed={int(seed)})" + tail if found else source
 
 
 def _limits() -> None:  # runs in the child before exec

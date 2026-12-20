@@ -204,6 +204,7 @@ class Method:
     uses_mip: bool = False
     rank: int = 0  # 1 = build first
     sources: list[str] = field(default_factory=list)  # literature dossier ids it follows (L1, ...); [] = own design
+    feasibility: str = ""  # feasibility-first strategy: the construction that honours every hard constraint family
 
 
 @dataclass
@@ -228,7 +229,9 @@ class Formulation:
     def text(self) -> str:
         reqs = "\n".join(f"- {r.id} [{r.kind}] {r.text}" for r in self.requirements)
         methods = "\n".join(
-            f"{m.rank}. {m.name} ({m.family}{', MIP' if m.uses_mip else ''}): {m.plan}" for m in sorted(self.methods, key=lambda m: m.rank)
+            f"{m.rank}. {m.name} ({m.family}{', MIP' if m.uses_mip else ''}): {m.plan}"
+            + (f"\n   Feasibility first: {m.feasibility}" if getattr(m, "feasibility", "") else "")
+            for m in sorted(self.methods, key=lambda m: m.rank)
         )
         return (
             f"## Formulation v{self.version} by {self.author} ({self.model_kind}); class: {self.problem_class}\n"

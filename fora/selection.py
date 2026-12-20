@@ -15,7 +15,8 @@ Order of a decision:
      otherwise as is) to measure run-to-run variability.
   3. Hard gates (feasibility first): every public case, every sealed case known to be feasible, every case
      known to be feasible (witnessed, baseline-solved, regression, tiny, or solved by the anchor in this very
-     comparison), in every run; no missing output on such cases; a runtime margin of at least `min_margin`.
+     comparison), in every run; no missing output on such cases; no empty or near-empty decisions on them
+     (fora.feasibility; this is how a blocking regression case blocks); a runtime margin of at least `min_margin`.
   4. Ranking and acceptance: the weighted mean score (case-class weights, `weights`), the worst case, the
      runtime margin. A challenger replaces the anchor only when its weighted mean gain exceeds both the
      threshold and the measured run-to-run noise, and no case gets worse than `worst_drop` / its class
@@ -32,6 +33,7 @@ import ast
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
+from fora import feasibility
 from fora.types import (CRASH, INVALID_JSON, MEMORY, NO_OUTPUT, PUBLIC, REGRESSION, STRESS, TIMEOUT, TINY,
                         TOO_LARGE, TRAIN, VALIDATION, Case, Report, RunResult, score)
 
@@ -238,9 +240,28 @@ def alias(names: list[str], sealed: set[str]) -> list[str]:
     return shown + ([f"{hidden} sealed case(s)"] if hidden else [])
 
 
+def feasibility_failures(runs: list[Report], cases: list[Case], *, known_feasible: set[str],
+                         direction: str) -> list[str]:
+    """Known-feasible cases on which a measured run has a feasibility failure (fora.feasibility.classify: empty
+    or near-empty decisions far below the case's witness, a checker rejection, no usable output). One definition
+    for the selection gate, the release gate and the coordinator's blocking regression cases."""
+    meta = {c.name: c for c in cases}
+    out = set()
+    for name, rows in rows_by_case(runs).items():
+        if name not in known_feasible:
+            continue
+        for r in rows:
+            if r.measured and feasibility.is_feasibility_failure(
+                    feasibility.classify(r, meta.get(name), direction=direction)["class"]):
+                out.add(name)
+    return sorted(out)
+
+
 def gates(runs: list[Report], cases: list[Case], *, known_feasible: set[str], sealed: set[str], policy: Policy,
-          margin: bool = True, stage: str = "") -> list[str]:
-    """Hard gates, feasibility first. A case counts as failed when any measured run of it failed."""
+          margin: bool = True, stage: str = "", direction: str | None = None) -> list[str]:
+    """Hard gates, feasibility first. A case counts as failed when any measured run of it failed. With
+    `direction`, an answer the checker accepts but whose decisions are empty or near-empty, far below a known
+    feasible solution of the case (fora.feasibility), fails the gate too: it scores like no answer."""
     by_case = rows_by_case(runs)
     meta = {c.name: c for c in cases}
     known_feasible = set(known_feasible) | {c.name for c in cases if (c.expected or {}).get("feasible") is True}
@@ -266,6 +287,11 @@ def gates(runs: list[Report], cases: list[Case], *, known_feasible: set[str], se
     hidden = sorted({n for n in known + missing if n in sealed})
     if hidden:
         blockers.append(f"failed {len(hidden)} sealed known-feasible case(s){suffix}")
+    if direction is not None:
+        empty = [n for n in feasibility_failures(runs, cases, known_feasible=known_feasible, direction=direction)
+                 if n not in failed]
+        if empty:
+            blockers.append(f"empty decisions on known-feasible cases {alias(empty, sealed)}{suffix}")
     if flaky:
         blockers.append(f"inconsistent across repeated runs (feasible in some, not in others): {alias(flaky, sealed)}")
     if margin:

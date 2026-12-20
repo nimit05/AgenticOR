@@ -17,6 +17,7 @@ METHOD_ANSWERS = {
     "resources": "linear time; feasible immediately at any size",
     "reproducible": "textbook method, no missing details",
     "experiment": "compare with the MIP on the public cases; abandon if more than 5% worse",
+    "feasibility": "the empty selection satisfies R1; items are added only while R1 holds, so every step is feasible",
 }
 
 FORMULATION = {

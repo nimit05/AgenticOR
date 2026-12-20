@@ -29,6 +29,7 @@ final_testing_minutes = 15   # reserved for the release check (C5)
 repairs = 3                  # A2 repairs per build before escalating
 formulation_revisions = 2    # C0 revise loop
 same_failure_limit = 2       # the same failure repeated -> back to the reviewed model / next method
+repair_switches = 1          # failure-driven repair (improve phase): other methods tried after the incumbent's own
 evolution_iterations = 16    # A3
 research_iterations = 10     # A4
 patience = 6                 # children without a real gain before a search pauses
@@ -101,6 +102,10 @@ final_stress = [
   { size = 1.0,  density = 0.9, tightness = 0.8,  hardness = 0.7, features = "all" },
 ]
 tiny_cases = 4                   # A5 hand-checkable cases
+# Feasibility gate (A2's integration check before C1): A6 builds TRAIN and VALIDATION during the baseline phase,
+# and up to `gate` witnessed TRAIN cases with every optional feature active must get a feasible, non-empty answer
+# from every A2 build and repair; they also run at C1 and C2. 0: off (A6 runs in the improve phase only).
+gate = 2
 
 [data.adversary]
 # A6's adversarial loop at the start of the improve phase: the incumbent runs on escalating cases (each axis
@@ -113,6 +118,12 @@ probes = 4           # settings per A6 round
 keep = 4             # defeating cases kept
 gap = 0.10           # "far from the witness": score against the witness objective below 1 - gap
 repairs = 2          # generator repairs (A6 calls) when the generator fails or leaves a feature unexercised
+# Which kept defeats become regression cases (failure-driven repair, improvement 14):
+#   "feasibility" (default): empty, failed (infeasible, crash, invalid) and timeout defeats; they BLOCK: a candidate
+#                  with a feasibility failure there is never promoted or released, and the incumbent is repaired.
+#   "all":         gap defeats too (they never block: only a feasibility failure on a regression case does).
+#   "none":        defeats stay TRAIN/VALIDATION evidence only.
+block = "feasibility"
 
 [run]
 concurrency = 4      # problems at once (each case run uses 2 threads; 11 cores here)
