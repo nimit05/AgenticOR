@@ -78,6 +78,20 @@ sealed = true          # the sealed C2 stress set joins the full comparison as a
 # python -m fora.submission build.
 # path = "../registry"
 
+[fallback]
+# The guaranteed solver chain (decision 3; fora/fallback.py, _Run.rescue): no problem ever ends unresolved and every
+# problem is in every submission package. With no eligible incumbent at the end of a phase: an earlier eligible
+# release (rechecked rollback), else the best available solver ranked by (1) passes every public case natively and in
+# Docker, (2) fewest blocking feasibility failures, (3) Q on the validation suites, designated in the registry as
+# "fallback" (flagged, its unresolved failures listed); while none passes the public cases, A2's simple feasible
+# construction from the reviewed formulation, repaired with the failing cases, until the deadline; last resort: the
+# best candidate even though a public case fails ("last-resort", flagged loudly).
+reserve_minutes = 10   # kept for the chain: development stops this much earlier while there is no verified incumbent,
+                       # and the chain always gets at least this much time from when it starts
+contenders = 4         # fallback contenders per source (this run's candidates; the registry's records)
+calls = 6              # extra A2 calls for feasible constructions during the chain
+docker = 2             # leaders whose public cases are replayed in Docker (criterion 1) when Docker answers
+
 [plateau]
 # Unused A3 budget (fora/plateau.py): restart from the best with a new seed, restart on harder TRAIN cases
 # when every program tied the seed, or stop (spare time goes to selection reruns).

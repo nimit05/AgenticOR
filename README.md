@@ -147,6 +147,13 @@ starter/.venv/bin/python -m fora.submission build hoffman1993 wang2019_lmts --sn
 starter/.venv/bin/python -m fora.submission verify submissions/<name>            # recheck before you upload yourself
 ```
 
+Every requested problem gets an entry: the eligible incumbent, else the registry's fallback designation, else the
+best recorded solver by the fallback criteria; every non-incumbent entry is flagged (`!!!` on the console;
+`status`, `flags`, `unresolved` and `fallback_entries` in the manifest). The builder refuses only changed, stale or
+tampered bytes (and a problem that never produced code). The release contest and a paired run's common comparison
+also bring every eligible historical version of the registry into the same comparison; one that wins is rechecked
+and re-published.
+
 Two cross-model tracks per problem (design section 2; off by default). `opus-author`: Opus 5.5 writes the
 literature review, formulation, solver, searches and A6's cases while Astra (then Sol) is A5; `gpt-author`:
 the reverse. Both run the whole pipeline in parallel in `runs/<slug>/<run id>/<track>/`; then each finalist is
@@ -200,7 +207,12 @@ together (only time spent inside a phase counts, so a problem waiting for the ot
 keeps its improvement time), `final_testing_minutes` reserved for the release check, `repairs` per build,
 `formulation_revisions` per C0 loop, `same_failure_limit`, search iterations, `patience` and the smallest
 quality gain that counts (`threshold`). When the deadline nears, the coordinator stops generating and
-verifies and releases the incumbent. A problem with no verified baseline is recorded as unresolved.
+verifies and releases the incumbent. No problem ever ends unresolved (`[fallback]`, docs/ARCHITECTURE.md "Always a
+solver"): with nothing eligible, the coordinator rolls back to an earlier eligible release, else designates the best
+available solver in the registry (`fallback`: it passes every public case; ranked by public cases, then blocking
+feasibility failures, then validation score), keeps working until its deadline on A2's simple feasible construction
+while none passes the public cases, and as a last resort designates the best candidate anyway (`last-resort`). Both
+are flagged loudly in every package.
 When A3 stops early with time and calls left (`fora/plateau.py`, `[plateau]`), the coordinator restarts it
 from the best program with a new seed at the level it has not tried, or, when every program tied the seed
 (the training cases do not discriminate), on harder TRAIN cases from A6's generator; otherwise it stops and
@@ -241,7 +253,7 @@ state/literature/            HTTP answer cache, pacing files and reusable dossie
 runs/summary-<time>.json     the summary of a fora.run invocation
 ```
 
-`state.json` in brief: `status` (`released`, `verified`, `unresolved`), `clock` (`budget_s`, `spent_s`,
+`state.json` in brief: `status` (`released`, `verified`, `fallback`, `last-resort`, `rolled-back`, `no-solver`, `rescue-pending`; never `unresolved`), `fallback` (the guaranteed chain's choice: tier, hash, ranking, unresolved failures), `candidates` (every runnable candidate of the run), `kills` (watchdog), `clock` (`budget_s`, `spent_s`,
 `deadline`), `calls_used`, `formulation` (version, C0 decision, untested assumptions carried), `kit`
 (counts and disclosed regression cases), `methods.tried`, `baseline` and `incumbent` (candidate id, origin,
 method, path, verified, released, why), `verified` (earlier incumbents, for revert), `held` (candidates on
@@ -249,6 +261,6 @@ HOLD), `references` (the frozen baseline's objectives per case), `known` (kept s
 (train and validation), `datasets` (every dataset's maker, purpose, cases and content hashes: train,
 validation and adversarial_validation (A5's suites), adversarial, stress_c2, stress_c5 per release attempt), `suites` (open
 suite ids, draws, freeze log), `coverage` (summary and gaps), `comparison`, `release` (the last passing C5 record), `releases` (every attempt),
-`hypotheses` (A4 families kept out of the solver), `unresolved` (reasons), `gate` (A2's feasibility-gate
+`hypotheses` (A4 families kept out of the solver), `unresolved` (open issues, carried with whatever is submitted), `gate` (A2's feasibility-gate
 cases), `repairs` (every failure-driven repair: failing cases, their sources, owner, attempts, outcome) and
 `history` (every review and decision with its time, phase and reason).

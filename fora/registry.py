@@ -22,6 +22,9 @@ SHA-256:
         attachments/<time>-<what>.json                     later evidence about the same bytes (new files only)
     <registry>/<slug>/<key id>/eligibility.json            MUTABLE, under the key's lock: generation, incumbent,
                                                            eligible hashes, suspended hashes (with reasons)
+    <registry>/<slug>/<key id>/fallback.json               MUTABLE, under the key's lock: the FALLBACK designation
+                                                           (decision 3): the best available solver when nothing is
+                                                           eligible, with its tier and unresolved failures
     <registry>/<slug>/<key id>/history.jsonl               every publish / eligible / suspend / rollback event
     <registry>/<slug>/<key id>/regression/                 witnesses of confirmed failures (cases.json + files):
                                                            every rollback target is rechecked against them
@@ -29,7 +32,10 @@ SHA-256:
                                                            their validity
 
 Eligibility is separate from release history: a record stays forever; a SUSPENDED hash never becomes eligible
-again (a failed repair cannot restore it; the same bytes would fail the same witness). Publication is atomic:
+again (a failed repair cannot restore it; the same bytes would fail the same witness). The FALLBACK tier only makes
+sure something is always submitted (fora.fallback): with no eligible incumbent, one recorded hash (suspended or not)
+is designated `fallback` (it passes every public case) or `last-resort` (it does not), with its unresolved failures
+listed; it is never eligible, never ranked as an incumbent, and a publication or rollback supersedes it. Publication is atomic:
 it names the eligibility token (generation and incumbent) its comparison saw and fails with Conflict when anything
 changed meanwhile (a concurrent update requires a new comparison). A rollback names a recheck of the target
 against the current regression suite.
@@ -61,6 +67,8 @@ ENV_VAR = "FORA_REGISTRY"
 SHARED_DEFAULT = "../registry"  # <parent of the worktree>/registry: shared by sibling worktrees
 DEFAULT_PATH = SHARED_DEFAULT  # the test suite sets this to "state/registry" (a registry per temporary root)
 ELIGIBILITY = "eligibility.json"
+FALLBACK = "fallback.json"
+FALLBACK_TIERS = ("fallback", "last-resort")
 HISTORY = "history.jsonl"
 PACKAGES = "packages.json"
 
@@ -206,10 +214,12 @@ def view(settings, key: dict) -> dict:
     reason}, "token", "regression": count}."""
     folder = home(settings, key)
     data = _eligibility(folder)
+    designated = _read_json(folder / FALLBACK, {}) or {}
     return {"key_id": key_id(key), "generation": data["generation"], "incumbent": data["incumbent"],
             "eligible": sorted(data["eligible"]), "suspended": dict(data["suspended"]), "token": token(data),
             "regression": len(_read_json(folder / "regression" / "cases.json", [])),
-            "known": (folder / ELIGIBILITY).is_file()}
+            "known": (folder / ELIGIBILITY).is_file(),
+            "fallback": designated.get("sha256") if designated.get("active", True) else None}
 
 
 def eligible(settings, key: dict) -> list[tuple[str, dict]]:
@@ -226,6 +236,47 @@ def _save_eligibility(folder: Path, data: dict, key: dict) -> None:
     if not (folder / "key.json").is_file():
         _write_json(folder / "key.json", key | {"key_id": key_id(key)})
     _write_json(folder / ELIGIBILITY, data)
+
+
+def fallback(settings, key: dict) -> dict | None:
+    """The key's active FALLBACK designation ({"sha256", "tier", "why", "unresolved", "rank", "time", "actor",
+    "serial"}), or None."""
+    data = _read_json(home(settings, key) / FALLBACK, None)
+    return data if isinstance(data, dict) and data.get("active", True) and data.get("sha256") else None
+
+
+def set_fallback(settings, key: dict, sha: str, *, tier: str, why: str, unresolved: list | None = None,
+                 rank: dict | None = None, actor: str = "coordinator") -> dict:
+    """Designate a recorded hash as the problem's fallback (decision 3: nothing is eligible, but something must
+    always be submitted). Suspended hashes may be designated: suspension removes a hash from eligibility and
+    ranking, the fallback tier only keeps a solver to submit. Refused when the hash has no record. Eligibility (and
+    so the comparison token) is unchanged."""
+    if tier not in FALLBACK_TIERS:
+        raise ValueError(f"fallback tier must be one of {FALLBACK_TIERS}, got {tier!r}")
+    folder = home(settings, key)
+    with locked(settings, key):
+        if record(settings, key, sha) is None:
+            raise Refused(f"{key['problem']}: no record of {sha[:12]}: save_record first")
+        previous = _read_json(folder / FALLBACK, {}) or {}
+        data = {"sha256": sha, "tier": tier, "why": why, "unresolved": list(unresolved or []), "rank": rank or {},
+                "time": _now(), "actor": actor, "active": True, "serial": int(previous.get("serial", 0)) + 1,
+                "replaces": previous.get("sha256") if previous.get("active", True) else None}
+        if not (folder / "key.json").is_file():
+            _write_json(folder / "key.json", key | {"key_id": key_id(key)})
+        _write_json(folder / FALLBACK, data)
+        _history(folder, "fallback", sha=sha, tier=tier, why=why, unresolved=len(data["unresolved"]), actor=actor,
+                 replaces=data["replaces"])
+    attach(settings, key, sha, "fallback", {k: data[k] for k in ("tier", "why", "unresolved", "rank", "actor")})
+    return data
+
+
+def _supersede_fallback(folder: Path, why: str) -> None:
+    """A publication or a rollback gives the key an eligible incumbent: the fallback designation steps down."""
+    data = _read_json(folder / FALLBACK, None)
+    if isinstance(data, dict) and data.get("active", True) and data.get("sha256"):
+        data |= {"active": False, "superseded": {"time": _now(), "why": why}, "serial": int(data.get("serial", 0)) + 1}
+        _write_json(folder / FALLBACK, data)
+        _history(folder, "fallback superseded", sha=data["sha256"], why=why)
 
 
 # ---------------------------------------------------------------------------------------------- records
@@ -345,6 +396,7 @@ def publish(settings, key: dict, sha: str, *, expected: str, why: str, actor: st
         _save_eligibility(folder, data, key)
         _history(folder, "publish", sha=sha, replaces=previous, why=why, actor=actor, claim=claim,
                  generation=data["generation"])
+        _supersede_fallback(folder, f"{sha[:12]} published")
     return view(settings, key)
 
 
@@ -454,6 +506,7 @@ def rollback(settings, key: dict, sha: str, *, expected: str, recheck: dict, why
         previous = data["incumbent"]
         data["incumbent"] = sha
         _save_eligibility(folder, data, key)
+        _supersede_fallback(folder, f"rolled back to {sha[:12]}")
         _history(folder, "rollback", sha=sha, replaces=previous, why=why, actor=actor,
                  recheck={k: recheck.get(k) for k in ("ok", "regression", "public", "cases")},
                  generation=data["generation"])
@@ -466,6 +519,16 @@ def history(settings, key: dict) -> list[dict]:
     if not path.is_file():
         return []
     return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+
+def records(settings, key: dict) -> list[str]:
+    """Every recorded hash of a key (suspended ones included), most recent record first."""
+    folder = home(settings, key) / "records"
+    if not folder.is_dir():
+        return []
+    rows = [(p.name, (_read_json(p / "record.json", {}) or {}).get("time") or 0.0) for p in folder.iterdir()
+            if p.is_dir() and not p.name.startswith(".") and (p / "record.json").is_file()]
+    return [sha for sha, _ in sorted(rows, key=lambda r: -float(r[1]))]
 
 
 def keys(settings, slug: str) -> list[dict]:
@@ -486,9 +549,9 @@ def snapshot(settings, problems: dict[str, dict]) -> dict:
     for slug, key in sorted(problems.items()):
         v = view(settings, key)
         rows[slug] = {"key": key, "key_id": v["key_id"], "generation": v["generation"], "incumbent": v["incumbent"],
-                      "token": v["token"], "suspended": sorted(v["suspended"])}
+                      "token": v["token"], "suspended": sorted(v["suspended"]), "fallback": v["fallback"]}
     return {"registry": str(location(settings)), "time": _now(), "problems": rows,
-            "digest": _digest({s: [r["key_id"], r["generation"], r["incumbent"]] for s, r in rows.items()})}
+            "digest": _digest({s: [r["key_id"], r["generation"], r["incumbent"], r["fallback"]] for s, r in rows.items()})}
 
 
 def stale(settings, snap: dict) -> list[str]:
@@ -496,9 +559,11 @@ def stale(settings, snap: dict) -> list[str]:
     out = []
     for slug, row in (snap.get("problems") or {}).items():
         v = view(settings, row["key"])
-        if v["generation"] != row["generation"] or v["incumbent"] != row["incumbent"]:
+        if v["generation"] != row["generation"] or v["incumbent"] != row["incumbent"] \
+                or v["fallback"] != row.get("fallback", v["fallback"]):
             out.append(f"{slug}: generation {row['generation']} -> {v['generation']}, incumbent "
-                       f"{(row['incumbent'] or '-')[:12]} -> {(v['incumbent'] or '-')[:12]}")
+                       f"{(row['incumbent'] or '-')[:12]} -> {(v['incumbent'] or '-')[:12]}, fallback "
+                       f"{(row.get('fallback') or '-')[:12]} -> {(v['fallback'] or '-')[:12]}")
     return out
 
 
@@ -689,9 +754,12 @@ def main(argv=None) -> None:
         for slug in slugs:
             for key in keys(settings, slug):
                 v = view(settings, key)
+                designated = fallback(settings, key) if v["incumbent"] is None else None
                 print(f"{slug} [{v['key_id']}] generation {v['generation']}: incumbent {(v['incumbent'] or '-')[:12]}; "
                       f"eligible {[s[:12] for s in v['eligible']]}; suspended {[s[:12] for s in v['suspended']]}; "
-                      f"regression {v['regression']}")
+                      f"regression {v['regression']}"
+                      + (f"; FALLBACK ({designated['tier']}) {designated['sha256'][:12]} with "
+                         f"{len(designated['unresolved'])} unresolved failure(s)" if designated else ""))
     elif args.command == "show":
         key = current_key(args.slug)
         sha = args.sha or view(settings, key)["incumbent"]

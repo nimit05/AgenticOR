@@ -302,6 +302,20 @@ def migrate(problem: Problem, formulation: Formulation, legacy: str, sha256: str
                     parent=sha256[:12], previous=legacy, needs_mip=method.uses_mip, gate=list(gate))
 
 
+def construct(problem: Problem, formulation: Formulation, ctx: Context, *, report: Report | None = None,
+              previous: Candidate | None = None, gate: list[Case] | tuple = ()) -> Candidate:
+    """The guaranteed chain's construction (decision 3; fora.fallback): when no solver passes the public cases, the
+    simplest constraint-respecting feasible construction from the reviewed formulation, under the feasibility-first
+    contract (role a2:construct). `report`/`previous`: the last construction and its failing results (a repair).
+    Checked like build() (runnable, contract gaps, gate). Candidate.origin "A2 (construction)"."""
+    method = prompts.CONSTRUCTION_METHOD
+    messages = prompts.construction_messages(problem, formulation, public_stats(problem),
+                                             dossier.section(ctx.run_dir, "a2", method=method), gate=gate, report=report,
+                                             previous=previous.solver if previous is not None else None)
+    return _develop(problem, formulation, method, ctx, messages, role="a2:construct", origin="A2 (construction)",
+                    parent=previous.id if previous is not None else None, needs_mip=False, gate=list(gate))
+
+
 def integrate(problem: Problem, solver: Candidate, strengthening: str, ctx: Context) -> tuple[Candidate | None, str]:
     """Combine an evolved solver (A3) with an A4 strengthening module. Compatible when the solver exports
     the model (export_model/to_variables), calls separate() at the root and its variable names match the

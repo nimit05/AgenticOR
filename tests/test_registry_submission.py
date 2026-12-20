@@ -234,18 +234,60 @@ class SubmissionTests(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertIn(f"stale: the eligible incumbent is now {newer[:12]}", "; ".join(result["problems"]))
 
-    def test_incomplete_or_unresolved_entries_are_refused(self):
+    def test_incomplete_evidence_is_packaged_and_flagged_never_refused(self):
         problem = self.problems["toyknap"]
-        complete(self.settings, problem, "# no docker\n", self.root, docker="unavailable")
+        sha = complete(self.settings, problem, "# no docker\n", self.root, docker="unavailable")
+        lines = []
+        manifest = submission.build(self.settings, ["toyknap", "toyknap2"], self.root / "pkg", data_dir=self.data,
+                                    log=lines.append)
+        row = {r["problem"]: r for r in manifest["problems"]}["toyknap"]
+        self.assertEqual((row["sha256"], row["status"]), (sha, "incumbent"))
+        self.assertTrue(any("no passing Docker replay" in f for f in row["flags"]))
+        self.assertTrue(any(line.startswith("!   toyknap: incumbent") for line in lines))
+        self.assertEqual(manifest["fallback_entries"], [])
+
+    def test_every_requested_problem_is_in_the_package_with_fallbacks_flagged(self):
+        """Decision 3: a problem with no eligible incumbent is never left out. The registry's designation is used;
+        without one the builder ranks the recorded hashes (suspended ones too) by the fallback criteria."""
+        key1 = registry.key_of(self.problems["toyknap"], self.settings)
+        key2 = registry.key_of(self.problems["toyknap2"], self.settings)
+        registry.suspend(self.settings, key1, self.sha["toyknap"], why="confirmed infeasible answer on block-x")
+        registry.suspend(self.settings, key2, self.sha["toyknap2"], why="confirmed infeasible answer on block-y")
+        better = registry.sha256("# toyknap2 construction\n")
+        registry.save_record(self.settings, key2, b"# toyknap2 construction\n", info={"origin": "A2 (construction)"},
+                             evidence={"release.json": {"public": {"tiny_instance": 9.0}}})
+        registry.set_fallback(self.settings, key2, better, tier="fallback", why="the best available solver",
+                              unresolved=["no Docker replay of its public cases"])
+        lines = []
+        manifest = submission.build(self.settings, ["toyknap", "toyknap2"], self.root / "pkg", data_dir=self.data,
+                                    log=lines.append)
+        rows = {r["problem"]: r for r in manifest["problems"]}
+        self.assertEqual(sorted(rows), ["toyknap", "toyknap2"])  # every requested problem has an entry
+        self.assertEqual(rows["toyknap2"]["sha256"], better)  # the designation
+        self.assertEqual(rows["toyknap2"]["status"], "fallback")
+        self.assertEqual(rows["toyknap2"]["unresolved"], ["no Docker replay of its public cases"])
+        self.assertEqual(rows["toyknap"]["sha256"], self.sha["toyknap"])  # no designation: chosen by the builder
+        self.assertTrue(any("chosen by the builder" in f for f in rows["toyknap"]["flags"]))
+        self.assertTrue(any("SUSPENDED" in f for f in rows["toyknap"]["flags"]))
+        self.assertEqual(sorted(manifest["fallback_entries"]), ["toyknap", "toyknap2"])
+        self.assertIn("FALLBACK ENTRIES", manifest["warning"])
+        self.assertEqual(sum(line.startswith("!!! ") for line in lines), 2)  # loud on the console too
+        out = self.root / "pkg"
+        self.assertEqual(registry.sha256((out / "algorithms" / "toyknap2" / "solve.py").read_bytes()), better)
+        self.assertTrue(submission.verify(self.settings, out)["ok"])
+        # an eligible incumbent appearing later makes the fallback package stale
+        complete(self.settings, self.problems["toyknap2"], "# repaired\nprint(3)\n", self.root)
+        result = submission.verify(self.settings, out)
+        self.assertFalse(result["ok"])
+        self.assertIn("an eligible incumbent exists now", "; ".join(result["problems"]))
+
+    def test_a_problem_that_never_produced_code_is_the_only_refusal(self):
+        data = two_problem_data(self.root / "other")
+        fresh = settings_at(self.root / "elsewhere")
         with self.assertRaises(submission.Refused) as raised:
-            self.build(["toyknap", "toyknap2"])
-        self.assertIn("incomplete", str(raised.exception))
-        self.assertFalse((self.root / "pkg").exists())
-        key = registry.key_of(problem, self.settings)
-        registry.suspend(self.settings, key, registry.view(self.settings, key)["incumbent"], why="confirmed")
-        with self.assertRaises(submission.Refused) as raised:
-            self.build(["toyknap"])
-        self.assertIn("no eligible incumbent", str(raised.exception))
+            submission.build(fresh, ["toyknap"], self.root / "pkg3", data_dir=data, log=lambda m: None)
+        self.assertIn("no solver bytes are recorded for it under any key", str(raised.exception))
+        self.assertFalse((self.root / "pkg3").exists())
 
 
 class SuspensionAcceptanceTest(unittest.TestCase):
@@ -280,21 +322,28 @@ class SuspensionAcceptanceTest(unittest.TestCase):
         view = registry.view(settings, key)
         self.assertIn(released, view["suspended"])
         self.assertNotIn(released, view["eligible"])
-        self.assertIsNone(view["incumbent"])  # no eligible fallback: unresolved
+        self.assertIsNone(view["incumbent"])  # no eligible earlier version
         self.assertTrue(any("no eligible released solver" in u for u in state["unresolved"]))
+        # decision 3: never unresolved: the best available solver is the flagged fallback, never an incumbent
+        self.assertIn(state["status"], ("fallback", "last-resort"))
+        designated = registry.fallback(settings, key)
+        self.assertEqual(designated["sha256"], state["fallback"]["sha256"])
+        self.assertTrue(designated["unresolved"])
         self.assertEqual(view["regression"], 1)  # the witness joined the registry's regression suite
         self.assertEqual(state["suspended"][0]["sha256"], released)
-        # absent from every eligible package: a new build is refused, the earlier package is invalidated
-        with self.assertRaises(submission.Refused):
-            submission.build(settings, ["toyknap"], h.tmp / "pkg-after", data_dir=FIXTURES, log=lambda m: None)
-        self.assertFalse((h.tmp / "pkg-after").exists())
+        # absent from every eligible entry: a new package carries the problem only as a flagged fallback entry
+        after = submission.build(settings, ["toyknap"], h.tmp / "pkg-after", data_dir=FIXTURES, log=lambda m: None)
+        self.assertEqual(after["problems"][0]["status"], designated["tier"])
+        self.assertEqual(after["fallback_entries"], ["toyknap"])
+        if after["problems"][0]["sha256"] == released:
+            self.assertTrue(any("SUSPENDED" in f for f in after["problems"][0]["flags"]))
         result = submission.verify(settings, h.tmp / "pkg-before")
         self.assertFalse(result["ok"])
         self.assertTrue(any("suspended" in p for p in result["problems"]), result)
         self.assertTrue(submission.manifest_path(h.tmp / "pkg-before").with_name(
             "pkg-before.manifest.INVALIDATED.json").is_file())
         self.assertFalse(any(released in (row.get("entries") or {}).values() for row in registry.packages(settings)
-                             if row.get("valid")))
+                             if row.get("valid") and row.get("manifest") != str(submission.manifest_path((h.tmp / "pkg-after").resolve()))))
         # the run's incumbent stays its parent for further repair, but it can never be published again
         self.assertEqual(state["incumbent"]["id"], state["repairs"][0]["incumbent"])
         with self.assertRaises(registry.Refused):

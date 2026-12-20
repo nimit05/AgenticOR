@@ -7,23 +7,34 @@ uploads: the upload stays a separate action the user authorizes.
     starter/.venv/bin/python -m fora.submission verify DIR
 
 build
-  1. Reads one registry snapshot: the one given (refused when stale: any requested problem's eligibility changed
-     since) or a fresh one.
-  2. For each requested problem (the key comes from the problem data: specification, checker, environment), the
-     incumbent must exist, be eligible (never suspended) and be complete: the stored bytes hash to it, the C5
-     record of these exact bytes passed (review PASS), the Docker replay passed, a review record is kept and no
-     unresolved defect is recorded.
-  3. Stages only those problems in a fresh directory beside DIR, in the starter layout: algorithms/<slug>/solve.py
-     and frontieror.toml. Every staged file's full SHA-256 is checked against the reviewed, Docker-tested bytes.
+  1. Reads one registry snapshot: the one given (refused when stale: any requested problem's eligibility or fallback
+     designation changed since) or a fresh one.
+  2. EVERY requested problem gets an entry (decision 3: no problem is ever missing from a package), by the guaranteed
+     chain (fora.fallback):
+       a. the eligible incumbent (status "incumbent"); evidence that is incomplete (no passing C5 record of these
+          bytes, no passing Docker replay, no review record, recorded defects) is FLAGGED, no longer a refusal;
+       b. no incumbent: the registry's fallback designation (status "fallback" or "last-resort"), with its unresolved
+          failures;
+       c. no designation: the best record of the key by the fallback criteria from recorded evidence alone
+          (fora.fallback.rank_records; suspended hashes take part), flagged "chosen by the builder";
+       d. no record under the current key: the best record under an earlier key of the problem (the specification,
+          checker or environment changed), flagged.
+     Every non-incumbent entry is flagged LOUDLY in the manifest ("status", "flags", "unresolved",
+     "fallback_entries", "warning") and on the console. The only refusals: changed bytes (staged bytes differ from
+     the recorded ones), a stale snapshot, tampered registry bytes (they do not hash to their record), and a problem
+     with no solver bytes recorded under any key (it never produced code).
+  3. Stages them in a fresh directory beside DIR, in the starter layout: algorithms/<slug>/solve.py and
+     frontieror.toml. Every staged file's full SHA-256 is checked against the recorded bytes.
   4. Rechecks the registry (no change since the snapshot) and the staged bytes, then moves the directory to DIR.
   5. Writes the manifest DIR.manifest.json BESIDE the directory (outside the archive): problem, run, parent,
-     version, solver hash, environment digest, review ids, gate results; and registers the package, so that a
-     later suspension of one of its hashes invalidates it (DIR.manifest.INVALIDATED.json).
-  Any incomplete, stale or suspended entry refuses the whole build (exit 1); nothing is left at DIR.
+     version, solver hash, environment digest, review ids, gate results, status and flags; and registers the package,
+     so that a later suspension of one of its hashes invalidates it (DIR.manifest.INVALIDATED.json).
+  A refusal stops the whole build (exit 1); nothing is left at DIR.
 
 verify
-  Rechecks a staged package before hand-off: exactly the manifest's files with the manifest's hashes, each hash
-  still the eligible incumbent of its key, the package not invalidated.
+  Rechecks a staged package before hand-off: exactly the manifest's files with the manifest's hashes; an incumbent
+  entry still the eligible incumbent of its key; a fallback entry still the choice (no eligible incumbent appeared,
+  the designation unchanged); the package not invalidated.
 """
 
 from __future__ import annotations
@@ -35,6 +46,7 @@ import shutil
 import sys
 from pathlib import Path
 
+from fora import fallback as fallbacks
 from fora import registry
 
 TOML = "frontieror.toml"
@@ -76,46 +88,55 @@ def _json(path: Path) -> dict:
 
 
 def check_entry(settings, slug: str, key: dict, sha: str | None) -> tuple[dict, list[str]]:
-    """(manifest row, reasons for refusal) of one problem's incumbent."""
-    problems = []
+    """(manifest row, reasons for refusal) of one problem's incumbent: refusals are missing or tampered bytes only;
+    incomplete evidence is listed in the row's "flags"."""
     if not sha:
-        others = [k for k in registry.keys(settings, slug) if registry.key_id(k) != registry.key_id(key)]
-        return {}, [f"{slug}: no eligible incumbent in the registry (unresolved)"
-                    + (f"; records exist under {len(others)} other key(s): the specification, checker or "
-                       "environment changed" if others else "")]
+        return {}, [f"{slug}: no eligible incumbent"]
+    row, refusals = _row(settings, slug, key, sha)
+    if refusals:
+        return row, refusals
     view = registry.view(settings, key)
-    if sha in view["suspended"]:
-        problems.append(f"{slug}: {sha[:12]} is suspended: {view['suspended'][sha].get('why')}")
     if view["incumbent"] != sha or sha not in view["eligible"]:
-        problems.append(f"{slug}: {sha[:12]} is not the eligible incumbent (now {(view['incumbent'] or '-')[:12]})")
+        return row, [f"{slug}: {sha[:12]} is not the eligible incumbent (now {(view['incumbent'] or '-')[:12]})"]
+    row["status"] = "incumbent"
+    return row, []
+
+
+def _row(settings, slug: str, key: dict, sha: str) -> tuple[dict, list[str]]:
+    """The manifest row of recorded bytes and (refusals, flags): a missing record or tampered bytes refuse; every
+    gap in the evidence (C5, Docker, reviews, defects, suspension) is a flag."""
     entry = registry.record(settings, key, sha)
     if entry is None:
-        return {}, problems + [f"{slug}: no registry record of {sha[:12]}"]
+        return {}, [f"{slug}: no registry record of {sha[:12]}"]
     try:
         registry.solver_bytes(settings, key, sha)
     except (OSError, registry.Refused) as error:
-        problems.append(f"{slug}: {error}")
+        return {}, [f"{slug}: tampered or unreadable bytes: {error}"]
+    flags = []
     folder = registry.record_dir(settings, key, sha)
     c5 = _json(folder / "evidence" / "release.json")
     docker = _json(folder / "evidence" / "docker.json")
     if not c5:
-        problems.append(f"{slug}: incomplete: no C5 record (evidence/release.json) for {sha[:12]}")
+        flags.append(f"incomplete: no C5 record (evidence/release.json) for {sha[:12]}")
     else:
         if c5.get("sha256") != sha:
-            problems.append(f"{slug}: the C5 record is of other bytes ({str(c5.get('sha256'))[:12]}, not {sha[:12]})")
+            flags.append(f"the C5 record is of other bytes ({str(c5.get('sha256'))[:12]}, not {sha[:12]})")
         if c5.get("review") != "PASS" or c5.get("passed") is False or c5.get("gate"):
-            problems.append(f"{slug}: incomplete: the C5 record of {sha[:12]} did not pass (review {c5.get('review')}, "
-                            f"gate {c5.get('gate')})")
+            flags.append(f"incomplete: the C5 record of {sha[:12]} did not pass (review {c5.get('review')}, "
+                         f"gate {c5.get('gate')})")
         if (c5.get("docker") or {}).get("status") != "pass":
-            problems.append(f"{slug}: incomplete: no passing Docker replay of {sha[:12]} in its C5 record "
-                            f"(status {(c5.get('docker') or {}).get('status')})")
+            flags.append(f"incomplete: no passing Docker replay of {sha[:12]} in its C5 record "
+                         f"(status {(c5.get('docker') or {}).get('status')})")
     if docker.get("status") != "pass":
-        problems.append(f"{slug}: incomplete: Docker evidence of {sha[:12]} is {docker.get('status') or 'missing'}")
+        flags.append(f"incomplete: Docker evidence of {sha[:12]} is {docker.get('status') or 'missing'}")
     reviews = [n for n in entry.get("reviews") or [] if not n.endswith(".binding.json")]
     if not reviews:
-        problems.append(f"{slug}: incomplete: no review record kept with {sha[:12]}")
+        flags.append(f"incomplete: no review record kept with {sha[:12]}")
     if entry.get("defects"):
-        problems.append(f"{slug}: {sha[:12]} has unresolved defects: {entry['defects']}")
+        flags.append(f"{sha[:12]} has unresolved defects: {entry['defects']}")
+    view = registry.view(settings, key)
+    if sha in view["suspended"]:
+        flags.append(f"SUSPENDED (not eligible): {view['suspended'][sha].get('why')}")
     info = entry.get("info") or {}
     row = {"problem": slug, "sha256": sha, "key": key, "key_id": registry.key_id(key), "environment": key.get("env"),
            "run": info.get("run"), "candidate": info.get("candidate"), "parent": info.get("parent"),
@@ -124,8 +145,47 @@ def check_entry(settings, slug: str, key: dict, sha: str | None) -> tuple[dict, 
            "reviews": reviews, "parent_artifacts": entry.get("parent") or [],
            "gates": {"c5_review": c5.get("review"), "c5_public": c5.get("public"), "regression": c5.get("regression"),
                      "final_stress": c5.get("final_stress"), "docker": (c5.get("docker") or {}).get("status"),
-                     "docker_evidence": docker.get("status")}}
-    return row, problems
+                     "docker_evidence": docker.get("status")},
+           "flags": flags, "unresolved": []}
+    return row, []
+
+
+def choose(settings, slug: str, key: dict, snap_row: dict) -> tuple[dict, list[str]]:
+    """The entry of one problem by the guaranteed chain (module docstring, step 2): (row, refusals)."""
+    incumbent = (snap_row or {}).get("incumbent")
+    if incumbent:
+        return check_entry(settings, slug, key, incumbent)
+    designated = registry.fallback(settings, key)
+    if designated and designated["sha256"] == (snap_row or {}).get("fallback", designated["sha256"]):
+        row, refusals = _row(settings, slug, key, designated["sha256"])
+        if refusals:
+            return row, refusals
+        row |= {"status": designated["tier"], "unresolved": list(designated.get("unresolved") or []),
+                "fallback": {k: designated.get(k) for k in ("tier", "why", "time", "actor", "serial", "rank")}}
+        row["flags"] = [f"{designated['tier'].upper()}: no eligible incumbent; the registry's designated "
+                        f"{designated['tier']} ({designated.get('why')})"] + row["flags"]
+        return row, []
+    skipped = []
+    candidates = [(key, False)] + [(k, True) for k in registry.keys(settings, slug)
+                                   if registry.key_id(k) != registry.key_id(key)]
+    for other_key, other in candidates:
+        for ranked in fallbacks.rank_records(settings, other_key):
+            row, refusals = _row(settings, slug, other_key, ranked["sha256"])
+            if refusals:
+                skipped += refusals
+                continue
+            row |= {"status": ranked["tier"], "unresolved": list(ranked.get("unresolved") or []),
+                    "fallback": {"tier": ranked["tier"], "why": "chosen by the submission builder from recorded "
+                                 "evidence (no designation)", "rank": {k: ranked.get(k) for k in (
+                                     "public_native", "public_docker", "public_failed", "blocking_count", "Q")}}}
+            row["flags"] = [f"{ranked['tier'].upper()}: no eligible incumbent and no designation; chosen by the "
+                            "builder from recorded evidence"] \
+                + ([f"recorded under an EARLIER KEY {registry.key_id(other_key)} (the specification, checker or "
+                    "environment changed since)"] if other else []) \
+                + [f"skipped: {s}" for s in skipped] + row["flags"]
+            return row, []
+    return {}, [f"{slug}: no solver bytes are recorded for it under any key (it never produced code): run the "
+                "coordinator for it"] + skipped
 
 
 def _files(folder: Path) -> dict[str, str]:
@@ -158,11 +218,15 @@ def build(settings, slugs: list[str], out: Path, *, data_dir: Path, snapshot: di
     for slug in slugs:
         if any(r.startswith(f"{slug}:") for r in reasons):
             continue
-        row, problems_ = check_entry(settings, slug, keys[slug], (snap["problems"][slug] or {}).get("incumbent"))
+        row, problems_ = choose(settings, slug, keys[slug], snap["problems"][slug] or {})
         reasons += problems_
-        rows.append(row)
+        if row:
+            rows.append(row)
     if reasons:
         raise Refused("refused: " + "; ".join(reasons))
+    missing = [s for s in slugs if s not in {r["problem"] for r in rows}]
+    if missing:  # never: every requested problem has an entry or a refusal
+        raise Refused(f"refused: no entry for {missing}")
     toml = Path(toml) if toml else next((p for p in (Path(settings.root) / "starter" / TOML,
                                                      Path(__file__).resolve().parent.parent / "starter" / TOML)
                                          if p.is_file()), None)
@@ -184,11 +248,17 @@ def build(settings, slugs: list[str], out: Path, *, data_dir: Path, snapshot: di
         late = registry.stale(settings, {"problems": {s: snap["problems"][s] for s in slugs}})
         if late:
             raise Refused("refused: the registry changed while staging: " + "; ".join(late))
+        flagged = [r["problem"] for r in rows if r.get("status") != "incumbent"]
         manifest = {"package": str(out), "built": registry._now(), "registry": snap.get("registry"),
                     "snapshot": {"digest": snap.get("digest"), "time": snap.get("time"),
-                                 "problems": {s: {k: snap["problems"][s][k] for k in ("key_id", "generation", "incumbent")}
+                                 "problems": {s: {k: snap["problems"][s].get(k) for k in ("key_id", "generation",
+                                                                                          "incumbent", "fallback")}
                                               for s in slugs}},
-                    "problems": [{k: v for k, v in r.items() if k != "key"} for r in rows],
+                    "problems": [{k: v for k, v in r.items() if k != "key"} | {"key_of_entry": registry.key_id(r["key"])}
+                                 for r in rows],
+                    "fallback_entries": flagged,
+                    "warning": (f"FALLBACK ENTRIES: {flagged} have no eligible incumbent; each carries the best "
+                                "available solver with its unresolved failures (decision 3)") if flagged else None,
                     "files": files, "frontieror_toml": str(toml),
                     "upload": "not done: uploading is a separate action the user authorizes"}
         os.replace(stage, out)
@@ -198,7 +268,18 @@ def build(settings, slugs: list[str], out: Path, *, data_dir: Path, snapshot: di
     path = manifest_path(out)
     path.write_text(json.dumps(manifest, indent=2, default=str))
     registry.register_package(settings, path, {r["problem"]: r["sha256"] for r in rows}, snap.get("digest"))
-    log(f"staged {len(rows)} problem(s) in {out}; manifest {path}. Nothing was uploaded.")
+    for row in rows:
+        if row.get("status") != "incumbent":
+            log(f"!!! {row['problem']}: {str(row.get('status')).upper()} ENTRY {row['sha256'][:12]} (not an eligible "
+                f"incumbent): " + "; ".join(row.get("flags") or [])[:600]
+                + (f"; unresolved: {'; '.join(row.get('unresolved') or [])[:400]}" if row.get("unresolved") else ""))
+        elif row.get("flags"):
+            log(f"!   {row['problem']}: incumbent {row['sha256'][:12]} with incomplete evidence: "
+                + "; ".join(row["flags"])[:400])
+    log(f"staged {len(rows)} problem(s) in {out}"
+        + (f" ({len(manifest['fallback_entries'])} FALLBACK entr{'y' if len(manifest['fallback_entries']) == 1 else 'ies'}: "
+           f"{manifest['fallback_entries']})" if manifest["fallback_entries"] else "")
+        + f"; manifest {path}. Nothing was uploaded.")
     return manifest
 
 
@@ -226,11 +307,21 @@ def verify(settings, out: Path) -> dict:
             problems.append(f"{row['problem']}: its registry key {row['key_id']} is gone")
             continue
         view = registry.view(settings, key)
-        if row["sha256"] in view["suspended"]:
-            problems.append(f"{row['problem']}: {row['sha256'][:12]} is suspended: "
-                            f"{view['suspended'][row['sha256']].get('why')}")
-        elif view["incumbent"] != row["sha256"]:
-            problems.append(f"{row['problem']}: stale: the eligible incumbent is now {(view['incumbent'] or '-')[:12]}")
+        if row.get("status", "incumbent") == "incumbent":
+            if row["sha256"] in view["suspended"]:
+                problems.append(f"{row['problem']}: {row['sha256'][:12]} is suspended: "
+                                f"{view['suspended'][row['sha256']].get('why')}")
+            elif view["incumbent"] != row["sha256"]:
+                problems.append(f"{row['problem']}: stale: the eligible incumbent is now {(view['incumbent'] or '-')[:12]}")
+            continue
+        # a fallback entry stays right while nothing became eligible and the designation did not move
+        current = _key_of_row(settings, {"problem": row["problem"], "key_id": (manifest.get("snapshot") or {}).get(
+            "problems", {}).get(row["problem"], {}).get("key_id") or row["key_id"]})
+        now = registry.view(settings, {"problem": row["problem"], **current}) if current else view
+        if now["incumbent"]:
+            problems.append(f"{row['problem']}: stale: an eligible incumbent exists now ({now['incumbent'][:12]}); rebuild")
+        elif (row.get("fallback") or {}).get("serial") is not None and now["fallback"] != row["sha256"]:
+            problems.append(f"{row['problem']}: stale: the fallback designation is now {(now['fallback'] or '-')[:12]}")
     for entry in registry.packages(settings):
         if entry.get("manifest") == str(path) and entry.get("valid") is False:
             problems.append(f"invalidated in the registry: {entry.get('invalidated')}")
@@ -239,7 +330,7 @@ def verify(settings, out: Path) -> dict:
 
 def _key_of_row(settings, row: dict) -> dict:
     for key in registry.keys(settings, row["problem"]):
-        if registry.key_id(key) == row.get("key_id"):
+        if registry.key_id(key) == (row.get("key_of_entry") or row.get("key_id")):
             return {k: key[k] for k in ("spec", "checker", "env")}
     return {}
 

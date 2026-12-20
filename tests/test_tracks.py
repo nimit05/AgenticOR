@@ -352,6 +352,30 @@ class CrossTests(unittest.TestCase):
         self.assertIn("no verified baseline", record["tracks"]["opus-author"]["unresolved"][0])
         self.assertEqual(self.binding(record, "gpt-author")["reviewer_models_used"], [ASTRA])
 
+    def test_no_finalist_in_any_track_still_designates_a_fallback(self):
+        """Decision 3: the cross step never ends unresolved. Neither track has a finalist, but one kept a runnable
+        candidate on HOLD: it is ranked by the fallback criteria (real engine) and designated in the registry."""
+        self.track("opus-author", None, authors=OPUS)
+        self.track("gpt-author", None, authors=ASTRA)
+        folder = self.run_dir / "gpt-author"
+        cand = Candidate(solver=RATIO, origin="A2", method="greedy")
+        path = f"solutions/{cand.id}/candidate.json"
+        (folder / path).parent.mkdir(parents=True)
+        (folder / path).write_text(json.dumps(cand.to_dict()))
+        state = coordinator.load_state(folder)
+        state["held"] = [{"id": cand.id, "origin": "A2", "method": "greedy", "path": path, "checkpoint": "C2"}]
+        coordinator.save_state(folder, state)
+        record = self.cross()
+        self.assertIsNone(record["decision"]["released"])
+        self.assertEqual(record["fallback"]["tier"], "fallback")
+        self.assertEqual(record["fallback"]["candidate"], cand.id)
+        from fora import engine, registry
+        settings = tracks._load({}, None, self.tmp)
+        key = registry.key_of(self.problem, settings)
+        designated = registry.fallback(settings, key)
+        self.assertEqual(designated["sha256"], registry.sha256(engine.compose(RATIO)))
+        self.assertIsNone(registry.view(settings, key)["incumbent"])  # never eligible
+
     def test_a_repeated_cross_step_keeps_the_earlier_record(self):
         self.track("opus-author", None, authors=OPUS)
         self.track("gpt-author", RATIO, authors=ASTRA)

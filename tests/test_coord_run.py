@@ -162,7 +162,8 @@ class RunPassTests(unittest.TestCase):
             os.kill(child, 9)
             self.fail("the coordinator's child survived the watchdog")
         state = json.loads((run_dir / "state.json").read_text())
-        self.assertEqual(state["status"], "unresolved")
+        self.assertEqual(state["status"], run.RESCUE_PENDING)  # decision 3: never "unresolved"; the rescue phase follows
+        self.assertIn("killed by the watchdog", state["kills"][-1]["why"])
         self.assertIn("killed by the watchdog", state["unresolved"][-1])
         self.assertIsNone(state["clock"]["phase_started"])
         self.assertGreater(state["clock"]["spent_s"], 10.0)
@@ -205,6 +206,39 @@ class RunPassTests(unittest.TestCase):
         self.assertEqual(run.phase_timeout(settings, tmp), 115 * 60 + run.WATCHDOG_SLACK_S)
         coordinator.save_state(tmp, coordinator.new_state("alpha", "r1") | {"clock": {"spent_s": 1800.0}})
         self.assertEqual(run.phase_timeout(settings, tmp), 85 * 60 + run.WATCHDOG_SLACK_S)
+
+
+    def test_a_killed_phase_without_a_solver_is_followed_by_the_rescue_phase(self):
+        """Decision 3: the watchdog never leaves a problem unresolved: a kill that leaves no solver in place marks
+        the run rescue-pending and fora.run starts the guaranteed chain in a fresh coordinator process."""
+        tmp = Path(tempfile.mkdtemp(prefix="fora-rescue-"))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        settings = config.load(overrides={"fallback": {"reserve_minutes": 3}})
+        folder = tmp / "alpha" / "r1"
+        coordinator.save_state(folder, coordinator.new_state("alpha", "r1") | {"status": "running"})
+        calls = []
+
+        def fake(slug, phase, **kw):
+            calls.append((phase, kw.get("timeout")))
+            if phase == "baseline":
+                run._mark_killed(folder, phase, 60.0)
+            return -9 if phase == "baseline" else 0
+
+        with mock.patch.object(run, "run_coordinator", side_effect=fake):
+            code = run.run_phase("alpha", "baseline", root=tmp, runs_dir=tmp, run_id="r1", python="py", data=None,
+                                 sets=[], settings=settings)
+        self.assertEqual(code, -9)
+        self.assertEqual([c[0] for c in calls], ["baseline", "rescue"])
+        self.assertEqual(calls[1][1], 3 * 60 + run.WATCHDOG_SLACK_S)
+        state = json.loads((folder / "state.json").read_text())
+        self.assertEqual(state["status"], run.RESCUE_PENDING)
+        self.assertNotEqual(state["status"], "unresolved")
+
+    def test_the_coordinator_accepts_the_rescue_phase(self):
+        with mock.patch.object(coordinator, "build_context", side_effect=RuntimeError("parsed")) as built:
+            with self.assertRaisesRegex(RuntimeError, "parsed"):
+                coordinator.main(["alpha", "--phase", "rescue"])
+        self.assertEqual(built.call_args.args[1], "rescue")
 
 
 class ContextTests(unittest.TestCase):

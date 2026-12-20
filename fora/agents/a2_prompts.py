@@ -231,6 +231,39 @@ def build_messages(problem: Problem, formulation: Formulation, method: Method, s
     return [{"role": "system", "content": SYSTEM}, {"role": "user", "content": "\n\n".join(p for p in parts if p)}]
 
 
+CONSTRUCTION_METHOD = Method(
+    name="feasible construction (fallback)", family="constructive", rank=0,
+    plan="The simplest program that always returns a feasible answer: read the instance, build one solution that "
+         "honours every hard constraint family of the reviewed formulation with a constraint-aware greedy plus repair "
+         "(a small feasibility model with a short time limit only when the greedy cannot finish), validate it, recompute "
+         "the objective and return it well before the deadline. No improvement phase is required.",
+    applies="every instance of the statement", resources="linear or near-linear in the instance size; any size",
+    reproducible="the reviewed formulation and the statement", experiment="feasible on every public case",
+    feasibility="every constraint family of the reviewed formulation, optional ones included, from the first step",
+    anytime="the construction is the whole solver: it answers any instance size within a small share of the budget")
+
+
+def construction_messages(problem: Problem, formulation: Formulation, stats: list[str], literature: str = "",
+                          gate=(), report: Report | None = None, previous: str | None = None) -> list[dict]:
+    """The guaranteed chain's construction (decision 3): no solver passes the public cases yet, so A2 writes the
+    simplest constraint-respecting feasible construction from the reviewed formulation (feasibility-first contract).
+    `report`/`previous`: the last construction and its failing public results (a repair)."""
+    method = CONSTRUCTION_METHOD
+    parts = _context(problem, formulation, method, stats, literature, gate)
+    if previous:
+        parts.append("## Your previous construction\n```python\n" + previous.rstrip() + "\n```")
+    evidence = report_text(report)
+    if evidence:
+        parts.append("## Its results on the public instances (each must be feasible)\n" + evidence)
+    parts.append("## Task\nNo solver of this problem answers every public instance feasibly yet, and a missing or "
+                 "infeasible answer scores zero. Write the SIMPLEST complete solver that follows the contract and returns "
+                 f"a feasible answer on every instance: a construction that satisfies {_constraint_ids(formulation)} "
+                 "(optional constraint families included, read from the instance), validated against every hard "
+                 "requirement before it is returned, at any instance size, well before the deadline. Quality is "
+                 "secondary: prefer a construction that cannot fail over a clever one.\n\n" + REPLY)
+    return [{"role": "system", "content": SYSTEM}, {"role": "user", "content": "\n\n".join(p for p in parts if p)}]
+
+
 def visible_rows(report: Report | None) -> list[RunResult]:
     """Report rows an author may see: never A5's stress cases or the validation cases."""
     return [r for r in (report.results if report else []) if r.kind not in HIDDEN_KINDS]

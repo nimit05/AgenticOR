@@ -180,6 +180,25 @@ helpers), with its evolvable logic inside EVOLVE-BLOCKs, and is appended after t
   the model, then `[budget] repair_switches` other methods). A repaired candidate reruns every regression case
   and becomes baseline and incumbent only after C2 and C5. Attempts are recorded in `state.json` `repairs`.
 
+## Always a solver (the user's decision 3; `fora/fallback.py`)
+
+No problem ever ends unresolved and every requested problem is in every submission package. The chain: (1) the
+registry's eligible incumbent or a published winner; (2) nothing eligible: a rechecked rollback to an earlier
+eligible release, else the best AVAILABLE solver ranked by `fallback.rank`: passes every public case natively and in
+Docker, then fewest blocking feasibility failures, then Q on the validation suites, designated with
+`registry.set_fallback(tier="fallback")` and its unresolved failures; (3) while none passes the public cases the
+coordinator keeps working until its deadline within `[fallback] reserve_minutes`: `a2.construct` (the simplest
+constraint-respecting feasible construction from the reviewed formulation, feasibility-first contract), repaired with
+the failing cases; (4) last resort: the best candidate anyway, tier `last-resort`. Suspended hashes take part in the
+fallback tier only. `selection.head_to_head` returns outcome `fallback` (with its `fallback` ranking) instead of
+`unresolved` whenever a contender ran; `state.json` `status` is never `unresolved`. `fora.submission.build` gives
+every requested problem an entry (incumbent, else designation, else `fallback.rank_records`) and flags every
+non-incumbent entry; it refuses only changed, stale or tampered bytes and a problem with no recorded bytes at all.
+
+Amendment section 1: the release contest and a paired run's common comparison add every ELIGIBLE historical version
+of the registry (`registry.eligible`, never a suspended one), deduplicated by exact hash, on the same fresh frozen
+suites under the same rule; a winning one is rechecked and re-published through the registry.
+
 ## Data separation (design section 7; amendment P0·3, dataset hygiene)
 
 | Kind | Made by | Seen by | Promotion weight |

@@ -150,8 +150,29 @@ class AcceptanceTests(unittest.TestCase):
         self.assertEqual(decision["winner"], "weaker")
         self.assertIn("no improvement claimed", decision["rows"]["weaker"]["why"])
         self.assertFalse(decision["rows"]["broken"]["accept"])
+        # decision 3: nothing qualifies -> never unresolved: the best AVAILABLE solver is the fallback, ranked by
+        # (1) every public case, (2) fewest blocking failures, (3) Q; the suspended incumbent takes part
         nobody = decide({"incumbent": {"v2": CRASH}, "broken": {"a1": CRASH}})
-        self.assertEqual(nobody["outcome"], selection.UNRESOLVED)
+        self.assertEqual(nobody["outcome"], selection.FALLBACK)
+        self.assertEqual(nobody["suspend"], "incumbent")
+        self.assertEqual([r["name"] for r in nobody["fallback"]], ["broken", "incumbent"])  # Q 0.85 vs 0.7667
+        self.assertEqual(nobody["winner"], "broken")
+        self.assertEqual(nobody["fallback"][0]["tier"], "fallback")  # it passes the public case
+        self.assertTrue(any("blocking feasibility failure" in u for u in nobody["fallback"][0]["unresolved"]))
+
+    def test_fallback_ranking_follows_the_three_criteria_in_order(self):
+        # (1) a public failure ranks below any public pass, however good its score; (2) then fewer blocking
+        # failures beat a better Q; (3) Q decides among equals
+        table = {"fails-public": {"public-1": CRASH, "v1": 120.0},
+                 "two-blocking": {"regression-1": CRASH, "tiny-1": CRASH, "v1": 120.0},
+                 "one-blocking-low": {"regression-1": CRASH, "v1": 50.0},
+                 "one-blocking-high": {"regression-1": CRASH, "v1": 90.0}}
+        decision = decide(table, incumbent=None)
+        self.assertEqual(decision["outcome"], selection.FALLBACK)
+        self.assertEqual([r["name"] for r in decision["fallback"]],
+                         ["one-blocking-high", "one-blocking-low", "two-blocking", "fails-public"])
+        self.assertEqual(decision["fallback"][-1]["tier"], "last-resort")
+        self.assertEqual(decision["fallback"][-1]["public_failed"], ["public-1"])
 
     def test_a_checker_error_is_a_defective_test_never_a_solver_failure(self):
         table = {"incumbent": {}, "challenger": {"v1": 120.0, "v2": CHECKER_ERROR}}
@@ -259,6 +280,36 @@ class OneEvaluatorFlowTests(SelectFlowBase):
             self.assertEqual((store.suite(sid)["run"].split("/")[-1], store.suite(sid)["status"]), ("r2", "retired"))
         self.assertEqual(state2["status"], "released")
         self.assertNotIn(tagged("m1b1").splitlines()[0], h.released_source())
+
+
+    def test_an_older_eligible_version_wins_the_release_contest_and_is_republished(self):
+        """Amendment section 1 in the release contest: every eligible historical version joins it (suspended ones
+        never); an older version that beats both is re-published through the registry and the new one kept out."""
+        h = self.h
+        from fora import engine
+        from tests.support import make_ctx
+
+        key = registry.key_of(h.problem, h.ctx.settings)
+        older, broken = engine.compose(tagged("hist-old")), engine.compose(tagged("hist-bad"))
+        for text in (older, broken):
+            registry.save_record(h.ctx.settings, key, text.encode(), info={"origin": "A2", "candidate": "old"})
+            registry.add_eligible(h.ctx.settings, key, registry.sha256(text), why="an earlier verified version")
+        registry.suspend(h.ctx.settings, key, registry.sha256(broken), why="confirmed infeasible answer")
+        published = registry.view(h.ctx.settings, key)["incumbent"]
+        ctx2 = make_ctx(None, tmp=h.tmp / "runs" / "toyknap" / "r2")
+        ctx2.settings.root = h.tmp
+        ctx2.memory = mock.MagicMock()
+        values = {"hist-old": 14.0, "hist-bad": 20.0}
+        h.outcome = lambda tag, c: (OK, values.get(tag, 12.0 if tag.startswith("m1b") and tag != "m1b1" else 10.0))
+        state2 = coordinator.baseline_phase(h.problem, ctx2)
+        contest = [d for d in state2["decisions"] if d["kind"] == "release"][-1]
+        self.assertEqual(contest["historical"], [registry.sha256(older)])  # the suspended one never takes part
+        self.assertEqual(contest["winner"], registry.sha256(older))
+        view = registry.view(h.ctx.settings, key)
+        self.assertEqual(view["incumbent"], registry.sha256(older))  # re-published
+        self.assertIn(published, view["eligible"])
+        self.assertTrue(any(e["event"] == "historical version re-published" for e in state2["history"]))
+        self.assertFalse(state2["release"]["published"])  # the new version was kept out
 
 
 if __name__ == "__main__":

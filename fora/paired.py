@@ -31,9 +31,13 @@ one winner (fora.coordinator._Run.release).
    incumbent added once as the control), reduced by development evidence when the time left cannot hold the
    comparison (never a case dropped); then ONE fora.selection.head_to_head on the scored suites both tracks' A5 froze
    before search (opened here for the first time; a missing one is drawn fresh from that track's A5 generator), with
-   the control as the incumbent; the suites retire with the decision; C5 on the one winner (its track's A5, the model
-   opposite its authors; a fresh final suite bound to it; Docker replay); publication through the registry, atomic
-   against the token pinned at run start. Unused and reassigned compute is recorded (paired.json "budget").
+   the control as the incumbent and every ELIGIBLE historical version of the registry as a contender too (amendment
+   section 1; deduplicated by exact hash, suspended ones never; paired.json "historical"); the suites retire with the
+   decision; C5 on the one winner (its track's A5, the model opposite its authors; a fresh final suite bound to it;
+   Docker replay), or, when a historical version wins, a recheck of its exact bytes against the current regression
+   suite (_republish); publication through the registry, atomic against the token pinned at run start. With no
+   eligible incumbent afterwards the guaranteed chain designates the best available solver (decision 3, paired.json
+   "fallback"). Unused and reassigned compute is recorded (paired.json "budget").
 """
 
 from __future__ import annotations
@@ -423,7 +427,7 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
     paired_overrides = {**overrides, "run": {**overrides.get("run", {}), "paired": str((run_dir / PIN).resolve())}}
     settings = {n: tracks._load(paired_overrides, n, root) for n in names}
     record: dict = {"problem": problem.slug, "run": run_dir.name, "time": round(started, 3),
-                    "experiment": pin["experiment"], "cross_reviewer": "opposite",
+                    "experiment": pin["experiment"], "cross_reviewer": "opposite", "historical": [],
                     "pin": {k: pin.get(k) for k in ("sha256", "version", "editable", "loader", "qualified", "token",
                                                     "why", "suspended")},
                     "tracks": {}, "shortlist": [], "held": [], "duplicates": [], "control": None, "reductions": [],
@@ -499,6 +503,30 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
     elif pin.get("sha256"):
         record["control_why"] = "the pinned copy is missing or changed"
     record["shortlist"] = list(candidates.values())
+    # Amendment section 1: every ELIGIBLE historical version of the problem (the registry's eligible hashes other than
+    # the incumbent; suspended ones never) joins the same comparison on the same fresh frozen suites, deduplicated by
+    # exact hash. One may win and be re-published through the registry.
+    historical: dict[str, dict] = {}
+    taken = {e["sha256"] for e in candidates.values()} | ({pin["sha256"]} if control else set())
+    for sha, info in registry.eligible(base, key):
+        if sha in view["suspended"]:
+            continue
+        if sha in taken:
+            record["historical"].append({"sha256": sha, "duplicate": True})
+            continue
+        try:
+            text = registry.solver_bytes(base, key, sha).decode()
+        except (OSError, UnicodeDecodeError, registry.Refused) as error:
+            record["historical"].append({"sha256": sha, "skipped": f"{type(error).__name__}: {error}"})
+            continue
+        meta = (registry.record(base, key, sha) or {}).get("info") or {}
+        name = f"hist/{sha[:12]}"
+        taken.add(sha)
+        historical[name] = {"name": name, "sha256": sha, "text": text, "version": meta.get("ledger_version")
+                            or meta.get("version"), "candidate": meta.get("candidate"), "origin": meta.get("origin"),
+                            "run": meta.get("run"), "eligible_since": (info or {}).get("since"),
+                            "why": (info or {}).get("why")}
+        record["historical"].append({k: v for k, v in historical[name].items() if k != "text"})
     save()
 
     # 3. Time: what the comparison and C5 need now (measured development times) against the time left; reduce the
@@ -513,6 +541,8 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
         entry["dev_seconds"] = _dev_seconds(run_dir / entry["track"], entry["candidate"])
     if control is not None:
         texts[CONTROL] = control["text"]
+    for name, entry in historical.items():
+        texts[name] = entry["text"]
 
     # 4. The scored suites both tracks' A5 froze before search, opened now; a missing or used one is drawn fresh.
     ctx = Context(run_dir=folder, settings=base, python=python, budget=Budget({"a5": 0}, deadline), log=log,
@@ -577,7 +607,7 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
         return (dev.get("gain") if isinstance(dev.get("gain"), (int, float)) else -1.0, dev.get("margin") or 0.0)
 
     order = sorted(candidates, key=development, reverse=True)
-    contenders = ([CONTROL] if control else []) + order
+    contenders = ([CONTROL] if control else []) + order + list(historical)  # historical versions are never dropped
     while len(order) > 1 and need(contenders) > deadline - time.time():
         dropped = order.pop()
         record["reductions"].append({"dropped": dropped, "why": f"{need(contenders):.0f} s needed, "
@@ -592,7 +622,7 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
         report = engine.evaluate(text, batch, slug=problem.slug, python=python, checker=problem.checker, workers=workers,
                                  keep=folder / "runs" / name.replace("/", "-") / label)
         run.exposed(batch, report, label=f"paired-{name}-{label}", candidate=(candidates.get(name) or {}).get("candidate")
-                    or pin.get("candidate_id") or name)
+                    or (historical.get(name) or {}).get("candidate") or pin.get("candidate_id") or name)
         return report
 
     record["contenders"] = contenders
@@ -610,7 +640,8 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
     shas = {n: releases.sha256(texts[n]) for n in contenders}
     run.record_decision(decision, kind="paired", contenders=shas, incumbent=CONTROL if control else None, cases=cases,
                         extra={"run": f"{problem.slug}/{run_dir.name}", "experiment": pin["experiment"]["id"],
-                               "shortlist": [c for c in contenders if c != CONTROL]})
+                               "shortlist": [c for c in contenders if c != CONTROL and c not in historical],
+                               "historical": [historical[n]["sha256"] for n in contenders if n in historical]})
     run.sync_decisions()  # the suites retire with this decision (one comparison per suite)
     failing_scored = sorted({r.case for reps in (decision.get("runs") or {}).values() for rep in reps for r in rep.results
                              if r.case in sealed and r.measured and not r.ok})
@@ -634,6 +665,10 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
     if winner == CONTROL:
         winner = None
     release_record = None
+    if winner is not None and winner in historical:  # an earlier eligible version won: re-published (rechecked)
+        record["decision"] = _republish(problem, base, key, historical[winner], decision, pin, kits, python=python,
+                                        workers=workers, folder=folder, log=log)
+        winner = None
     if winner is not None:
         entry = candidates[winner]
         expected_token = pin["token"]
@@ -670,6 +705,24 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
         record["decision"] = {"released": None, "outcome": outcome, "kept": pin.get("version") if control and
                               outcome in (selection.KEEP, selection.HOLD) else None, "why": why}
 
+    # 6b. Decision 3: never unresolved. When nothing is eligible now, the best available solver is designated as the
+    #     problem's fallback: the decision's own fallback ranking when it made one, else every contender, every
+    #     track's candidates and the registry's records, ranked by the fallback criteria (public, blocking, Q).
+    if registry.view(base, key)["incumbent"] is None:
+        extra = [{"name": n, "sha256": releases.sha256(texts[n]), "text": texts[n],
+                  "candidate": (candidates.get(n) or historical.get(n) or {}).get("candidate"),
+                  "origin": (candidates.get(n) or historical.get(n) or {}).get("origin"),
+                  "source": "paired contender", **({"_cand": candidates[n]["_cand"]} if n in candidates else {})}
+                 for n in contenders]
+        pool = run.external_pool([run_dir / n for n in names], extra=extra)
+        why = f"paired run {run_dir.name}: no eligible solver after the common comparison ({record['decision'].get('why')})"
+        ranked = decision.get("fallback") if decision.get("outcome") == selection.FALLBACK else None
+        chosen = run.chain(pool, why[:600], ranked=ranked)
+        record["fallback"] = {k: chosen.get(k) for k in ("tier", "sha256", "name", "source", "candidate", "unresolved",
+                                                         "ranking", "why", "registry", "registry_error")}
+        if chosen.get("tier"):
+            record["decision"]["fallback"] = {"tier": chosen["tier"], "sha256": chosen["sha256"], "name": chosen["name"]}
+
     # 7. The declared budget against what was used: calls per role and track, time, unused and reassigned compute.
     record["answered_final"] = answered_models(folder)
     record["budget"] = account(run_dir, names, budget, states, started=started)
@@ -677,6 +730,45 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
     save()
     log(f"paired: {record['decision'].get('released') and 'released ' + record['decision']['released'] or record['decision']['why']}")
     return record
+
+
+def _republish(problem, base, key: dict, entry: dict, decision: dict, pin: dict, kits: dict, *, python: str,
+               workers: int, folder: Path, log) -> dict:
+    """An earlier ELIGIBLE version won the common comparison (amendment section 1): its exact bytes are rechecked
+    against the public cases, the registry's current regression suite and both kits' known-feasible regression cases
+    (the rollback rule; its original C5 and Docker evidence stay in its record), then re-published through the
+    registry, atomically against the token pinned at run start (after our own suspension of a failing control)."""
+    from fora import feasibility
+
+    extra = [c for kit in kits.values() if kit for c in kit.regression if feasibility.known_feasible(c)]
+    check = releases.recheck(base, problem.slug, problem, python, entry["text"], extra=extra, workers=workers)
+    (folder / "republish-recheck.json").write_text(json.dumps(check, indent=2, default=str))
+    out = {"released": entry["name"], "historical": True, "sha256": entry["sha256"], "version": entry.get("version"),
+           "recheck": {k: check.get(k) for k in ("ok", "cases", "regression", "failed", "unmeasured")},
+           "why": decision.get("why")}
+    if not check["ok"]:
+        return {"released": None, "outcome": "block", "why": f"the historical winner {entry['name']} failed its recheck "
+                f"({check.get('failed') or check.get('unmeasured')})", "recheck": out["recheck"]}
+    expected = pin["token"]
+    if decision.get("suspend"):
+        expected = registry.view(base, key)["token"]
+    now = registry.view(base, key)["token"]
+    if now != expected:
+        return {"released": None, "outcome": "hold", "why": f"the registry changed since the pin ({pin['token']} -> "
+                f"{now}): a concurrent update requires a new comparison"}
+    info = {"candidate": entry.get("candidate"), "origin": entry.get("origin"), "run": entry.get("run"),
+            "why": f"re-published: the earlier eligible version won the paired run's common comparison "
+                   f"({str(decision.get('why'))[:300]})", "republished_from": entry.get("version")}
+    try:
+        published = releases.publish(base, problem.slug, entry["text"], info=info,
+                                     evidence={"paired-decision.json": {k: decision.get(k) for k in (
+                                         "outcome", "winner", "ranking", "why")}, "recheck.json": check},
+                                     problem=problem, token=expected,
+                                     claim="historical version re-published after winning the common comparison")
+    except releases.Conflict as error:
+        return {"released": None, "outcome": "hold", "why": f"re-publication refused: {error}"}
+    log(f"paired: re-published the historical version {entry['sha256'][:12]} as {published['version']}")
+    return out | {"version": published["version"]}
 
 
 def _c5(problem, run_dir: Path, folder: Path, entry: dict, decision: dict, pin: dict, kits: dict, *, overrides: dict,

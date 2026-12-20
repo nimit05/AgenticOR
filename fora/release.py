@@ -631,7 +631,9 @@ def main(argv=None) -> None:
                     entry = rollback(settings, args.slug, why=why, to=target, actor="verify", problem=prob, recheck=back)
                     print(f"{args.slug}: rolled back to {entry['version']}")
                 except NoTarget as error:
-                    print(f"{args.slug}: suspended {failed['sha256'][:12]}; no eligible fallback ({error}): unresolved")
+                    print(f"{args.slug}: suspended {failed['sha256'][:12]}; no eligible earlier version ({error}): run "
+                          f"`python -m fora.coordinator {args.slug} --phase rescue --run-id <run>` (the guaranteed chain "
+                          "designates the best available solver); a package build picks the best recorded one meanwhile")
         if not result["ok"] and not result.get("repaired"):
             raise SystemExit(1)
     elif args.command == "adopt":

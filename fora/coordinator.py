@@ -45,7 +45,14 @@ Improve phase:
      revert to the last verified version. A pass enters the release ledger (fora.release); it replaces the
      published version only after winning a head-to-head against it, and is rolled back when the post-release
      check of the submitted file fails.
-Stopping: deadline near -> stop generating and verify the incumbent; no baseline -> record unresolved.
+Stopping: deadline near -> stop generating and verify the incumbent. A problem never ends unresolved (decision 3,
+fora.fallback): when nothing is eligible at the end of a phase, the guaranteed chain (_Run.ensure_solver, _Run.rescue)
+rolls back to an earlier eligible release, else ranks every available solver (this run's candidates, every record of
+the registry, suspended ones included) by the fallback criteria and designates the best in the registry ("fallback"
+when it passes every public case, flagged, with its unresolved failures); when none passes the public cases it keeps
+working until the deadline (A2's feasible construction from the reviewed formulation, repaired with the failing public
+cases), within the reserved [fallback] window, and as a last resort designates the best candidate anyway
+("last-resort", flagged loudly). Only a problem for which no model ever produced code ends with "no-solver".
 
 Time: one wall-clock budget per problem (budget.compute_minutes) spans both phases. Only time spent inside
 a phase counts (state.json "clock"). When A3 stops early with budget left, fora.plateau decides: restart,
@@ -70,8 +77,8 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 
-from fora import (config, coverage, docker_gate, engine, evolve_store, feasibility, instances, plateau, registry, selection,
-                  suites, tracks)
+from fora import (config, coverage, docker_gate, engine, evolve_store, fallback as fallbacks, feasibility, instances,
+                  plateau, registry, selection, suites, tracks)
 from fora import problem as problem_loader
 from fora import release as releases
 from fora.agents import a1_formulation as a1
@@ -316,8 +323,389 @@ class _Run:
         reason = f"no eligible released solver: {why[:300]}"
         if reason not in self.st["unresolved"]:
             self.st["unresolved"].append(reason)
-        self.event("registry", "unresolved", why=reason)
+        self.event("registry", "no eligible earlier version", why=f"{reason}; the guaranteed chain (fallback) designates "
+                   "the best available solver at the end of the phase")
         return None
+
+    # ----------------------------------------------------------------- the guaranteed solver chain (decision 3)
+
+    @property
+    def fallback_settings(self) -> dict:
+        """[fallback]: reserve_minutes (the window kept for the chain), contenders (per source: this run's candidates
+        and the registry's records), calls (extra A2 calls for feasible constructions), docker (replay the leaders'
+        public cases in the official image when it answers)."""
+        return {"reserve_minutes": 10.0, "contenders": 4, "calls": 6, "docker": 2} | selection.section(
+            self.ctx.settings, "fallback")
+
+    @property
+    def rescue_reserve(self) -> float:
+        try:
+            return 60.0 * max(0.0, float(self.fallback_settings.get("reserve_minutes", 10)))
+        except (TypeError, ValueError):
+            return 600.0
+
+    def note_candidate(self, cand: Candidate, source: str) -> None:
+        """Every runnable candidate an author produced in this run is a fallback contender (state "candidates")."""
+        try:
+            entry = self.entry(cand, source=source)
+        except Exception as error:  # noqa: BLE001 - the record is advisory
+            self.ctx.log(f"fallback: could not store {cand.id}: {type(error).__name__}: {error}")
+            return
+        rows = self.st.setdefault("candidates", [])
+        if all(r.get("id") != cand.id for r in rows):
+            rows.append({k: entry.get(k) for k in ("id", "origin", "method", "parent", "path", "time")} | {"source": source})
+            self.save()
+
+    def needs_solver(self) -> str | None:
+        """Why the guaranteed chain must run now (None: a solver is in place for this problem)."""
+        if self.shared:
+            try:
+                view = registry.view(self.ctx.settings, self.key)
+            except Exception as error:  # noqa: BLE001
+                return f"the registry could not be read ({type(error).__name__}: {error})"
+            if view["incumbent"]:
+                return None
+            done = self.st.get("fallback") or {}
+            if view["fallback"] and done.get("sha256") == view["fallback"] and done.get("tier") == fallbacks.FALLBACK \
+                    and done.get("pool") == self.pool_signature():
+                return None
+            return "no eligible incumbent in the registry"
+        inc = self.st.get("incumbent") or {}
+        if inc and (inc.get("released") or inc.get("deferred")):
+            return None
+        if (self.st.get("fallback") or {}).get("tier") == fallbacks.FALLBACK:
+            return None
+        return "no verified and released finalist in this track"
+
+    def ensure_solver(self) -> None:
+        """End of a phase: run the guaranteed chain when nothing is in place (never fatal)."""
+        why = self.needs_solver()
+        if why is None:
+            return
+        try:
+            self.rescue(why)
+        except Exception as error:  # noqa: BLE001 - the chain must never crash the phase; recorded
+            self.event("fallback", "chain failed", why=f"{type(error).__name__}: {error}",
+                       trace=traceback.format_exc()[-3000:])
+
+    def pool(self) -> list[dict]:
+        """Fallback contenders, deduplicated by exact SHA-256: this run's incumbent, baseline, verified versions,
+        designated fallback, held candidates and every runnable candidate (newest first, at most [fallback]
+        contenders), then the registry's records of the key, suspended ones included (shared runs only, newest
+        first, at most [fallback] contenders). Each: {"name", "sha256", "text", "candidate", "origin", "source"}."""
+        limit = max(1, int(self.fallback_settings.get("contenders", 4)))
+        out, seen = [], set()
+        entries = [self.st.get("incumbent"), self.st.get("baseline"), *reversed(self.st.get("verified") or []),
+                   (self.st.get("fallback") or {}).get("entry"), *reversed(self.st.get("held") or []),
+                   *reversed(self.st.get("candidates") or [])]
+        local = []
+        for entry in entries:
+            if not entry or not entry.get("path") or len(local) >= limit:
+                continue
+            try:
+                cand = self.candidate(entry)
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+            text = engine.compose(cand.solver, cand.strengthening)
+            sha = releases.sha256(text)
+            if sha in seen:
+                continue
+            seen.add(sha)
+            local.append({"name": cand.id, "sha256": sha, "text": text, "candidate": cand.id, "origin": cand.origin,
+                          "method": cand.method, "source": "run", "_cand": cand})
+        out += local
+        if self.shared:
+            shown = 0
+            for sha in registry.records(self.ctx.settings, self.key):
+                if sha in seen or shown >= limit:
+                    continue
+                try:
+                    text = registry.solver_bytes(self.ctx.settings, self.key, sha).decode()
+                except (OSError, UnicodeDecodeError, registry.Refused):
+                    continue
+                info = (registry.record(self.ctx.settings, self.key, sha) or {}).get("info") or {}
+                seen.add(sha)
+                shown += 1
+                out.append({"name": f"r-{sha[:12]}", "sha256": sha, "text": text, "candidate": info.get("candidate"),
+                            "origin": info.get("origin"), "method": info.get("method"), "source": "registry"})
+        return out
+
+    def external_pool(self, folders: list[Path], extra: list[dict] = ()) -> list[dict]:
+        """Fallback contenders of a step that owns no development of its own (the cross step, a paired run's
+        finalize): `extra` first (its contenders), then each run folder's designated fallback, incumbent, baseline,
+        verified, held and runnable candidates (at most [fallback] contenders per folder), then the registry's records
+        of the key, suspended ones included; deduplicated by exact SHA-256."""
+        limit = max(1, int(self.fallback_settings.get("contenders", 4)))
+        out, seen = [], set()
+        for item in extra:
+            if item.get("sha256") and item["sha256"] not in seen:
+                seen.add(item["sha256"])
+                out.append(item)
+        for folder in folders:
+            state = load_state(folder)
+            entries = [(state.get("fallback") or {}).get("entry"), state.get("incumbent"), state.get("baseline"),
+                       *reversed(state.get("verified") or []), *reversed(state.get("held") or []),
+                       *reversed(state.get("candidates") or [])]
+            taken = 0
+            for entry in entries:
+                if not entry or not entry.get("path") or taken >= limit:
+                    continue
+                try:
+                    cand = Candidate.from_dict(json.loads((Path(folder) / entry["path"]).read_text()))
+                except (OSError, ValueError, KeyError, TypeError):
+                    continue
+                text = engine.compose(cand.solver, cand.strengthening)
+                sha = releases.sha256(text)
+                if sha in seen:
+                    continue
+                seen.add(sha)
+                taken += 1
+                out.append({"name": f"{Path(folder).name}/{cand.id}", "sha256": sha, "text": text, "candidate": cand.id,
+                            "origin": cand.origin, "method": cand.method, "source": f"run {Path(folder).name}",
+                            "_cand": cand})
+        shown = 0
+        for sha in registry.records(self.ctx.settings, self.key):
+            if sha in seen or shown >= limit:
+                continue
+            try:
+                text = registry.solver_bytes(self.ctx.settings, self.key, sha).decode()
+            except (OSError, UnicodeDecodeError, registry.Refused):
+                continue
+            info = (registry.record(self.ctx.settings, self.key, sha) or {}).get("info") or {}
+            seen.add(sha)
+            shown += 1
+            out.append({"name": f"r-{sha[:12]}", "sha256": sha, "text": text, "candidate": info.get("candidate"),
+                        "origin": info.get("origin"), "method": info.get("method"), "source": "registry"})
+        return out
+
+    def chain(self, pool: list[dict], why: str, *, ranked: list[dict] | None = None) -> dict:
+        """The guaranteed chain of a step without development (cross step, paired finalize): rank `pool` (or use
+        `ranked`, a decision's fallback ranking over the same names) and designate the best. Constructions belong to
+        the tracks' own chains."""
+        texts = {c["name"]: c["text"] for c in pool}
+        cands = {c["name"]: c["_cand"] for c in pool if c.get("_cand") is not None}
+        items = {c["name"]: c for c in pool}
+        if ranked:
+            ranked = [dict(r, sha256=r.get("sha256") or items[r["name"]]["sha256"], source=items[r["name"]].get("source"),
+                           candidate=items[r["name"]].get("candidate"), origin=items[r["name"]].get("origin"))
+                      for r in ranked if r["name"] in items]
+        if not ranked:
+            ranked = self.rank_pool(pool, scored=False) if pool else []
+        return self.designate(ranked, texts, cands, why)
+
+    def pool_signature(self) -> str:
+        try:
+            return digest(",".join(sorted(c["sha256"] for c in self.pool())))
+        except Exception:  # noqa: BLE001
+            return ""
+
+    def fallback_cases(self, *, scored: bool) -> tuple[list[Case], set[str]]:
+        """The fallback ranking's evidence: every public case, the known-feasible regression cases (the kit's and the
+        registry's suite) and, with `scored`, a fresh frozen pair of validation suites (criterion 3)."""
+        kit = self.kit or Kit(invariants=[], verifier="", tiny=[], stress=[])
+        regression = [c for c in kit.regression if feasibility.known_feasible(c)]
+        if self.shared:
+            names = {c.name for c in regression}
+            regression += [c for c in registry.regression_cases(self.ctx.settings, self.key) if c.name not in names]
+        validation = []
+        if scored:
+            try:
+                validation = self.validation_cases(purpose="the fallback ranking (decision 3)")
+            except BudgetExceeded:
+                raise
+            except Exception as error:  # noqa: BLE001 - criterion 3 is then unmeasured
+                self.ctx.log(f"fallback: no validation suites: {type(error).__name__}: {error}")
+        cases = self.labelled([*self.p.public, *regression, *validation])
+        return cases, {c.name for c in validation}
+
+    def rank_pool(self, pool: list[dict], *, scored: bool = True) -> list[dict]:
+        """Measure every contender on the same cases and rank them by the fallback criteria (fora.fallback.rank):
+        public cases, then blocking feasibility failures, then Q on fresh validation suites (skipped when the time
+        left cannot hold them); the leaders' public cases are replayed in Docker when it answers."""
+        texts = {c["name"]: c["text"] for c in pool}
+        base, _ = self.fallback_cases(scored=False)
+        per_contender = self.estimate(base)
+        try:
+            self.need("fallback ranking", per_contender * len(pool) * 2.5)
+        except BudgetExceeded:
+            scored = False
+        cases, sealed = self.fallback_cases(scored=scored)
+        policy = replace(self.policy, min_ordinary=0, min_adversarial=0)
+        plan = selection.plan(cases, policy)
+
+        def measure(name: str, batch: list[Case], label: str, seed: int | None) -> Report:
+            report = engine.evaluate(texts[name], batch, slug=self.p.slug, python=self.ctx.python, checker=self.p.checker,
+                                     workers=self.ctx.workers, keep=self.ctx.run_dir / "fallback" / name / label)
+            self.exposed(batch, report, label=f"fallback-{name}-{label}", candidate=name)
+            return report
+
+        measured = selection.measure(list(texts), cases, [], measure, rounds=0, retries=policy.retries, label="fallback")
+        runs = measured["runs"]
+        profiles = {n: selection.profile(runs[n], cases, plan, self.p.direction, policy) for n in runs}
+        known = selection.required_feasible(cases)
+        rows = []
+        for c in pool:
+            row = fallbacks.row_of(c["name"], runs[c["name"]], cases, direction=self.p.direction,
+                                   profile=profiles.get(c["name"]), known_feasible=known, sealed=sealed,
+                                   sha256=c["sha256"])
+            rows.append(row | {"source": c["source"], "candidate": c.get("candidate"), "origin": c.get("origin")})
+        ranked = fallbacks.rank(rows)
+        ranked = self.docker_public(ranked, texts)
+        decision = {"outcome": selection.FALLBACK, "winner": ranked[0]["name"] if ranked else None, "runs": runs,
+                    "plan": plan, "profiles": profiles, "why": "fallback ranking (decision 3)", "settings": policy.record()}
+        self.record_decision(decision, kind="fallback", contenders={c["name"]: c["sha256"] for c in pool},
+                             incumbent=None, cases=cases, extra={"ranking": [r["name"] for r in ranked]})
+        if sealed:
+            comparison_reports = self.reports
+            self.reports = {n: rep[0] for n, rep in runs.items()}
+            try:
+                self.close_suites()
+            finally:
+                self.reports = comparison_reports
+        return ranked
+
+    def docker_public(self, ranked: list[dict], texts: dict[str, str]) -> list[dict]:
+        """Criterion 1's Docker half: the public cases of the best [fallback] docker contenders that pass them
+        natively, replayed in the official image when Docker and the images are present; re-ranked."""
+        count = int(self.fallback_settings.get("docker", 2) or 0)
+        if not count or not self.ctx.settings.run.get("docker", False):
+            return ranked
+        try:
+            if not docker_gate.available(self.ctx.settings.root):
+                return ranked
+        except Exception:  # noqa: BLE001
+            return ranked
+        done = 0
+        for row in ranked:
+            if done >= count or not row.get("public_native") or row["name"] not in texts:
+                continue
+            done += 1
+            try:
+                report = docker_gate.replay(self.p, texts[row["name"]], list(self.p.public), root=self.ctx.settings.root,
+                                            keep=self.ctx.run_dir / "fallback" / row["name"] / "docker", log=self.ctx.log)
+                report = docker_gate.recheck(report, list(self.p.public), python=self.ctx.python, checker=self.p.checker)
+                status, _problems, _ = docker_gate.verdict(report)
+                row["public_docker"] = True if status == "pass" else False if status == "fail" else None
+            except Exception as error:  # noqa: BLE001 - unknown, never a failure
+                self.ctx.log(f"fallback: Docker replay of {row['name']} failed to run: {type(error).__name__}: {error}")
+        return fallbacks.rank(ranked)
+
+    def construct(self, previous: Candidate | None, report: Report | None) -> Candidate | None:
+        """A2's simple constraint-respecting feasible construction from the reviewed formulation (a2.construct)."""
+        if self.reviewed is None:
+            try:
+                formulation = self._retry("A1 formulate (rescue)", a1.formulate, self.p, self.ctx)
+            except BudgetExceeded:
+                raise
+            except Exception as error:  # noqa: BLE001
+                self.event("fallback", "no formulation", why=f"{type(error).__name__}: {error}")
+                return None
+            self.set_reviewed(formulation, Review("C0", HOLD, f"formulation v{formulation.version}", findings=[Finding(
+                observation="Formulated during the guaranteed chain: not reviewed at C0.", owner="A5", confirmed=False)]))
+        try:
+            cand = a2.construct(self.p, self.reviewed, self.ctx, report=self.visible(report) if report else None,
+                                previous=previous, gate=self.gate_cases())
+        except BudgetExceeded:
+            raise
+        except Exception as error:  # noqa: BLE001
+            self.event("A2", "construction failed", why=f"{type(error).__name__}: {str(error)[:300]}")
+            return None
+        self.event("A2", "construction", why=f"{cand.id}" + (f" (repairs {previous.id})" if previous else ""))
+        self.note_candidate(cand, "construction")
+        return cand
+
+    def rescue(self, why: str) -> dict:
+        """The guaranteed chain (decision 3, fora.fallback). 1. An earlier eligible release, rechecked (shared runs).
+        2. The best available solver by the fallback criteria. 3. While none passes every public case: A2's feasible
+        construction, repaired with the failing public cases, until the deadline (at least the [fallback] reserve
+        from now) or A2's extra [fallback] calls run out. 4. The best candidate anyway (last resort). The choice is
+        designated in the registry (shared runs; state "fallback" inside a track, where the cross step or the paired
+        finalize designates) with its tier and unresolved failures. Returns state "fallback"."""
+        settings = self.ctx.settings
+        if self.shared and self.fallback(f"guaranteed chain: {why}") is not None:
+            self.st["fallback"] = {"tier": None, "why": "an earlier eligible release was rechecked and rolled back",
+                                   "time": _now()}
+            self.save()
+            return self.st["fallback"]
+        saved_deadline = self.ctx.budget.deadline
+        if self.full is not None:
+            self.ctx.budget.deadline = max(self.full, time.time() + self.rescue_reserve)
+        extra = max(0, int(self.fallback_settings.get("calls", 6) or 0))
+        if extra:
+            self.ctx.budget.calls["a2"] = max(int(self.ctx.budget.calls.get("a2", 0)),
+                                              int(self.ctx.budget.used.get("a2", 0))) + extra
+        self.event("fallback", "start", why=f"{why}; {self.ctx.budget.remaining_s() / 60:.1f} min for the chain")
+        ranked: list[dict] = []
+        texts: dict[str, str] = {}
+        cands: dict[str, Candidate] = {}
+        try:
+            pool = self.pool()
+            texts = {c["name"]: c["text"] for c in pool}
+            cands = {c["name"]: c["_cand"] for c in pool if c.get("_cand") is not None}
+            if pool:
+                ranked = self.rank_pool(pool)
+            previous, report, attempts = None, None, 0
+            while (not ranked or ranked[0]["tier"] != fallbacks.FALLBACK) and self.ctx.budget.remaining_s() > 0 \
+                    and self.ctx.budget.left("a2") > 0 and attempts < 4 * max(1, extra):
+                attempts += 1
+                cand = self.construct(previous, report)
+                if cand is None:
+                    break
+                text = engine.compose(cand.solver, cand.strengthening)
+                cases, _ = self.fallback_cases(scored=False)
+                report = self.evaluate(cand, cases, f"construction-{attempts}")
+                row = fallbacks.row_of(cand.id, [report], cases, direction=self.p.direction,
+                                       known_feasible=selection.required_feasible(cases), sha256=releases.sha256(text))
+                row |= {"source": "construction", "candidate": cand.id, "origin": cand.origin}
+                texts[cand.id], cands[cand.id] = text, cand
+                ranked = self.docker_public(fallbacks.rank([*ranked, row]), {cand.id: text})
+                previous = cand
+        except BudgetExceeded as error:
+            self.event("fallback", "deadline", why=str(error)[:300])
+        finally:
+            self.ctx.budget.deadline = saved_deadline
+        return self.designate(ranked, texts, cands, why)
+
+    def designate(self, ranked: list[dict], texts: dict[str, str], cands: dict[str, Candidate], why: str) -> dict:
+        """Record the chain's choice: the registry's fallback designation (shared runs), state "fallback"."""
+        if not ranked:
+            record = {"tier": None, "sha256": None, "why": f"no solver exists: {why}; no model produced runnable code "
+                      "before the deadline", "time": _now()}
+            self.st["fallback"] = record
+            self.event("fallback", "no solver", why=record["why"])
+            return record
+        best = ranked[0]
+        cand = cands.get(best["name"])
+        record = {"tier": best["tier"], "sha256": best["sha256"], "name": best["name"], "source": best.get("source"),
+                  "candidate": best.get("candidate"), "unresolved": best["unresolved"], "why": why, "time": _now(),
+                  "ranking": [{k: r.get(k) for k in ("name", "sha256", "tier", "public_native", "public_docker",
+                                                    "public_failed", "blocking_count", "Q", "source")} for r in ranked[:8]],
+                  "pool": self.pool_signature()}
+        if cand is not None:
+            record["entry"] = self.entry(cand, source=best.get("source"))
+        if self.shared:
+            settings = self.ctx.settings
+            try:
+                if registry.record(settings, self.key, best["sha256"]) is None:
+                    info = {"candidate": best.get("candidate"), "origin": best.get("origin"),
+                            "method": cand.method if cand else None, "parent": cand.parent if cand else None,
+                            "run": f"{self.p.slug}/{self.ctx.run_dir.name}", "phase": self.st.get("phase"),
+                            "why": f"fallback ({best['tier']}): {why}"}
+                    registry.save_record(settings, self.key, texts[best["name"]].encode(), info=info,
+                                         evidence={"fallback.json": {"ranking": record["ranking"], "why": why}},
+                                         parent=self.parent_artifacts(cand) if cand else None, defects=best["unresolved"])
+                fallbacks.designate(settings, self.key, best, why=f"{why}: the best available solver (decision 3)",
+                                    actor=f"coordinator {self.p.slug}/{self.ctx.run_dir.name}")
+                record["registry"] = True
+            except Exception as error:  # noqa: BLE001 - recorded; the run's state keeps the choice
+                record["registry_error"] = f"{type(error).__name__}: {error}"
+        self.st["fallback"] = record
+        loud = "LAST RESORT (fails a public case)" if best["tier"] == fallbacks.LAST_RESORT else "FALLBACK"
+        self.event("fallback", best["tier"], why=f"{loud}: {best['name']} ({best.get('source')}) "
+                   f"{best['sha256'][:12]}; unresolved: {'; '.join(best['unresolved'])[:400]}")
+        self.remember("experiments", {"event": "fallback", "candidate": best.get("candidate"), "tier": best["tier"],
+                                      "decision": "designated", "reason": why[:300]})
+        return record
 
     def parent_artifacts(self, cand: Candidate) -> dict:
         """The editable source of a released solver: its candidate record (solver body, A4 module, lineage) and
@@ -459,9 +847,11 @@ class _Run:
     # ----------------------------------------------------------------- time
 
     def dev_deadline(self) -> None:
-        """Development stages stop final_testing_minutes before the deadline (C5's reserve)."""
+        """Development stages stop final_testing_minutes before the deadline (C5's reserve); while the run has no
+        verified incumbent, also [fallback] reserve_minutes before it (the guaranteed chain's window, decision 3)."""
         if self.full is not None:
-            self.ctx.budget.deadline = self.full - self.reserve
+            spare = 0.0 if self.st.get("incumbent") else self.rescue_reserve
+            self.ctx.budget.deadline = self.full - self.reserve - spare
 
     def release_deadline(self, *, grace: bool) -> None:
         if self.full is not None:
@@ -704,12 +1094,31 @@ class _Run:
         if self.full is not None:
             self.ctx.budget.deadline = self.full
         if self.st["status"] == "running":
-            inc = self.st.get("incumbent") or {}
-            self.st["status"] = ("released" if inc.get("released") and inc.get("published", True)
-                                 else "verified" if inc else "unresolved")
+            self.st["status"] = self.final_status()
             if self.paired_mode and self.st.get("phase") == "improve":
                 self.st["status"] = "closed"  # the track's shortlist is final (state "paired")
         self.save()
+
+    def final_status(self) -> str:
+        """Never "unresolved" (decision 3): "released" (published), the tier the guaranteed chain designated
+        ("fallback", "last-resort"), "rolled-back" (the chain restored an earlier eligible release), "verified" (a
+        verified incumbent whose release is pending while the registry holds an eligible one), or "no-solver" (no
+        model produced runnable code before the deadline)."""
+        inc = self.st.get("incumbent") or {}
+        chain = self.st.get("fallback") or {}
+        released = bool(inc.get("released") and inc.get("published", True))
+        if released and chain.get("tier") and self.shared:  # released once, but nothing is eligible now
+            try:
+                released = registry.view(self.ctx.settings, self.key)["incumbent"] is not None
+            except Exception:  # noqa: BLE001
+                pass
+        if released:
+            return "released"
+        if chain.get("tier"):
+            return chain["tier"]
+        if chain.get("why", "").startswith("an earlier eligible"):
+            return "rolled-back"
+        return "verified" if inc else "no-solver"
 
     def baseline_phase(self) -> dict:
         self.begin("baseline")
@@ -734,6 +1143,7 @@ class _Run:
             inc = self.st.get("incumbent")
             if inc and not inc.get("released") and not self.release_tried(inc["id"]):
                 self.release(grace=True)  # a verified (C2) baseline that has not passed C5 yet
+            self.ensure_solver()  # decision 3: never unresolved
             return self.st
         finally:
             self.end()
@@ -866,6 +1276,7 @@ class _Run:
             self.event("A2", "build failed", why=f"{method.name}: {type(error).__name__}: {str(error)[:300]}")
             return None
         self.event("A2", "built", why=f"{cand.id} for {method.name}" + self._gate_note(cand))
+        self.note_candidate(cand, "build")
         return cand
 
     def repair(self, cand: Candidate, review: Review, report: Report) -> Candidate | None:
@@ -878,6 +1289,7 @@ class _Run:
             self.event("A2", "repair failed", why=f"{type(error).__name__}: {str(error)[:300]}")
             return None
         self.event("A2", "repaired", why=f"{cand.id} -> {new.id}" + self._gate_note(new))
+        self.note_candidate(new, "repair")
         return new
 
     @staticmethod
@@ -1048,6 +1460,8 @@ class _Run:
                 self.unresolved("no verified baseline to improve")
                 if self.paired_mode:
                     self.close_track()
+                else:
+                    self.ensure_solver()  # decision 3: the guaranteed chain instead of "unresolved"
                 return self.st
             if self.kit is None:
                 self.kit = Kit(invariants=[], verifier="", tiny=[], stress=[], notes="no kit recorded")
@@ -1065,8 +1479,10 @@ class _Run:
             inc = self.st.get("incumbent")
             if self.paired_mode:
                 self.close_track()
-            elif inc and not inc.get("released") and not self.release_tried(inc["id"]):
-                self.release(grace=True)  # the last verified version has no passing release yet
+            else:
+                if inc and not inc.get("released") and not self.release_tried(inc["id"]):
+                    self.release(grace=True)  # the last verified version has no passing release yet
+                self.ensure_solver()  # decision 3: never unresolved
             return self.st
         finally:
             self.end()
@@ -2664,14 +3080,17 @@ class _Run:
             self.comparison["why"] = self.winner_why
         elif outcome == selection.HOLD:
             self.comparison["why"] = f"incumbent kept: decision held ({decision.get('why')})"
-        elif outcome == selection.UNRESOLVED or (outcome == selection.FIRST and not winner):
+        elif outcome in (selection.UNRESOLVED, selection.FALLBACK) or (outcome == selection.FIRST and not winner):
             self.comparison["why"] = f"no eligible solver: {decision.get('why')}"
+            for row in rows:  # every contender of the comparison is a fallback contender (decision 3)
+                if row.get("_cand") is not None and not row.get("skipped"):
+                    self.note_candidate(row["_cand"], f"comparison {row['variant']}")
         else:
             self.comparison["why"] = "incumbent kept: no eligible candidate with a reviewed gain"
         self.save_comparison()
         self.event("select", "winner" if winner else "incumbent kept", why=self.comparison["why"])
-        if not winner and outcome in (selection.UNRESOLVED, selection.FIRST):
-            self.fallback(self.comparison["why"])
+        if not winner and outcome in (selection.UNRESOLVED, selection.FIRST, selection.FALLBACK):
+            self.fallback(self.comparison["why"])  # an earlier eligible version; else the chain at the phase's end
         return winner
 
     def promote(self, winner: Candidate) -> None:
@@ -2925,11 +3344,14 @@ class _Run:
                     token = after["token"] if after["incumbent"] is None else token
                     claim = "the published version was suspended in the head-to-head: no improvement claimed"
                 if not h2h["accept"]:
+                    if h2h.get("historical_winner"):  # an earlier eligible version won: re-published (rechecked) against
+                        now = registry.view(settings, self.key)["token"] if h2h.get("suspended") else token  # the token
+                        self.republish(h2h["historical_winner"], h2h["why"], now)  # the contest saw, before the keep-out
                     entry = releases.keep_out(settings, slug, source, info=info | {
                         "head_to_head": {k: h2h.get(k) for k in ("against", "decision", "why")},
                         "why": f"lost the head-to-head against {published['version']}"}, evidence=evidence, reviews=reviews,
                         problem=prob, parent=parent)
-                    if h2h.get("suspended"):
+                    if h2h.get("suspended") and not h2h.get("historical_winner"):
                         self.fallback(f"the published version failed the head-to-head: {h2h['why'][:200]}")
                     return {"passed": True, "published": False, "version": entry["version"], "kept": published["version"],
                             "why_kept": h2h["why"], "head_to_head": {k: h2h.get(k) for k in ("against", "decision", "why")}}
@@ -2976,6 +3398,51 @@ class _Run:
         return out | {"passed": False, "published": False, "rolled_back_to": back["version"], "why": problem,
                       "gate": list(record["gate"]) + [problem]}
 
+    def historical_versions(self, exclude: set[str]) -> list[dict]:
+        """Amendment section 1: every ELIGIBLE historical version of the problem in the shared registry (eligible,
+        not the incumbent, never suspended), deduplicated by exact hash against `exclude`."""
+        if not self.shared:
+            return []
+        out, settings = [], self.ctx.settings
+        suspended = registry.view(settings, self.key)["suspended"]
+        for sha, info in registry.eligible(settings, self.key):
+            if sha in exclude or sha in suspended:
+                continue
+            try:
+                text = registry.solver_bytes(settings, self.key, sha).decode()
+            except (OSError, UnicodeDecodeError, registry.Refused):
+                continue
+            meta = (registry.record(settings, self.key, sha) or {}).get("info") or {}
+            exclude = exclude | {sha}
+            out.append({"name": f"hist-{sha[:12]}", "sha256": sha, "text": text, "candidate": meta.get("candidate"),
+                        "version": meta.get("ledger_version") or meta.get("version"), "run": meta.get("run"),
+                        "origin": meta.get("origin"), "why": (info or {}).get("why")})
+        return out
+
+    def republish(self, entry: dict, why: str, token: str | None) -> dict | None:
+        """An earlier eligible version won a comparison: its exact bytes are rechecked against the public cases and
+        the registry's current regression suite (the rollback rule; its original C5 evidence stays in its record),
+        then re-published through the registry, atomically against `token`. Returns the ledger entry or None."""
+        extra = [c for c in (self.kit.regression if self.kit else []) if feasibility.known_feasible(c)]
+        check = releases.recheck(self.ctx.settings, self.p.slug, self.p, self.ctx.python, entry["text"], extra=extra,
+                                 workers=self.ctx.workers)
+        if not check["ok"]:
+            self.event("release", "historical version not re-published", why=f"{entry['name']} failed its recheck: "
+                       f"{check.get('failed') or check.get('unmeasured')}")
+            return None
+        info = {"candidate": entry.get("candidate"), "origin": entry.get("origin"), "run": entry.get("run"),
+                "why": f"re-published: the earlier eligible version won the release head-to-head ({why[:300]})",
+                "republished_from": entry.get("version")}
+        try:
+            published = releases.publish(self.ctx.settings, self.p.slug, entry["text"], info=info,
+                                         evidence={"recheck.json": check}, problem=self.p, token=token,
+                                         claim="historical version re-published after winning the head-to-head")
+        except releases.Conflict as error:
+            self.event("release", "historical re-publication refused", why=str(error)[:300])
+            return None
+        self.event("release", "historical version re-published", why=f"{entry['name']} as {published['version']}")
+        return published
+
     def contest(self, published: dict, cand: Candidate, source: str, final: list[Case], *, folder: Path,
                 native: Report | None = None) -> dict:
         """Head-to-head of a verified version with the published one (the registry's incumbent: another run's,
@@ -3020,6 +3487,18 @@ class _Run:
         common = dict(slug=self.p.slug, python=self.ctx.python, checker=self.p.checker, workers=self.ctx.workers)
 
         ids = {"published": published.get("candidate") or published["sha256"][:12], "new": cand.id}
+        # amendment section 1: every eligible historical version joins the same comparison (deduplicated by hash)
+        historical = {h["name"]: h for h in self.historical_versions({published["sha256"], releases.sha256(source)})}
+        if historical:
+            try:
+                self.need("release head-to-head with the historical versions",
+                          (2 + len(historical)) * (expect(cases) + repeats * expect(plan["repeat"])))
+            except BudgetExceeded as error:
+                self.event("release", "historical versions left out", why=f"{sorted(historical)}: {error}")
+                historical = {}
+        for name, entry in historical.items():
+            texts[name] = entry["text"]
+            ids[name] = entry.get("candidate") or entry["sha256"][:12]
 
         def measure(name: str, batch: list[Case], label: str, seed: int | None) -> Report:
             text = engine.seeded(texts[name], seed) if seed is not None else texts[name]
@@ -3028,7 +3507,7 @@ class _Run:
             return report
 
         suspended = registry.view(self.ctx.settings, self.key)["suspended"]
-        decision = selection.head_to_head(["published", "new"], cases, measure, incumbent="published",
+        decision = selection.head_to_head(["published", "new", *historical], cases, measure, incumbent="published",
                                           direction=direction, policy=policy, sealed=sealed,
                                           seeded={n: selection.takes_seed(t) for n, t in texts.items()},
                                           rounds=repeats, label="contest")
@@ -3038,6 +3517,8 @@ class _Run:
                               f"{selection.alias(decision['incumbent_failures'], sealed)}", witnesses=failing,
                               candidate=published.get("candidate"))
         accept = decision["outcome"] in (selection.PROMOTE, selection.FIRST) and decision["winner"] == "new"
+        won_by = decision["winner"] if decision["outcome"] in (selection.PROMOTE, selection.FIRST) \
+            and decision["winner"] in historical else None
         verdict = (decision.get("rows") or {}).get("new") or {}
         profiles = decision["profiles"]
         summary = lambda prof: {k: prof.get(k) for k in ("Q", "V", "A", "mean", "worst", "margin", "noise", "failures",
@@ -3050,11 +3531,18 @@ class _Run:
                          "repeat_cases": selection.alias([c.name for c in plan["repeat"]], sealed),
                          "scored": selection.alias(plan["scored"], sealed), "excluded": len(plan["excluded"]),
                          "new": summary(profiles.get("new") or {}) | {"blockers": decision["blockers"].get("new")},
-                         "published": summary(profiles.get("published") or {})}
+                         "published": summary(profiles.get("published") or {}),
+                         "historical": [{"name": n, "sha256": h["sha256"], "version": h.get("version"),
+                                         **summary(profiles.get(n) or {})} for n, h in historical.items()],
+                         "historical_winner": historical[won_by] if won_by else None}
+        if won_by:
+            result["why"] = f"an earlier eligible version {won_by} won: {decision['why']}"
         self.record_decision(decision, kind="release", contenders={"published": published["sha256"],
-                                                                     "new": releases.sha256(source)},
+                                                                     "new": releases.sha256(source),
+                                                                     **{n: h["sha256"] for n, h in historical.items()}},
                              incumbent="published", cases=cases,
-                             extra={"run": f"{self.p.slug}/{self.ctx.run_dir.name}", "against": published["version"]})
+                             extra={"run": f"{self.p.slug}/{self.ctx.run_dir.name}", "against": published["version"],
+                                    "historical": [h["sha256"] for h in historical.values()]})
         comparison_reports = self.reports  # the suites retire now; failures on them are disclosed after the decision
         self.reports = {n: rep[0] for n, rep in decision["runs"].items()}
         try:
@@ -3226,6 +3714,24 @@ def improve_phase(problem: Problem, ctx: Context) -> dict:
     return _Run(problem, ctx).improve_phase()
 
 
+def rescue_phase(problem: Problem, ctx: Context) -> dict:
+    """The guaranteed chain alone (decision 3), e.g. after the watchdog killed a hung phase: within [fallback]
+    reserve_minutes from now, make sure the problem has a solver to submit. Returns the state."""
+    run = _Run(problem, ctx)
+    ctx.budget.deadline = time.time() + run.rescue_reserve
+    run.full = ctx.budget.deadline
+    run.begin("rescue")
+    try:
+        why = run.needs_solver()
+        if why is not None:
+            run.rescue(f"rescue phase: {why}")
+        else:
+            run.event("fallback", "nothing to do", why="a solver is in place")
+        return run.st
+    finally:
+        run.end()
+
+
 def release(problem: Problem, ctx: Context, state: dict) -> dict:
     """C5 for the incumbent; on success write algorithms/<slug>/solve.py and runs/.../release/."""
     run = _Run(problem, ctx, state)
@@ -3267,7 +3773,7 @@ def build_context(slug: str, phase: str, *, run_id: str | None = None, data: str
     settings = config.load(overrides=parse_sets(sets))
     data_dir = Path(data).resolve() if data else settings.data_dir
     problem = problem_loader.load(problem_dir(data_dir, slug))
-    if run_id is None and phase == "improve":
+    if run_id is None and phase in ("improve", "rescue"):
         run_id = latest_run(settings.runs_dir, problem.slug)
         if run_id is None:
             raise SystemExit(f"No baseline run of {problem.slug} under {settings.runs_dir}; pass --run-id")
@@ -3305,7 +3811,7 @@ def build_context(slug: str, phase: str, *, run_id: str | None = None, data: str
 def main(argv=None) -> None:
     parser = argparse.ArgumentParser(prog="python -m fora.coordinator", description=__doc__.split("\n")[0])
     parser.add_argument("slug")
-    parser.add_argument("--phase", choices=("baseline", "improve"), default="baseline")
+    parser.add_argument("--phase", choices=("baseline", "improve", "rescue"), default="baseline")
     parser.add_argument("--run-id")
     parser.add_argument("--data", help="data folder holding problems/<slug>/ (default: data/)")
     parser.add_argument("--python", help="the algorithm environment's interpreter")
@@ -3314,10 +3820,14 @@ def main(argv=None) -> None:
     problem, ctx = build_context(args.slug, args.phase, run_id=args.run_id, data=args.data, python=args.python,
                                  sets=args.set)
     ctx.log(f"{args.phase} phase, run {ctx.run_dir.name}, {ctx.budget.remaining_s() / 60:.1f} min of budget left")
-    state = baseline_phase(problem, ctx) if args.phase == "baseline" else improve_phase(problem, ctx)
+    phases = {"baseline": baseline_phase, "improve": improve_phase, "rescue": rescue_phase}
+    state = phases[args.phase](problem, ctx)
     inc = state.get("incumbent") or {}
     ctx.log(f"done: status {state.get('status')}, incumbent {inc.get('id')} ({inc.get('origin')}), "
-            f"released {bool(inc.get('released'))}" + (f", unresolved: {state['unresolved']}" if state.get("unresolved") else ""))
+            f"released {bool(inc.get('released'))}"
+            + (f", fallback ({state['fallback'].get('tier')}): {state['fallback'].get('sha256') or '-'}"
+               if (state.get("fallback") or {}).get("tier") else "")
+            + (f", open issues: {state['unresolved']}" if state.get("unresolved") else ""))
 
 
 if __name__ == "__main__":

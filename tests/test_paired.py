@@ -610,6 +610,56 @@ class IndependenceTests(unittest.TestCase):
         self.assertTrue(all(s["tests_audit"]["decision"] == PASS for s in record["shortlist"]))
 
 
+class HistoricalVersionTests(unittest.TestCase):
+    """Amendment section 1: every eligible historical version joins the common comparison (deduplicated by exact hash,
+    suspended ones excluded); one can win and be re-published through the registry."""
+
+    def test_an_older_eligible_version_beats_the_incumbent_and_is_republished(self):
+        h = Paired(self)
+        old = h.seed_incumbent("old")  # v1, the version actually submitted once
+        current = h.seed_incumbent("inc")  # v2 promoted above it under the old rule; v1 stays eligible
+        bad = h.seed_incumbent("bad")  # v3, then suspended: never a contender again
+        key = registry.key_of(h.problem, h.base)
+        registry.suspend(h.base, key, bad, why="confirmed infeasible answer")
+        view = registry.view(h.base, key)
+        registry.publish(h.base, key, current, expected=view["token"], why="v2 back in front")  # eligible: republishable
+        self.assertEqual(sorted(s for s, _ in registry.eligible(h.base, key)), [old])
+        h.values = {"old": 12.0}  # the old version is better on the fresh suites; everything else ties at 10
+        record = h.run()
+        self.assertEqual([x["sha256"] for x in record["historical"] if not x.get("duplicate")], [old])
+        self.assertIn(f"hist/{old[:12]}", record["contenders"])
+        self.assertNotIn(bad, [x["sha256"] for x in record["historical"]])
+        self.assertEqual(record["outcome"]["outcome"], "promote")
+        self.assertEqual(record["outcome"]["winner"], f"hist/{old[:12]}")
+        self.assertEqual((record["decision"]["released"], record["decision"]["historical"]), (f"hist/{old[:12]}", True))
+        self.assertTrue(record["decision"]["recheck"]["ok"])
+        after = registry.view(h.base, key)
+        self.assertEqual(after["incumbent"], old)  # re-published through the registry
+        self.assertIn(current, after["eligible"])  # the replaced version stays eligible (a rollback target)
+        last = registry.history(h.base, key)[-1]
+        self.assertEqual((last["action"], last["sha"]), ("publish", old))
+        self.assertIn("re-published", last["claim"])
+        decisions = coordinator.load_state(h.run_dir / "final")["decisions"]
+        self.assertEqual(decisions[-1]["historical"], [old])
+
+
+class PairedFallbackTests(unittest.TestCase):
+    def test_no_eligible_contender_designates_the_best_available_solver(self):
+        """Decision 3: a first paired run (no incumbent) whose every nominee fails a known-feasible gate never ends
+        unresolved: the comparison's fallback ranking picks the best and the registry designates it, flagged."""
+        h = Paired(self)
+        h.blocked = {"opus-author": {"o-tiny-a", "g-tiny-a"}, "gpt-author": {"o-tiny-a", "g-tiny-a"}}
+        record = h.run()
+        self.assertEqual(record["outcome"]["outcome"], "fallback")
+        self.assertIsNone(record["decision"]["released"])
+        self.assertEqual(record["fallback"]["tier"], "fallback")  # every public case passes
+        self.assertTrue(any("blocking feasibility failure" in u for u in record["fallback"]["unresolved"]))
+        key = registry.key_of(h.problem, h.base)
+        self.assertIsNone(registry.view(h.base, key)["incumbent"])
+        self.assertEqual(registry.fallback(h.base, key)["sha256"], record["fallback"]["sha256"])
+        self.assertIn(record["fallback"]["name"], record["contenders"])
+
+
 class AuditHoldTests(unittest.TestCase):
     """Decision 1 in a paired run: "hold" is the default; a confirmed defect in A5's tests holds the track's nominees
     until the tests are corrected (a5_audit.correct), and a correction lifts the hold."""

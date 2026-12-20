@@ -36,7 +36,12 @@ The cross step (runs/<slug>/<run id>/cross/, cross.json):
      margin), reviewed before unreviewed, review failures out. Only the first goes to the final C5 (in cross/
      with the reviewer's kit under the finalist's own model map: fresh sealed set, Docker replay, dependency
      check) and, on a pass, is published through the release ledger and the registry. A C5 failure keeps the
-     eligible incumbent (or leaves the problem unresolved): C5 never reorders the finalists or ranks a runner-up.
+     eligible incumbent: C5 never reorders the finalists or ranks a runner-up.
+  6. Never unresolved (decision 3, fora.fallback): with no eligible incumbent in the registry afterwards (no finalist,
+     none qualified, the winner failed C5, the published version was suspended), the best available solver is
+     designated as the problem's fallback: the head-to-head's own fallback ranking, else every contender, every
+     track's candidates (its designated fallback, incumbent, baseline, held and runnable candidates) and the
+     registry's records, ranked by the fallback criteria (cross.json "fallback").
 
 Review bindings (in-track C0-C5 and cross X5) record the models that actually answered, read from the
 call records (models_used): `same_model` is any overlap between the reviewer's and the authors' models.
@@ -311,15 +316,15 @@ def cross(problem, run_dir: Path, *, python: str, sets: list[str] | None = None,
                                                "in_track_release": release.get("review_record"),
                                                "public": release.get("public"), "why": inc.get("why")}
     save()
-    if not finalists:
-        record["decision"] = {"released": None, "why": "no track has a verified finalist with an in-track release"}
-        save()
-        log(f"cross: {record['decision']['why']}")
-        return record
-
     ctx = Context(run_dir=folder, settings=base, python=python, budget=Budget({"a5": 0}, deadline), log=log,
                   workers=workers)
     run = coordinator._Run(problem, ctx, state=coordinator.load_state(folder) or coordinator.new_state(problem.slug, CROSS))
+    if not finalists:
+        record["decision"] = {"released": None, "why": "no track has a verified finalist with an in-track release"}
+        _ensure_solver(run, problem, base, record, [Path(run_dir) / n for n in names], [], None)
+        save()
+        log(f"cross: {record['decision']['why']}")
+        return record
 
     # 2. Shared validation evidence from every track's A5 generator, fresh seeds, disjoint from both kits:
     #    ordinary (typical knobs) and adversarial (final-stress knobs) validation cases with verified witnesses.
@@ -623,11 +628,34 @@ def cross(problem, run_dir: Path, *, python: str, sets: list[str] | None = None,
             why = "no eligible finalist: " + "; ".join(f"{k}: {v}" for k, v in rejected.items())
         record["decision"] = {"released": None, "why": why,
                               "kept": published["version"] if published is not None and not decision["suspend"] else None}
+    extra = [{"name": n, "sha256": shas[n], "text": texts[n], "candidate": finalists[n][0].id if n in finalists else
+              (published or {}).get("candidate"), "origin": finalists[n][0].origin if n in finalists else "published",
+              "source": f"cross contender {n}", **({"_cand": finalists[n][0]} if n in finalists else {})}
+             for n in names_run]
+    _ensure_solver(run, problem, base, record, [Path(run_dir) / n for n in names], extra,
+                   decision.get("fallback") if decision.get("outcome") == selection.FALLBACK else None)
     record["seconds"] = round(time.time() - started, 1)
     record["usage"] = {n: usage_by_model(Path(run_dir) / n) for n in names} | {CROSS: usage_by_model(folder)}
     save()
     log(f"cross: {record['decision'].get('track') and 'released ' + record['decision']['track'] or record['decision']['why']}")
     return record
+
+
+def _ensure_solver(run, problem, base, record: dict, folders: list[Path], extra: list[dict], ranked) -> None:
+    """Decision 3: the cross step never ends unresolved. With no eligible incumbent in the registry after it, the
+    best available solver (the head-to-head's own fallback ranking when it made one, else every contender, every
+    track's candidates and the registry's records, ranked by the fallback criteria) is designated as the problem's
+    fallback, flagged, with its unresolved failures (record "fallback")."""
+    from fora import registry
+
+    if registry.view(base, registry.key_of(problem, base))["incumbent"] is not None:
+        return
+    why = f"cross step: no eligible solver ({(record.get('decision') or {}).get('why')})"
+    chosen = run.chain(run.external_pool(folders, extra=extra), why[:600], ranked=ranked)
+    record["fallback"] = {k: chosen.get(k) for k in ("tier", "sha256", "name", "source", "candidate", "unresolved",
+                                                     "ranking", "why", "registry", "registry_error")}
+    if chosen.get("tier"):
+        record["decision"]["fallback"] = {"tier": chosen["tier"], "sha256": chosen["sha256"], "name": chosen["name"]}
 
 
 # ------------------------------------------------------------------------------------- accounting

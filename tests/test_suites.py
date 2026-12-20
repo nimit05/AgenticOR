@@ -328,8 +328,10 @@ class CoordinatorTests(unittest.TestCase):
         h = Harness(self)
         h.mock_final_stress.side_effect = lambda problem, kit, ctx, *, attempt: []
         state = coordinator.baseline_phase(h.problem, h.ctx)
-        self.assertEqual(state["status"], "verified")  # frozen, not released
-        self.assertFalse(state["incumbent"]["released"])
+        self.assertFalse(state["incumbent"]["released"])  # frozen, not released
+        # decision 3: nothing is eligible in the registry, so the frozen baseline is the flagged fallback
+        self.assertEqual(state["status"], "fallback")
+        self.assertEqual(state["fallback"]["candidate"], state["incumbent"]["id"])
         record = state["releases"][0]
         self.assertEqual((record["passed"], record["outcome"]), (False, "hold"))
         self.assertTrue(any("final suite rejected" in why for why in record["hold"]))

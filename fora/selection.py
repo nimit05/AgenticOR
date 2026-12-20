@@ -32,7 +32,11 @@ Order of a decision (head_to_head):
      by Q, then the worst case, then the runtime margin (differences within min_gain are ties). An inconclusive
      result or a tie keeps the incumbent.
   6. No eligible incumbent: contenders passing every gate rank against the fixed references; the best goes to C5
-     without claiming an improvement. None qualifies: unresolved.
+     without claiming an improvement. None qualifies: FALLBACK (decision 3, never "unresolved"): every contender
+     that ran (a suspended incumbent too) is ranked by the fallback criteria (fora.fallback: passes every public
+     case, then fewest blocking feasibility failures, then Q) and the best is the "winner" the caller designates as
+     the problem's fallback (never eligible, flagged). UNRESOLVED remains only for "no contender ran at all": the
+     caller then runs the rest of the guaranteed chain (the coordinator's rescue).
 
 The pilot numbers (weights, thresholds, minimum counts, repeats) come from fora.toml [selection], are fixed per
 experiment and are recorded in every decision (Policy.record()).
@@ -68,6 +72,7 @@ def measured(row: RunResult) -> bool:
     return row.measured and row.status != CHECKER_ERROR
 # Decision outcomes
 PROMOTE, KEEP, HOLD, FIRST, UNRESOLVED = "promote", "keep", "hold", "first", "unresolved"
+FALLBACK = "fallback"  # no eligible incumbent and nothing qualifies: the best available solver by the fallback criteria
 DEFAULTS = {
     "weights": {ORDINARY: 0.70, ADVERSARIAL: 0.30},  # share of the promotion score per validation group
     "min_gain": 2e-4,         # the smallest gain that counts (ordinary and combined), and the ranking tie band
@@ -682,6 +687,15 @@ def head_to_head(names: list[str], cases: list[Case], run: Callable, *, incumben
     profiles = {n: profile(runs[n], cases, plan_, direction, policy) for n in names}
     decision = decide(profiles, blockers, incumbent=incumbent, plan_=plan_, policy=policy,
                       incomplete=measurement["incomplete"], incumbent_failures=failures, sealed=set(sealed))
+    if decision["outcome"] == UNRESOLVED and runs:  # decision 3: never unresolved while a contender ran
+        from fora import fallback
+
+        ranked = [r for r in fallback.from_decision({"runs": runs, "profiles": profiles}, cases, direction=direction,
+                                                    known_feasible=required, sealed=set(sealed))]
+        best = ranked[0]
+        decision = decision | {"outcome": FALLBACK, "winner": best["name"], "fallback": ranked,
+                               "why": f"{decision['why']}; FALLBACK: {best['name']} ({best['tier']}: "
+                                      + ("; ".join(best["unresolved"]) or "no unresolved failure") + ")"}
     return decision | {"plan": plan_, "runs": runs, "profiles": profiles, "blockers": blockers,
                        "incumbent_failures": failures,
                        "measurement": {k: measurement[k] for k in ("order", "retried", "incomplete")}}
