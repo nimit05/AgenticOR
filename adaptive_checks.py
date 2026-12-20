@@ -310,6 +310,19 @@ class AdaptiveTests(unittest.TestCase):
             harness.task(replace(self.p, slug="fischetti1998"), generic=True),
         )
 
+    def test_public_scale_hints_preserve_privacy_and_include_output_limit(self):
+        larger = self.root / "bigger.json"
+        probes.save(larger, {"groups": [{"entries": ["secret-value"] * 19}] * 75})
+        p = replace(
+            self.p, instances=[*self.p.instances, Instance("large", larger, 60)]
+        )
+        info = adaptive.scale_notes(p)
+        self.assertIn('"input.groups": 75', info)
+        self.assertIn('"input.groups[].entries": 19', info)
+        self.assertIn(str(probes.MAX_SOLUTION_BYTES), info)
+        self.assertNotIn("secret-value", info)
+        self.assertEqual(adaptive.diagnosis("failed (too_large)"), "serialization")
+
     def test_scoring_arithmetic_reaches_all_roles_without_executing_checker(self):
         self.p.checker.write_text(
             "raise RuntimeError('not executed')\n"

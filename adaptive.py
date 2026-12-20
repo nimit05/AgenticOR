@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from statistics import fmean
 
+from frontieror.constants import MAX_SOLUTION_BYTES
 from frontieror.data import Image, Problem
 
 import probes
@@ -45,6 +46,38 @@ class ModelUnavailable(Rejected):
     def __init__(self, message, *, retry=True):
         super().__init__(message)
         self.retry = retry
+
+
+def scale_notes(problem):
+    """Summarize collection sizes, without including data rows or decision values."""
+    sizes = {}
+
+    def collect(value, path, depth):
+        if not isinstance(value, (list, dict)):
+            return
+        sizes[path] = max(sizes.get(path, 0), len(value))
+        if depth >= 3 or not value:
+            return
+        if isinstance(value, list):
+            collect(value[0], path + "[]", depth + 1)
+        elif len(value) <= 48:
+            for name, field in value.items():
+                if name.isidentifier() and not name.startswith("_"):
+                    collect(field, path + "." + name[:60], depth + 1)
+        else:
+            collect(next(iter(value.values())), path + "[*]", depth + 1)
+
+    for case in problem.instances:
+        collect(json.loads(case.path.read_bytes()), "input", 0)
+    largest = sorted(sizes.items(), key=lambda item: -item[1])[:32]
+    return f"""
+Approximate public collection sizes (maximum per field, sampling the first nested
+row). These are scale indicators, not bounds or fixed sizes: {json.dumps(dict(largest))}.
+Plan for larger unseen dimensions and the product of nested dimensions. The final
+serialized solution must fit in {MAX_SOLUTION_BYTES} bytes, including JSON keys
+and whitespace. Estimate its size. Use sparse output when the contract permits
+omitting zeros. Preserve all mandatory keys, shapes and indexing conventions.
+"""
 
 
 def scoring_notes(checker):
@@ -121,6 +154,8 @@ def parse_plan(reply, direction):
 def diagnosis(error):
     message = str(error).lower()
     for cue, action in (
+        ("too_large", "serialization"),
+        ("too large", "serialization"),
         ("timeout", "runtime"),
         ("time budget", "runtime"),
         ("infeasible", "feasibility"),

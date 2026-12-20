@@ -34,7 +34,8 @@ unless the statement requires otherwise. Vary the data with the seed even for sm
 Exercise each objective term in feasible witnesses across the suite. Where meaningful
 use non-unit quantities with nonzero costs so that missing factors change the objective.
 Support tiny (solve exactly when tractable), random, boundary, adversarial (tricky
-interactions), and stress (larger but bounded). Keep the entire JSON under 16 MB.
+interactions), and stress (approach the public scale on a costly dimension,
+reducing other dimensions if needed). Keep the entire JSON under 16 MB.
 """
 
 VALIDATOR = """

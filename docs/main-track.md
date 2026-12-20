@@ -44,6 +44,8 @@ flowchart LR
 | Selection | Random, adversarial and stress cases, two repeats per finalist | Shortest published limit for the problem |
 | Blind | Separate boundary and stress cases | Same limit as selection |
 
+The harness summarizes collection sizes across public inputs and includes the exact JSON output limit. It samples the first nested row for size estimates, so irregular inputs can have larger rows. The generator uses these sizes when designing stress cases. Always check coverage against the actual public dimensions.
+
 The harness reads a bounded sample of arithmetic expressions from the published Python checker as text. The planner, generator, validator and solver use these expressions to resolve ambiguities about units and weights. This heuristic can miss objective terms. Each helper and candidate must still implement its own logic and pass Docker validation.
 
 All generated programs run with the starter's Docker restrictions. The published checker remains authoritative. Independent checks provide a second opinion. The eight synthetic examples do not guarantee coverage of every constraint or private instance. A new round needs fresh inputs and solver generation.
