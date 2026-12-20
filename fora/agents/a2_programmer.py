@@ -14,7 +14,7 @@ and is recorded in Candidate.metrics["gate"]. A candidate that still fails the g
 fallback (C1 then runs the same cases and A5 routes the failure).
 
 Model calls (all charged to role "a2"): a2:build (first version), a2:repair (answer to A5), a2:fix (A2's
-own follow-up after a reply that could not run). A reply is one ```python block (the whole solver) and one
+own follow-up after a reply that could not run), a2:migrate (a legacy release without editable source, paired runs). A reply is one ```python block (the whole solver) and one
 ```json block {"mapping": {requirement id: component}, "notes": str}. Generated code is only extracted
 and checked, never edited. integrate() makes no model call.
 """
@@ -96,6 +96,19 @@ def _meta(reply: str) -> tuple[dict[str, str], str]:
             notes if isinstance(notes, str) else json.dumps(notes))
 
 
+def late_gaps(report: Report) -> list[str]:
+    """The time budget, checked on real runs (contract point 3): a run that answered but ended after the contract
+    deadline plus the exit allowance (engine.time_budget(limit) + engine.EXIT_ALLOWANCE_S, i.e. 90% of the limit)
+    leaves too little room on a larger instance or a slower machine."""
+    out = []
+    for r in report.results:
+        if r.status in RUNNABLE and r.limit and r.seconds > engine.time_budget(r.limit) + engine.EXIT_ALLOWANCE_S:
+            out.append(f'On "{r.case}" the program ended after {r.seconds:.1f} s of its {r.limit} s limit, past the '
+                       f"contract deadline ({engine.time_budget(r.limit):.0f} s from process start, then about "
+                       f"{engine.EXIT_ALLOWANCE_S:.0f} s to write and exit): stop by the deadline (contract point 3).")
+    return out
+
+
 def _run_first(problem: Problem, source: str, candidate_id: str, ctx: Context) -> Report:
     return engine.evaluate(source, [problem.public[0]], slug=problem.slug, python=ctx.python,
                            checker=problem.checker, workers=1, keep=ctx.run_dir / "solutions" / candidate_id)
@@ -152,7 +165,7 @@ def _attempt(reply: str, *, problem: Problem, formulation: Formulation, method: 
     result = report.results[0]
     if result.status not in RUNNABLE:
         return _Attempt(prompts.failure_message(result), candidate, report)
-    gaps = static.contract_gaps(facts, needs_mip=needs_mip)
+    gaps = static.contract_gaps(facts, needs_mip=needs_mip) + late_gaps(report)
     candidate.metrics = {"first_run": _first_run(result), "gaps": gaps,
                          "unmapped": [r.id for r in formulation.requirements if r.id not in mapping]}
     failures: list = []
@@ -160,6 +173,8 @@ def _attempt(reply: str, *, problem: Problem, formulation: Formulation, method: 
         gate_report, failures = _run_gate(problem, source, candidate.id, ctx, list(gate))
         candidate.metrics["gate"] = _gate_record(list(gate), gate_report, failures)
         report = Report(report.results + gate_report.results)
+        gaps += [g for g in late_gaps(gate_report) if g not in gaps]
+        candidate.metrics["gaps"] = gaps
     if failures:
         return _Attempt(prompts.gate_message(result, failures, gaps), candidate, report, True, len(failures))
     if not gaps:
@@ -271,6 +286,34 @@ def repair(problem: Problem, formulation: Formulation, candidate: Candidate, rev
                     origin=candidate.origin if candidate.strengthening else "A2", parent=candidate.id,
                     strengthening=candidate.strengthening, previous=candidate.solver, needs_mip=method.uses_mip,
                     gate=list(gate))
+
+
+def migrate(problem: Problem, formulation: Formulation, legacy: str, sha256: str, ctx: Context, *,
+            method: Method | None = None, gate: list[Case] | tuple = ()) -> Candidate:
+    """A legacy released solve.py without editable source (amendment section 2): A2 writes a NEW candidate that keeps
+    its algorithm under the current contract (role a2:migrate; the harness's hooks and loader are appended by
+    engine.compose, never twice). Checked like build() (runnable, gate). Candidate.origin "A2 (migration)", parent =
+    the legacy sha256[:12]."""
+    method = method or Method(name="incumbent (migrated)", family="", rank=0, plan="Keep the legacy program's algorithm.",
+                              applies="", resources="", reproducible="", experiment="")
+    messages = prompts.migration_messages(problem, formulation, method, legacy, sha256, public_stats(problem),
+                                          dossier.section(ctx.run_dir, "a2", method=method), gate=gate)
+    return _develop(problem, formulation, method, ctx, messages, role="a2:migrate", origin="A2 (migration)",
+                    parent=sha256[:12], previous=legacy, needs_mip=method.uses_mip, gate=list(gate))
+
+
+def construct(problem: Problem, formulation: Formulation, ctx: Context, *, report: Report | None = None,
+              previous: Candidate | None = None, gate: list[Case] | tuple = ()) -> Candidate:
+    """The guaranteed chain's construction (decision 3; fora.fallback): when no solver passes the public cases, the
+    simplest constraint-respecting feasible construction from the reviewed formulation, under the feasibility-first
+    contract (role a2:construct). `report`/`previous`: the last construction and its failing results (a repair).
+    Checked like build() (runnable, contract gaps, gate). Candidate.origin "A2 (construction)"."""
+    method = prompts.CONSTRUCTION_METHOD
+    messages = prompts.construction_messages(problem, formulation, public_stats(problem),
+                                             dossier.section(ctx.run_dir, "a2", method=method), gate=gate, report=report,
+                                             previous=previous.solver if previous is not None else None)
+    return _develop(problem, formulation, method, ctx, messages, role="a2:construct", origin="A2 (construction)",
+                    parent=previous.id if previous is not None else None, needs_mip=False, gate=list(gate))
 
 
 def integrate(problem: Problem, solver: Candidate, strengthening: str, ctx: Context) -> tuple[Candidate | None, str]:

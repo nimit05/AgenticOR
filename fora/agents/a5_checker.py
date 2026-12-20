@@ -40,8 +40,8 @@ from pathlib import Path
 
 from fora import coverage, engine, feasibility, instances, llm, safety
 from fora.problem import instance_stats
-from fora.types import (CHECKER_ERROR, CRASH, HOLD, INFEASIBLE, INVALID_JSON, MEMORY, NO_OUTPUT, OK, PASS,
-                        PUBLIC, REGRESSION, REVISE, STRESS, TIMEOUT, TINY, TOO_LARGE, TRAIN, VALIDATION, BudgetExceeded,
+from fora.types import (ADV_VALIDATION, CHECKER_ERROR, CRASH, HOLD, INFEASIBLE, INVALID_JSON, MEMORY, NO_OUTPUT, OK,
+                        PASS, PUBLIC, REGRESSION, REVISE, STRESS, TIMEOUT, TINY, TOO_LARGE, TRAIN, VALIDATION, BudgetExceeded,
                         Candidate, Case, Context, Finding, Formulation, Kit, Problem, Report, Review, RunResult,
                         better, digest)
 
@@ -116,7 +116,7 @@ No printing, files, network or processes. Reply with one fenced python block con
 
 STRESS_PURPOSE = (
     "hard but feasible held-out stress instances for the final checks: far larger than the public ones (up to "
-    "the largest realistic size), tighter (resources and capacities close to binding, many competing choices, "
+    "the largest realistic size and beyond when asked: no size is too large), tighter (resources and capacities close to binding, many competing choices, "
     "few feasible alternatives), every optional constraint family of the statement present and active, and "
     "edge cases (extreme value ranges, ties); always return a planted feasible witness"
 )
@@ -131,7 +131,64 @@ FINAL_KNOBS = [
     {"size": 1.0, "density": 0.9, "tightness": 0.8, "hardness": 0.7, "features": "all"},
 ]
 SEED_BLOCKS = {"stress": 50_000_000, "final": 60_000_000,  # disjoint from A6's blocks (fora/agents/a6_adversary.py)
-               "cross": 70_000_000}  # the cross-track check's shared sealed cases (fora/tracks.py)
+               "cross": 70_000_000,  # the cross-track check's shared sealed cases (fora/tracks.py)
+               VALIDATION: 80_000_000, ADV_VALIDATION: 90_000_000,  # A5's validation suites (fora/suites.py)
+               "final_typical": 100_000_000}  # the typical case of each C5 final suite
+
+# Validation suites (amendment P0·3). Two generators of A5's own, each written in a fresh context from the
+# specification alone, with a construction method of its own: independent of A6's training generator (another
+# role and context, another prompt and construction method) and of each other. Every case needs a witness the
+# published checker accepts (and judges within its time and memory allowance, fora.instances).
+VALIDATION_PURPOSE = (
+    "ordinary validation instances TYPICAL of how the private test instances of this problem are drawn: realistic "
+    "sizes from the public instances' size up to a few times it, realistic value distributions and structure, and "
+    "the optional fields and constraint families of the statement used the way real instances would use them "
+    "(present and active in some instances, absent in others); a mix of loose and tight resources, no deliberate traps"
+)
+ADVERSARIAL_PURPOSE = (
+    "adversarial validation instances: DIFFICULT but feasible: difficult choices (several competing feasible "
+    "solutions of near-equal cost, cheap-looking decoy options that cannot be completed feasibly, near-ties, "
+    "symmetry), tight constraints (binding limits at or just beyond what the best planted solution uses) and every "
+    "optional constraint family and optional field of the statement present and ACTIVE"
+)
+CONSTRUCTIONS = {
+    VALIDATION: (
+        "Construction method (sample, then construct): sample the instance FIRST from realistic distributions that "
+        "resemble the public instances, without planting a solution; THEN construct a feasible solution for the "
+        "sampled instance with your own constructive procedure (for example a greedy that honours every hard "
+        "constraint family, followed by a repair step). Where the construction cannot complete, relax only the "
+        "binding limits it violates (just enough slack; more at low tightness) and construct again, until the "
+        "solution is feasible."),
+    ADV_VALIDATION: (
+        "Construction method (several planted solutions and decoys): build the instance around AT LEAST TWO complete "
+        "feasible solutions of different structure and near-equal cost that you plant; the cheapest one is the "
+        "witness. Add decoy options that look cheaper locally but cannot be completed feasibly or break a side "
+        "constraint, then tighten every binding limit to the witness's own usage (as tightness says). Renumber and "
+        "shuffle ids consistently so that list positions and ids reveal nothing about the witness."),
+}
+SUITES = {
+    VALIDATION: {"role": "a5:validation", "folder": "validation", "prefix": "val", "purpose": VALIDATION_PURPOSE,
+                 "family": "A5 ordinary (sample, then construct)"},
+    ADV_VALIDATION: {"role": "a5:adversarial", "folder": "adversarial", "prefix": "hard", "purpose": ADVERSARIAL_PURPOSE,
+                     "family": "A5 adversarial (several planted solutions, decoys, tight limits)"},
+}
+# Knob levels (fora.instances contract 2); fora.toml [data] validation / adversarial_validation override them.
+# One more case than each suite's minimum (3 and 2), so that a case without a verified witness can be dropped.
+SUITE_KNOBS = {
+    VALIDATION: [
+        {"size": 0.0, "density": 0.5, "tightness": 0.5, "hardness": 0.3, "features": "none"},
+        {"size": 0.15, "density": 0.6, "tightness": 0.6, "hardness": 0.4, "features": "all"},
+        {"size": 0.3, "density": 0.4, "tightness": 0.7, "hardness": 0.5, "features": "all"},
+        {"size": 0.45, "density": 0.5, "tightness": 0.6, "hardness": 0.5, "features": "none"},
+    ],
+    ADV_VALIDATION: [
+        {"size": 0.5, "density": 0.8, "tightness": 0.95, "hardness": 0.9, "features": "all"},
+        {"size": 0.3, "density": 1.0, "tightness": 1.0, "hardness": 1.0, "features": "all"},
+        {"size": 0.7, "density": 0.6, "tightness": 0.85, "hardness": 0.8, "features": "all"},
+    ],
+}
+FINAL_TYPICAL_KNOBS = [{"size": 0.25, "density": 0.5, "tightness": 0.65, "hardness": 0.5, "features": "all"}]
+_SUITE_SEED_LOCK = threading.Lock()
 
 FORMAT = """Reply with one ```json block and nothing else:
 {{
@@ -879,6 +936,109 @@ def draw_sealed(problem: Problem, kit: Kit, ctx: Context, *, out_dir: Path, seed
         _write_json(Path(out_dir) / "problems.json", problems)
     return _stress_expectations(problem, ctx, list(cases), kit.verifier)
 
+def suite_knobs(ctx: Context, kind: str) -> list[dict]:
+    """Knob levels of a validation suite ([data] validation / adversarial_validation, else SUITE_KNOBS)."""
+    value = (ctx.settings.data or {}).get(kind)
+    return [dict(k) for k in value] if isinstance(value, list) and value and isinstance(value[0], dict) else \
+        [dict(k) for k in SUITE_KNOBS[kind]]
+
+
+def _suite_seed(ctx: Context) -> int:
+    """A5's own seed for its suites (a5_private/suites/seed.json), drawn once per run folder."""
+    path = _private(ctx) / "suites" / "seed.json"
+    with _SUITE_SEED_LOCK:
+        found = _read_json(path)
+        if isinstance(found, dict) and isinstance(found.get("seed"), int):
+            return found["seed"]
+        seed = int(digest(f"{ctx.run_dir}:suites:{time.time()}"), 16) % 1_000_000
+        _write_json(path, {"seed": seed})
+        return seed
+
+
+def suite_generator(ctx: Context, kind: str) -> str:
+    """The source of A5's generator for a suite kind ("" when it was not written yet)."""
+    return _read_text(_private(ctx) / "suites" / SUITES[kind]["folder"] / "generator.py")
+
+
+def draw_suite(problem: Problem, kit: Kit | None, ctx: Context, kind: str, *, draw: int, write: bool = True,
+               verifier=None, knobs: list[dict] | None = None, as_kind: str | None = None, label: str | None = None,
+               prefix: str | None = None, block: int | None = None) -> tuple[list[Case], dict]:
+    """Cases from A5's own generator for a validation suite (kind VALIDATION or ADV_VALIDATION), as (cases, info).
+    The first draw of a run writes the generator (role a5:validation or a5:adversarial; fresh context, the
+    specification and the public instances' structure only; its own construction method; repaired when it leaves
+    a schema feature unexercised) unless `write` is false; later draws run it on fresh seeds (no model call).
+    Witnesses are checked by the published checker (A5's verifier without one; `verifier` may be its source or a
+    function returning it) and judged within the checker's allowance (fora.instances). `as_kind`, `knobs`,
+    `prefix`, `block` and `label` reuse a generator for another purpose (the typical case of a C5 final suite:
+    as_kind STRESS). info = {"role", "family", "construction", "version", "path", "seed", "draw", "knobs",
+    "problems", "cases": {name: generation record}, "error"?}. Never raises (an empty list on failure)."""
+    spec = SUITES[kind]
+    folder = _private(ctx) / "suites" / spec["folder"]
+    code_path = folder / "generator.py"
+    knobs = [dict(k) for k in (knobs or suite_knobs(ctx, kind))]
+    seed = int(block if block is not None else SEED_BLOCKS[kind]) + _suite_seed(ctx) + 1000 * int(draw)
+    out = folder / (label or f"draw-{draw}")
+    source = verifier if verifier is not None else (kit.verifier if kit else "")
+    check = None if problem.checker else _witness_verifier(ctx, source)
+    info = {"role": spec["role"], "family": spec["family"], "construction": CONSTRUCTIONS[kind][:240],
+            "independent_of": "A6's training generator (other role, context, prompt and construction method)",
+            "path": str(code_path), "seed": seed, "draw": int(draw), "knobs": knobs, "problems": []}
+    code = _read_text(code_path)
+    try:
+        if not code:
+            if not write:
+                return [], info | {"error": "no generator written for this suite kind"}
+            schema = coverage.schema_features(problem)
+            repairs = max(0, min(2, int(ctx.settings.budget.get("repairs", 2))))
+            cases = instances.make(problem, ctx, role=spec["role"], purpose=spec["purpose"], kind=as_kind or kind,
+                                   knobs=knobs, out_dir=out, seed=seed, repairs=repairs,
+                                   features=coverage.schema_text(schema), construction=CONSTRUCTIONS[kind],
+                                   assess=(lambda found: coverage.gaps_for(problem, ctx, found, [], None)) if schema else None,
+                                   prefix=prefix or spec["prefix"], verifier=check)
+            code = _read_text(out / "generator.py")
+            if code:
+                folder.mkdir(parents=True, exist_ok=True)
+                code_path.write_text(code)
+            info["problems"] = list((_read_json(out / "generator.json") or {}).get("problems") or [])[:5]
+        else:
+            cases, problems = instances.generate(problem, code, ctx, kind=as_kind or kind, knobs=knobs, out_dir=out,
+                                                 seed=seed, prefix=prefix or spec["prefix"], verifier=check)
+            info["problems"] = problems[:5]
+    except BudgetExceeded:
+        raise
+    except Exception as error:  # noqa: BLE001 - GeneratorFailed, model failure: no cases from this generator
+        return [], info | {"error": f"{type(error).__name__}: {str(error)[:400]}"}
+    records = instances.records(out)
+    info |= {"version": digest(code) if code else None,
+             "cases": {c.name: {k: (records.get(c.name) or {}).get(k) for k in ("seed", "knobs", "levels", "measures",
+                                                                              "checker_seconds", "checker_mb")}
+                       for c in cases}}
+    ctx.log(f"A5: {kind} draw {draw}: {len(cases)} case(s), "
+            f"{sum(1 for c in cases if (c.expected or {}).get('feasible') is True)} with a verified witness")
+    return list(cases), info
+
+
+def disclose_cases(kit: Kit, cases: list[Case], ctx: Context, *, why: str) -> Kit:
+    """Failures of a closed validation suite become REGRESSION cases (copied out of a5_private, witness kept; the
+    suite id is dropped: the case no longer counts as validation). Returns the updated kit (saved)."""
+    shared = ctx.run_dir / "cases" / "regression"
+    shared.mkdir(parents=True, exist_ok=True)
+    taken = {c.name for c in (*kit.tiny, *kit.regression, *kit.stress)}
+    moved = []
+    for case in cases:
+        if case.name in taken:
+            continue
+        row = _as_regression(case, shared)
+        moved.append(replace(row, expected=dict(row.expected or {}) | {"why": f"{why}; " + str((row.expected or {}).get("why", ""))}))
+        taken.add(case.name)
+    if not moved:
+        return kit
+    updated = replace(kit, regression=[*kit.regression, *moved],
+                      notes="\n".join(filter(None, [kit.notes, f"DISCLOSED validation {', '.join(c.name for c in moved)} -> regression"])))
+    _save_kit(ctx, updated)
+    return updated
+
+
 def prepare(problem: Problem, ctx: Context) -> Kit:
     """Build the independent kit (saved under <run>/a5_private/). Verifies its own verifier against the
     published checker on whatever solutions it can produce for its tiny cases (e.g. its brute-force
@@ -1032,7 +1192,7 @@ def _classify(r: RunResult, case: Case | None, verdict: dict | None, direction: 
 
     verdict_ok = verdict is not None and not verdict.get("error")
     value, outcome = None, r.status
-    unknown = kind in (STRESS, TRAIN, VALIDATION) and not known_feasible and not known_infeasible
+    unknown = kind in (STRESS, TRAIN, VALIDATION, ADV_VALIDATION) and not known_feasible and not known_infeasible
     # Failure class (fora.feasibility): empty or near-empty decisions are reported apart from "infeasible".
     shape = feasibility.classify(r, case, direction=direction) if r.solution else {"class": None}
     emptied = shape.get("class") == feasibility.EMPTY
@@ -2151,7 +2311,9 @@ def review_release(problem: Problem, kit: Kit, candidate: Candidate, native: Rep
 def _as_regression(case: Case, shared: Path) -> Case:
     destination = shared / f"{case.name}.json"
     shutil.copyfile(case.path, destination)
-    expected = {k: v for k, v in (case.expected or {}).items() if k != "witness"}
+    expected = {k: v for k, v in (case.expected or {}).items() if k not in ("witness", "suite_id")}
+    if (case.expected or {}).get("suite_id"):
+        expected["disclosed_from"] = case.expected["suite_id"]  # a regression case now: never scored
     witness = _find_witness(case)
     if witness is not None and expected.get("feasible") is True:
         copied = shared / f"{case.name}.witness.json"

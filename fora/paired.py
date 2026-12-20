@@ -1,0 +1,1037 @@
+"""Paired runs: two model tracks improving two starting solvers each (amendment section 2, rollout P1·4).
+
+    starter/.venv/bin/python -m fora.run --paired [SLUG ...]                   # pin, budget, both tracks, finalize
+    starter/.venv/bin/python -m fora.paired finalize SLUG --run-id ID          # the common comparison alone
+    starter/.venv/bin/python -m fora.paired show SLUG [--run-id ID]            # the paired record of a run
+
+Generic: nothing here names a problem. The pieces it builds on: the one comparison rule (fora.selection), the shared
+registry with eligibility (fora.registry, fora.release), the evaluator-only suite store (fora.suites) and C5 bound to
+one winner (fora.coordinator._Run.release).
+
+1. Freeze at run start (prepare): the experiment (the pinned model pair, fora.toml [paired]: Opus authors track
+   opus-author and is A5 of gpt-author; one GPT model, pinned, authors gpt-author and is A5 of opus-author; no fallback
+   list), the problem's ONE declared budget (budget.json), and the registry's eligible incumbent (pin.json): its exact
+   bytes copied read-only to pinned/solve.py with their SHA-256 and the registry token; its recovery (the recorded
+   candidate, reviewed formulation, optional A4 module and the loader version whose assembly reproduces the pinned
+   bytes: releases made before commit 78ce7e5 carry the "legacy-1" loader). A release without editable source is a
+   replay control only after qualification (fora.release.recheck: its bytes on the public cases and the registry's
+   regression suite); A2 may migrate it into a NEW candidate inside each track. No eligible incumbent: both tracks
+   develop their fresh solver only.
+2. Budget (declare_budget): the problem's wall clock `compute_minutes` covers both tracks (in parallel) and both
+   starting points; before any search, the time of the common comparison (every possible contender on the scored
+   suites and gates, the repeats) and of C5 with Docker replay is reserved (`final_minutes` at least). The tracks get
+   the rest as an absolute deadline ([run] deadline_at); each track splits its window, A3/A4 iterations and calls
+   between its starting points, a line's unused share passing to the next (recorded per line).
+3. Both tracks run their phases (fora.coordinator in paired mode, `[run] paired` = pin.json): the fresh solver through
+   C0-C2 without the incumbent, A6 probing both starting solvers, A3/A4 per parent, B/H/C/HC per parent on
+   development cases, A5's C3/C4 on the nominee, the opposite-model audit of A5's tests; C5 deferred. A review that is
+   not independent (no reviewer model answered, a model outside the pinned pair, the authors' model family) is HOLD.
+4. finalize, after BOTH tracks closed: the shortlist (at most one reviewed nominee per starting point per track; its
+   bytes, review binding, independence, experiment and audit re-checked; deduplicated by exact SHA-256; the unchanged
+   incumbent added once as the control), reduced by development evidence when the time left cannot hold the
+   comparison (never a case dropped); then ONE fora.selection.head_to_head on the scored suites both tracks' A5 froze
+   before search (opened here for the first time; a missing one is drawn fresh from that track's A5 generator), with
+   the control as the incumbent and every ELIGIBLE historical version of the registry as a contender too (amendment
+   section 1; deduplicated by exact hash, suspended ones never; paired.json "historical"); the suites retire with the
+   decision; C5 on the one winner (its track's A5, the model opposite its authors; a fresh final suite bound to it;
+   Docker replay; the same C5 on the exact bytes when a historical version wins, _republish); publication through
+   the registry, atomic against the token pinned at run start. With no
+   eligible incumbent afterwards the guaranteed chain designates the best available solver (decision 3, paired.json
+   "fallback"). Unused and reassigned compute is recorded (paired.json "budget").
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import stat
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+from fora import config, engine, registry, selection, suites
+from fora import release as releases
+from fora.types import (ADV_VALIDATION, PASS, PUBLIC, REGRESSION, STRESS, TINY, VALIDATION, Budget, Candidate, Case,
+                        Context, Kit)
+
+PIN = "pin.json"
+BUDGET = "budget.json"
+RECORD = "paired.json"
+FINAL = "final"
+PINNED = "pinned"
+CONTROL = "control"
+LINES = ("incumbent", "fresh")
+SHORT = {"opus-author": "O", "gpt-author": "G"}
+AUDIT_DEFAULT = "hold"  # [paired] audit (decision 1): a confirmed defect in A5's tests holds the nominees until corrected
+
+
+def _now() -> float:
+    return round(time.time(), 3)
+
+
+def _read(path: Path, default=None):
+    try:
+        return json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return default
+
+
+def _freeze_file(path: Path) -> None:
+    path.chmod(stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
+
+
+def _write_once(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists():
+        path.chmod(stat.S_IRUSR | stat.S_IWUSR)
+    path.write_bytes(data)
+    _freeze_file(path)
+
+
+def track_names(settings) -> list[str]:
+    """The paired run's two tracks, in [tracks] order: one per side of [paired] tracks."""
+    sides = config.paired_sides(settings.paired)
+    order = [str(n) for n in (settings.tracks.get("order") or [])] or list(sides)
+    names = [n for n in order if n in sides] + [n for n in sides if n not in order]
+    if len(names) != 2:
+        raise ValueError(f"a paired run needs exactly two tracks, one per side; [paired] tracks gives {sides}")
+    return names
+
+
+def short(name: str) -> str:
+    return SHORT.get(name) or name[:1].upper()
+
+
+# ------------------------------------------------------------------------------------------- pin
+
+
+def pin_incumbent(settings, problem, run_dir: Path, *, python: str, log=print, qualify: bool = True) -> dict:
+    """Freeze the registry's eligible incumbent at run start (module docstring, step 1). Writes pinned/ and pin.json
+    (read-only) and returns the pin. The registry is only read (a qualification failure on the registry's own
+    regression suite suspends the hash, as a rollback recheck would)."""
+    run_dir = Path(run_dir)
+    folder = run_dir / PINNED
+    folder.mkdir(parents=True, exist_ok=True)
+    key = registry.key_of(problem, settings)
+    view = registry.view(settings, key)
+    experiment = config.paired_experiment(settings.paired)
+    pin = {"time": _now(), "problem": problem.slug, "experiment": experiment, "key": key, "key_id": view["key_id"],
+           "registry": str(registry.location(settings)), "token": view["token"], "sha256": view["incumbent"],
+           "editable": False, "loader": None, "qualified": None}
+    sha = view["incumbent"]
+    if sha is None:
+        pin["why"] = "no eligible incumbent in the registry: a first run (both tracks develop their fresh solver)"
+        _write_once(run_dir / PIN, json.dumps(pin, indent=2).encode())
+        log(f"pin: {pin['why']}")
+        return pin
+    data = registry.solver_bytes(settings, key, sha)  # checked against its hash
+    _write_once(folder / "solve.py", data)
+    record = registry.record(settings, key, sha) or {}
+    info = record.get("info") or {}
+    pin.update(path=str(folder / "solve.py"), candidate_id=info.get("candidate"), origin=info.get("origin"),
+               run=info.get("run"), version=info.get("ledger_version") or f"r-{sha[:12]}",
+               reviews=list(record.get("reviews") or []), defects=list(record.get("defects") or []))
+    parent = registry.record_dir(settings, key, sha) / "parent"
+    candidate_file, formulation_file = parent / "candidate.json", parent / "formulation.json"
+    text = data.decode()
+    pin["loader_found"] = engine.loader_of(text)
+    if candidate_file.is_file():
+        try:
+            cand = Candidate.from_dict(json.loads(candidate_file.read_text()))
+        except (OSError, ValueError, TypeError) as error:
+            cand = None
+            pin["why"] = f"the recorded candidate is unreadable ({type(error).__name__}): replay control only"
+        if cand is not None and engine.has_loader(cand.solver):
+            pin["why"] = "the recorded solver body already holds a loader: never composed again; replay control only"
+        elif cand is not None:
+            matched = next((name for name in engine.LOADERS
+                            if releases.sha256(engine.compose(cand.solver, cand.strengthening, loader=name)) == sha), None)
+            _write_once(folder / "candidate.json", candidate_file.read_bytes())
+            if formulation_file.is_file():
+                _write_once(folder / "formulation.json", formulation_file.read_bytes())
+                pin["formulation"] = str(folder / "formulation.json")
+            pin["candidate"] = str(folder / "candidate.json")
+            if matched:
+                pin.update(editable=True, loader=matched, module=bool(cand.strengthening),
+                           why=f"editable: the recorded candidate{' with its A4 module' if cand.strengthening else ''} "
+                               f"reproduces the pinned bytes with the {matched} loader")
+            else:
+                pin["why"] = "the recorded source does not reproduce the pinned bytes with any known loader: replay control only"
+    else:
+        pin["why"] = "no editable source on record (a legacy release): replay control only after qualification"
+    if qualify:
+        try:
+            check = releases.recheck(settings, problem.slug, problem, python, text, workers=int(settings.run.get("workers", 2)))
+        except Exception as error:  # noqa: BLE001
+            check = {"ok": False, "failed": [], "unmeasured": [], "error": f"{type(error).__name__}: {error}"}
+        pin["qualification"] = {k: check.get(k) for k in ("ok", "cases", "public", "regression", "failed", "unmeasured",
+                                                        "error")}
+        pin["qualified"] = bool(check.get("ok"))
+        if check.get("failed"):  # a confirmed failure on public or registry regression cases: never eligible again
+            registry.suspend(settings, key, sha, why=f"paired-run qualification failed on {check['failed'][:10]}",
+                             actor=f"paired {problem.slug}/{run_dir.name}")
+            pin["suspended"] = True
+            pin["token"] = registry.view(settings, key)["token"]
+    _write_once(run_dir / PIN, json.dumps(pin, indent=2, default=str).encode())
+    log(f"pin: incumbent {sha[:12]} ({pin.get('version')}): {pin.get('why')}; qualified {pin.get('qualified')}")
+    return pin
+
+
+# ------------------------------------------------------------------------------------------- budget
+
+
+def _limits(problem) -> list[int]:
+    return [c.time_limit for c in problem.public] or [60]
+
+
+def final_estimate(settings, problem, *, contenders: int = 5, measured: float | None = None) -> dict:
+    """Seconds the common comparison and C5 need, fixed before search: `contenders` solvers on the scored suites of
+    both tracks (their [data] knob counts) and the gates (public, a few regression and tiny cases), the repeat subset
+    `repeats` more times, then C5 of one winner natively and in Docker. A case costs its limit plus start-up, or
+    3 x `measured` seconds (the incumbent's slowest public run) plus start-up when that is smaller."""
+    data = settings.data or {}
+    workers = max(1, int(settings.run.get("workers", 2)))
+    limit = max(_limits(problem))
+    per = float(limit) + 5.0 if measured is None else min(float(limit), 3.0 * float(measured) + 2.0) + 5.0
+    n_val = 2 * max(int((data.get("suites") or {}).get("validation_min", 3)), len(data.get("validation") or []))
+    n_adv = 2 * max(int((data.get("suites") or {}).get("adversarial_min", 2)), len(data.get("adversarial_validation") or []))
+    gates = len(problem.public) + 2 * (int(data.get("tiny_cases", 4)) + 2)
+    policy = selection.Policy.from_settings(settings)
+    comparison = contenders * (n_val + n_adv + gates) * per / workers
+    repeats = contenders * policy.repeats * 2 * per / workers
+    retries = 0.25 * comparison
+    final = int((data.get("suites") or {}).get("final_min", 2)) + int((data.get("suites") or {}).get("final_typical", 1))
+    c5_cases = len(problem.public) + final + 4
+    c5 = c5_cases * per / workers + (c5_cases * (float(limit) + 30.0) if settings.run.get("docker", True) else 0.0)
+    reviews = 300.0
+    total = comparison + repeats + retries + c5 + reviews
+    return {"seconds": round(total, 1), "contenders": contenders, "scored_cases": n_val + n_adv, "gate_cases": gates,
+            "per_case_s": round(per, 1), "comparison_s": round(comparison, 1), "repeats_s": round(repeats, 1),
+            "retries_s": round(retries, 1), "c5_s": round(c5, 1), "reviews_s": reviews,
+            "docker": bool(settings.run.get("docker", True))}
+
+
+def declare_budget(settings, problem, pin: dict, run_dir: Path, *, started: float | None = None) -> dict:
+    """The problem's ONE declared budget for both tracks and both starting points (module docstring, step 2).
+    Writes budget.json (read-only) and returns it."""
+    cfg = settings.paired
+    started = time.time() if started is None else started
+    total = 60.0 * float(cfg.get("compute_minutes", 200))
+    measured = None
+    record = registry.record(settings, registry.key_of(problem, settings), pin["sha256"]) if pin.get("sha256") else None
+    seconds = (((record or {}).get("info") or {}).get("scores") or {}).get("public_seconds") or {}
+    values = [float(v) for v in seconds.values() if isinstance(v, (int, float))]
+    if values:
+        measured = max(values)
+    names = track_names(settings)
+    contenders = 2 * len(names) + (1 if pin.get("sha256") else 0)
+    estimate = final_estimate(settings, problem, contenders=contenders, measured=measured)
+    reserve = max(60.0 * float(cfg.get("final_minutes", 20)), estimate["seconds"])
+    window = total - reserve
+    share = float(cfg.get("calls_per_track", 1.0))
+    calls = {role: int(round(share * int(n))) for role, n in (settings.budget.get("calls") or {}).items()}
+    budget = {"declared": _now(), "problem": problem.slug, "experiment": pin["experiment"]["id"],
+              "compute_minutes": total / 60.0, "deadline": round(started + total, 3),
+              "tracks_deadline": round(started + window, 3), "reserve_s": round(reserve, 1),
+              "reserve_rule": "max(final_minutes, estimate of the common comparison, its repeats and C5 with Docker "
+                              "replay), fixed before any search",
+              "estimate": estimate, "incumbent_public_seconds": measured,
+              "tracks": {n: {"window_s": round(window, 1), "calls": calls, "starting_points": list(LINES)
+                             if pin.get("sha256") else ["fresh"]} for n in names},
+              "calls_total": {role: n * len(names) for role, n in calls.items()},
+              "short": window < 0.4 * total,
+              "per_line": "each track splits its search window, A3/A4 iterations and calls between its starting points; "
+                          "a line's unused share passes to the next; A4's share moves to A3 when A4 is not applicable"}
+    _write_once(Path(run_dir) / BUDGET, json.dumps(budget, indent=2).encode())
+    return budget
+
+
+def prepare(settings, problem, run_dir: Path, *, python: str, log=print) -> tuple[dict, dict]:
+    """Step 1 and 2: pin.json and budget.json in the run folder (both read-only)."""
+    started = time.time()
+    run_dir = Path(run_dir)
+    run_dir.mkdir(parents=True, exist_ok=True)
+    pin = pin_incumbent(settings, problem, run_dir, python=python, log=log)
+    budget = declare_budget(settings, problem, pin, run_dir, started=started)
+    log(f"budget: {budget['compute_minutes']:.0f} min for both tracks and starting points; {budget['reserve_s']:.0f} s "
+        f"reserved for the common comparison and C5 before search; tracks end by "
+        f"{time.strftime('%H:%M:%S', time.localtime(budget['tracks_deadline']))}")
+    return pin, budget
+
+
+def track_sets(name: str, run_dir: Path, budget: dict) -> list[str]:
+    """--set items of a paired track's coordinator processes."""
+    items = [f"run.track={name}", f"run.paired={Path(run_dir).resolve() / PIN}",
+             f"run.deadline_at={budget['tracks_deadline']}", "tracks.cross_reviewer=opposite"]
+    calls = (budget.get("tracks") or {}).get(name, {}).get("calls") or {}
+    items += [f"budget.calls.{role}={n}" for role, n in calls.items()]
+    return items
+
+
+# ------------------------------------------------------------------------------------------- finalize
+
+
+def _independence(binding: dict, pair: dict, author_family: str | None) -> str | None:
+    reviewer = list(binding.get("reviewer_models_used") or [])
+    authors = list(binding.get("author_models_used") or [])
+    if not reviewer:
+        return "no reviewer model answered (missing independent review)"
+    allowed = list(pair.values())
+    outside = sorted({m for m in reviewer + authors if not any(m == a or m.startswith(a + "-") for a in allowed)})
+    if outside:
+        return f"model(s) {outside} outside the pinned pair answered (a separate experiment)"
+    r_fam = {config.family(m) for m in reviewer}
+    a_fam = {config.family(m) for m in authors} or ({author_family} if author_family else set())
+    if r_fam & a_fam:
+        return f"self-review: reviewer {reviewer} shares the authors' model family"
+    return None
+
+
+def check_nominee(track_dir: Path, nominee: dict, *, pin: dict, settings, track_rec: dict) -> list[str]:
+    """Why a track's nominee cannot enter the common comparison (empty: it can): its bytes, its review (PASS, bound
+    to these bytes, independent), the experiment, the audit of its track's A5 tests, its A4 module."""
+    reasons = []
+    path = Path(track_dir) / str(nominee.get("path") or "")
+    try:
+        cand = Candidate.from_dict(json.loads(path.read_text()))
+    except (OSError, ValueError, TypeError):
+        return [f"candidate file {nominee.get('path')} unreadable"]
+    sha = releases.sha256(engine.compose(cand.solver, cand.strengthening))
+    if sha != nominee.get("sha256") or cand.id != nominee.get("id"):
+        reasons.append("its bytes changed since the nomination")
+    if (nominee.get("experiment") or track_rec.get("experiment")) != pin["experiment"]["id"]:
+        reasons.append(f"nominated under experiment {nominee.get('experiment')}, not {pin['experiment']['id']}")
+    record = Path(track_dir) / str(nominee.get("review_record") or "")
+    review = _read(record, None)
+    binding = _read(record.with_name(record.stem + ".binding.json"), None) if nominee.get("review_record") else None
+    if not review or not binding:
+        reasons.append("its review record or binding is missing (no independent review)")
+    else:
+        if binding.get("decision") != PASS or review.get("decision") != PASS:
+            reasons.append(f"its review is {binding.get('decision') or review.get('decision')}, not PASS")
+        if binding.get("subject") != cand.id:
+            reasons.append(f"its review is bound to {binding.get('subject')}, not {cand.id}")
+        if binding.get("artifact_sha256") and binding["artifact_sha256"] != sha:
+            reasons.append("its review is bound to other bytes")
+        authors = settings.models("a1")
+        why = _independence(binding, pin["experiment"]["pair"], config.family(authors[0]) if authors else None)
+        if why:
+            reasons.append(why)
+    mode = str(settings.paired.get("audit", AUDIT_DEFAULT)).lower()
+    audit = track_rec.get("audit") or {}
+    if mode in ("hold", "hold-missing") and audit.get("decision") not in (PASS, "REVISE"):
+        reasons.append(f"the audit of its track's A5 tests is missing ({audit.get('decision') or 'not run'})")
+    elif mode == "hold" and audit.get("decision") == "REVISE":
+        reasons.append(f"the opposite-model audit confirmed {audit.get('confirmed')} defect(s) in its track's A5 tests, "
+                       "not corrected: held until A5's tests are corrected"
+                       + (f" ({(audit.get('correction') or {}).get('why')})" if audit.get("correction") else ""))
+    if cand.strengthening and nominee.get("module"):
+        from fora.types import Strengthening
+
+        admitted = False
+        for found in sorted((Path(track_dir) / nominee["module"]).glob("module-*.json")):
+            try:
+                module = Strengthening(**json.loads(found.read_text()))
+            except (OSError, ValueError, TypeError):
+                continue
+            admitted |= module.code.strip() == cand.strengthening.strip() and module.admitted()
+        if not admitted:
+            reasons.append("its strengthening is not an admitted module of its line")
+    return reasons
+
+
+def _dev_seconds(track_dir: Path, cand_id: str) -> float | None:
+    """The slowest measured development run of a candidate in its track (seconds), for the time check."""
+    found = []
+    for path in (Path(track_dir) / "solutions" / cand_id).glob("*.json"):
+        if path.name == "candidate.json":
+            continue
+        data = _read(path, {})
+        for row in (data or {}).get("results") or []:
+            if isinstance(row, dict) and row.get("status") == "ok" and isinstance(row.get("seconds"), (int, float)):
+                found.append(float(row["seconds"]))
+    return max(found) if found else None
+
+
+def _draw(problem, kit: Kit, tctx: Context, kind: str, state: dict) -> tuple[list[Case], dict]:
+    """A fresh draw from a track's A5 generator for `kind` (no model call: the generator was written before search)."""
+    from fora.agents import a5_checker as a5
+
+    draw = int(((state.get("suites") or {}).get("draws") or {}).get(kind, 0)) + 100
+    try:
+        return a5.draw_suite(problem, kit, tctx, kind, draw=draw, write=False)
+    except Exception as error:  # noqa: BLE001
+        return [], {"error": f"{type(error).__name__}: {error}"}
+
+
+def answered_models(folder: Path) -> dict[str, dict[str, int]]:
+    """Requested model -> {model that answered: calls}, from every calls*.jsonl below a folder."""
+    out: dict[str, dict[str, int]] = {}
+    for path in sorted(Path(folder).rglob("calls*.jsonl")):
+        with path.open(errors="replace") as handle:
+            for line in handle:
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(row, dict) or "error" in row or not row.get("model"):
+                    continue
+                answered = str(row.get("answered") or row["model"])
+                bucket = out.setdefault(str(row["model"]), {})
+                bucket[answered] = bucket.get(answered, 0) + 1
+    return out
+
+
+def _calls_by_role(folder: Path) -> dict[str, int]:
+    out: dict[str, int] = {}
+    for path in sorted(Path(folder).rglob("calls*.jsonl")):
+        with path.open(errors="replace") as handle:
+            for line in handle:
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(row, dict) and "error" not in row and row.get("role"):
+                    role = str(row["role"]).split(":")[0]
+                    out[role] = out.get(role, 0) + 1
+    return out
+
+
+def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = None, log=print,
+             root: Path | None = None) -> dict:
+    """The common comparison of a paired run (module docstring, step 4). Returns the record (also paired.json)."""
+    from fora import coordinator, tracks
+
+    run_dir = Path(run_dir)
+    overrides = coordinator.parse_sets(sets)
+    overrides.setdefault("tracks", {})["cross_reviewer"] = "opposite"
+    base = tracks._load(overrides, None, root)
+    names = track_names(base)
+    pin = _read(run_dir / PIN, None)
+    budget = _read(run_dir / BUDGET, None)
+    if not pin or not budget:
+        raise SystemExit(f"{run_dir}: no {PIN} / {BUDGET}: not a paired run (fora.paired prepare makes them)")
+    folder = run_dir / FINAL
+    folder.mkdir(parents=True, exist_ok=True)
+    if (folder / RECORD).is_file():  # a repeated finalize keeps the earlier record
+        n = 1
+        while (folder / f"{RECORD[:-5]}-{n}.json").exists():
+            n += 1
+        (folder / RECORD).rename(folder / f"{RECORD[:-5]}-{n}.json")
+    started = time.time()
+    deadline = float(budget["deadline"])
+    pair = pin["experiment"]["pair"]
+    paired_overrides = {**overrides, "run": {**overrides.get("run", {}), "paired": str((run_dir / PIN).resolve())}}
+    settings = {n: tracks._load(paired_overrides, n, root) for n in names}
+    record: dict = {"problem": problem.slug, "run": run_dir.name, "time": round(started, 3),
+                    "experiment": pin["experiment"], "cross_reviewer": "opposite", "historical": [],
+                    "pin": {k: pin.get(k) for k in ("sha256", "version", "editable", "loader", "qualified", "token",
+                                                    "why", "suspended")},
+                    "tracks": {}, "shortlist": [], "held": [], "duplicates": [], "control": None, "reductions": [],
+                    "evidence": {}, "decision": None}
+
+    def save() -> None:
+        (folder / RECORD).write_text(json.dumps(record, indent=2, default=str))
+
+    # 1. Both tracks closed: their nominees, audits, lines and the models that answered.
+    states, kits = {}, {}
+    for n in names:
+        track_dir = run_dir / n
+        state = coordinator.load_state(track_dir)
+        states[n] = state
+        rec = state.get("paired") or {}
+        kit_file = track_dir / coordinator.KIT
+        kits[n] = Kit.from_dict(json.loads(kit_file.read_text())) if kit_file.is_file() else None
+        record["tracks"][n] = {
+            "status": state.get("status") or "missing", "closed": rec.get("closed"), "experiment": rec.get("experiment"),
+            "authors": settings[n].models("a1"), "a5": settings[n].models("a5"), "audit": rec.get("audit"),
+            "lines": {tag: {"why": (line or {}).get("why"), "nominee": ((line or {}).get("nominee") or {}).get("id"),
+                            "variants": [{k: v.get(k) for k in ("variant", "candidate", "score", "skipped", "decision")}
+                                         for v in (line or {}).get("variants") or []],
+                            "budget": (line or {}).get("budget")}
+                      for tag, line in (rec.get("lines") or {}).items()},
+            "nominees": [{k: x.get(k) for k in ("id", "line", "variant", "sha256", "review_record", "why")}
+                         for x in rec.get("nominees") or []],
+            "answered": answered_models(track_dir), "unresolved": state.get("unresolved") or []}
+        if not rec.get("closed"):
+            record["tracks"][n]["note"] = "the track did not close its shortlist (ended early): its nominees so far count"
+    save()
+
+    # 2. Shortlist: checks, exact-hash deduplication, the unchanged incumbent once as the control.
+    candidates: dict[str, dict] = {}
+    seen: dict[str, str] = {}
+    pinned_ok = bool(pin.get("sha256")) and Path(str(pin.get("path") or "")).is_file() and \
+        releases.sha256(Path(pin["path"]).read_bytes()) == pin["sha256"]
+    key = registry.key_of(problem, base)
+    view = registry.view(base, key)
+    for n in names:
+        rec = states[n].get("paired") or {}
+        for nominee in rec.get("nominees") or []:
+            label = f"{short(n)}/{nominee.get('line')}"
+            reasons = check_nominee(run_dir / n, nominee, pin=pin, settings=settings[n], track_rec=rec)
+            audit = rec.get("audit") or {}
+            entry = {"name": label, "track": n, "line": nominee.get("line"), "variant": nominee.get("variant"),
+                     "candidate": nominee.get("id"), "sha256": nominee.get("sha256"), "origin": nominee.get("origin"),
+                     "review_record": nominee.get("review_record"), "development": nominee.get("development"),
+                     "tests_audit": {"decision": audit.get("decision"), "confirmed": audit.get("confirmed"),
+                                     "record": audit.get("record")}}
+            if reasons:
+                record["held"].append(entry | {"why": reasons})
+                continue
+            sha = nominee["sha256"]
+            if pinned_ok and sha == pin["sha256"]:
+                record["duplicates"].append(entry | {"same_as": CONTROL})
+                continue
+            if sha in seen:
+                record["duplicates"].append(entry | {"same_as": seen[sha]})
+                continue
+            seen[sha] = label
+            candidates[label] = entry
+    control = None
+    if pinned_ok:
+        if pin["sha256"] in view["suspended"]:
+            record["control_why"] = f"the pinned incumbent was suspended: {view['suspended'][pin['sha256']].get('why')}"
+        elif not pin.get("editable") and not pin.get("qualified"):
+            record["control_why"] = "a legacy release without editable source that did not qualify as a replay control"
+        else:
+            control = {"name": CONTROL, "sha256": pin["sha256"], "version": pin.get("version"),
+                       "text": Path(pin["path"]).read_text()}
+            record["control"] = {k: v for k, v in control.items() if k != "text"}
+    elif pin.get("sha256"):
+        record["control_why"] = "the pinned copy is missing or changed"
+    record["shortlist"] = list(candidates.values())
+    # Amendment section 1: every ELIGIBLE historical version of the problem (the registry's eligible hashes other than
+    # the incumbent; suspended ones never) joins the same comparison on the same fresh frozen suites, deduplicated by
+    # exact hash. One may win and be re-published through the registry.
+    historical: dict[str, dict] = {}
+    taken = {e["sha256"] for e in candidates.values()} | ({pin["sha256"]} if control else set())
+    for sha, info in registry.eligible(base, key):
+        if sha in view["suspended"]:
+            continue
+        if sha in taken:
+            record["historical"].append({"sha256": sha, "duplicate": True})
+            continue
+        try:
+            text = registry.solver_bytes(base, key, sha).decode()
+        except (OSError, UnicodeDecodeError, registry.Refused) as error:
+            record["historical"].append({"sha256": sha, "skipped": f"{type(error).__name__}: {error}"})
+            continue
+        meta = (registry.record(base, key, sha) or {}).get("info") or {}
+        name = f"hist/{sha[:12]}"
+        taken.add(sha)
+        historical[name] = {"name": name, "sha256": sha, "text": text, "version": meta.get("ledger_version")
+                            or meta.get("version"), "candidate": meta.get("candidate"), "origin": meta.get("origin"),
+                            "run": meta.get("run"), "eligible_since": (info or {}).get("since"),
+                            "why": (info or {}).get("why")}
+        record["historical"].append({k: v for k, v in historical[name].items() if k != "text"})
+    save()
+
+    # 3. Time: what the comparison and C5 need now (measured development times) against the time left; reduce the
+    #    shortlist by development evidence before any validation case runs. Cases are never dropped.
+    workers = max(1, int(base.run.get("workers", 2)))
+    texts: dict[str, str] = {}
+    for label, entry in candidates.items():
+        cand = Candidate.from_dict(json.loads((run_dir / entry["track"] / "solutions" / entry["candidate"] /
+                                               "candidate.json").read_text()))
+        texts[label] = engine.compose(cand.solver, cand.strengthening)
+        entry["_cand"] = cand
+        entry["dev_seconds"] = _dev_seconds(run_dir / entry["track"], entry["candidate"])
+    if control is not None:
+        texts[CONTROL] = control["text"]
+    for name, entry in historical.items():
+        texts[name] = entry["text"]
+
+    # 4. The scored suites both tracks' A5 froze before search, opened now; a missing or used one is drawn fresh.
+    ctx = Context(run_dir=folder, settings=base, python=python, budget=Budget({"a5": 0}, deadline), log=log,
+                  workers=workers)
+    run = coordinator._Run(problem, ctx, state=coordinator.load_state(folder) or coordinator.new_state(problem.slug, FINAL))
+    store = run.suite_store
+    scored: list[Case] = []
+    names_taken: set[str] = set()
+    record["evidence"]["suites"] = []
+    for n in names:
+        run_key = f"{problem.slug}/{run_dir.name}/{n}"
+        for kind in suites.SCORED_KINDS:
+            found = store.available(kind, run=run_key, track=n)
+            source = "frozen before search"
+            if found is None and kits.get(n) is not None:
+                tctx = Context(run_dir=run_dir / n, settings=settings[n], python=python, budget=Budget({"a5": 0}, deadline),
+                               log=log, workers=workers)
+                drawn, info = _draw(problem, kits[n], tctx, kind, states[n])
+                members = run.freeze_suite(kind, drawn, info, purpose="the paired run's common comparison") if drawn else []
+                found = (store.suite(members[0].expected["suite_id"]), members) if members else None
+                source = "drawn fresh at finalize (no unexposed suite of the track)"
+            if found is None:
+                record["evidence"]["suites"].append({"track": n, "kind": kind, "suite": None, "why": "none available"})
+                continue
+            suite, cases = found
+            kept = [c for c in cases if c.name not in names_taken]
+            names_taken |= {c.name for c in kept}
+            scored += kept
+            record["evidence"]["suites"].append({"track": n, "kind": kind, "suite": suite["id"], "cases": len(kept),
+                                                 "source": source, "generator": (suite.get("generator") or {}).get("version")})
+    gates: list[Case] = list(problem.public)
+    for n in names:
+        kit = kits.get(n)
+        if kit is None:
+            continue
+        for c in [*kit.tiny, *[r for r in kit.regression if (r.expected or {}).get("feasible") is not False]]:
+            gates.append(Case(f"{short(n).lower()}-{c.name}", c.path, c.time_limit, c.kind, c.reference, c.expected))
+    gates += [Case(f"reg-{c.name}", c.path, c.time_limit, REGRESSION, None, c.expected)
+              for c in registry.regression_cases(base, key)]
+    cases = run.labelled([*gates, *scored])
+    sealed = {c.name for c in scored}
+    record["evidence"]["cases"] = {"scored": {VALIDATION: sum(c.kind == VALIDATION for c in cases),
+                                              ADV_VALIDATION: sum(c.kind == ADV_VALIDATION for c in cases)},
+                                   "gates": sum(c.kind not in suites.SCORED_KINDS for c in cases)}
+    policy = selection.Policy.from_settings(base)
+    plan = selection.plan(cases, policy)
+    limit = max(_limits(problem))
+
+    def need(labels: list[str]) -> float:
+        total = 0.0
+        for label in labels:
+            seconds = candidates[label].get("dev_seconds") if label in candidates else budget.get("incumbent_public_seconds")
+            per = float(limit) + 5.0 if seconds is None else min(float(limit), 1.5 * float(seconds) + 2.0) + 5.0
+            total += (len(cases) + policy.repeats * len(plan["repeat"])) * per / workers
+        c5 = (len(problem.public) + 6) * (float(limit) + 5.0) / workers
+        if base.run.get("docker", True):
+            c5 += (len(problem.public) + 6) * (float(limit) + 30.0)
+        return total * (1 + 0.25 * policy.retries) + c5 + 180.0
+
+    def development(label: str) -> tuple:
+        dev = candidates[label].get("development") or {}
+        return (dev.get("gain") if isinstance(dev.get("gain"), (int, float)) else -1.0, dev.get("margin") or 0.0)
+
+    order = sorted(candidates, key=development, reverse=True)
+    contenders = ([CONTROL] if control else []) + order + list(historical)  # historical versions are never dropped
+    while len(order) > 1 and need(contenders) > deadline - time.time():
+        dropped = order.pop()
+        record["reductions"].append({"dropped": dropped, "why": f"{need(contenders):.0f} s needed, "
+                                     f"{deadline - time.time():.0f} s left: the lowest development evidence "
+                                     f"(gain {development(dropped)[0]}) leaves before validation opens"})
+        contenders.remove(dropped)
+    save()
+
+    # 5. ONE comparison under fora.selection (the control is the incumbent; without one, the no-incumbent rule).
+    def measure(name: str, batch: list[Case], label: str, seed: int | None):
+        text = engine.seeded(texts[name], seed) if seed is not None else texts[name]
+        report = engine.evaluate(text, batch, slug=problem.slug, python=python, checker=problem.checker, workers=workers,
+                                 keep=folder / "runs" / name.replace("/", "-") / label)
+        run.exposed(batch, report, label=f"paired-{name}-{label}", candidate=(candidates.get(name) or {}).get("candidate")
+                    or (historical.get(name) or {}).get("candidate") or pin.get("candidate_id") or name)
+        return report
+
+    record["contenders"] = contenders
+    decision = selection.head_to_head(contenders, cases, measure, incumbent=CONTROL if control else None,
+                                      direction=problem.direction, policy=policy, sealed=sealed,
+                                      seeded={n: selection.takes_seed(texts[n]) for n in contenders},
+                                      label="paired") if contenders else {
+        "outcome": selection.UNRESOLVED, "winner": None, "ranking": [], "rows": {}, "why": "no contender",
+        "suspend": None, "plan": plan, "runs": {}, "profiles": {}, "blockers": {}, "incumbent_failures": []}
+    if decision.get("suspend") and control is not None:
+        failing = [c for c in cases if c.name in decision["incumbent_failures"]]
+        run.suspend_hash(pin["sha256"], "confirmed feasibility failure in the paired run's common comparison on "
+                         f"{selection.alias(decision['incumbent_failures'], sealed)}", witnesses=failing,
+                         candidate=pin.get("candidate_id"))
+    shas = {n: releases.sha256(texts[n]) for n in contenders}
+    run.record_decision(decision, kind="paired", contenders=shas, incumbent=CONTROL if control else None, cases=cases,
+                        extra={"run": f"{problem.slug}/{run_dir.name}", "experiment": pin["experiment"]["id"],
+                               "shortlist": [c for c in contenders if c != CONTROL and c not in historical],
+                               "historical": [historical[n]["sha256"] for n in contenders if n in historical]})
+    run.sync_decisions()  # the suites retire with this decision (one comparison per suite)
+    failing_scored = sorted({r.case for reps in (decision.get("runs") or {}).values() for rep in reps for r in rep.results
+                             if r.case in sealed and r.measured and not r.ok})
+    for entry in record["evidence"]["suites"]:  # failures are disclosed only now, after the decision
+        if entry.get("suite") and failing_scored:
+            members = {row["name"] for row in (store.suite(entry["suite"]) or {}).get("cases") or []}
+            store.disclose(entry["suite"], sorted(members & set(failing_scored)))
+    record["disclosed_after_decision"] = len(failing_scored)
+    profiles = decision.get("profiles") or {}
+    record["head_to_head"] = [{"name": n, "sha256": shas[n], **{k: (profiles.get(n) or {}).get(k) for k in (
+        "Q", "V", "A", "worst", "margin", "noise", "failures", "timeouts", "unmeasured")},
+        "blockers": (decision.get("blockers") or {}).get(n), "verdict": ((decision.get("rows") or {}).get(n) or {}).get("why")}
+        for n in contenders]
+    record["outcome"] = {k: decision.get(k) for k in ("outcome", "winner", "ranking", "why", "suspend")}
+    record["policy"] = policy.record() | {"repeat_cases": selection.alias([c.name for c in plan["repeat"]], sealed),
+                                          "excluded": plan["excluded"]}
+    save()
+
+    # 6. C5 on the one winner and publication through the registry, atomic against the pinned token.
+    winner = decision.get("winner") if decision.get("outcome") in (selection.PROMOTE, selection.FIRST) else None
+    if winner == CONTROL:
+        winner = None
+    release_record = None
+    if winner is not None and winner in historical:  # an earlier eligible version won: re-published (rechecked)
+        record["decision"] = _republish(problem, base, key, historical[winner], decision, pin, kits, python=python,
+                                        workers=workers, folder=folder, log=log, overrides=paired_overrides, root=root,
+                                        deadline=deadline, control=control)
+        record["release"] = record["decision"].get("c5")
+        winner = None
+    if winner is not None:
+        entry = candidates[winner]
+        expected_token = pin["token"]
+        if decision.get("suspend"):
+            expected_token = registry.view(base, key)["token"]  # our own suspension moved it by one step
+        now_token = registry.view(base, key)["token"]
+        if now_token != expected_token:
+            record["decision"] = {"released": None, "outcome": "hold",
+                                  "why": f"the registry changed since the pin ({pin['token']} -> {now_token}): a "
+                                         "concurrent update requires a new comparison"}
+        else:
+            release_record = _c5(problem, run_dir, folder, entry, decision, pin, kits, overrides=paired_overrides,
+                                 root=root, python=python, log=log, deadline=deadline, control=control)
+            record["release"] = release_record
+            if release_record.get("passed") and release_record.get("published"):
+                record["decision"] = {"released": winner, "candidate": entry["candidate"], "sha256": entry["sha256"],
+                                      "track": entry["track"], "line": entry["line"], "variant": entry["variant"],
+                                      "version": release_record.get("version"), "why": decision.get("why")}
+            else:
+                record["decision"] = {"released": None, "outcome": release_record.get("outcome") or "block",
+                                      "why": f"the frozen winner {winner} did not pass C5: "
+                                             f"{str(release_record.get('why'))[:400]}"
+                                             + ("; the incumbent stays" if control and not decision.get("suspend") else "")}
+    if record["decision"] is None:
+        outcome = decision.get("outcome")
+        if outcome == selection.HOLD:
+            why = f"decision held: {decision.get('why')}"
+        elif outcome == selection.KEEP:
+            why = f"the incumbent {pin.get('version')} stays: {decision.get('why')}"
+        else:
+            why = f"no eligible solver: {decision.get('why')}"
+            if not control:
+                run.fallback(why)
+        record["decision"] = {"released": None, "outcome": outcome, "kept": pin.get("version") if control and
+                              outcome in (selection.KEEP, selection.HOLD) else None, "why": why}
+
+    # 6b. Decision 3: never unresolved. When nothing is eligible now, the best available solver is designated as the
+    #     problem's fallback: the decision's own fallback ranking when it made one, else every contender, every
+    #     track's candidates and the registry's records, ranked by the fallback criteria (public, blocking, Q).
+    if registry.view(base, key)["incumbent"] is None:
+        extra = [{"name": n, "sha256": releases.sha256(texts[n]), "text": texts[n],
+                  "candidate": (candidates.get(n) or historical.get(n) or {}).get("candidate"),
+                  "origin": (candidates.get(n) or historical.get(n) or {}).get("origin"),
+                  "source": "paired contender", **({"_cand": candidates[n]["_cand"]} if n in candidates else {})}
+                 for n in contenders]
+        pool = run.external_pool([run_dir / n for n in names], extra=extra)
+        why = f"paired run {run_dir.name}: no eligible solver after the common comparison ({record['decision'].get('why')})"
+        ranked = decision.get("fallback") if decision.get("outcome") == selection.FALLBACK else None
+        chosen = run.chain(pool, why[:600], ranked=ranked)
+        record["fallback"] = {k: chosen.get(k) for k in ("tier", "sha256", "name", "source", "candidate", "unresolved",
+                                                         "ranking", "why", "registry", "registry_error")}
+        if chosen.get("tier"):
+            record["decision"]["fallback"] = {"tier": chosen["tier"], "sha256": chosen["sha256"], "name": chosen["name"]}
+
+    # 7. The declared budget against what was used: calls per role and track, time, unused and reassigned compute.
+    record["answered_final"] = answered_models(folder)
+    record["budget"] = account(run_dir, names, budget, states, started=started)
+    record["seconds"] = round(time.time() - started, 1)
+    save()
+    log(f"paired: {record['decision'].get('released') and 'released ' + record['decision']['released'] or record['decision']['why']}")
+    return record
+
+
+def _republish(problem, base, key: dict, entry: dict, decision: dict, pin: dict, kits: dict, *, python: str,
+               workers: int, folder: Path, log, overrides: dict, root, deadline: float, control: dict | None) -> dict:
+    """An earlier ELIGIBLE version won the common comparison (amendment section 1): a winner like any other
+    (section 5). Its EXACT bytes go through C5 (coordinator.historical_release: all public cases, the required
+    regressions of both kits and the registry's suite, a fresh final suite bound to these bytes, natively and in
+    Docker; A5 of the first track with a kit reviews) and are re-published through the registry atomically against
+    the token pinned at run start (after our own suspension of a failing control). A C5 failure keeps the eligible
+    incumbent; no runner-up is ranked on the opened suite."""
+    from fora import coordinator, feasibility, tracks
+
+    expected = registry.view(base, key)["token"] if decision.get("suspend") else pin["token"]
+    now = registry.view(base, key)["token"]
+    if now != expected:
+        return {"released": None, "outcome": "hold", "why": f"the registry changed since the pin ({pin['token']} -> "
+                f"{now}): a concurrent update requires a new comparison"}
+    names = [n for n in kits if kits[n] is not None]
+    if not names:
+        return {"released": None, "outcome": "hold", "why": f"no A5 kit to verify the historical winner {entry['name']}"}
+    n = names[0]
+    extra = [c for m in names[1:] for c in kits[m].regression if feasibility.known_feasible(c)]
+    final_overrides = {**overrides, "run": {**overrides.get("run", {}), "paired_final": True}}
+    rsettings = tracks._load(final_overrides, n, root)
+    rsettings.extra = dict(rsettings.extra, track=None)  # the coordinator's final step: the shared registry
+    why = f"{entry['name']}: {decision['outcome']} under the comparison rule: {decision.get('why')}"
+    result = coordinator.historical_release(
+        problem, rsettings, folder / "historical" / entry["sha256"][:12], entry, kit=kits[n], formulation=None,
+        python=python, log=log, workers=workers, deadline=deadline, token=expected,
+        anchor=pin["sha256"] if control is not None and decision.get("outcome") == selection.PROMOTE else None,
+        why=why, extra_regression=extra, a5_calls=int(rsettings.tracks.get("cross_calls", 6)))
+    out = {"historical": True, "sha256": entry["sha256"], "c5": {k: result.get(k) for k in (
+        "passed", "outcome", "review", "gate", "hold", "docker", "final_stress", "public")}}
+    if result.get("passed") and result.get("published"):
+        log(f"paired: re-published the historical version {entry['sha256'][:12]} as {result.get('version')} after C5")
+        return out | {"released": entry["name"], "version": result.get("version"), "why": decision.get("why")}
+    return out | {"released": None, "outcome": result.get("outcome") or "block",
+                  "why": f"the historical winner {entry['name']} did not pass C5: "
+                         f"{str(result.get('why_kept') or result.get('why'))[:400]}"
+                         + ("; the incumbent stays" if control and not decision.get("suspend") else "")}
+
+
+def _c5(problem, run_dir: Path, folder: Path, entry: dict, decision: dict, pin: dict, kits: dict, *, overrides: dict,
+        root, python: str, log, deadline: float, control: dict | None) -> dict:
+    """C5 of the one frozen winner (fora.coordinator._Run.release) under its track's model map: its A5, the model
+    opposite its authors, reviews; a fresh final suite bound to it; Docker replay; then the registry."""
+    from fora import coordinator, tracks
+
+    n = entry["track"]
+    cand: Candidate = entry["_cand"]
+    kit = kits.get(n)
+    if kit is not None:
+        (folder / "a5_private").mkdir(parents=True, exist_ok=True)
+        (folder / coordinator.KIT).write_text(json.dumps(kit.to_dict(), indent=2))
+        seed_file = folder / "a5_private" / "state.json"
+        state_seed = _read(seed_file, {}) or {}
+        state_seed.setdefault("seed", int(releases.sha256(f"{problem.slug}/{run_dir}/final/{time.time()}")[:8], 16) % 1_000_000)
+        seed_file.write_text(json.dumps(state_seed))
+        for sub in ("suites",):  # A5's suite generators (the typical case of the final suite)
+            source = run_dir / n / "a5_private" / sub
+            if source.is_dir() and not (folder / "a5_private" / sub).exists():
+                import shutil
+
+                shutil.copytree(source, folder / "a5_private" / sub, ignore=shutil.ignore_patterns("draw-*", "final-*"))
+    formulation = run_dir / n / coordinator.FORMULATION
+    line = ((coordinator.load_state(run_dir / n).get("paired") or {}).get("lines") or {}).get(entry["line"]) or {}
+    if entry["line"] == "incumbent" and not line.get("migrated") and pin.get("formulation"):
+        formulation = Path(pin["formulation"])  # the incumbent copy's own reviewed formulation, recovered at the pin
+    if formulation.is_file():
+        (folder / coordinator.FORMULATION).write_text(formulation.read_text())
+    # the nominee's independent review (C2/C3/C4 in its track) travels with the bytes into the registry record
+    shown = []
+    source = run_dir / n / str(entry.get("review_record") or "")
+    if entry.get("review_record") and source.is_file():
+        (folder / "reviews").mkdir(parents=True, exist_ok=True)
+        stem = f"{short(n)}-{entry['line']}-{source.stem}"
+        (folder / "reviews" / f"{stem}.json").write_text(source.read_text())
+        binding = source.with_name(source.stem + ".binding.json")
+        if binding.is_file():
+            (folder / "reviews" / f"{stem}.binding.json").write_text(binding.read_text())
+        shown.append(f"reviews/{stem}.json")
+    final_overrides = {**overrides, "run": {**overrides.get("run", {}), "paired_final": True}}
+    rsettings = tracks._load(final_overrides, n, root)
+    rsettings.extra = dict(rsettings.extra, track=None)  # the coordinator's final step: the shared registry
+    cfg = rsettings.tracks
+    rctx = Context(run_dir=folder, settings=rsettings, python=python, workers=int(rsettings.run.get("workers", 2)),
+                   log=log, budget=Budget({"a5": int(cfg.get("cross_calls", 6))}, max(deadline, time.time() + 600)))
+    state = coordinator.load_state(folder) or coordinator.new_state(problem.slug, FINAL)
+    state["phase"] = FINAL
+    why = f"{entry['name']}: {decision['outcome']} under the comparison rule: {decision.get('why')}"
+    rrun = coordinator._Run(problem, rctx, state)
+    state["incumbent"] = rrun.entry(cand, verified=True, released=False, checkpoint="paired", why=why, track=n,
+                                    line=entry["line"], variant=entry["variant"])
+    for record in shown:
+        state.setdefault("history", []).append({"time": _now(), "phase": FINAL, "stage": "paired", "event": "nominee review",
+                                                "subject": cand.id, "record": record})
+    coordinator.save_state(folder, state)
+    if control is not None and decision.get("outcome") == selection.PROMOTE:
+        rrun.anchor = (CONTROL, pin.get("candidate_id"), pin["sha256"])
+        rrun.comparison = {"winner": cand.id}
+        rrun.decision = {"outcome": selection.PROMOTE}
+        rrun.winner_why = why
+    result = rrun.release(grace=True)
+    return {k: v for k, v in result.items() if not k.endswith("_obj")}
+
+
+def account(run_dir: Path, names: list[str], budget: dict, states: dict, *, started: float) -> dict:
+    """Declared against used: calls per role and track (and the final step), wall clock, unused and reassigned."""
+    out: dict = {"declared": {k: budget.get(k) for k in ("compute_minutes", "reserve_s", "deadline", "tracks_deadline",
+                                                           "calls_total")}, "tracks": {}}
+    for n in names:
+        rec = (states.get(n) or {}).get("paired") or {}
+        declared = (budget.get("tracks") or {}).get(n, {}).get("calls") or {}
+        used = _calls_by_role(Path(run_dir) / n)
+        lines = rec.get("lines") or {}
+        reassigned = {tag: (line or {}).get("budget", {}).get("reassigned") for tag, line in lines.items()
+                      if ((line or {}).get("budget") or {}).get("reassigned")}
+        spare = [d for d in (states.get(n) or {}).get("search_decisions") or [] if d.get("spare")]
+        clock = (states.get(n) or {}).get("clock") or {}
+        out["tracks"][n] = {"calls_declared": declared, "calls_used": used,
+                            "calls_unused": {r: max(0, int(v) - used.get(r, 0)) for r, v in declared.items()},
+                            "seconds_spent": clock.get("spent_s"), "closed": rec.get("closed"),
+                            "line_budgets": {tag: (line or {}).get("budget") for tag, line in lines.items()},
+                            "reassigned": reassigned,
+                            "spare_to_selection": [{k: d.get(k) for k in ("line", "why")} for d in spare]}
+    out["final_calls"] = _calls_by_role(Path(run_dir) / FINAL)
+    closed = [out["tracks"][n]["closed"] for n in names if out["tracks"][n]["closed"]]
+    out["tracks_closed_at"] = max(closed) if closed else None
+    out["tracks_unused_s"] = round(float(budget["tracks_deadline"]) - max(closed), 1) if closed else None
+    out["final_started"] = round(started, 3)
+    out["final_used_s"] = round(time.time() - started, 1)
+    out["unused_s"] = round(float(budget["deadline"]) - time.time(), 1)
+    out["reserve_used_share"] = round((time.time() - started) / max(1.0, float(budget["reserve_s"])), 3)
+    return out
+
+
+# ------------------------------------------------------------------------------------------- runner
+
+
+def _run_finalize_process(slug: str, run_id: str, *, root: Path, python: str, data: str | None, sets: list[str],
+                          out: Path, timeout: float) -> int:
+    """`python -m fora.paired finalize` for one problem, output prefixed and saved, killed after `timeout`."""
+    from fora import run as runner
+
+    command = [sys.executable, "-m", "fora.paired", "finalize", slug, "--run-id", run_id, "--python", python]
+    if data:
+        command += ["--data", data]
+    for item in sets:
+        command += ["--set", item]
+    out.parent.mkdir(parents=True, exist_ok=True)
+    prefix = f"[{slug}]"
+    with out.open("a") as saved, subprocess.Popen(command, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                                  text=True, errors="replace", bufsize=1, start_new_session=True,
+                                                  env=dict(os.environ, PYTHONUNBUFFERED="1")) as process:
+        timer = threading.Timer(timeout, lambda: runner._kill_coordinator(process, out.parent))
+        timer.daemon = True
+        timer.start()
+        with runner._live_lock:
+            runner._live[process.pid] = (process, out.parent)
+        try:
+            assert process.stdout is not None
+            for line in process.stdout:
+                line = line.rstrip("\n")
+                shown = line if line.startswith(prefix) else f"{prefix} {line}"
+                runner._say(shown)
+                saved.write(shown + "\n")
+                saved.flush()
+            code = process.wait()
+        finally:
+            timer.cancel()
+            with runner._live_lock:
+                runner._live.pop(process.pid, None)
+    runner._say(f"{prefix} paired finalize exited with code {code}")
+    return code
+
+
+def run_all(slugs: list[str], *, root: Path, settings, python: str, data: str | None, sets: list[str],
+            concurrency: int, stamp: str, run_id: str | None = None) -> dict:
+    """fora.run --paired: per problem prepare (pin and budget), then both tracks (each its baseline then its improve
+    phase, one coordinator process per phase, no barrier between problems), then finalize as soon as both tracks of
+    that problem have closed. Returns the summary."""
+    from fora import coordinator
+    from fora import problem as problem_loader
+    from fora import run as runner
+
+    names = track_names(settings)
+    runs_dir = settings.runs_dir
+    data_dir = Path(data).resolve() if data else settings.data_dir
+    run_ids = {slug: run_id for slug in slugs} if run_id else runner.reserve_run_ids(runs_dir, slugs, stamp)
+    prepared: dict[str, tuple[dict, dict]] = {}
+    for slug in list(slugs):
+        problem = problem_loader.load(coordinator.problem_dir(data_dir, slug))
+        folder = runs_dir / slug / run_ids[slug]
+        try:
+            prepared[slug] = prepare(settings, problem, folder, python=python,
+                                     log=lambda m, s=slug: runner._say(f"[{s}] {m}"))
+        except Exception as error:  # noqa: BLE001 - one problem's pin never stops the others
+            runner._say(f"[{slug}] could not pin and declare the budget: {type(error).__name__}: {error}")
+            slugs = [s for s in slugs if s != slug]
+    runner._say(f"Paired run {stamp}: tracks {names} x starting points {list(LINES)} for {len(slugs)} problem(s), "
+                f"concurrency {concurrency}; experiment {config.paired_experiment(settings.paired)['id']}")
+    exits: dict[str, dict] = {slug: {} for slug in slugs}
+
+    def step(unit, phase) -> int:
+        slug, name = unit
+        pin, budget = prepared[slug]
+        folder = runs_dir / slug / run_ids[slug]
+        track_dir = folder / name
+        timeout = max(60.0, float(budget["tracks_deadline"]) - time.time()) + runner.WATCHDOG_SLACK_S
+        try:
+            code = runner.run_coordinator(slug, phase, root=root, run_id=f"{run_ids[slug]}/{name}", python=python,
+                                          data=data, sets=[*sets, *track_sets(name, folder, budget)],
+                                          out=track_dir / f"{phase}.out", timeout=timeout)
+        except Exception as error:  # noqa: BLE001
+            runner._say(f"[{slug}] could not run the {phase} phase of track {name}: {type(error).__name__}: {error}")
+            code = -1
+        exits[slug][f"{name}:{phase}"] = code
+        return code
+
+    def finish(slug) -> int:
+        _, budget = prepared[slug]
+        folder = runs_dir / slug / run_ids[slug]
+        timeout = max(600.0, float(budget["deadline"]) - time.time()) + runner.WATCHDOG_SLACK_S
+        try:
+            exits[slug]["finalize"] = _run_finalize_process(slug, run_ids[slug], root=root, python=python, data=data,
+                                                            sets=sets, out=folder / FINAL / "finalize.out",
+                                                            timeout=timeout)
+        except Exception as error:  # noqa: BLE001
+            runner._say(f"[{slug}] could not finalize: {type(error).__name__}: {error}")
+            exits[slug]["finalize"] = -1
+        return exits[slug]["finalize"]
+
+    runner.pipeline([(slug, name) for slug in slugs for name in names], ["baseline", "improve"], step,
+                    concurrency=concurrency, group=lambda unit: unit[0], finish=finish)
+    summary = summarize(runs_dir, slugs, run_ids, exits)
+    path = runner.unique_path(runs_dir, f"summary-{stamp}-paired")
+    path.write_text(json.dumps(summary, indent=2, default=str))
+    runner._say(table(summary))
+    runner._say(f"Summary saved to {path}")
+    return summary
+
+
+def summarize(runs_dir: Path, slugs: list[str], run_ids: dict, exits: dict | None = None) -> dict:
+    problems = []
+    for slug in slugs:
+        folder = Path(runs_dir) / slug / str(run_ids.get(slug))
+        data = _read(folder / FINAL / RECORD, {}) or {}
+        problems.append({"slug": slug, "run_id": run_ids.get(slug), "exit": (exits or {}).get(slug, {}),
+                         "pin": data.get("pin"), "shortlist": [s.get("name") for s in data.get("shortlist") or []],
+                         "held": [{"name": h.get("name"), "why": h.get("why")} for h in data.get("held") or []],
+                         "contenders": data.get("contenders"), "outcome": data.get("outcome"),
+                         "decision": data.get("decision"), "budget": (data.get("budget") or {}).get("tracks")})
+    return {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "problems": problems,
+            "released": sum(1 for p in problems if (p.get("decision") or {}).get("released"))}
+
+
+def table(summary: dict) -> str:
+    lines = []
+    for p in summary["problems"]:
+        decision = p.get("decision") or {}
+        lines.append(f"{p['slug']}: shortlist {p.get('shortlist')}, held {[h['name'] for h in p.get('held') or []]}, "
+                     f"contenders {p.get('contenders')}, outcome {(p.get('outcome') or {}).get('outcome')}, "
+                     + (f"released {decision['released']} ({decision.get('version')})" if decision.get("released")
+                        else f"nothing released: {str(decision.get('why'))[:200]}"))
+    return "\n".join(lines) + f"\n{summary['released']}/{len(summary['problems'])} problems released"
+
+
+def main(argv=None) -> None:
+    parser = argparse.ArgumentParser(prog="python -m fora.paired", description=__doc__.split("\n")[0])
+    sub = parser.add_subparsers(dest="command", required=True)
+    one = sub.add_parser("finalize", help="the common comparison of one paired run (after both tracks closed)")
+    one.add_argument("slug")
+    one.add_argument("--run-id", required=True)
+    one.add_argument("--data")
+    one.add_argument("--python")
+    one.add_argument("--set", action="append", default=[], metavar="SECTION.KEY=VALUE")
+    show = sub.add_parser("show", help="the paired record of one run")
+    show.add_argument("slug")
+    show.add_argument("--run-id", required=True)
+    args = parser.parse_args(argv)
+    from fora import coordinator
+    from fora import problem as problem_loader
+
+    settings = config.load(overrides=coordinator.parse_sets(getattr(args, "set", [])))
+    if args.command == "show":
+        print(json.dumps(_read(settings.runs_dir / args.slug / args.run_id / FINAL / RECORD, {}), indent=2))
+        return
+    data_dir = Path(args.data).resolve() if args.data else settings.data_dir
+    problem = problem_loader.load(coordinator.problem_dir(data_dir, args.slug))
+    python = args.python or coordinator.algorithm_python(settings.root)
+    if not python:
+        raise SystemExit("No algorithm environment: pass --python")
+    run_dir = settings.runs_dir / problem.slug / args.run_id
+    (run_dir / FINAL).mkdir(parents=True, exist_ok=True)
+    log = coordinator.make_logger(problem.slug, run_dir / FINAL)
+    record = finalize(problem, run_dir, python=python, sets=args.set, log=log)
+    decision = record.get("decision") or {}
+    log("done: " + (f"released {decision['released']} ({decision.get('candidate')})" if decision.get("released")
+                    else f"nothing released: {decision.get('why')}"))
+
+
+if __name__ == "__main__":
+    main()

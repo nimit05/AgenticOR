@@ -5,6 +5,9 @@ Endpoint: FORA_LLM_BASE (default http://127.0.0.1:8317/v1); key: FORA_LLM_KEY (n
 Every call is appended to the run's calls.jsonl and to the shared usage ledger (state/usage.jsonl).
 Tests replace the network with set_responder().
 
+Every answered call records the model the endpoint says answered ("answered", from the reply's `model`), so a
+review binding can see an alias or a server-side fallback (fora.tracks.binding_models).
+
 Fallback: each model of a role's list is retried with backoff, then the next is tried. A 429 starts a
 per-process cool-down from its Retry-After (a cooling model goes last in later calls; a wait over
 RATE_LIMIT_WAIT_S moves to the next model at once). claude-* requests carry an explicit output cap.
@@ -69,6 +72,8 @@ def _post(model: str, messages: list[dict], reasoning: str | None, timeout: floa
     message = choice["message"]
     text = message.get("content") or message.get("reasoning_content") or ""
     usage = dict(body.get("usage") or {})
+    if body.get("model"):
+        usage["answered_model"] = str(body["model"])  # the model id the endpoint says answered (alias, fallback)
     if choice.get("finish_reason"):
         usage["finish_reason"] = choice["finish_reason"]  # "length": the reply was cut at the output cap
     return text, usage
@@ -112,8 +117,10 @@ def chat(role: str, messages: list[dict], *, models: list[str], record: Path | N
             limit = timeout if deadline is None else min(timeout, max(MIN_CALL_S, deadline - start))
             row = {"time": start, "role": role, "model": model, "messages": messages}
             try:
-                if _responder is not None:
+                if _responder is not None:  # a test responder may return (text, usage) to fake the answered id
                     text, usage = _responder(role, messages, model), {}
+                    if isinstance(text, tuple):
+                        text, usage = text[0], dict(text[1] or {})
                 else:
                     text, usage = _post(model, messages, reasoning, limit, **kw)
                 if not isinstance(text, str) or not text.strip():
@@ -149,11 +156,12 @@ def chat(role: str, messages: list[dict], *, models: list[str], record: Path | N
                 time.sleep(pause)
                 continue
             _cooldown.pop(model, None)
-            row |= {"reply": text, "usage": usage, "seconds": round(time.time() - start, 2)}
+            row |= {"reply": text, "usage": usage, "seconds": round(time.time() - start, 2),
+                    "answered": str(usage.get("answered_model") or model)}
             if record:
                 _append(record, row)
             if _responder is None:  # fake (test) calls stay out of the usage ledger
-                _append(LEDGER, {"time": start, "role": role, "model": model, "usage": usage,
+                _append(LEDGER, {"time": start, "role": role, "model": model, "answered": row["answered"], "usage": usage,
                                  "seconds": row["seconds"], "record": str(record) if record else None})
             return text, model
     raise LLMError(f"{role}: no model answered: " + " | ".join(errors[-4:]))

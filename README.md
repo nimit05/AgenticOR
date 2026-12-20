@@ -16,7 +16,7 @@ The build contracts between modules are in [CONTRACTS.md](CONTRACTS.md).
 | A3 algorithm evolution | `fora/agents/a3_evolution.py` + `fora/evolve_*.py` | OpenEvolve search over the solver's EVOLVE-BLOCKs |
 | A4 OR researcher | `fora/agents/a4_research.py` + `fora/agents/cut_validator.py` | OpenEvolve search over cut separation, with a fixed validator |
 | A5 independent checker | `fora/agents/a5_checker.py` | Its own verifier, tiny cases, sealed C2 stress and a fresh C5 stress set per release, reviews C0-C5 |
-| A6 adversarial generator | `fora/agents/a6_adversary.py` + `fora/instances.py`, `fora/coverage.py` | Feature list from the statement and schema, a knob-based generator (size, density, tightness, hardness), TRAIN and VALIDATION with planted witnesses, cases that defeat the incumbent, `coverage.json` |
+| A6 adversarial generator | `fora/agents/a6_adversary.py` + `fora/instances.py`, `fora/coverage.py` | Feature list from the statement and schema, a knob-based generator (size, density, tightness, hardness), TRAIN with planted witnesses, cases that defeat the incumbent and their twins (all training data, 0% of the promotion score), `coverage.json`; the scored validation suites are A5's (`a5_checker.draw_suite`, `fora/suites.py`) |
 | Coordinator | `fora/coordinator.py`, `fora/run.py` | Checkpoints, routing, budgets, incumbent, selection, release |
 
 ## Setup
@@ -67,9 +67,11 @@ datasets' difficulty knobs in `[data]`, the adversarial loop's bounds in `[data.
 A5 review with a different model than the authors (the design's cross-review), give `a5` a different first
 model from `a1`..`a4`; every review record notes whether author and reviewer used the same model.
 
-**Feasibility first and failure-driven repair** (CONTRACTS.md, docs/ARCHITECTURE.md): generated solvers must
-reach a feasible solution that honours every hard constraint family before improving, and never answer with
-empty decisions on a feasible instance. `[data] gate` (default 2) builds A6's datasets in the baseline phase and
+**Feasibility first, a time budget from process start, and failure-driven repair** (CONTRACTS.md,
+docs/ARCHITECTURE.md): generated solvers must reach a feasible solution that honours every hard constraint family
+before improving, never answer with empty decisions on a feasible instance, and stop by
+`max(0.5 x limit, 0.9 x limit - 1 s)` measured from process start (8 s of 10, 53 s of 60, 269 s of 300), anytime at
+any instance size: the sandbox scores 0 a run still going at its limit, and generated cases have no size cap. `[data] gate` (default 2) builds A6's datasets in the baseline phase and
 makes every A2 build answer that many feature-rich witnessed TRAIN cases feasibly before C1.
 `[data.adversary] block` (default `"feasibility"`, or `"all"`, `"none"`) decides which A6 defeats become
 blocking regression cases; an incumbent that fails one is sent back to its author in the improve phase
@@ -131,6 +133,27 @@ starter/.venv/bin/python -m fora.release verify hoffman1993 --repair --run   # p
 starter/.venv/bin/python -m fora.release adopt hoffman1993 runs/hoffman1993/<id>/release/solve.py --run-dir runs/hoffman1993/<id>
 ```
 
+The shared registry (`fora/registry.py`) decides submission eligibility across worktrees. By default it is the
+folder `registry` beside the worktree (`../registry`, resolved against the worktree root), so every worktree checked
+out under the same parent folder shares it with no setting; `FORA_REGISTRY=/path/to/registry` (or `[registry] path`)
+overrides it. A hash with a confirmed feasibility failure is suspended for good. Submission packages are built from it
+and never uploaded by fora:
+
+```sh
+starter/.venv/bin/python -m fora.registry import-ledger state/releases --runs runs   # migrate a worktree's ledger
+starter/.venv/bin/python -m fora.registry list                                       # incumbents, eligible, suspended
+starter/.venv/bin/python -m fora.submission snapshot hoffman1993 wang2019_lmts --out snap.json
+starter/.venv/bin/python -m fora.submission build hoffman1993 wang2019_lmts --snapshot snap.json --out submissions/<name>
+starter/.venv/bin/python -m fora.submission verify submissions/<name>            # recheck before you upload yourself
+```
+
+Every requested problem gets an entry: the eligible incumbent, else the registry's fallback designation, else the
+best recorded solver by the fallback criteria; every non-incumbent entry is flagged (`!!!` on the console;
+`status`, `flags`, `unresolved` and `fallback_entries` in the manifest). The builder refuses only changed, stale or
+tampered bytes (and a problem that never produced code). The release contest and a paired run's common comparison
+also bring every eligible historical version of the registry into the same comparison; one that wins goes through C5
+on its exact bytes (natively and in Docker) and is re-published.
+
 Two cross-model tracks per problem (design section 2; off by default). `opus-author`: Opus 5.5 writes the
 literature review, formulation, solver, searches and A6's cases while Astra (then Sol) is A5; `gpt-author`:
 the reverse. Both run the whole pipeline in parallel in `runs/<slug>/<run id>/<track>/`; then each finalist is
@@ -148,7 +171,22 @@ Track definitions, the cross reviewer (`other-track` or `opposite`) and the cros
 `fora.toml [tracks]`. Each track spends the whole `[budget]`, so a two-track run costs about twice a single
 one in calls and tokens, half of them on Claude.
 
-A6's datasets for one problem on their own (analysis, generator, TRAIN and VALIDATION, coverage report; with
+Paired runs (amendment section 2, rollout P1·4; `fora.toml [paired]`): the same two tracks, each improving TWO
+starting solvers, a copy of the registry's eligible incumbent (bytes and SHA-256 pinned at run start) and a fresh
+solver built without seeing it. One GPT model is pinned for the pair (Astra 6.3; no fallback list); every review must
+be by the other model family; a defect the opposite-model audit confirms in A5's tests holds that track's nominees
+until A5's tests are corrected (`[paired] audit = "hold"`, the default). Both tracks close before one common comparison (fora.selection) on the suites their A5
+froze before search; C5 runs on the one winner; the registry publishes it (record:
+`runs/<slug>/<run id>/final/paired.json`; details in
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#paired-runs-amendment-p14-forapairedpy)):
+
+```sh
+starter/.venv/bin/python -m fora.run --paired hoffman1993                 # pin, budget, both tracks, finalize
+starter/.venv/bin/python -m fora.paired finalize hoffman1993 --run-id ID  # the common comparison again
+starter/.venv/bin/python -m fora.paired show hoffman1993 --run-id ID      # the paired record
+```
+
+A6's datasets for one problem on their own (analysis, generator, TRAIN, coverage report; with
 `--incumbent`, the adversarial loop against that solver, which is run but never shown to A6):
 
 ```sh
@@ -169,7 +207,12 @@ together (only time spent inside a phase counts, so a problem waiting for the ot
 keeps its improvement time), `final_testing_minutes` reserved for the release check, `repairs` per build,
 `formulation_revisions` per C0 loop, `same_failure_limit`, search iterations, `patience` and the smallest
 quality gain that counts (`threshold`). When the deadline nears, the coordinator stops generating and
-verifies and releases the incumbent. A problem with no verified baseline is recorded as unresolved.
+verifies and releases the incumbent. No problem ever ends unresolved (`[fallback]`, docs/ARCHITECTURE.md "Always a
+solver"): with nothing eligible, the coordinator rolls back to an earlier eligible release, else designates the best
+available solver in the registry (`fallback`: it passes every public case; ranked by public cases, then blocking
+feasibility failures, then validation score), keeps working until its deadline on A2's simple feasible construction
+while none passes the public cases, and as a last resort designates the best candidate anyway (`last-resort`). Both
+are flagged loudly in every package.
 When A3 stops early with time and calls left (`fora/plateau.py`, `[plateau]`), the coordinator restarts it
 from the best program with a new seed at the level it has not tried, or, when every program tied the seed
 (the training cases do not discriminate), on harder TRAIN cases from A6's generator; otherwise it stops and
@@ -194,7 +237,8 @@ runs/<slug>/<run id>/
   reviews/C<k>-<n>.json   every review (written by A5; by the coordinator when A5 could not answer)
   reviews/C<k>-<n>.binding.json   the coordinator's binding: subject, author, reviewer, models, formulation
   solutions/<id>/         candidate.json, solve.py, reports and kept solutions per evaluation (C1-1, reference, ...)
-  cases/train/ cases/validation/    A6's instances, witnesses, generator and records.json (knobs, measures)
+  cases/train/ cases/adversarial/   A6's instances (TRAIN), witnesses, generator and records.json (knobs, measures, checker cost)
+  a5_private/suites/                A5's validation generators and draws (sealed; frozen in state/suites/<slug>/store.json)
   cases/a6/               A6's feature list (spec.json) and detector; cases/adversarial/: probes, outcomes, kept defeats
   coverage.json           features exercised per dataset, scale reached, witness rate, coverage gaps (counts only)
   evolution/ research/    the A3 and A4 searches (OpenEvolve output, certified modules)
@@ -209,13 +253,14 @@ state/literature/            HTTP answer cache, pacing files and reusable dossie
 runs/summary-<time>.json     the summary of a fora.run invocation
 ```
 
-`state.json` in brief: `status` (`released`, `verified`, `unresolved`), `clock` (`budget_s`, `spent_s`,
+`state.json` in brief: `status` (`released`, `verified`, `fallback`, `last-resort`, `rolled-back`, `no-solver`, `rescue-pending`; never `unresolved`), `fallback` (the guaranteed chain's choice: tier, hash, ranking, unresolved failures), `candidates` (every runnable candidate of the run), `kills` (watchdog), `clock` (`budget_s`, `spent_s`,
 `deadline`), `calls_used`, `formulation` (version, C0 decision, untested assumptions carried), `kit`
 (counts and disclosed regression cases), `methods.tried`, `baseline` and `incumbent` (candidate id, origin,
 method, path, verified, released, why), `verified` (earlier incumbents, for revert), `held` (candidates on
 HOLD), `references` (the frozen baseline's objectives per case), `known` (kept solution paths), `cases`
 (train and validation), `datasets` (every dataset's maker, purpose, cases and content hashes: train,
-validation, adversarial, stress_c2, stress_c5 per release attempt), `coverage` (summary and gaps), `comparison`, `release` (the last passing C5 record), `releases` (every attempt),
-`hypotheses` (A4 families kept out of the solver), `unresolved` (reasons), `gate` (A2's feasibility-gate
+validation and adversarial_validation (A5's suites), adversarial, stress_c2, stress_c5 per release attempt), `suites` (open
+suite ids, draws, freeze log), `coverage` (summary and gaps), `comparison`, `release` (the last passing C5 record), `releases` (every attempt),
+`hypotheses` (A4 families kept out of the solver), `unresolved` (open issues, carried with whatever is submitted), `gate` (A2's feasibility-gate
 cases), `repairs` (every failure-driven repair: failing cases, their sources, owner, attempts, outcome) and
 `history` (every review and decision with its time, phase and reason).

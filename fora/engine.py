@@ -4,8 +4,11 @@ import it too). Owner: lead.
 
 Native runs approximate the official sandbox (2 vCPU, 4 GB, no network, time limit per instance):
 thread counts are capped through the environment, memory is limited with an rlimit where the OS honours
-it and peak memory is measured, and a run still going at its time limit is killed and scores 0. The
-release check (C5) replays the exact package in the official Docker image (fora.docker_gate).
+it and peak memory is measured, open files are limited to 1024, and a run still going at its time limit is
+killed and scores 0 even if it already wrote a solution (TIMEOUT), whatever the instance's size. The time is
+the whole process (start-up, imports, reading the instance, solve(), writing the answer, exit). The release
+check (C5) replays the exact package in the official Docker image (fora.docker_gate: read-only file system,
+/tmp of 64 MB, 256 processes). time_budget() is the generated-solver contract's internal deadline.
 
 Host sleep: the engine's timers are monotonic, which on macOS stops while the host is suspended, but a solver
 that reads the wall clock sees the sleep as elapsed time and stops early (and a lock timeout measured on the
@@ -35,6 +38,27 @@ from fora.types import (CHECKER_ERROR, CRASH, HOST_SLEPT, INFEASIBLE, INVALID_JS
 
 MEMORY_MB = 4096
 MAX_SOLUTION_BYTES = 16 * 1024 * 1024
+MAX_OPEN_FILES = 1024  # the sandbox's --ulimit nofile=1024 (256 processes and threads: Docker's --pids-limit at C5)
+EXIT_ALLOWANCE_S = 1.0  # after the contract deadline: returning, writing the answer and exiting (fora.agents.a2)
+
+
+def time_budget(limit_s: float) -> float:
+    """The GENERATED-SOLVER CONTRACT's internal deadline (CONTRACTS.md), in seconds from PROCESS START: the solver
+    stops improving and returns its best feasible answer by then; the rest of the limit is for writing it and
+    exiting. The official sandbox stops a program still running at --time-limit and scores the instance 0 even if
+    it already wrote a solution, and advises "a time budget a few seconds under --time-limit".
+
+        time_budget(L) = max(0.5 L, 0.9 L - 1)      10 s -> 8 s, 60 s -> 53 s, 300 s -> 269 s
+
+    Why: 5% of L is the comparison's runtime-margin gate ([selection] min_margin, the amendment's "at least 5% time
+    remaining on each timed run"); 1 s covers what no deadline check inside solve() controls (interpreter start
+    before the module's first line, writing an answer of up to 16 MB, interpreter exit); another 5% of L covers the
+    overrun of the last step, which grows with the limit (a MIP or CP-SAT call given the remaining time returns a
+    little late, a move or repair pass started just before the deadline, timer noise on 2 shared vCPUs). For the
+    10 s class that is 2 s, "a few seconds"; the floor of half the limit keeps very short limits (a screen at a
+    reduced limit) positive."""
+    limit = float(limit_s)
+    return max(0.5 * limit, 0.9 * limit - 1.0)
 CHECKER_TIMEOUT_S = 120
 LOG_TAIL = 4000
 MAX_VIOLATIONS, MAX_VIOLATION_CHARS = 20, 200
@@ -81,16 +105,55 @@ if __name__ == "__main__":
 
 SOLVE_CALL = "        solution = solve(instance, int(args.time_limit))"  # the loader's call (seeded() rewrites it)
 
+# Loaders of earlier builds. A released solve.py keeps the loader it was composed with: releases made before
+# commit 78ce7e5 end with "legacy-1" (it bound module globals). Recovery of an incumbent (fora.paired) recomposes
+# its editable source with each loader until the pinned bytes are reproduced; a new candidate always gets LOADER.
+# Never append a loader to a composed source: a source that already has one is never a solver body.
+LEGACY_LOADERS = {"legacy-1": '''
 
-def compose(solver: str, strengthening: str | None = None, *, seed: int | None = None) -> str:
+if __name__ == "__main__":
+    import argparse as _argparse
+    import json as _json
+
+    def _plain(value):
+        if hasattr(value, "tolist"):  # numpy arrays and scalars
+            return value.tolist()
+        raise TypeError(f"{type(value).__name__} is not JSON serializable")
+
+    _parser = _argparse.ArgumentParser()
+    for _name in ("--problem", "--instance", "--output", "--time-limit"):
+        _parser.add_argument(_name, required=True)
+    _args = _parser.parse_args()
+    with open(_args.instance) as _file:
+        _instance = _json.load(_file)
+    _solution = solve(_instance, int(_args.time_limit))
+    with open(_args.output, "w") as _file:
+        _json.dump(_solution, _file, default=_plain, allow_nan=False)
+'''}
+LOADERS = {"current": LOADER, **LEGACY_LOADERS}
+MAIN_GUARD = 'if __name__ == "__main__":'
+
+
+def compose(solver: str, strengthening: str | None = None, *, seed: int | None = None, loader: str = "current") -> str:
     """The exact solve.py: default hooks, solver body, optional A4 module, fixed loader.
 
     `seed` (evaluation only, never released): for a solver whose solve() takes a `seed` parameter, the
-    loader passes seed=<seed>, so repeated runs can differ by seed (fora.selection's variability reruns)."""
+    loader passes seed=<seed>, so repeated runs can differ by seed (fora.selection's variability reruns).
+    `loader` (recovery only): an earlier loader version of LOADERS, to reproduce the bytes of an old release."""
     parts = [DEFAULT_HOOKS, solver.rstrip(), "\n"]
     if strengthening:
         parts += ["\n\n", strengthening.rstrip(), "\n"]
-    return seeded("".join(parts) + LOADER, seed)
+    return seeded("".join(parts) + LOADERS[loader], seed)
+
+
+def has_loader(text: str) -> bool:
+    """A composed source (or anything with a __main__ block): never a solver body, never composed again."""
+    return MAIN_GUARD in (text or "")
+
+
+def loader_of(source: str) -> str | None:
+    """Which loader version a composed source ends with (None: none of LOADERS)."""
+    return next((name for name, text in LOADERS.items() if source.endswith(text)), None)
 
 
 def seeded(source: str, seed: int | None) -> str:
@@ -101,13 +164,21 @@ def seeded(source: str, seed: int | None) -> str:
     return head + SOLVE_CALL[:-1] + f", seed={int(seed)})" + tail if found else source
 
 
-def _limits() -> None:  # runs in the child before exec
+def _limits() -> None:  # runs in the child before exec: the sandbox's memory and open-file limits
     try:
         import resource
-
+    except ImportError:
+        return
+    try:
         limit = MEMORY_MB * 1024 * 1024
         resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
-    except (ImportError, ValueError, OSError):
+    except (ValueError, OSError):
+        pass
+    try:
+        _soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        files = MAX_OPEN_FILES if hard == resource.RLIM_INFINITY else min(MAX_OPEN_FILES, hard)
+        resource.setrlimit(resource.RLIMIT_NOFILE, (files, files))
+    except (ValueError, OSError):
         pass
 
 

@@ -50,7 +50,7 @@ helpers and optional keyword arguments.
 
 ## Shared API (already implemented)
 
-- `fora.types`: `Case` (kinds `public | tiny | train | validation | stress | regression`), `Problem`
+- `fora.types`: `Case` (kinds `public | tiny | train | validation | adversarial_validation | stress | regression`), `Problem`
   (`spec_text()` is all a fresh agent may know), `RunResult`/`Report` (statuses, `quality(direction, refs)`
   = mean official score with failures 0, `time_share()`), `score()` (official eq. 1), `Formulation`,
   `Requirement`, `Method`, `Candidate` (`id` = hash of solver + strengthening), `Finding`, `Review`
@@ -60,7 +60,13 @@ helpers and optional keyword arguments.
   `literature` (A1's literature stage; `[literature]` section, defaults to A1's models);
   sub-roles like `a5:verifier` count against `a5`.
 - `fora.llm`: `extract_json(text)`, `extract_code(text)`, `set_responder(fn)`; `chat(...)` for the
-  OpenEvolve workers (they have no Context; record to the job's calls file).
+  OpenEvolve workers (they have no Context; record to the job's calls file). Every answered call records
+  `answered` (the model id the endpoint says answered: an alias or a server-side fallback shows there); a test
+  responder may return `(text, usage)` with `usage["answered_model"]`. Role `audit` (paired runs) is the
+  opposite-model audit of A5's tests (`fora.agents.a5_audit`).
+- `fora.engine.compose(solver, strengthening, loader=)`: `loader` only to reproduce an old release
+  (`engine.LOADERS`: "current", "legacy-1" before commit 78ce7e5); `has_loader(text)`: a source with a
+  `__main__` block is never a solver body and is never composed again.
 - `fora.engine`: `compose(solver, strengthening=None)` → exact `solve.py` text;
   `evaluate(source, cases, slug=, python=, checker=, workers=, keep=)` → `Report` (kept solutions under
   `keep/<case>.json` when `keep` is given); `run_helper(python, script, args, timeout=)` for scripts run in
@@ -74,14 +80,37 @@ helpers and optional keyword arguments.
 
 ## Generated solver contract (A2 writes it; A3 must preserve it)
 
+The competition's rules (frontieror-challenge.com/docs/main/submission-format and /scoring) decide when a solver
+must stop and answer: the limit is 10 s, 60 s or 5 min by the problem's time class, whatever the instance's size;
+"the sandbox stops the algorithm when it runs out", and "an algorithm still running at its time limit is stopped and
+the instance scores 0, even if it has already written a solution"; "give your algorithm a time budget a few seconds
+under `--time-limit`, write the solution file and exit" (`SANDBOX_TIMEOUT_S` equals `--time-limit`). Memory is 4 GB
+with no swap (going over ends the run), the solution file at most 16 MB, 256 processes and threads, 1,024 open
+files; only /work/out and /tmp (64 MB) are writable.
+
 A solver body is Python source that:
 
 - defines `solve(instance: dict, time_limit_s: int) -> dict` returning the solution-schema object with a
   numeric `objective_value` recomputed from the returned decisions (the checker rejects a mismatch);
 - has no `__main__` block, CLI, file or network access (the fixed loader is appended by `engine.compose`);
-- keeps one monotonic deadline from the start of `solve`: finish by `time_limit_s - max(3, 0.15 * time_limit_s)`
-  (imports and output count), returns the best feasible solution found so far, and never raises: every
-  phase is guarded and a feasible fallback is kept throughout;
+- **keeps a time budget measured from process start**: its first two lines are `import time` and
+  `_START = time.monotonic()`, before every other import (so the clock covers interpreter start-up, imports and
+  reading the instance), and `solve` stops improving and returns by
+  `deadline = _START + max(0.5 * time_limit_s, 0.9 * time_limit_s - 1.0)` (`fora.engine.time_budget`:
+  10 s -> 8 s, 60 s -> 53 s, 300 s -> 269 s); the rest of the limit is for writing the answer and exiting.
+  Why this formula: 5% of the limit is the comparison's runtime-margin gate (`[selection] min_margin`); 1 s covers
+  what no deadline check inside `solve` controls (start-up before the first line, writing up to 16 MB, interpreter
+  exit); another 5% covers the overrun of the last step, which grows with the limit (a MIP or CP-SAT call given the
+  remaining time returns late, a move started just before the deadline, timer noise on 2 shared vCPUs); for the
+  10 s class this is 2 s, "a few seconds"; the floor of half the limit keeps reduced screen limits positive;
+- **is anytime at any size**: there is no size cap; it reaches a feasible answer first with a construction whose
+  cost grows (near) linearly with the instance, then improves while time remains, keeping the best feasible
+  solution, so that every instance, however large, is answered before the deadline. Expensive parts are bounded by
+  the time left (solver time limits, sampling, decomposition, skipping a model that would not finish); an answer is
+  never skipped because an instance is large. A1's methods state this (`Method.anytime`, required);
+- **exits cleanly**: `solve` returns one dict, the loader writes it once and the process exits with code 0; it
+  stays under 4 GB, keeps the answer under 16 MB, and writes no files. It returns the best feasible solution
+  found so far and never raises: every phase is guarded and a feasible fallback is kept throughout;
 - **is feasibility-first**: it always writes a schema-valid answer within the limit, and its first phase
   obtains a feasible solution by a construction that honours **every** hard constraint family of the
   statement, optional ones included (flags, nullable blocks, side or base constraints that the public
@@ -96,7 +125,15 @@ A solver body is Python source that:
   official image; `scipy.optimize.milp` uses its own bundled HiGHS and is fine with either);
 - marks the parts worth evolving with `# EVOLVE-BLOCK-START` / `# EVOLVE-BLOCK-END` (one or more blocks).
   Input parsing, output reconstruction, feasibility validation and objective recomputation stay OUTSIDE
-  the blocks.
+  the blocks (the start clock too).
+
+Checks: `a2_static.clock_gaps` (no module-level monotonic start clock, one taken after a third-party import, or one
+never read) and `a2_programmer.late_gaps` (a run that answered but ended after `time_budget(limit)` + 1 s, i.e. 90% of
+the limit, on the first public case or a gate case) are contract gaps A2 repairs while its budget allows. The
+evaluation is the sandbox's: the engine times the whole process and a run still going at its limit is a TIMEOUT
+(score 0, a feasibility failure on a known-feasible case) even if it wrote an answer, at any instance size; it caps
+memory (4 GB), open files (1,024) and the answer (16 MB); the Docker replay at C5 adds the read-only file system,
+the 64 MB /tmp and the 256-process limit; the comparison requires 5% of the limit unused on every timed run.
 
 **MIP-based solvers** (`Method.uses_mip`) must also define, so that A4 and A5 can work with the model:
 
@@ -143,21 +180,54 @@ helpers), with its evolvable logic inside EVOLVE-BLOCKs, and is appended after t
   the model, then `[budget] repair_switches` other methods). A repaired candidate reruns every regression case
   and becomes baseline and incumbent only after C2 and C5. Attempts are recorded in `state.json` `repairs`.
 
-## Data separation (design section 7)
+## Always a solver (the user's decision 3; `fora/fallback.py`)
 
-| Kind | Made by | Seen by |
-|---|---|---|
-| `public` | portal | everyone, via the evaluator |
-| `tiny` | A5 (with `expected`) | A5 designs; results shared as regression evidence |
-| `train` | A6 (`fora.agents.a6_adversary`, role `a6`) | A3 and A4 searches; A2's feasibility gate (`[data] gate` feature-rich witnessed cases, results and structure) |
-| `validation` | coordinator via `fora.instances` | coordinator and A5 only (selection), never the searches |
-| `stress` | A5 via its private generator | A5 and the coordinator's gates only; never prompts, never shared memory |
-| `regression` | disclosed failures | everyone |
+No problem ever ends unresolved and every requested problem is in every submission package. The chain: (1) the
+registry's eligible incumbent or a published winner; (2) nothing eligible: a rechecked rollback to an earlier
+eligible release, else the best AVAILABLE solver ranked by `fallback.rank`: passes every public case natively and in
+Docker, then fewest blocking feasibility failures, then Q on the validation suites, designated with
+`registry.set_fallback(tier="fallback")` and its unresolved failures; (3) while none passes the public cases the
+coordinator keeps working until its deadline within `[fallback] reserve_minutes`: `a2.construct` (the simplest
+constraint-respecting feasible construction from the reviewed formulation, feasibility-first contract), repaired with
+the failing cases; (4) last resort: the best candidate anyway, tier `last-resort`. Suspended hashes take part in the
+fallback tier only. `selection.head_to_head` returns outcome `fallback` (with its `fallback` ranking) instead of
+`unresolved` whenever a contender ran; `state.json` `status` is never `unresolved`. `fora.submission.build` gives
+every requested problem an entry (incumbent, else designation, else `fallback.rank_records`) and flags every
+non-incumbent entry; it refuses only changed, stale or tampered bytes and a problem with no recorded bytes at all.
 
-Fixed references for comparisons are the frozen baseline's objectives on each case (set at C2). A held-out
-failure disclosed for repair becomes a `regression` case and A5 replaces it with a fresh `stress` case. An A6
-feasibility defeat with a planted witness becomes a blocking `regression` case (`block-<name>`); its fresh
-twin stays in `validation`.
+Amendment section 1: the release contest and a paired run's common comparison add every ELIGIBLE historical version
+of the registry (`registry.eligible`, never a suspended one), deduplicated by exact hash, on the same fresh frozen
+suites under the same rule; a winning one goes through the same C5 as any winner (`coordinator.historical_release`: its
+exact bytes on all public cases, the required regressions and a fresh bound final suite, natively and in Docker) and
+is re-published through the registry against the comparison's token; a C5 failure keeps the eligible incumbent.
+
+## Data separation (design section 7; amendment P0·3, dataset hygiene)
+
+| Kind | Made by | Seen by | Promotion weight |
+|---|---|---|---|
+| `public` | portal | everyone, via the evaluator | 0% |
+| `tiny` | A5 (with `expected`) | A5 designs; results shared as regression evidence | 0% |
+| `train` | A6 (`fora.agents.a6_adversary`, role `a6`): its train set, optional holdout, kept adversarial defeats and their twins (repair tests) | A3 and A4 searches; A2's feasibility gate | 0% |
+| `validation` | A5's ordinary generator (role `a5:validation`, "sample, then construct"), frozen in the suite store | coordinator and A5 only (the comparison), never the searches or an author | 70% |
+| `adversarial_validation` | A5's adversarial generator (role `a5:adversarial`, "several planted solutions and decoys"), frozen in the suite store | coordinator and A5 only | 30% |
+| `stress` | A5's private generator: the C2 set, and a fresh final suite per C5 (suite kind `final`) | A5 and the coordinator's gates only; never prompts, never shared memory | 0% |
+| `regression` | disclosed failures (after their decision), A5's reproduced witnesses, A6 feasibility defeats (`block-<name>`) | everyone | 0% |
+
+The coordinator records every A6 case as `train`, whatever label it carries. Every `validation`,
+`adversarial_validation` and final case carries `expected["witness_objective"]` (a witness the published checker
+accepted, path in `expected["witness"]`) and `expected["suite_id"]` (its suite in `fora.suites`); the witness
+objective is the case's common reference, fixed when the suite is frozen, before any contender runs. A suite
+retires after one comparison (or a state.json `decisions` entry listing its id) and a final suite after its C5
+decision; only then are its feasibility failures disclosed as `regression` cases, and the next comparison draws a
+fresh suite. The suite store (`state/suites/<slug>/`) rejects any input seen before under another name, key order
+or list order, in any role, run or track. **No size cap**: a generated case is valid at any size (the size level
+has no upper bound; a level above 1 asks for more than the generator's SIZE_MAX, which only calibrates the axis).
+The checker-cost rule is a test-validity rule only: a case whose witness the published checker cannot judge within
+its own limits (120 s, 4 GB; `[data] checker_share = 1.0`) cannot serve as a measurement and is dropped, never
+shrunk or redrawn smaller; so is a case whose witness exceeds the 16 MB solution limit. Fixed references for the
+other cases are the frozen baseline's objectives on each case (set at C2).
+Only `validation` (70%) and `adversarial_validation` (30%) cases are scored, against their witness objectives
+(`fora.selection.head_to_head`, amendment section 4); every other kind is a weight-0 feasibility gate.
 
 ## Run layout
 
@@ -165,6 +235,9 @@ twin stays in `validation`.
 runs/<slug>/<run id>/        state.json, calls.jsonl, literature/ (dossier), a1/, a2/, a5_private/, reviews/C<k>-<n>.json,
                              cases/, solutions/<candidate id>/, evolution/, research/, comparison.json,
                              release/ (solve.py, docker.json, release.json)
+runs/<slug>/<run id>/        a paired run (fora.paired): pin.json, budget.json (both read-only), pinned/ (the incumbent's
+                             exact bytes, candidate and formulation), <track>/ (one coordinator run per track; reviews/AUDIT-<n>
+                             is the audit of A5's tests), final/ (paired.json, the common comparison, C5 of the one winner)
 algorithms/<slug>/solve.py   the released solver (composed source)
 state/memory/*.jsonl         shared research memory; state/memory_private/ (A5); state/usage.jsonl (tokens)
 state/literature/            literature HTTP cache, pacing files, reusable dossiers

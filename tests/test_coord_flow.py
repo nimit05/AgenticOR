@@ -3,6 +3,7 @@
     starter/.venv/bin/python -m unittest discover -s tests -t . -p 'test_coord*.py' -v
 """
 
+import hashlib
 import json
 import re
 import shutil
@@ -13,15 +14,16 @@ from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
-from fora import coordinator, docker_gate, engine, instances
+from fora import coordinator, docker_gate, engine, instances, registry
 from fora.agents import a1_formulation as a1
 from fora.agents import a2_programmer as a2
 from fora.agents import a3_evolution as a3
 from fora.agents import a4_research as a4
 from fora.agents import a5_checker as a5
 from fora.agents import a6_adversary as a6
-from fora.types import (HOLD, OK, PASS, PUBLIC, REGRESSION, REVISE, STRESS, TINY, BudgetExceeded, Candidate, Case,
-                        Finding, Formulation, Kit, Method, Report, Requirement, Review, RunResult, Strengthening)
+from fora.types import (ADV_VALIDATION, HOLD, OK, PASS, PUBLIC, REGRESSION, REVISE, STRESS, TINY, VALIDATION,
+                        BudgetExceeded, Candidate, Case, Finding, Formulation, Kit, Method, Report, Requirement, Review,
+                        RunResult, Strengthening)
 from tests.support import make_ctx, toy_problem
 
 BODY = "def solve(instance, time_limit_s):\n    return {'objective_value': 0.0, 'chosen': []}\n"
@@ -80,12 +82,18 @@ class Harness:
         self.modules: list[Strengthening] = []
         self.applicable = False
         self.incompatible: set[str] = set()
+        # A5's validation suites: ordinary (VALIDATION) and adversarial (ADV_VALIDATION), verified witnesses
+        self.suite_names = {VALIDATION: ["validation-0", "validation-1", "validation-2"],
+                            ADV_VALIDATION: ["adv-validation-x", "adv-validation-y"]}
+        self.suite_extra: dict[str, list[Case]] = {}  # more cases a draw returns (tests of the freeze checks)
         patches = {
             (a1, "formulate"): self.formulate, (a1, "revise"): self.revise, (a1, "next_method"): self.next_method,
             (a2, "build"): self.build, (a2, "repair"): self.repair, (a2, "integrate"): self.integrate,
+            (a2, "construct"): self.construct,
             (a3, "evolve"): self.evolve, (a4, "applicable"): lambda c: self.applicable,
             (a4, "research"): self.research, (a4, "certify"): self.certify,
             (a5, "prepare"): self.prepare, (a5, "disclose"): self.disclose, (a5, "final_stress"): self.final_stress,
+            (a5, "draw_suite"): self.draw_suite,
             (instances, "make"): self.make,
             (docker_gate, "available"): lambda root: self.docker_ready,
             (docker_gate, "replay"): self.replay,
@@ -120,15 +128,42 @@ class Harness:
         self.order.append(("prepare",))
         return self.kit
 
+    def construct(self, problem, f, ctx, *, report=None, previous=None, gate=()):
+        """A2's feasible construction of the guaranteed chain (decision 3): tag "construct-<n>"."""
+        self.count += 1
+        self.order.append(("construct", self.count))
+        return Candidate(solver=tagged(f"construct-{self.count}"), origin="A2 (construction)",
+                         method="feasible construction (fallback)", parent=previous.id if previous else None)
+
     def final_stress(self, problem, kit, ctx, *, attempt):
         self.order.append(("final_stress", attempt))
-        return [Case(f"final{attempt}-k{i}", self.variant(f"final{attempt}-{i}"), 5, STRESS,
-                     expected={"feasible": True}) for i in range(2)]
+        return [Case(f"final{attempt}-k{i}", self.variant(f"{ctx.run_dir.name}/final{attempt}-{i}"), 5, STRESS,
+                     expected=self.witnessed(f"{ctx.run_dir.name}-final{attempt}-{i}")) for i in range(2)]
+
+    def witnessed(self, tag: str, objective: float = 10.0) -> dict:
+        """A checker-verified witness record (the harness's checker is mocked: objective 10 everywhere)."""
+        path = self.tmp / "cases" / "witness" / f"{tag}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"objective_value": objective, "chosen": []}))
+        return {"feasible": True, "objective": None, "witness": str(path), "witness_objective": objective,
+                "why": "witness accepted"}
+
+    def draw_suite(self, problem, kit, ctx, kind, *, draw, write=True, verifier=None, knobs=None, as_kind=None,
+                   label=None, prefix=None, block=None):
+        self.order.append(("draw_suite", kind, draw, as_kind))
+        if as_kind is not None:  # the typical case of a C5 final suite: none in the harness
+            return [], {}
+        suffix = "" if draw == 0 else f"-d{draw}"
+        run = ctx.run_dir.name  # every run draws fresh content (the suite store rejects inputs seen in earlier runs)
+        cases = [Case(f"{name}{suffix}", self.variant(f"{run}/{name}{suffix}"), 5, kind,
+                      expected=self.witnessed(f"{run}-{name}{suffix}"))
+                 for name in self.suite_names[kind]] + list(self.suite_extra.get(kind, []))
+        return cases, {"role": "a5:" + kind, "family": "harness", "version": "v1", "draw": draw, "cases": {}}
 
     def variant(self, tag: str) -> str:
         """A distinct copy of the large public instance (datasets must not repeat each other's content)."""
         data = json.loads(Path(self.problem.public[-1].path).read_text())
-        data["capacity"] += 1 + sum(map(ord, tag)) % 97
+        data["capacity"] += 1 + int(hashlib.sha256(tag.encode()).hexdigest()[:8], 16) % 1_000_003
         path = self.tmp / "cases" / f"{tag}.json"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(data))
@@ -136,12 +171,11 @@ class Harness:
 
     def a6_build(self, problem, ctx, *, out_dir, seed, incumbent=None, spec=None, existing=None):
         self.order.append(("a6_build", bool(incumbent)))
-        cases = {kind: [Case(f"{kind}-{i}", self.variant(f"{kind}-{i}"), 5, kind) for i in range(n)]
-                 for kind, n in (("train", 2), ("validation", 1))}
+        train = [Case(f"train-{i}", self.variant(f"train-{i}"), 5, "train") for i in range(2)]
         adversarial = {"train": [Case("adv-train-x", self.variant("adv-train-x"), 5, "train", expected={"feasible": True})],
-                       "validation": [Case("adv-validation-x", self.variant("adv-validation-x"), 5, "validation",
-                                           expected={"feasible": True})], "rows": [{}, {}], "minutes": 0.1, "calls": 1}
-        return {"spec": None, "generator": "", "train": cases["train"], "validation": cases["validation"],
+                       "twins": [Case("adv-twin-x", self.variant("adv-twin-x"), 5, "train", expected={"feasible": True})],
+                       "validation": [], "rows": [{}, {}], "minutes": 0.1, "calls": 1}
+        return {"spec": None, "generator": "", "train": train, "holdout": [], "validation": [],
                 "adversarial": adversarial, "records": {}, "seconds": 1.0}
 
     def disclose(self, problem, kit, names, ctx, pool=()):
@@ -414,15 +448,29 @@ class BaselineTests(unittest.TestCase):
         self.assertIn("stress-1", {c.name for c in last_c2 if c.kind == REGRESSION})
         self.assertEqual(state["status"], "released")
 
-    def test_c2_hold_without_owner_is_held_and_unresolved(self):
+    def test_c2_hold_without_owner_ends_with_a_flagged_fallback_never_unresolved(self):
+        """Decision 3: no verified baseline, but the held candidates pass the public cases: the best of them is the
+        registry's fallback (never eligible, flagged, its open issues listed); the status is never "unresolved"."""
         h = Harness(self)
         h.reviews["C2"] = [HOLD, HOLD]
         state = coordinator.baseline_phase(h.problem, h.ctx)
-        self.assertEqual(state["status"], "unresolved")
+        self.assertEqual(state["status"], "fallback")
         self.assertEqual(len(state["held"]), 2)
         self.assertIsNone(state["incumbent"])
-        self.assertFalse((h.tmp / "algorithms" / "toyknap" / "solve.py").exists())
+        self.assertFalse((h.tmp / "algorithms" / "toyknap" / "solve.py").exists())  # nothing published
         self.assertIn("no method produced a verified baseline", state["unresolved"][0])
+        chosen = state["fallback"]
+        self.assertEqual(chosen["tier"], "fallback")
+        self.assertIn(chosen["candidate"], {e["id"] for e in state["held"]})
+        key = registry.key_of(h.problem, h.ctx.settings)
+        view = registry.view(h.ctx.settings, key)
+        self.assertIsNone(view["incumbent"])
+        self.assertNotIn(chosen["sha256"], view["eligible"])
+        designated = registry.fallback(h.ctx.settings, key)
+        self.assertEqual((designated["sha256"], designated["tier"]), (chosen["sha256"], "fallback"))
+        self.assertTrue(designated["unresolved"])  # e.g. no Docker replay of its public cases
+        self.assertEqual(state["decisions"][-1]["kind"], "fallback")
+        self.assertIsNone(coordinator._Run(h.problem, h.ctx).needs_solver())  # nothing new: no second ranking
 
     def test_baseline_release_failure_goes_back_to_a2(self):
         h = Harness(self, overrides={"run": {"docker": True}})
@@ -434,22 +482,25 @@ class BaselineTests(unittest.TestCase):
         self.assertEqual([r["passed"] for r in state["releases"]], [False, True])
         self.assertEqual(state["release"]["docker"]["status"], "pass")
 
-    def test_budget_reserve_stops_development(self):
+    def test_budget_reserve_stops_development_and_the_chain_still_gives_a_solver(self):
         h = Harness(self)
         h.ctx.budget.deadline = time.time() + 30  # less than final_testing_minutes: no development time
         state = coordinator.baseline_phase(h.problem, h.ctx)
-        self.assertEqual(state["status"], "unresolved")
         self.assertIn("budget", state["unresolved"][0])
         self.assertEqual(h.names().count("build"), 1)
-        self.assertFalse(h.evaluations)
+        self.assertFalse([cases for _, cases in h.evaluations if any(c.kind == TINY for c in cases)])  # no C1 or C2
+        # decision 3: the [fallback] reserve keeps a window: the one runnable build is ranked and designated
+        self.assertEqual(state["status"], "fallback")
+        self.assertEqual(state["fallback"]["source"], "run")
 
     def test_role_budget_exhausted_during_repair(self):
         h = Harness(self)
         h.reviews["C1"] = [review("C1", REVISE, "A2")]
         h.mock_repair.side_effect = BudgetExceeded("a2: 16 model calls used")
         state = coordinator.baseline_phase(h.problem, h.ctx)
-        self.assertEqual(state["status"], "unresolved")
+        self.assertEqual(state["status"], "fallback")  # the first build, held at C1, is the flagged fallback
         self.assertTrue(h.history("stop"))
+        self.assertEqual(state["fallback"]["tier"], "fallback")
 
     def test_a5_records_are_kept_and_bound(self):
         h = Harness(self)
@@ -513,9 +564,14 @@ class ImproveTests(unittest.TestCase):
         self.assertFalse(any(n.startswith("validation") for n in evolve[2] + evolve[3]))
         self.assertFalse(any(n.startswith("stress") for n in evolve[2] + evolve[3]))
         self.assertIn("adv-train-x", evolve[3])  # an adversarial defeat is training evidence
-        self.assertNotIn("adv-validation-x", evolve[2] + evolve[3])  # its twin is held back for selection
+        self.assertIn("adv-twin-x", evolve[3])  # so is its twin: a new seed of a failed template is a repair test
+        self.assertNotIn("adv-validation-x", evolve[2] + evolve[3])  # A5's adversarial validation stays sealed
         state = h.state()
-        self.assertIn("validation-0", state["references"])
+        # the suites' references are their verified witness objectives, fixed before any contender runs them:
+        # the frozen baseline's reference run does not include them
+        self.assertEqual(state["references"]["validation-0"], 10.0)
+        reference_run = next(cases for tag, cases in h.evaluations if any(c.name == "train-0" for c in cases))
+        self.assertFalse({c.kind for c in reference_run} & {VALIDATION, ADV_VALIDATION})
         compare = [cases for tag, cases in h.evaluations][1:]
         sealed = {c.name for c in h.kit.stress}
         # the sealed C2 set joins the head-to-head as a feasibility gate (coordinator only); no other stress case
@@ -524,11 +580,12 @@ class ImproveTests(unittest.TestCase):
         shared = (h.ctx.run_dir / "comparison.json").read_text()
         self.assertFalse(any(name in shared for name in sealed))  # sealed names stay out of shared records
         datasets = state["datasets"]
-        self.assertEqual(datasets["train"]["cases"], ["train-0", "train-1", "adv-train-x"])
-        self.assertEqual(datasets["validation"]["cases"], ["validation-0", "adv-validation-x"])
+        self.assertEqual(datasets["train"]["cases"], ["train-0", "train-1", "adv-train-x", "adv-twin-x"])
+        self.assertEqual(datasets["validation"]["cases"], ["validation-0", "validation-1", "validation-2"])
+        self.assertEqual(datasets["adversarial_validation"]["cases"], ["adv-validation-x", "adv-validation-y"])
         self.assertEqual(datasets["adversarial"]["kept"], ["adv-train-x"])
-        groups = [set(datasets[k]["sha256"].values()) for k in ("train", "validation", "stress_c2")]
-        self.assertFalse(groups[0] & groups[1] or groups[0] & groups[2] or groups[1] & groups[2])
+        groups = [set(datasets[k]["sha256"].values()) for k in ("train", "validation", "adversarial_validation", "stress_c2")]
+        self.assertFalse(any(a & b for i, a in enumerate(groups) for b in groups[i + 1:]))
         self.assertTrue((h.ctx.run_dir / "coverage.json").is_file())
 
     def test_duplicate_generated_case_is_dropped(self):
@@ -581,16 +638,20 @@ class ImproveTests(unittest.TestCase):
         comparison = json.loads((h.ctx.run_dir / "comparison.json").read_text())
         self.assertIn("failed public cases", comparison["decisions"][0]["why"])
 
-    def test_crash_on_a_feasibility_unknown_case_does_not_block(self):
+    def test_a_generated_case_without_a_verified_witness_never_reaches_the_comparison(self):
         h = self.h
         h.evolved = [self.h_candidate()]
-        # validation-0 has no witness and the baseline does not solve it either: feasibility unknown
-        h.outcome = lambda tag, c: ("crash", None) if c.name == "validation-0" else ((OK, 12.0) if tag == "H1" else (OK, 10.0))
+        # A5's draw also returns a case without a verified witness: the suite store drops it, so a crash there
+        # can neither block nor score (an unwitnessed generated case is never a scored case)
+        h.suite_extra[VALIDATION] = [Case("validation-nowit", h.variant("validation-nowit"), 5, VALIDATION)]
+        h.outcome = lambda tag, c: ("crash", None) if c.name == "validation-nowit" else ((OK, 12.0) if tag == "H1" else (OK, 10.0))
         state = coordinator.improve_phase(h.problem, h.ctx)
-        rows = {r["variant"]: r for r in json.loads((h.ctx.run_dir / "comparison.json").read_text())["rows"]}
+        comparison = json.loads((h.ctx.run_dir / "comparison.json").read_text())
+        self.assertNotIn("validation-nowit", [c["name"] for c in comparison["cases"]])
+        rows = {r["variant"]: r for r in comparison["rows"]}
         self.assertEqual(rows["H"]["blockers"], [])
         self.assertEqual(state["incumbent"]["origin"], "A3")
-        # a crash on a witnessed (known feasible) adversarial twin still blocks
+        # a crash on a witnessed (known feasible) adversarial validation case still blocks
         h2 = Harness(self)
         coordinator.baseline_phase(h2.problem, h2.ctx)
         h2.evolved = [self.h_candidate()]
@@ -688,11 +749,42 @@ class ImproveTests(unittest.TestCase):
         comparison = json.loads((h.ctx.run_dir / "comparison.json").read_text())
         self.assertIn("A3 found no candidate", {r["variant"]: r for r in comparison["rows"]}["H"]["skipped"])
 
-    def test_no_baseline_is_unresolved(self):
+    def test_no_solver_at_all_makes_the_chain_build_a_feasible_construction(self):
+        """Decision 3: nothing exists to improve and no candidate was ever built: the chain asks A2 for a simple
+        feasible construction from the reviewed formulation and designates it."""
         h = Harness(self)
+        h.ctx.settings.extra["sections"]["fallback"] = {"reserve_minutes": 1, "calls": 2}
+        coordinator.save_state(h.ctx.run_dir, coordinator.new_state("toyknap", "r1"))
+        (h.ctx.run_dir / coordinator.FORMULATION).write_text(json.dumps(formulation().to_dict()))
         state = coordinator.improve_phase(h.problem, h.ctx)
-        self.assertEqual(state["status"], "unresolved")
         self.assertIn("no verified baseline to improve", state["unresolved"])
+        self.assertEqual(h.names().count("construct"), 1)
+        self.assertEqual((state["status"], state["fallback"]["source"]), ("fallback", "construction"))
+        self.assertEqual(registry.fallback(h.ctx.settings, registry.key_of(h.problem, h.ctx.settings))["sha256"],
+                         state["fallback"]["sha256"])
+
+    def test_constructions_are_repaired_until_one_passes_the_public_cases(self):
+        h = Harness(self)
+        h.ctx.settings.extra["sections"]["fallback"] = {"reserve_minutes": 1, "calls": 3}
+        coordinator.save_state(h.ctx.run_dir, coordinator.new_state("toyknap", "r1"))
+        (h.ctx.run_dir / coordinator.FORMULATION).write_text(json.dumps(formulation().to_dict()))
+        h.outcome = lambda tag, c: ("infeasible", None) if tag == "construct-1" and c.kind == PUBLIC else (OK, 10.0)
+        state = coordinator.improve_phase(h.problem, h.ctx)
+        self.assertEqual([o for o in h.order if o[0] == "construct"], [("construct", 1), ("construct", 2)])
+        self.assertEqual(state["fallback"]["tier"], "fallback")
+        self.assertEqual(state["fallback"]["ranking"][-1]["tier"], "last-resort")  # construct-1 fails a public case
+
+    def test_last_resort_when_nothing_passes_the_public_cases(self):
+        h = Harness(self)
+        h.ctx.settings.extra["sections"]["fallback"] = {"reserve_minutes": 1, "calls": 2}
+        coordinator.save_state(h.ctx.run_dir, coordinator.new_state("toyknap", "r1"))
+        (h.ctx.run_dir / coordinator.FORMULATION).write_text(json.dumps(formulation().to_dict()))
+        h.outcome = lambda tag, c: ("infeasible", None) if c.kind == PUBLIC else (OK, 10.0)
+        state = coordinator.improve_phase(h.problem, h.ctx)
+        self.assertEqual(state["status"], "last-resort")
+        designated = registry.fallback(h.ctx.settings, registry.key_of(h.problem, h.ctx.settings))
+        self.assertEqual(designated["tier"], "last-resort")
+        self.assertTrue(any("fails public case" in u for u in designated["unresolved"]))
 
 
 class RealEngineTest(unittest.TestCase):
@@ -734,7 +826,9 @@ class RealEngineTest(unittest.TestCase):
         self.assertTrue(all(isinstance(v, float) for v in state["release"]["public"].values()))
         # C5 ran a FRESH final set from A5's generator, not C2's stress cases
         self.assertEqual(state["release"]["stress"], {"ok": 2, "total": 2})
-        self.assertEqual(state["release"]["final_stress"], {"cases": 2, "witnessed": 2})
+        final = state["release"]["final_stress"]
+        self.assertEqual((final["cases"], final["witnessed"]), (2, 2))
+        self.assertTrue(final["suite"].startswith("fin-"))  # frozen in the evaluator-only suite store
         c5 = json.loads((h.ctx.run_dir / "release" / "attempts" / "1" / "native.json").read_text())
         names = {r["case"] for r in c5["results"]}
         self.assertFalse(names & {"stress-1", "stress-2"})

@@ -4,13 +4,16 @@ Framework Python only (imports `frontieror`). Owner: INFRA agent.
 On Apple Silicon the amd64 image runs under emulation: it checks correctness (imports, crashes,
 feasibility, output format), not speed.
 
-Before a release (C5) the coordinator replays the public cases AND a small sample of the fresh sealed stress
-cases (`pick`, `[run] docker_stress`, default 2): the sample favours cases that passed natively (so the replay
-judges the image and the package, not the solver's search), that exercise the most optional features, and
-that ran fastest natively. Each case keeps its own time limit: the solver's internal deadline is wall-clock,
-so emulation mostly slows imports and output. `verdict` applies the gate: every public case must pass; a
-sampled stress case fails the gate on a crash, memory kill, missing, invalid or infeasible output; a stress
-TIMEOUT under emulation is reported but does not block (on a native amd64 host it blocks). The checker
+Before a release (C5) the coordinator replays, on the single frozen winner, every public case, every required
+(known-feasible) regression case and the whole fresh final suite (`c5_cases`; `[run] docker_stress` and
+`docker_regressions` may cap the last two with a number, `pick` then chooses: cases that passed natively first,
+so the replay judges the image and the package, not the solver's search; then those exercising the most
+optional features; then the fastest native runs). Each case keeps its own time limit: the solver's internal
+deadline is wall-clock, so emulation mostly slows imports and output. `verdict` applies the gate: every public
+case must pass; a regression or final case fails the gate on a crash, memory kill, missing, invalid or
+infeasible output; a TIMEOUT of a non-public case under emulation is reported but does not block (on a native
+amd64 host it blocks). A row the published checker could not judge (checker_error, also after `recheck`) is a
+missing measurement of a defective test, never a solver failure: the verdict is "incomplete" (C5 holds). The checker
 container has the sandbox's memory cap too and, under emulation, can be killed on a large generated instance
 ("Checker exited with code 137"): `recheck` then judges the solution the image produced with the published
 checker run natively, so a checker-container failure is never mistaken for a solver failure.
@@ -161,6 +164,34 @@ def pick(cases: Sequence[Case], native: Report | None, k: int, features: dict[st
     return sorted(cases, key=rank)[:k]
 
 
+def _cap(value, default: int | None = None) -> int | None:
+    """`[run]` docker_stress / docker_regressions: "all" (or absent) -> None (no cap), a number -> that cap."""
+    if value is None or (isinstance(value, str) and value.strip().lower() == "all"):
+        return default
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        return default
+
+
+def c5_cases(public: Sequence[Case], final: Sequence[Case], regression: Sequence[Case], native: Report | None = None,
+             *, final_cap=None, regression_cap=None, features: dict[str, int] | None = None) -> list[Case]:
+    """The cases C5 replays in the official image: every public case, the fresh final suite and every required
+    regression case (known feasible: a planted or enumerated witness, a disclosed witnessed case). A numeric
+    cap keeps the `pick` order. Names stay unique."""
+    required = [c for c in regression if (c.expected or {}).get("feasible") is True]
+    caps = (_cap(final_cap), _cap(regression_cap))
+    chosen = [*public,
+              *(pick(final, native, caps[0], features) if caps[0] is not None else list(final)),
+              *(pick(required, native, caps[1], features) if caps[1] is not None else required)]
+    seen, out = set(), []
+    for case in chosen:
+        if case.name not in seen:
+            seen.add(case.name)
+            out.append(case)
+    return out
+
+
 def recheck(report: Report, cases: Sequence[Case], *, python: str, checker: str | None) -> Report:
     """Rows whose CHECKER failed in its container (a non-zero checker exit or a checker error) while the solver
     wrote a solution: the published checker judges that solution natively instead."""
@@ -180,21 +211,35 @@ def recheck(report: Report, cases: Sequence[Case], *, python: str, checker: str 
 
 
 def verdict(report: Report, *, emulated: bool | None = None) -> tuple[str, list[str], dict]:
-    """("pass" | "fail", gate problems, stress summary) for a Docker replay of public + sampled stress cases."""
+    """("pass" | "fail" | "incomplete", gate problems, summary) for a C5 replay of public, regression and final
+    cases. "fail": a blocking solver failure (problems lists them; sealed final cases by count only).
+    "incomplete": no solver failure, but the published checker could not judge some rows (a defective test, a
+    missing measurement: C5 holds; summary["unjudged"])."""
     emulated = EMULATED if emulated is None else emulated
     problems = []
-    public = [r for r in report.results if r.kind == "public"]
+    unjudged = [r for r in report.results if r.status == CHECKER_ERROR]
+    judged = [r for r in report.results if r.status != CHECKER_ERROR]
+    public = [r for r in judged if r.kind == "public"]
     if public and not all(r.ok for r in public):
         problems.append("public case failed in Docker: " + Report([r for r in public if not r.ok]).summary()[:400])
-    stress = [r for r in report.results if r.kind != "public"]
-    blocking = [r for r in stress if not r.ok and not (r.status == TIMEOUT and emulated)]
-    slow = [r for r in stress if r.status == TIMEOUT and emulated]
-    if blocking:
-        problems.append(f"{len(blocking)} sealed stress case(s) failed in Docker: "
-                        + "; ".join(f"{r.status}: {r.message[:160]}" for r in blocking[:3]))
+    others = [r for r in judged if r.kind != "public"]
+    blocking = [r for r in others if not r.ok and not (r.status == TIMEOUT and emulated)]
+    slow = [r for r in others if r.status == TIMEOUT and emulated]
+    regression = [r for r in blocking if r.kind == "regression"]
+    sealed = [r for r in blocking if r.kind != "regression"]
+    if regression:
+        problems.append(f"regression case(s) failed in Docker: " + "; ".join(
+            f"{r.case} {r.status}: {r.message[:120]}" for r in regression[:3]))
+    if sealed:
+        problems.append(f"{len(sealed)} sealed stress case(s) failed in Docker: "
+                        + "; ".join(f"{r.status}: {r.message[:160]}" for r in sealed[:3]))
+    stress = [r for r in report.results if r.kind not in ("public", "regression")]
     summary = {"cases": len(stress), "ok": sum(r.ok for r in stress), "blocking": len(blocking),
-               "emulated_timeouts": len(slow)}
-    return ("fail" if problems else "pass"), problems, summary
+               "regression": {"cases": sum(1 for r in report.results if r.kind == "regression"),
+                              "ok": sum(1 for r in report.results if r.kind == "regression" and r.ok)},
+               "emulated_timeouts": len(slow), "unjudged": len(unjudged)}
+    status = "fail" if problems else ("incomplete" if unjudged else "pass")
+    return status, problems, summary
 
 
 def _claimed(path: Path | None) -> float | None:

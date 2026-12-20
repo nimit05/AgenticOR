@@ -90,21 +90,29 @@ def _kill_coordinator(process: subprocess.Popen, run_dir: Path) -> None:
         _say(f"Docker cleanup for {run_dir} failed: {type(error).__name__}: {error}")
 
 
+RESCUE_PENDING = "rescue-pending"  # a killed phase left no solver in place: fora.run starts the rescue phase
+
+
 def _mark_killed(run_dir: Path, phase: str, seconds: float) -> None:
-    """Record a watchdog kill in the run's state (the coordinator could not)."""
+    """Record a watchdog kill in the run's state (the coordinator could not). Never "unresolved" (decision 3): a
+    problem left without a released solver is marked rescue-pending, and run_phase starts the guaranteed chain
+    (python -m fora.coordinator SLUG --phase rescue) in a fresh process."""
     path = run_dir / STATE
     try:
         state = json.loads(path.read_text())
     except (OSError, ValueError):
         return
     reason = f"{phase} phase killed by the watchdog after {seconds / 60:.1f} min (hung)"
-    state.setdefault("unresolved", []).append(reason)
+    state.setdefault("kills", []).append({"time": round(time.time(), 3), "phase": phase, "why": reason})
+    state.setdefault("unresolved", []).append(reason)  # an open issue, carried with whatever is submitted
     clock = state.setdefault("clock", {})
     if clock.get("phase_started"):
         clock["spent_s"] = round(float(clock.get("spent_s") or 0.0) + time.time() - float(clock["phase_started"]), 1)
         clock["phase_started"] = None
     incumbent = state.get("incumbent") or {}
-    state["status"] = "released" if incumbent.get("released") else "verified" if incumbent else "unresolved"
+    designated = (state.get("fallback") or {}).get("tier")
+    state["status"] = ("released" if incumbent.get("released") and incumbent.get("published", True)
+                       else designated if designated == "fallback" else RESCUE_PENDING)
     state.setdefault("history", []).append({"time": round(time.time(), 3), "phase": phase, "stage": "watchdog",
                                             "event": "killed", "why": reason})
     tmp = path.with_suffix(".tmp")
@@ -161,14 +169,34 @@ def run_coordinator(slug: str, phase: str, *, root: Path, run_id: str, python: s
     return code
 
 
+def rescue_timeout(settings) -> float:
+    """The rescue phase's watchdog: its [fallback] reserve plus the slack for an in-flight call or replay."""
+    try:
+        minutes = float(((settings.extra.get("sections") or {}).get("fallback") or {}).get("reserve_minutes", 10))
+    except (AttributeError, TypeError, ValueError):
+        minutes = 10.0
+    return 60.0 * max(1.0, minutes) + WATCHDOG_SLACK_S
+
+
 def run_phase(slug: str, phase: str, *, root: Path, runs_dir: Path, run_id: str, python: str, data: str | None,
               sets: list[str], settings=None) -> int:
-    """One phase of one problem (its own coordinator process, under the watchdog)."""
+    """One phase of one problem (its own coordinator process, under the watchdog). A phase killed by the watchdog
+    that left no solver in place (state "rescue-pending") is followed at once by the rescue phase (decision 3)."""
     try:
         run_dir = runs_dir / slug / run_id
         timeout = phase_timeout(settings, run_dir) if settings is not None else None
-        return run_coordinator(slug, phase, root=root, run_id=run_id, python=python, data=data, sets=sets,
+        code = run_coordinator(slug, phase, root=root, run_id=run_id, python=python, data=data, sets=sets,
                                out=run_dir / f"{phase}.out", timeout=timeout)
+        try:
+            pending = json.loads((run_dir / STATE).read_text()).get("status") == RESCUE_PENDING
+        except (OSError, ValueError):
+            pending = False
+        if pending:
+            _say(f"[{slug}] the {phase} phase left no solver in place: starting the rescue phase")
+            run_coordinator(slug, "rescue", root=root, run_id=run_id, python=python, data=data, sets=sets,
+                            out=run_dir / "rescue.out",
+                            timeout=rescue_timeout(settings) if settings is not None else None)
+        return code
     except Exception as error:  # a launcher failure for one problem never stops the others
         _say(f"[{slug}] could not run the {phase} phase: {type(error).__name__}: {error}")
         return -1
@@ -413,6 +441,9 @@ def main(argv=None) -> None:
     parser.add_argument("--set", action="append", default=[], metavar="SECTION.KEY=VALUE")
     parser.add_argument("--tracks", action="store_true",
                         help="run every fora.toml [tracks] track per problem, then the cross-track step (fora/tracks.py)")
+    parser.add_argument("--paired", action="store_true",
+                        help="a paired run (amendment section 2, fora/paired.py): both [paired] tracks improve the "
+                             "pinned incumbent copy and a fresh solver; one common comparison; C5 on the one winner")
     args = parser.parse_args(argv)
 
     sets = list(args.set) + (["run.docker=false"] if args.no_docker else [])
@@ -431,6 +462,15 @@ def main(argv=None) -> None:
         raise SystemExit("No algorithm environment: download the image (frontieror init) or pass --python")
     phases = ["baseline", "improve"] if args.phase == "all" else [args.phase]
     stamp = time.strftime("%Y%m%d-%H%M%S")
+    if args.paired:
+        from fora import paired
+
+        if phases != ["baseline", "improve"]:
+            raise SystemExit("--paired runs both phases of both tracks, then the common comparison (no --phase)")
+        paired.run_all(slugs, root=root, settings=settings, python=python, data=args.data, sets=sets,
+                       concurrency=args.concurrency or int(settings.run.get("concurrency", 4)), stamp=stamp,
+                       run_id=args.run_id)
+        return
     if args.tracks or settings.tracks.get("enabled"):
         from fora import tracks
 

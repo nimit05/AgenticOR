@@ -18,6 +18,7 @@ METHOD_ANSWERS = {
     "reproducible": "textbook method, no missing details",
     "experiment": "compare with the MIP on the public cases; abandon if more than 5% worse",
     "feasibility": "the empty selection satisfies R1; items are added only while R1 holds, so every step is feasible",
+    "anytime": "one sort and one pass, linear after sorting: answers any size in well under a second; nothing runs after",
 }
 
 FORMULATION = {
@@ -61,6 +62,7 @@ def a2_reply(code: str, mapping: dict | None = None) -> str:
 
 
 GREEDY = '''import time
+_START = time.monotonic()
 
 
 # EVOLVE-BLOCK-START
@@ -70,7 +72,7 @@ def _order(items):
 
 
 def solve(instance, time_limit_s):
-    start = time.monotonic()
+    deadline = _START + max(0.5 * time_limit_s, 0.9 * time_limit_s - 1.0)
     capacity = instance["capacity"]
     chosen, load = [], 0
     for item in _order(instance["items"]):
@@ -89,6 +91,7 @@ CRASH = '''def solve(instance, time_limit_s):
 '''
 
 MIP_SOLVER = '''import time
+_START = time.monotonic()
 
 import numpy as np
 from scipy.optimize import Bounds, LinearConstraint, milp
@@ -134,8 +137,7 @@ def _solve(model, rows, integral, seconds):
 
 
 def solve(instance, time_limit_s):
-    start = time.monotonic()
-    deadline = start + time_limit_s - max(3, 0.15 * time_limit_s)
+    deadline = _START + max(0.5 * time_limit_s, 0.9 * time_limit_s - 1.0)
     capacity = instance["capacity"]
     weight = {it["id"]: it["weight"] for it in instance["items"]}
     value = {it["id"]: it["value"] for it in instance["items"]}

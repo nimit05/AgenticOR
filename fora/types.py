@@ -20,6 +20,7 @@ PUBLIC = "public"  # official public instances: compatibility, feasibility, repe
 TINY = "tiny"  # A5's hand-checkable cases with expected outcomes
 TRAIN = "train"  # synthetic training cases: feedback for A3 and A4
 VALIDATION = "validation"  # synthetic: compare shortlisted candidates (coordinator and A5)
+ADV_VALIDATION = "adversarial_validation"  # A5's independently built hard cases with verified witnesses: 30% of the promotion score (amendment section 3)
 STRESS = "stress"  # A5's held-out stress cases: never shown to search or shared memory
 REGRESSION = "regression"  # disclosed failures kept as permanent tests
 KINDS = (PUBLIC, TINY, TRAIN, VALIDATION, STRESS, REGRESSION)
@@ -205,6 +206,7 @@ class Method:
     rank: int = 0  # 1 = build first
     sources: list[str] = field(default_factory=list)  # literature dossier ids it follows (L1, ...); [] = own design
     feasibility: str = ""  # feasibility-first strategy: the construction that honours every hard constraint family
+    anytime: str = ""  # time budget and anytime behaviour: an answer at ANY size by the contract deadline, then improvement
 
 
 @dataclass
@@ -231,6 +233,7 @@ class Formulation:
         methods = "\n".join(
             f"{m.rank}. {m.name} ({m.family}{', MIP' if m.uses_mip else ''}): {m.plan}"
             + (f"\n   Feasibility first: {m.feasibility}" if getattr(m, "feasibility", "") else "")
+            + (f"\n   Time budget and anytime: {m.anytime}" if getattr(m, "anytime", "") else "")
             for m in sorted(self.methods, key=lambda m: m.rank)
         )
         return (

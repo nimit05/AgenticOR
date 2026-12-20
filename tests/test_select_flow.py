@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 from fora import coordinator, release
-from fora.types import OK, PUBLIC, Candidate, Report, RunResult
+from fora.types import OK, PUBLIC, VALIDATION, Candidate, Report, RunResult
 from tests.support import make_ctx
 from tests.test_coord_flow import Harness, RealEngineTest, tagged
 
@@ -77,7 +77,7 @@ class ProgressiveTests(SelectFlowBase):
 
     def test_every_eligible_challenger_gets_a_recorded_decision(self):
         h = self.h
-        h.ctx.settings.extra["sections"]["selection"] = {"screen_cases": 1, "finalists": 2}
+        h.ctx.settings.extra["sections"]["selection"] |= {"screen_cases": 1, "finalists": 2}
         h.evolved = [self.cand("H1"), self.cand("H2")]
         values = {"H1": 11.0, "H2": 12.0}
         h.outcome = lambda tag, c: (OK, values.get(tag, 10.0))
@@ -110,16 +110,19 @@ class ReliabilityTests(SelectFlowBase):
         h = self.h
         real = h.evaluate
 
-        def noisy(source, cases, **kw):  # the incumbent varies between its runs on the variability subset
+        def noisy(source, cases, **kw):  # the incumbent varies between its runs on the preselected difficult case
             report = real(source, cases, **kw)
             keep = kw.get("keep")
-            if "# TAG:m1b1" in source and keep is not None and keep.name.startswith("repeat"):
+            if "# TAG:m1b1" in source and keep is not None and "repeat" in keep.name:
                 for row in report.results:
-                    if row.case == "tiny_instance":
+                    if row.kind == VALIDATION:
                         row.objective = 11.0
             return report
 
-        decision = self.run_with(lambda tag, c: (OK, 10.3 if tag == "H1" else 10.0), evaluate=noisy)
+        # H1 gains 0.04 on every ordinary case: V 1.04 vs the incumbent's 1.0167 (its difficult case ranges
+        # 1.0-1.1: noise 0.05), so the gain 0.023 is inside the run-to-run noise
+        decision = self.run_with(lambda tag, c: (OK, 10.4 if tag == "H1" and c.kind == VALIDATION else 10.0),
+                                 evaluate=noisy)
         self.assertIn("no reproducible gain", decision["why"])
         self.assertIn("run-to-run noise", decision["why"])
 

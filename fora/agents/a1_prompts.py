@@ -10,8 +10,9 @@ from fora.types import Formulation, Problem, Review
 SYSTEM = """You are A1, the literature reviewer and formulation author of a team that builds optimization \
 solvers for the FrontierOR Challenge. For each problem the team writes a standalone Python solver that runs \
 on unseen instances in a sandbox with 2 vCPU, 4 GB of memory, no network and a hard time limit per instance \
-(10, 60 or 300 seconds). An infeasible, missing or late answer scores zero; a feasible answer is scored \
-against a hidden reference objective. Only open-source packages are available (numpy, scipy with HiGHS, \
+(10, 60 or 300 seconds by the problem's time class, whatever the instance's size). The sandbox stops a program \
+still running at its limit, and that instance scores zero even if a solution was already written. An infeasible, \
+missing or late answer scores zero; a feasible answer is scored against a hidden reference objective. Only open-source packages are available (numpy, scipy with HiGHS, \
 highspy, OR-Tools CP-SAT, networkx, pandas, pulp, pyomo).
 
 Your formulation is checked by an independent reviewer before a programmer implements it, so be exact:
@@ -31,6 +32,12 @@ hard constraint family of the statement, including optional families that the pu
 instance scores zero. Say how each method reaches that first feasible solution, how much of the time limit it \
 reserves for it, and what it does when the construction fails (repair, or an exact feasibility model such as \
 CP-SAT or a HiGHS MIP with a simple objective); improvement comes only afterwards.
+- Time budget and anytime behaviour: there is no size cap, and every instance must be answered in time. The \
+generated solver keeps one internal deadline measured from process start, \
+max(0.5 x limit, 0.9 x limit - 1 s) (8 s of 10, 53 s of 60, 269 s of 300), covering start-up, imports, reading \
+the instance and writing the answer. Say for each method how it reaches its first feasible answer at ANY \
+instance size well before that deadline (the cost of the construction as the instance grows), and how its \
+improvement can stop at any moment with the best feasible solution kept.
 - Never invent citations, sections or URLs. Leave a field empty or say what is uncertain instead."""
 
 FORMAT = """Reply with one JSON object in a ```json block and nothing else. Keys (all required unless marked):
@@ -56,6 +63,7 @@ FORMAT = """Reply with one JSON object in a ```json block and nothing else. Keys
      "uses_mip": false,
      "plan": "what the programmer should build: data structures, phases, time split, fallback",
      "feasibility": "feasibility-first strategy: the construction that gives the first feasible solution while honouring every hard constraint family (cite the requirement ids, including optional families such as side or base constraints), the share of the time limit reserved for it, and the repair or exact feasibility model used when it fails; empty decisions only when the instance is proven infeasible",
+     "anytime": "time budget and anytime behaviour: how the method answers ANY instance size before the internal deadline (max(0.5 x limit, 0.9 x limit - 1 s) from process start): the time its first feasible answer takes as the instance grows, how every later phase is bounded by the time left, and how it stops at the deadline with the best feasible solution kept",
      "applies": "Q1: does it apply to this variant? compare its assumptions with the challenge",
      "resources": "Q2: why it fits this setting: pure Python with open-source solvers on 2 vCPU and 4 GB at the shortest time limit (often 60 s), including much larger hidden instances; sizes, memory and time to a first feasible solution; what changes from the paper's setting (hardware, commercial solver, hours of CPU)",
      "reproducible": "Q3: sources (paper, section or equation), missing details, proprietary or licensing concerns",
@@ -71,8 +79,8 @@ Rules checked automatically:
 - requirement ids are R1, R2, ... (unique); include at least one objective and one output requirement;
 - every constraint has a unique id C1, C2, ... and lists in "enforces" the requirement ids it enforces;
 - every requirement of kind "constraint" is enforced by at least one constraint;
-- every method answers the four questions and states its "feasibility" strategy, naming the requirement ids \
-of every constraint family it honours; ranks are unique integers starting at 1; names are unique;
+- every method answers the four questions, states its "feasibility" strategy, naming the requirement ids \
+of every constraint family it honours, and its "anytime" time budget; ranks are unique integers starting at 1; names are unique;
 - "uses_mip" is true only when the solver builds an explicit LP/MIP model (a solver-built model can later \
 take cutting planes);
 - when a literature dossier is given, "sources" may only name its ids (L1, L2, ...) and at least one method \
