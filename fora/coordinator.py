@@ -1308,6 +1308,14 @@ class _Run:
                 self.winner_why = why
                 break
             reject(row, f"A5 {checkpoint} {review.decision}: " + "; ".join(f.observation[:160] for f in review.findings[:3]))
+        decided = {d["variant"] for d in decisions}
+        for row in accepted:  # eligible, but ranked below the winner (or after a review ran out of budget)
+            if row["variant"] not in decided:
+                why = (f"eligible ({row['judgement']}) but ranked below {decisions[-1]['variant']}"
+                       if winner else f"eligible ({row['judgement']}) but not reviewed")
+                decisions.append({"variant": row["variant"], "candidate": row["candidate"], "decision": "not chosen",
+                                  "why": why})
+                self.event("select", "not chosen", variant=row["variant"], candidate=row["candidate"], why=why)
         self.comparison["decisions"] = decisions
         self.comparison["winner"] = winner.id if winner else None
         self.comparison["why"] = self.winner_why if winner else "incumbent kept: no eligible candidate with a reviewed gain"

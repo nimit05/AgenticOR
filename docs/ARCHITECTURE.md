@@ -322,7 +322,7 @@ legacy pointer, a candidate from another track). A loser is still verified: it e
 | Variability | `repeats` reruns (1) of `repeat_cases` (2, public first, cheapest) per contender; with a new seed when solve() has a `seed` parameter (the fixed loader passes it, `engine.compose(seed=)`), otherwise as is (no generated solver takes a seed today, so reruns measure timing-driven variation) |
 | Acceptance | weighted mean gain > max(`threshold`, 0.5 x the larger spread), and no case drops by more than `worst_drop` / its class weight (5% on a public or validation case, 20% on an adversarial twin) |
 | Ranking | mean (within a `threshold` band), then worst case, runtime margin, spread; then A5's C3/C4 review in that order |
-| Explanation | every challenger's decision (screened out, gated, rejected with numbers, unreviewed, promoted) is a history event `select` and a `comparison.json` decision |
+| Explanation | every challenger's decision (screened out, gated, rejected with numbers, unreviewed, not chosen = eligible but ranked below the winner, promoted) is a history event `select` and a `comparison.json` decision |
 
 Default weights: the private instances are drawn like the public ones, so public and A6's ordinary
 validation cases carry full weight; A6's adversarial twins and the sealed stress cases are extreme by

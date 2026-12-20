@@ -74,6 +74,18 @@ class ProgressiveTests(SelectFlowBase):
         self.assertIn("gain", decisions["H2"]["why"])
         rejected = [e for e in state["history"] if e["stage"] == "select" and e["event"] == "rejected"]
         self.assertEqual({e["variant"] for e in rejected}, {"H", "H3"})
+
+    def test_every_eligible_challenger_gets_a_recorded_decision(self):
+        h = self.h
+        h.ctx.settings.extra["sections"]["selection"] = {"screen_cases": 1, "finalists": 2}
+        h.evolved = [self.cand("H1"), self.cand("H2")]
+        values = {"H1": 11.0, "H2": 12.0}
+        h.outcome = lambda tag, c: (OK, values.get(tag, 10.0))
+        coordinator.improve_phase(h.problem, h.ctx)
+        decisions = {d["variant"]: d for d in self.comparison()["decisions"]}
+        self.assertEqual(decisions["H2"]["decision"], "promoted")
+        self.assertEqual(decisions["H"]["decision"], "not chosen")
+        self.assertIn("ranked below H2", decisions["H"]["why"])
         # the ledger keeps both verified versions; the promotion won the head-to-head of this comparison
         ledger = self.ledger()
         self.assertEqual([v["status"] for v in ledger["versions"]], ["superseded", "current"])
