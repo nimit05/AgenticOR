@@ -297,6 +297,36 @@ class BlockingUnitTest(unittest.TestCase):
         self.assertEqual(revised.findings[-1].witness, case.path)
 
 
+class GateChoiceAndReleaseTest(unittest.TestCase):
+    def test_gate_prefers_feature_rich_witnessed_cases_and_release_blocks_on_them(self):
+        h = Harness(self, overrides={"data": {"gate": 1}})
+        run = coordinator._Run(h.problem, h.ctx)
+        records = h.ctx.run_dir / "cases" / "train" / "records.json"
+        records.parent.mkdir(parents=True, exist_ok=True)
+        records.write_text(json.dumps({"t-none": {"levels": {"features": "none"}},
+                                       "t-all": {"levels": {"features": "all"}}}))
+        small, large = h.problem.public[0].path, h.problem.public[-1].path
+        train = [Case("t-none", small, 5, TRAIN, expected={"feasible": True}),
+                 Case("t-all", large, 5, TRAIN, expected={"feasible": True}),
+                 Case("t-unknown", small, 5, TRAIN)]
+        run.st["cases"] = {TRAIN: [c.to_dict() for c in train]}
+        run.choose_gate(train)
+        self.assertEqual(run.st["gate"], ["t-all"])  # every optional feature active beats a smaller plain case
+        self.assertEqual([c.name for c in run.gate_cases()], ["t-all"])
+
+    def test_c5_gate_fails_on_a_blocking_regression_failure(self):
+        h = Harness(self, overrides={"data": {"gate": 0}})
+        state = coordinator.baseline_phase(h.problem, h.ctx)
+        case = Case("block-z", h.problem.public[0].path, 5, REGRESSION, expected={"feasible": True})
+        kit = replace(h.kit, regression=[case])
+        h.ctx.save(coordinator.KIT, kit.to_dict())
+        h.outcome = lambda tag, c: (INFEASIBLE, None) if c.name == "block-z" else (OK, 10.0)
+        state["incumbent"]["released"] = False
+        record = coordinator.release(h.problem, h.ctx, state)
+        self.assertFalse(record["passed"])
+        self.assertTrue(any("blocking regression cases failed for feasibility" in g for g in record["gate"]))
+
+
 class AttributionTest(unittest.TestCase):
     """Who owns a failure on a blocking case, by ablation (A4 module, A3 change, else A1/A2 via A5)."""
 
