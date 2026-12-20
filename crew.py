@@ -90,9 +90,9 @@ def suites(folder, seed, limit):
     return splits
 
 
-def paired_groups(size=365, *, rng=None):
+def paired_groups(size=365, *, rng=None, link_width=2):
     """Two odd groups of legs require one expensive inter-group rotation."""
-    if size < 3 or size % 2 == 0:
+    if size < 3 or size % 2 == 0 or link_width not in (2, 4):
         raise ValueError("Use odd groups of at least three legs")
     # Without the link each group would need to be partitioned into pairs
     # despite its odd size. With the link, consecutive local pairs suffice.
@@ -101,7 +101,7 @@ def paired_groups(size=365, *, rng=None):
         rng = Random(49653)  # Preserve the original regression input byte for byte.
     else:
         rng.shuffle(labels)
-    link = (0, size)
+    link = (*range(link_width - 1), size)
     rows = [(link, 120)]
     for start in (0, size):
         for pair in combinations(range(start, start + size), 2):
@@ -110,17 +110,48 @@ def paired_groups(size=365, *, rng=None):
     selected = [
         j
         for j, (pair, _) in enumerate(rows)
-        if pair == link or (pair[0] % size % 2 and pair[1] == pair[0] + 1)
+        if pair == link
+        or (pair[0] >= link_width - 1 and pair[0] % size % 2 and pair[1] == pair[0] + 1)
     ]
     return {
         "dimensions": {"num_rows": size * 2, "num_cols": len(rows)},
         "cost_vector": [cost for _, cost in rows],
         "constraint_matrix_A": {
-            "columns": [sorted((labels[i], labels[j])) for (i, j), _ in rows]
+            "columns": [sorted(labels[i] for i in column) for column, _ in rows]
         },
         "has_base_constraints": False,
         "base_constraints": None,
     }, selected
+
+
+def development_probes(rng):
+    """New labeled cases only. Never borrow instances or witnesses from release checks."""
+    for kind, size, width in [
+        ("pairs", rng.randrange(109, 147, 2), 2),
+        ("rare-link", rng.randrange(173, 201, 2), 4),
+        ("large-pairs", rng.randrange(325, 357, 2), 2),
+    ]:
+        yield kind, paired_groups(size, rng=rng, link_width=width)
+    yield "resources", make_case(rng, 156, 12500, 3, False)
+
+
+def partition_probes(rng):
+    for kind, case in development_probes(rng):
+        yield "train", kind, case
+    # Include resource-constrained cases at realistic sizes in quality comparisons.
+    yield "select", "resources", make_case(rng, 196, 24000, 4, False)
+    yield "blind", "resources", make_case(rng, 248, 46000, 5, False)
+
+
+def labeled_solution(data, selected):
+    chosen = set(selected)
+    return {
+        "objective_value": sum(data["cost_vector"][j] for j in chosen),
+        "selected_rotations": sorted(chosen),
+        "variable_values": {
+            str(j): int(j in chosen) for j in range(data["dimensions"]["num_cols"])
+        },
+    }
 
 
 def linked_triples():

@@ -13,7 +13,7 @@ from frontieror.run import Workspace, run_docker
 from policy import Rejected, VerificationUnavailable, digest, executable, model_source
 
 SPLITS = {
-    "train": ("tiny", "random", "boundary"),
+    "train": ("tiny", "random", "boundary", "medium", "adversarial", "stress"),
     "select": ("random", "adversarial", "stress"),
     "blind": ("boundary", "stress"),
 }
@@ -33,9 +33,12 @@ instance design only. Use distinct, nondegenerate entities and positive quantiti
 unless the statement requires otherwise. Vary the data with the seed even for small cases.
 Exercise each objective term in feasible witnesses across the suite. Where meaningful
 use non-unit quantities with nonzero costs so that missing factors change the objective.
-Support tiny (solve exactly when tractable), random, boundary, adversarial (tricky
-interactions), and stress (approach the public scale on a costly dimension,
-reducing other dimensions if needed). Keep the entire JSON under 16 MB.
+Support tiny (solve exactly when tractable), random, boundary, medium, adversarial
+(rare indispensable choices, disconnected components, interacting constraints),
+and stress. Requests include min_entries, a lower bound on the total count of
+scalar JSON values in the instance. Scale real dimensions, never pad data.
+Make medium substantially larger than tiny and stress larger than medium.
+Exercise costly dimensions beyond small public samples. Keep the entire JSON under 16 MB.
 """
 
 VALIDATOR = """
@@ -148,46 +151,135 @@ def official(problem, image, folder, case, solution, valid):
             raise VerificationUnavailable("Missing explicit negative verdict")
 
 
+def entry_count(item):
+    if isinstance(item, dict):
+        return sum(map(entry_count, item.values()))
+    if isinstance(item, list):
+        return sum(map(entry_count, item))
+    return 1
+
+
+def partition_format(problem):
+    """Recognize this exact-cover serialization independently of the problem ID."""
+    sample = json.loads(problem.instances[0].path.read_bytes())
+    return (
+        isinstance(sample, dict)
+        and {"dimensions", "constraint_matrix_A", "cost_vector", "has_base_constraints"}
+        <= sample.keys()
+        and isinstance(sample["constraint_matrix_A"], dict)
+        and "columns" in sample["constraint_matrix_A"]
+        and all(
+            k in problem.solution_schema
+            for k in ("selected_rotations", "variable_values")
+        )
+    )
+
+
+def structural_guidance(problem):
+    if not partition_format(problem):
+        return ""
+    return """
+For exact partitioning, check forced choices, components and parity before cost pruning.
+Analyze bridges in pair graphs and rare columns crossing otherwise disconnected
+components. An odd component cannot be covered by internal pairs alone. Account
+for all column sizes and resource constraints before declaring a choice mandatory.
+Use fast matching or another valid construction for large pair-dominated instances.
+Preserve full feasible coverage even with hundreds of thousands of columns.
+For mixed columns obtain a verified integer incumbent before costly optimization.
+"""
+
+
 def build_cases(problem, image, folder, seed, ids, reply):
     code = model_source(reply)
     rng = Random(seed)
     cases = {split: [] for split in SPLITS}
     names = {i.name for i in problem.instances}
     seen = set()
+    width = 0
+    scalable = False
     for i in problem.instances:
-        seen.add(json.dumps(json.loads(i.path.read_bytes()), sort_keys=True))
+        item = json.loads(i.path.read_bytes())
+        seen.add(json.dumps(item, sort_keys=True))
+        width = max(width, entry_count(item))
+        if isinstance(item, list) or (
+            isinstance(item, dict)
+            and any(isinstance(v, (list, dict)) for v in item.values())
+        ):
+            scalable = True
     limit = min(i.time_limit_s for i in problem.instances)
+    sizes = {}
+
+    def register(split, name, request, data, directory):
+        item = data.get("instance")
+        if (
+            not isinstance(item, dict)
+            or not item
+            or not {"witness", "invalid"} <= data.keys()
+        ):
+            raise Rejected("Incomplete generated case")
+        identity = json.dumps(item, sort_keys=True)
+        if identity in seen or name in names:
+            raise Rejected("Repeated input across public or synthetic cases")
+        seen.add(identity)
+        names.add(name)
+        sizes[name] = entry_count(item)
+        minimum = request["min_entries"]
+        if sizes[name] < minimum:
+            raise Rejected(
+                f"Increase real {request['kind']} dimensions. Need at least {minimum} "
+                "scalar entries in the instance. Do not add padding."
+            )
+        path = directory / "instance.json"
+        save(path, item)
+        case = Instance(name, path, min(10, limit) if split == "train" else limit)
+        official(problem, image, directory, case, data["witness"], True)
+        official(problem, image, directory, case, data["invalid"], False)
+        cases[split].append(case)
+
     index = 0
     for split, kinds in SPLITS.items():
         for kind in kinds:
             name = f"synthetic-{split}-{kind}"
             if name in names:
                 raise Rejected("Synthetic name collides with a public case")
+            minimum = 0
+            if scalable and kind == "medium":
+                minimum = max(64, sizes["synthetic-train-tiny"] + 1)
+            if scalable and kind == "stress":
+                minimum = max(
+                    512, min(width, 15000), sizes["synthetic-train-medium"] + 1
+                )
             request = {
                 "seed": rng.getrandbits(63),
                 "kind": kind,
                 "target": ids[index % len(ids)],
+                "min_entries": minimum,
             }
             index += 1
             directory = folder / name
             data = auxiliary(directory, code, request, image)
-            item = data.get("instance")
-            if (
-                not isinstance(item, dict)
-                or not item
-                or not {"witness", "invalid"} <= data.keys()
-            ):
-                raise Rejected("Incomplete generated case")
-            identity = json.dumps(item, sort_keys=True)
-            if identity in seen:
-                raise Rejected("Repeated input across public or synthetic cases")
-            seen.add(identity)
-            path = directory / "instance.json"
-            save(path, item)
-            case = Instance(name, path, min(10, limit) if split == "train" else limit)
-            official(problem, image, directory, case, data["witness"], True)
-            official(problem, image, directory, case, data["invalid"], False)
-            cases[split].append(case)
+            register(split, name, request, data, directory)
+    if partition_format(problem):
+        from crew import labeled_solution, partition_probes
+
+        for split, kind, (item, selected) in partition_probes(rng):
+            name = f"synthetic-{split}-{kind}"
+            directory = folder / name
+            directory.mkdir()
+            request = {"kind": kind, "min_entries": 0}
+            save(directory / "request.json", request)
+            data = {
+                "instance": item,
+                "witness": labeled_solution(item, selected),
+                "invalid": labeled_solution(item, selected[1:]),
+            }
+            try:
+                register(split, name, request, data, directory)
+            except Rejected as exc:
+                raise VerificationUnavailable(
+                    "Invalid structural development probe"
+                ) from exc
+    save(folder / "case-sizes.json", sizes)
     return cases
 
 

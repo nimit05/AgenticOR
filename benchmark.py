@@ -25,7 +25,9 @@ def checkpoint(path, summary):
     temp.replace(path)
 
 
-def benchmark(root, slug=None, *, pilot=False, resume=None):
+def benchmark(root, slug=None, *, pilot=False, resume=None, recover=False, until=None):
+    if (recover or until) and (slug or pilot):
+        raise Rejected("Recovery and checkpoints require a full benchmark")
     if resume is not None and (pilot or slug):
         raise Rejected("Resume only a full benchmark")
     if pilot and not slug:
@@ -53,7 +55,7 @@ def benchmark(root, slug=None, *, pilot=False, resume=None):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise Rejected("Benchmark already running") from None
-        run(root, base, settings, slug, pilot, resume is not None)
+        run(root, base, settings, slug, pilot, resume is not None, recover, until)
 
 
 def used_calls(tools):
@@ -63,7 +65,127 @@ def used_calls(tools):
     )
 
 
-def run(root, base, settings, slug, pilot, resume):
+def previous_failure(tools):
+    """Only recover explicit solver failures, never a missing checker or interrupted run."""
+    jobs = sorted((tools.runs_dir / "generation").glob("[0-9]*"))
+    if not jobs:
+        return None
+    job = jobs[-1]
+    if any(
+        (job / name).exists()
+        for name in ("model-stop.json", "budget-stop.json", "verified.json")
+    ):
+        return None
+    failure = job / "candidate-failure.json"
+    if failure.exists():
+        return json.loads(failure.read_bytes())
+    # Before structured failure records, completed regression batches kept one
+    # checker result or explicit solver traceback per case. Reject incomplete evidence.
+    if not all((job / name).is_file() for name in ("winner.json", "blind.json")):
+        return None
+    results = job / "regression" / "runs" / tools.problem.slug / "candidate-1"
+    cases = list(job.glob("stress-*.json"))
+    if (
+        not cases
+        or not results.is_dir()
+        or {p.stem for p in cases}
+        != {p.name for p in results.iterdir() if p.is_dir() and p.name != "algorithm"}
+    ):
+        return None
+    failed = False
+    for case in cases:
+        directory = results / case.stem
+        verdict = directory / "result.json"
+        log = directory / "log.txt"
+        if (
+            verdict.is_file()
+            and json.loads(verdict.read_bytes()).get("feasible") is True
+        ):
+            continue
+        if not log.is_file() or "ValueError: No feasible" not in log.read_text():
+            return None
+        failed = True
+    if failed:
+        return {"stage": "regression", "category": "feasibility", "run": job.name}
+    return None
+
+
+def allowance(tools, settings):
+    record = tools.runs_dir / "recovery.json"
+    cap = settings.get("max_calls", 10)
+    if not record.exists():
+        return cap, None
+    data = json.loads(record.read_bytes())
+    before = data["prior_calls"]
+    if (
+        type(before) is not int
+        or not 0 < before <= cap
+        or before > used_calls(tools)
+        or data["extra_cap"] != cap
+        or data["category"]
+        not in {
+            "runtime",
+            "execution",
+            "feasibility",
+            "objective",
+            "serialization",
+            "robustness",
+            "source",
+        }
+    ):
+        raise Rejected("Invalid recovery record")
+    return before + cap, data["category"]
+
+
+def generate(tools, p, settings, pinned, history, recover):
+    while True:
+        cap, category = allowance(tools, settings)
+        failure = previous_failure(tools)
+        if failure:
+            if not recover or category is not None:
+                raise Rejected(
+                    "Candidate failed. A fresh, bounded recovery is required or already spent."
+                )
+            checkpoint(
+                tools.runs_dir / "recovery.json",
+                {
+                    **failure,
+                    "prior_calls": used_calls(tools),
+                    "extra_cap": settings.get("max_calls", 10),
+                },
+            )
+            cap, category = allowance(tools, settings)
+            print("Starting independent recovery", p.slug, category, flush=True)
+        remaining = cap - used_calls(tools)
+        if remaining < 4:
+            raise Rejected("Insufficient remaining requests to restart this problem")
+        try:
+            harness.find_algorithm(
+                p,
+                tools,
+                settings | {"max_calls": remaining},
+                execution_image=pinned.image,
+                history=history,
+                recovery=category,
+            )
+            return
+        except harness.CandidateFailure as exc:
+            job = max((tools.runs_dir / "generation").glob("[0-9]*"))
+            checkpoint(
+                job / "candidate-failure.json",
+                {
+                    "stage": exc.stage,
+                    "run": job.name,
+                    "category": exc.category
+                    if exc.stage == "regression"
+                    else "robustness",
+                },
+            )
+            if not recover or category or not previous_failure(tools):
+                raise
+
+
+def run(root, base, settings, slug, pilot, resume, recover=False, until=None):
     print("Benchmark", base, flush=True)
     project = Project(base, [], {})
     path = base / "report.json"
@@ -81,6 +203,8 @@ def run(root, base, settings, slug, pilot, resume):
         problems = [p for p in problems if p.slug == slug]
     if not problems:
         raise Rejected("No matching problems in this round")
+    if until and until not in {p.slug for p in problems}:
+        raise Rejected("Unknown stopping problem")
     image = load_image(data)
     pinned, env = docker_runner(project, image)
     # Receipts bind to the official image metadata. Use the probed immutable
@@ -118,18 +242,7 @@ def run(root, base, settings, slug, pilot, resume):
             checkpoint(path, summary)
             if tools.algorithm_folder.exists():
                 raise Rejected("Unrecorded algorithm in isolated benchmark")
-            remaining = settings.get("max_calls", 10) - used_calls(tools)
-            if remaining < 4:
-                raise Rejected(
-                    "Insufficient remaining requests to restart this problem"
-                )
-            harness.find_algorithm(
-                p,
-                tools,
-                settings | {"max_calls": remaining},
-                execution_image=pinned.image,
-                history=root.runs_dir,
-            )
+            generate(tools, p, settings, pinned, root.runs_dir, recover)
         source = checked_source(project, p, image)
         if previous_failures(root.runs_dir, {p.slug: source}):
             raise Rejected("Prior portal failure")
@@ -140,15 +253,20 @@ def run(root, base, settings, slug, pilot, resume):
             "run": receipt["run"],
             "public": receipt["public"],
             "blind": json.loads((job / "blind.json").read_bytes()),
-            "usage": {"calls": used_calls(tools), "cap": settings.get("max_calls", 10)},
+            "usage": {"calls": used_calls(tools), "cap": allowance(tools, settings)[0]},
         }
         if completed is not None:
             if record != completed:
                 raise Rejected("Previously verified result changed")
             print("Verified checkpoint", p.slug, flush=True)
+            if p.slug == until:
+                return
             continue
         summary["completed"][p.slug] = record
         checkpoint(path, summary)
+        if p.slug == until and len(summary["completed"]) < len(problems):
+            print("Stopped at verified checkpoint", p.slug, flush=True)
+            return
         if (job / "budget-stop.json").exists() or (job / "model-stop.json").exists():
             raise Rejected("Request stop recorded. No additional problem will start.")
     summary.pop("active", None)
@@ -164,7 +282,20 @@ if __name__ == "__main__":
     selection.add_argument("--all", action="store_true")
     selection.add_argument("--resume", help="Unfinished full benchmark ID")
     parser.add_argument("--pilot", action="store_true")
+    parser.add_argument(
+        "--recover",
+        action="store_true",
+        help="Allow one new search after a confirmed failed finalist",
+    )
+    parser.add_argument("--until", help="Pause after verifying this problem")
     args = parser.parse_args()
     root = load_project()
     load_env(root.root)
-    benchmark(root, args.problem, pilot=args.pilot, resume=args.resume)
+    benchmark(
+        root,
+        args.problem,
+        pilot=args.pilot,
+        resume=args.resume,
+        recover=args.recover,
+        until=args.until,
+    )

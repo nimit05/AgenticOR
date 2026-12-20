@@ -33,7 +33,7 @@ sh mac-docker.sh --benchmark --problem barnhart2000 --pilot
 sh mac-docker.sh --benchmark --all
 ```
 
-The pilot allows two initial designs, one additional proposal and up to eight total requests. A full run uses [frontieror.toml](frontieror.toml). The report under `runs/benchmarks/<id>/report.json` lists the requested problems, model calls, public and blind measurements, solver hashes and Docker environment. A failed check or exhausted request allowance stops the batch. Only a completed non-pilot run covering the current round can reach local release review.
+The pilot allows two initial designs, one additional proposal and up to eight total requests. A full run uses [frontieror.toml](frontieror.toml). The report under `runs/benchmarks/<id>/report.json` lists the requested problems, model calls, public and blind measurements, solver hashes and Docker environment. Only a completed non-pilot run covering the current round can reach local release review.
 
 ```sh
 # If a full run was interrupted, use its ID to resume after resolving the issue.
@@ -45,6 +45,16 @@ starter/.venv/bin/python -B harness.py --replay runs/releases/<release-id>
 ```
 
 Replace the bracketed IDs with the numeric directory names. Resuming rechecks settings, environment, current data and completed solver receipts. It restarts an unfinished problem within its remaining request allowance. The last command reconstructs the exact ZIP in memory from reviewed responses without contacting Astra. Keep the response bundle private. Only the ZIP contains submission files.
+
+### Recover a failed finalist
+
+The default benchmark stops when a finalist fails a blind or regression check. Within an authorized account allowance, `--recover` permits one fresh search per failed problem. It can be used with `--all` or `--resume`. To pause after checking one problem, add `--until` and its slug.
+
+```sh
+sh mac-docker.sh --benchmark --resume <id> --recover --until <slug>
+```
+
+Recovery records the spent calls, failure class and original job in `runs/<slug>/recovery.json` inside the benchmark. The original calls remain charged. One new search can use at most `max_calls` additional requests. This never changes the weekly meter. A fresh plan, generator, validator and candidates must pass the entire pipeline. The failed source cannot win again. No blind measurements or regression inputs enter the prompts. A second failure, incomplete checks, validator disagreement or an account stop blocks further automatic recovery. A paused or incomplete run cannot produce a release.
 
 ## Replay a saved ZIP on this Mac
 
@@ -90,7 +100,7 @@ The default `controller = "adaptive"` uses the same settings and prompts for eve
 
 | Setting | Effect |
 |---|---|
-| `max_calls` | Total per-problem request cap across planning, both helpers, proposals, retries and repairs. The account meter can stop requests sooner. |
+| `max_calls` | Per-search request cap across planning, both helpers, proposals, retries and repairs. The optional recovery search has the same cap. The account meter can stop requests sooner. |
 | `seeds` and `iterations` | Initial independent approaches followed by adaptive proposal slots. Failed designs leave later slots available for recovery. |
 | `patience` | Stop after this many consecutive slots without a training gain once the proposed families have been explored. |
 | `repairs` | Maximum additional attempts per artifact or proposal. |

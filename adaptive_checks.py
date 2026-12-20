@@ -7,6 +7,7 @@ import time
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from random import Random
 from unittest.mock import Mock, patch
 
 from frontieror.checker import Verdict
@@ -17,6 +18,7 @@ from frontieror.tools import Tools
 
 import adaptive
 import benchmark
+import crew
 import harness
 import probes
 import release
@@ -30,6 +32,12 @@ PLAN = {
     "objective": "x",
     "variables": ["integer x"],
     "structure": "bounded integer",
+    "feasibility": {
+        "forced": "none",
+        "bottlenecks": "capacity",
+        "construction": "choose zero",
+        "recovery": "enumerate",
+    },
     "constraints": {"C1": "0 <= x <= capacity"},
     "approaches": [
         {"family": name, "strategy": "choose a bounded integer", "fallback": "zero"}
@@ -44,9 +52,18 @@ VALIDATOR = """def solve(instance, time_limit_s):
     x=instance['solution']['x']
     ok=0 <= x <= instance['instance']['capacity']
     return {'violations':[] if ok else ['C1'], 'objective_value':x}"""
-FIRST = """def solve(instance, time_limit_s):
+FIRST = """def construct_feasible(instance, time_limit_s):
     x = instance['capacity'] - 1
-    return {'x':x, 'objective_value':x}"""
+    return {'x':x, 'objective_value':x}
+
+def is_feasible(instance, answer):
+    return 0 <= answer['x'] <= instance['capacity'] and answer['x'] == answer['objective_value']
+
+def solve(instance, time_limit_s):
+    answer = construct_feasible(instance, time_limit_s)
+    if is_feasible(instance, answer):
+        return answer
+    raise ValueError("Invalid")"""
 BEST = FIRST.replace(" - 1", "")
 FIXTURES = [json.dumps(PLAN), GENERATOR, VALIDATOR, FIRST, BEST]
 CHECKER = """
@@ -178,7 +195,9 @@ class AdaptiveTests(unittest.TestCase):
 
     def test_complete_generic_pipeline(self):
         self.assertEqual(self.generate(), executable(BEST))
-        self.assertEqual(self.checker.call_count, 16)
+        self.assertEqual(self.checker.call_count, 22)
+        for kind in ("medium", "adversarial", "stress"):
+            self.assertEqual(self.cases.count("synthetic-train-" + kind), 2)
         self.assertEqual(self.ask.call_count, 5)
         self.sample.assert_not_called()
         self.assertEqual(self.cases.count("synthetic-select-stress"), 4)
@@ -191,6 +210,197 @@ class AdaptiveTests(unittest.TestCase):
         self.assertIn('Use this approach: {"family": "constructive"', first)
         self.assertIn('Use this approach: {"family": "enumeration"', second)
         self.assertNotIn(FIRST, second)
+
+    def test_requires_structural_plan_and_construction(self):
+        for key in PLAN["feasibility"]:
+            plan = json.loads(json.dumps(PLAN))
+            del plan["feasibility"][key]
+            with self.assertRaises(Rejected):
+                adaptive.parse_plan(json.dumps(plan), "maximize")
+        for fn in ("construct_feasible", "is_feasible"):
+            with self.assertRaisesRegex(Rejected, fn):
+                adaptive.check_construction(FIRST.replace(fn, "missing"))
+        self.ask.side_effect = [
+            *FIXTURES[:3],
+            "def solve(instance, time_limit_s): return {}",
+            BEST,
+        ]
+        self.assertEqual(self.generate(seeds=1, repairs=1), executable(BEST))
+        self.assertIn("feasibility stage", self.ask.call_args.args[1])
+        self.assertEqual(self.cases.count("public"), 2)
+
+    def test_generator_rejects_undersized_stress(self):
+        probes.save(self.p.instances[0].path, {"items": list(range(40))})
+
+        def undersized(folder, code, payload, image):
+            answer = self.helper(folder, code, payload, image)
+            if code == GENERATOR and payload["kind"] == "medium":
+                answer["instance"]["items"] = list(range(80))
+            return answer
+
+        self.helpers.side_effect = undersized
+        with self.assertRaisesRegex(Rejected, "Increase real stress"):
+            self.generate()
+        self.assertEqual(self.ask.call_count, 2)
+
+    def test_structural_probes_are_independent_and_have_verified_witnesses(self):
+        sizes = {}
+        signatures = set()
+        for seed in (3, 11):
+            for kind, (data, selected) in crew.development_probes(Random(seed)):
+                n = data["dimensions"]["num_rows"]
+                cols = data["constraint_matrix_A"]["columns"]
+                self.assertEqual(
+                    sorted(i for j in selected for i in cols[j]), list(range(n))
+                )
+                valid = crew.labeled_solution(data, selected)
+                crew.verify_rotations(data, valid)
+                self.assertLess(len(json.dumps(valid)), probes.MAX_SOLUTION_BYTES)
+                self.assertNotIn(valid["objective_value"], (None, 0))
+                if kind != "resources":
+                    width = 4 if kind == "rare-link" else 2
+                    self.assertEqual(
+                        sum(len(cols[j]) == width for j in selected),
+                        1 if width == 4 else n // 2,
+                    )
+                sizes[kind] = len(cols)
+                signature = probes.digest(json.dumps(data).encode())
+                self.assertNotIn(signature, signatures)
+                signatures.add(signature)
+        self.assertGreater(sizes["large-pairs"], 100000)
+        self.assertGreater(sizes["rare-link"], 27000)
+
+    def test_recovery_runs_new_search_once_and_preserves_evidence(self):
+        def fail_once(algorithm, problem, instance, keep):
+            result = self.run_candidate(algorithm, problem, instance, keep)
+            if instance.name == "synthetic-blind-stress" and result.objective == 1:
+                return replace(result, status="crash", log="PRIVATE-DIAGNOSTIC")
+            return result
+
+        self.runner.run.side_effect = fail_once
+        self.ask.side_effect = [*FIXTURES[:4], *FIXTURES[:3], BEST]
+        settings = BUDGET | {"seeds": 1, "max_calls": 5}
+        with patch("harness.secrets.randbits", side_effect=[1, 2]):
+            benchmark.generate(
+                self.tools, self.p, settings, self.runner, self.root, True
+            )
+        self.assertEqual(
+            checked_source(self.project, self.p, self.image), executable(BEST)
+        )
+        self.assertEqual(benchmark.used_calls(self.tools), 8)
+        self.assertEqual(benchmark.allowance(self.tools, settings), (9, "robustness"))
+        self.assertEqual(len(list(self.root.rglob("candidate-failure.json"))), 1)
+        self.assertEqual(len(list(self.root.rglob("generation/*/verified.json"))), 1)
+        for call in self.ask.call_args_list[4:]:
+            self.assertNotIn("PRIVATE-DIAGNOSTIC", call.args[1])
+            self.assertNotIn("synthetic-blind", call.args[1])
+        self.assertIn("robustness", self.ask.call_args_list[4].args[1])
+
+    def test_recovery_cannot_reopen_on_repeated_failure(self):
+        self.ask.side_effect = [*FIXTURES[:4], *FIXTURES[:3], BEST]
+        settings = BUDGET | {"seeds": 1, "max_calls": 5}
+
+        def broken(algorithm, problem, instance, keep):
+            result = self.run_candidate(algorithm, problem, instance, keep)
+            return (
+                replace(result, status="crash", log="No feasible assignment")
+                if instance.name == "held-out"
+                else result
+            )
+
+        self.runner.run.side_effect = broken
+        case = replace(self.p.instances[0], name="held-out")
+        with (
+            patch("harness.regression_cases", return_value=[case]),
+            patch("harness.secrets.randbits", side_effect=[1, 2]),
+        ):
+            with self.assertRaises(harness.CandidateFailure):
+                benchmark.generate(
+                    self.tools, self.p, settings, self.runner, self.root, True
+                )
+            with self.assertRaisesRegex(Rejected, "already spent"):
+                benchmark.generate(
+                    self.tools, self.p, settings, self.runner, self.root, True
+                )
+        self.assertEqual(benchmark.allowance(self.tools, settings), (9, "feasibility"))
+        self.assertEqual(self.ask.call_count, 8)
+        self.assertFalse(self.tools.algorithm_folder.exists())
+
+    def test_recovery_stops_on_incomplete_checker(self):
+        def broken(algorithm, problem, instance, keep):
+            result = self.run_candidate(algorithm, problem, instance, keep)
+            return (
+                replace(result, status="checker_error")
+                if instance.name == "held-out"
+                else result
+            )
+
+        self.runner.run.side_effect = broken
+        case = replace(self.p.instances[0], name="held-out")
+        with (
+            patch("harness.regression_cases", return_value=[case]),
+            self.assertRaises(VerificationUnavailable),
+        ):
+            benchmark.generate(self.tools, self.p, BUDGET, self.runner, self.root, True)
+        self.assertFalse(list(self.root.rglob("recovery.json")))
+        self.assertFalse(self.tools.algorithm_folder.exists())
+
+    def test_earlier_regression_requires_a_complete_failure_record(self):
+        job = self.tools.runs_dir / "generation" / "123"
+        folder = job / "regression" / "runs" / self.p.slug / "candidate-1"
+        failed = folder / "stress-failed"
+        failed.mkdir(parents=True)
+        for name in ("winner", "blind", "stress-failed", "stress-ok"):
+            probes.save(job / (name + ".json"), {})
+        (failed / "log.txt").write_text("ValueError: No feasible schedule")
+        self.assertIsNone(benchmark.previous_failure(self.tools))
+        passed = folder / "stress-ok"
+        passed.mkdir()
+        probes.save(passed / "result.json", {"feasible": True})
+        self.assertEqual(
+            benchmark.previous_failure(self.tools)["category"], "feasibility"
+        )
+        probes.save(job / "model-stop.json", {})
+        self.assertIsNone(benchmark.previous_failure(self.tools))
+
+    def test_checkpoint_stops_before_next_problem_and_blocks_release(self):
+        root = Project(
+            self.root,
+            [],
+            {"entry": "harness:find_algorithm", "controller": "adaptive", **BUDGET},
+        )
+        with (
+            patch.dict(os.environ, FRONTIEROR_MODEL_KEY="fixture-key"),
+            patch.object(
+                benchmark,
+                "download_data",
+                return_value=[self.p, replace(self.p, slug="pending")],
+            ),
+            patch.object(benchmark, "load_image", return_value=self.image),
+            patch.object(benchmark, "docker_runner", return_value=(self.runner, {})),
+        ):
+            benchmark.benchmark(root, until=self.p.slug, recover=True)
+            (run,) = (root.runs_dir / "benchmarks").iterdir()
+            report = json.loads((run / "report.json").read_bytes())
+            self.assertEqual(list(report["completed"]), [self.p.slug])
+            self.assertFalse(report["passed"])
+            with self.assertRaises(Rejected):
+                release.benchmark_project(root, run.name)
+            self.assertEqual(self.ask.call_count, 5)
+
+    def test_recovery_rejects_repeated_inputs(self):
+        def failed(algorithm, problem, instance, keep):
+            result = self.run_candidate(algorithm, problem, instance, keep)
+            return (
+                replace(result, status="crash") if "blind" in instance.name else result
+            )
+
+        self.runner.run.side_effect = failed
+        self.ask.side_effect = [*FIXTURES, *FIXTURES[:2]]
+        # setUp fixes the seed, so the second batch repeats the first by construction.
+        with self.assertRaisesRegex(VerificationUnavailable, "repeated"):
+            benchmark.generate(self.tools, self.p, BUDGET, self.runner, self.root, True)
+        self.assertFalse(self.tools.algorithm_folder.exists())
 
     def test_isolated_benchmark_and_review_share_only_verified_outputs(self):
         root = Project(

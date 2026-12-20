@@ -29,10 +29,46 @@ PLAN = """
 Return only JSON describing a mathematical formulation. Use this structure:
 {"direction":"minimize or maximize","objective":"formula","variables":["name and domain"],
  "constraints":{"C1":"formula and meaning"},"structure":"problem structure and scale risks",
+ "feasibility":{"forced":"necessary decisions and how to prove them",
+ "bottlenecks":"scarce alternatives, cuts or incompatible choices",
+ "construction":"how to find and verify a complete solution before optimizing",
+ "recovery":"independent backup if the primary construction stalls"},
  "approaches":[{"family":"name","strategy":"algorithm and complexity","fallback":"feasible construction"}]}
 Include every constraint, using unique IDs. Propose at least three genuinely different
 algorithm families suited to the time and memory limits. Put a reliable baseline first.
+Analyze components, parity, divisibility, capacity and rare links where applicable.
+Explain when there are no provably mandatory choices. Do not prune based on cost alone.
 """
+
+FEASIBILITY = """
+Provide a top-level construct_feasible(instance, time_limit_s) that returns a complete
+solution dict, and a top-level is_feasible(instance, solution) that checks all hard
+constraints and recomputes the objective. solve must call both directly. Establish
+and validate an incumbent early, before optional optimization. At budgets of 10
+seconds or less return the checked construction without optional optimization.
+Reserve time for checking and serialization. Use an independent construction if the
+first fails. Keep the verified incumbent unmodified during optimization and return
+it on timeout, unsuccessful improvement or optimizer errors. Never return an
+unchecked partial assignment. Do not assume the public examples bound the scale.
+"""
+
+
+def check_construction(code):
+    """Require a callable construction and check in the generated entry point."""
+    functions = {
+        n.name: n for n in ast.parse(code).body if isinstance(n, ast.FunctionDef)
+    }
+    calls = {
+        n.func.id
+        for n in ast.walk(functions["solve"])
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+    }
+    for name in ("construct_feasible", "is_feasible"):
+        if name not in functions or name not in calls:
+            raise Rejected(
+                f"Missing feasibility stage. Define {name} and call it directly in solve"
+            )
+
 
 SOURCE_RULES = f"""
 The source check rejects any double-underscore access, even for sorting.
@@ -171,8 +207,14 @@ def parse_plan(reply, direction):
     variables = plan.get("variables")
     constraints = plan.get("constraints")
     approaches = plan.get("approaches")
+    feasibility = plan.get("feasibility")
     if (
         not text(plan.get("objective"))
+        or not isinstance(feasibility, dict)
+        or not all(
+            text(feasibility.get(k))
+            for k in ("forced", "bottlenecks", "construction", "recovery")
+        )
         or not text(plan.get("structure"))
         or not isinstance(variables, list)
         or not variables
@@ -196,6 +238,8 @@ def parse_plan(reply, direction):
 def diagnosis(error):
     message = str(error).lower()
     for cue, action in (
+        ("no feasible", "feasibility"),
+        ("feasibility stage", "feasibility"),
         ("too_large", "serialization"),
         ("too large", "serialization"),
         ("timeout", "runtime"),
@@ -220,6 +264,7 @@ class Study:
     settings: dict
     request: Callable[[str], str]
     calls: int = 0
+    recovery: str | None = None
 
     def ask(self, prompt):
         if self.calls >= self.settings["max_calls"]:
@@ -262,6 +307,25 @@ class Study:
                 )
 
     def prepare(self, spec, seed):
+        self.structure = probes.structural_guidance(self.problem)
+        self.failed_sources = set()
+        prior_inputs = set()
+        spec += self.structure
+        if self.recovery:
+            for previous in self.folder.parent.glob("[0-9]*"):
+                if previous == self.folder or not (previous / "winner.json").exists():
+                    continue
+                winner = json.loads((previous / "winner.json").read_bytes())
+                self.failed_sources.add(winner["source_sha256"])
+                prior_inputs.update(
+                    json.loads((previous / "inputs.json").read_bytes()).values()
+                )
+            spec += (
+                "\nPrevious development failure class: "
+                + self.recovery
+                + ". Analyze the failure independently. Construct fresh adversarial instances "
+                "stressing the bottleneck and include a backup strategy in every approach.\n"
+            )
         self.plan = self.artifact(
             "plan", spec + PLAN, lambda _, r: parse_plan(r, self.problem.objective)
         )
@@ -271,6 +335,8 @@ class Study:
             spec
             + "\nConstraint IDs and descriptions: "
             + json.dumps(self.plan["constraints"])
+            + "\nFeasibility risks: "
+            + json.dumps(self.plan["feasibility"])
         )
         cases = self.artifact(
             "generator",
@@ -279,6 +345,12 @@ class Study:
                 self.problem, self.image, path, seed, ids, r
             ),
         )
+        if any(
+            digest(i.path.read_bytes()) in prior_inputs
+            for split in cases.values()
+            for i in split
+        ):
+            raise VerificationUnavailable("Recovery repeated a prior evaluation input")
         self.key_examples = output_key_examples(cases["train"][0])
         self.validator = self.artifact(
             "validator",
@@ -309,7 +381,13 @@ class Study:
             + "\nUse this approach: "
             + json.dumps(approaches[family])
         )
-        goal += "\nConstruct and check a feasible fallback first. Check every constraint before accepting improvements."
+        goal += FEASIBILITY + self.structure
+        if self.recovery:
+            goal += (
+                "\nPrior failure class: "
+                + self.recovery
+                + ". Prioritize robust construction on new inputs.\n"
+            )
         if not parent:
             return family, goal, goal
         goal += "\nImprove the parent. Target the weakest training cases and preserve feasibility and time headroom."

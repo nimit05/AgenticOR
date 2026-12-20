@@ -31,7 +31,7 @@ flowchart LR
 
 ## How a solver reaches review
 
-1. **Plan.** [Astra](../harness.py) receives the problem statement, optimization direction, data formats and time limits. The [controller](../adaptive.py) checks the direction, variables, constraint descriptions and at least three distinct named approaches. This checks the structure of the response. It cannot establish mathematical completeness.
+1. **Plan.** [Astra](../harness.py) receives the problem statement, optimization direction, data formats and time limits. The [controller](../adaptive.py) requires variables, constraints, at least three distinct named approaches and a feasibility analysis covering forced decisions, bottlenecks, construction and recovery. These checks cannot establish mathematical completeness.
 2. **Calibrate.** Separate Astra requests produce a deterministic case generator and a validator. Both use the same Docker sandbox and source policy as the candidates. The [probe runner](../probes.py) checks that each input is distinct and that the published checker accepts its witness and rejects a schema-valid negative example. The validator must independently classify both and reproduce the witness objective. Some published checkers need per-instance assets. If a new case cannot be checked, the job stops. A witness establishes feasibility only.
 3. **Search.** The first slots explore different designs. Later slots improve the strongest training score, try a new family when improvement stalls, or recover when no design succeeds. Repair prompts classify training errors. The controller records decisions in `schedule.json` and charged attempts in `usage.json`. Only training measurements enter solver prompts. The optional [OpenEvolve sampler](../population.py) changes parent choice.
 4. **Select.** Test the first valid candidate, training leaders and any earlier verified solver twice. Each repeat averages objective ratios with the correct optimization direction against the prior solver or first survivor. Prefer the better weaker repeat, then mean quality, worst case and runtime headroom. A prior solver wins a tie. Checker outages and independent-validator disagreements stop the run.
@@ -40,17 +40,21 @@ flowchart LR
 
 | Split | Cases | Solver time limit |
 |---|---|---|
-| Training | Public cases plus tiny, random and boundary cases | Public limits, up to 10 seconds for synthetic cases |
+| Training | Public cases plus tiny, random, boundary, medium, adversarial and stress cases | Public limits, up to 10 seconds for synthetic cases |
 | Selection | Random, adversarial and stress cases, two repeats per finalist | Shortest published limit for the problem |
 | Blind | Separate boundary and stress cases | Same limit as selection |
 
-The harness summarizes collection sizes across public inputs and includes the exact JSON output limit. It samples the first nested row for size estimates, so irregular inputs can have larger rows. The generator uses these sizes when designing stress cases. Always check coverage against the actual public dimensions.
+The harness summarizes collection sizes across public inputs and includes the exact JSON output limit. It samples the first nested row for size estimates, so irregular inputs can have larger rows. For collection-based data the harness counts scalar values in generated instances. It requires the medium case to exceed the tiny case and every stress case to exceed the medium case. The stress floor is the largest public entry count clipped to 512–15,000. The counts in `case-sizes.json` measure input size. Review actual decision counts and constraint interactions separately.
+
+For the supported sparse partitioning format, the harness adds shuffled odd components with a single necessary connection, including a four-element connection, and a resource-constrained input. The largest training case exceeds 100,000 choices. Separate 24,000- and 46,000-choice inputs exercise resource constraints during selection and blind evaluation. These tests have independent witnesses and random seeds. The seven fixed Crew regression cases remain outside development.
+
+Generated solvers must define and call `construct_feasible` and `is_feasible`. The prompt requests an early verified incumbent and a construction-only path under short budgets. Static checks establish the presence of these calls. Short Docker trials check actual outputs. Neither proves a valid fallback on all unseen inputs. A failed finalist blocks promotion. The optional [recovery workflow](../README.md#recover-a-failed-finalist) starts an independent search with a new seed and rejects repeated evaluation inputs.
 
 After calibration with the published checker, a few dictionary keys from the smallest synthetic training witness illustrate index bases and formatting for the validator and solvers. No corresponding decision values are supplied. Selection and blind examples stay separate.
 
 The harness reads a bounded sample of arithmetic expressions from the published Python checker as text. The planner, generator, validator and solver use these expressions to resolve ambiguities about units and weights. This heuristic can miss objective terms. Each helper and candidate must still implement its own logic and pass Docker validation.
 
-All generated programs run with the starter's Docker restrictions. The published checker remains authoritative. Independent checks provide a second opinion. The eight synthetic examples do not guarantee coverage of every constraint or private instance. A new round needs fresh inputs and solver generation.
+All generated programs run with the starter's Docker restrictions. The published checker remains authoritative. Independent checks provide a second opinion. The synthetic examples do not guarantee coverage of every constraint or private instance. A new round needs fresh inputs and solver generation.
 
 ### Native library compatibility
 

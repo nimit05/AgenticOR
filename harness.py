@@ -18,6 +18,7 @@ from adaptive import (
     SOURCE_RULES,
     ModelUnavailable,
     Study,
+    check_construction,
     diagnosis,
     scale_notes,
     scoring_notes,
@@ -41,6 +42,15 @@ from release import checked_candidate
 
 ROOT = Path(__file__).resolve().parent
 DEFAULT_SHORTLIST = 3
+
+
+class CandidateFailure(Rejected):
+    """A checked candidate failed. A separate search may use the broad failure class."""
+
+    def __init__(self, stage, error):
+        super().__init__(f"{stage} verification failed: {error}")
+        self.stage = stage
+        self.category = diagnosis(error)
 
 
 def write_json(path, data):
@@ -539,8 +549,12 @@ def search(
             event.update(prompt=prompt, reply=reply)
             try:
                 code = model_source(reply)
+                if study:
+                    check_construction(code)
                 key = digest(code.encode())
                 event["source_sha256"] = key
+                if study and key in study.failed_sources:
+                    raise Rejected("Duplicate of a failed finalist")
                 if key in seen:
                     raise Rejected("Duplicate candidate")
                 seen.add(key)
@@ -652,7 +666,12 @@ def search(
                 code = earlier
     write_json(folder / "winner.json", {"source_sha256": digest(code.encode())})
     if "blind" in splits:
-        blind = evaluate(code, "blind", "blind")
+        try:
+            blind = evaluate(code, "blind", "blind")
+        except VerificationUnavailable:
+            raise
+        except Rejected as exc:
+            raise CandidateFailure("blind", exc) from exc
         write_json(folder / "blind.json", blind)
     return code
 
@@ -680,6 +699,7 @@ def find_algorithm(
     *,
     execution_image=None,
     history=None,
+    recovery=None,
 ) -> None:
     require_environment(problem, tools)
     model = os.environ.get("FRONTIEROR_MODEL", "").strip()
@@ -723,6 +743,7 @@ def find_algorithm(
             folder,
             settings,
             lambda prompt: request_proposal(model, prompt),
+            recovery=recovery,
         )
     code = search(problem, tools, settings, folder, model, incumbent, study, history)
     failures = previous_failures(
@@ -736,9 +757,26 @@ def find_algorithm(
             subset = replace(problem, instances=cases)
             test = Tools(Project(folder / "regression", [], {}), subset, runner)
             require_environment(subset, test)
-            write_json(
-                folder / "regression.json", verified_results(subset, test.test(code))
-            )
+            report = test.test(code)
+            try:
+                rows = verified_results(subset, report)
+            except VerificationUnavailable:
+                raise
+            except Rejected as exc:
+                failure = CandidateFailure("regression", exc)
+                if any(
+                    "no feasible" in result.log.lower() for result in report.failures
+                ):
+                    failure.category = "feasibility"
+                write_json(
+                    folder / "regression-failure.json",
+                    {
+                        "category": failure.category,
+                        "results": {r.instance: r.status for r in report.results},
+                    },
+                )
+                raise failure from exc
+            write_json(folder / "regression.json", rows)
     if incumbent is not None:
         if checked_candidate(tools.project, problem, runner.image) != incumbent:
             raise Rejected("Incumbent changed during generation")
