@@ -299,6 +299,24 @@ class AdaptiveTests(unittest.TestCase):
             with self.assertRaises(Rejected):
                 adaptive.parse_plan(reply, "maximize")
 
+    def test_only_training_key_examples_leave_the_sandbox(self):
+        case = Instance("synthetic-train-tiny", self.root / "instance.json", 10)
+        probes.save(
+            self.root / "witness.json",
+            {
+                "objective_value": 123456,
+                "orders": {"0": [9101112], "1": [123456], "2": [], "3": []},
+                "times": {"start_0": 994455},
+            },
+        )
+        notes = adaptive.output_key_examples(case)
+        self.assertIn('"orders": ["0", "1", "2"]', notes)
+        self.assertIn('"times": ["start_0"]', notes)
+        for text in ("123456", "9101112", "994455", '"3"'):
+            self.assertNotIn(text, notes)
+        with self.assertRaises(VerificationUnavailable):
+            adaptive.output_key_examples(replace(case, name="synthetic-blind-stress"))
+
     def test_restricted_method_guidance_and_rejection(self):
         self.assertIn("load or save", harness.task(self.p, generic=True))
         self.assertIn("load or save", adaptive.HELPER)

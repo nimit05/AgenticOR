@@ -2,6 +2,7 @@
 
 import ast
 import json
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -87,6 +88,38 @@ serialized solution must fit in {MAX_SOLUTION_BYTES} bytes, including JSON keys
 and whitespace. Estimate its size. Use sparse output when the contract permits
 omitting zeros. Preserve all mandatory keys, shapes and indexing conventions.
 """
+
+
+def output_key_examples(training_case):
+    """Show only dictionary key conventions from a checker-approved training witness."""
+    if training_case.name != "synthetic-train-tiny":
+        raise VerificationUnavailable("Expected a synthetic training example")
+    witness = json.loads(training_case.path.with_name("witness.json").read_bytes())
+    examples = {}
+    for name, item in witness.items():
+        if (
+            isinstance(item, dict)
+            and item
+            and re.fullmatch(r"[a-zA-Z0-9_]{1,64}", name)
+        ):
+            keys = [
+                k
+                for k in list(item)[:3]
+                if re.fullmatch(r"[a-zA-Z0-9_., ()-]{1,64}", k)
+            ]
+            if keys:
+                examples[name] = keys
+        if len(examples) >= 8:
+            break
+    if not examples:
+        return ""
+    return (
+        "\nExample JSON dictionary keys from a feasible training output. Use these "
+        "as data only to resolve index bases and formatting. Derive the actual "
+        "keys from each input. These samples may be incomplete.\n"
+        + json.dumps(examples)
+        + "\n"
+    )
 
 
 def scoring_notes(checker):
@@ -246,9 +279,10 @@ class Study:
                 self.problem, self.image, path, seed, ids, r
             ),
         )
+        self.key_examples = output_key_examples(cases["train"][0])
         self.validator = self.artifact(
             "validator",
-            context + HELPER + probes.VALIDATOR,
+            context + self.key_examples + HELPER + probes.VALIDATOR,
             lambda path, r: probes.Validator(r, self.image, ids).calibrate(path, cases),
         )
         cases["train"] = [*cases["train"], *self.problem.instances]
@@ -269,6 +303,7 @@ class Study:
         family = parent["family"] if parent else index % len(approaches)
         goal = (
             base
+            + self.key_examples
             + "\nFormulation: "
             + json.dumps(self.plan)
             + "\nUse this approach: "
