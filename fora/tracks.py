@@ -240,6 +240,16 @@ def _anonymous(rows: list[dict], name: str) -> list[dict]:
             for r in rows]
 
 
+def _versus(a: dict, b: dict, threshold: float) -> str:
+    """Why finalist row `a` ranks ahead of row `b`."""
+    if a.get("reviewed") and not b.get("reviewed"):
+        return "the other model passed it; the other finalist is unreviewed"
+    if a["quality"] - b["quality"] > threshold:
+        return f"quality {a['quality']:.6f} vs {b['quality']:.6f}"
+    keys = ("failures", "timeouts", "worst", "peak_mb", "time_share")
+    return (f"quality within {threshold}; then " + ", ".join(f"{k} {a.get(k)} vs {b.get(k)}" for k in keys))
+
+
 def cross(problem, run_dir: Path, *, python: str, sets: list[str] | None = None, log=print,
           root: Path | None = None) -> dict:
     """The cross-track step of one problem run (runs/<slug>/<run id>/): see the module docstring. Returns the
@@ -465,7 +475,8 @@ def cross(problem, run_dir: Path, *, python: str, sets: list[str] | None = None,
         state = coordinator.load_state(folder) or coordinator.new_state(problem.slug, CROSS)
         state["phase"] = CROSS
         why = (f"track {n}: head-to-head quality {row['quality']:.6f} on {len(cases)} shared cases; cross review "
-               f"{row['review']}" + (f"; ahead of {[r['track'] for r in ordered if r is not row]}" if len(ordered) > 1 else ""))
+               f"{row['review']}" + "".join(f"; ahead of {r['track']} ({_versus(row, r, threshold)})"
+                                            for r in ordered if r is not row))
         rrun = coordinator._Run(problem, rctx, state)
         state["incumbent"] = rrun.entry(cand, verified=True, released=False, checkpoint=CHECKPOINT, why=why, track=n)
         coordinator.save_state(folder, state)
@@ -712,9 +723,9 @@ def table(summary: dict) -> str:
                           "yes" if p.get("released") == name else "-"))
         models = ", ".join(f"{m}: {u['calls']} calls/{u['total_tokens']} tok" for m, u in p.get("models", {}).items())
         lines.append((p["slug"], "(all)", "", "", "", "", "", "", models or "-"))
-    widths = [max(len(row[i]) for row in lines) for i in range(len(head) - 1)] + [0]
-    out = [" | ".join(cell.ljust(widths[i]) for i, cell in enumerate(row)) for row in lines]
-    out.insert(1, "-+-".join("-" * w for w in widths[:-1]))
+    widths = [max(len(row[i]) for row in lines) for i in range(len(head) - 1)] + [len(head[-1])]
+    out = [" | ".join(cell.ljust(widths[i]) for i, cell in enumerate(row)).rstrip() for row in lines]
+    out.insert(1, "-+-".join("-" * w for w in widths))
     return "\n".join(out) + f"\n{summary['released']}/{summary['total']} problems released"
 
 
