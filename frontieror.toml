@@ -7,4 +7,12 @@ entry = "harness:find_algorithm"
 seeds = 2
 repairs = 1
 iterations = 3
+# Number of training leaders to test on selection cases. Always include the baseline.
+shortlist = 3
 # Set FRONTIEROR_MODEL and FRONTIEROR_MODEL_URL locally to enable generation.
+
+# Crew calibration in docs/crew-tuning.md. Keep the same five proposal slots.
+[agent.overrides.hoffman1993]
+seeds = 1
+iterations = 4
+shortlist = 3

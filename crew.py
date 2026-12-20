@@ -1,6 +1,7 @@
 """Development cases and output consistency checks for airline crew scheduling."""
 
 import json
+from itertools import combinations
 from random import Random
 
 from frontieror.data import Instance
@@ -78,7 +79,113 @@ def suites(folder, seed, limit):
         path = folder / f"{split}-crew-{rotations}.json"
         path.write_text(json.dumps(data, separators=(",", ":")))
         splits[split].append(Instance(path.stem, path, min(limit, seconds)))
+    # Exercise the large-model path during development, before a failed
+    # incumbent search can reach the final release checks. Keep the existing
+    # random stream for the mixed-length cases above unchanged.
+    for split, seconds, size in (("train", 10, 167), ("select", 15, 211)):
+        data, _ = paired_groups(size, rng=rng)
+        path = folder / f"{split}-crew-pairs.json"
+        path.write_text(json.dumps(data, separators=(",", ":")))
+        splits[split].append(Instance(path.stem, path, min(limit, seconds)))
     return splits
+
+
+def paired_groups(size=365, *, rng=None):
+    """Two odd groups of legs require one expensive inter-group rotation."""
+    if size < 3 or size % 2 == 0:
+        raise ValueError("Use odd groups of at least three legs")
+    # Without the link each group would need to be partitioned into pairs
+    # despite its odd size. With the link, consecutive local pairs suffice.
+    labels = list(range(2 * size))
+    if rng is None:
+        rng = Random(49653)  # Preserve the original regression input byte for byte.
+    else:
+        rng.shuffle(labels)
+    link = (0, size)
+    rows = [(link, 120)]
+    for start in (0, size):
+        for pair in combinations(range(start, start + size), 2):
+            rows.append((pair, rng.randint(20, 40)))
+    rng.shuffle(rows)
+    selected = [
+        j
+        for j, (pair, _) in enumerate(rows)
+        if pair == link or (pair[0] % size % 2 and pair[1] == pair[0] + 1)
+    ]
+    return {
+        "dimensions": {"num_rows": size * 2, "num_cols": len(rows)},
+        "cost_vector": [cost for _, cost in rows],
+        "constraint_matrix_A": {
+            "columns": [sorted((labels[i], labels[j])) for (i, j), _ in rows]
+        },
+        "has_base_constraints": False,
+        "base_constraints": None,
+    }, selected
+
+
+def linked_triples():
+    """Three groups of 40 legs can only be partitioned using the costly link."""
+    # Each group has one leg left over modulo three. The link takes one
+    # from each group, leaving 13 disjoint local triples per group.
+    rows = [((0, 40, 80), 120, True)]
+    for start in (0, 40, 80):
+        for a, b, c in combinations(range(start, start + 40), 3):
+            chosen = (a - start) % 3 == 1 and c == a + 2
+            rows.append(((a, b, c), 20, chosen))
+    rng = Random(4801)
+    labels = list(range(120))
+    rng.shuffle(labels)
+    rng.shuffle(rows)
+    selected = [j for j, (_, _, chosen) in enumerate(rows) if chosen]
+    return {
+        "dimensions": {"num_rows": 120, "num_cols": len(rows)},
+        "constraint_matrix_A": {
+            "columns": [sorted(labels[i] for i in triple) for triple, _, _ in rows]
+        },
+        "cost_vector": [cost for _, cost, _ in rows],
+        "has_base_constraints": False,
+        "base_constraints": None,
+    }, selected
+
+
+def four_leg_link():
+    """The only connection covers three legs in one group and one in the other."""
+    data, selected = paired_groups(167)
+    cols = data["constraint_matrix_A"]["columns"]
+    costs = data["cost_vector"]
+    cols[cols.index([0, 167])] = [0, 1, 2, 167]
+    selected.remove(cols.index([1, 2]))
+    chosen = set(selected)
+    order = list(range(len(cols)))
+    Random(99203).shuffle(order)
+    data["constraint_matrix_A"]["columns"] = [cols[j] for j in order]
+    data["cost_vector"] = [costs[j] for j in order]
+    return data, [j for j, old in enumerate(order) if old in chosen]
+
+
+def regression_cases(folder, limit):
+    """Repeatable, feasible release checks separate from training and selection."""
+    cases = []
+    for name, generate in (
+        ("stress-four-leg-link", four_leg_link),
+        ("stress-paired-groups", paired_groups),
+        ("stress-linked-triples", linked_triples),
+    ):
+        data, _ = generate()
+        path = folder / f"{name}.json"
+        path.write_text(json.dumps(data, separators=(",", ":")))
+        cases.append(Instance(path.stem, path, min(60, limit)))
+    for seed, legs, rotations, bases, singles in (
+        (270483, 200, 18000, 4, False),
+        (913671, 216, 50000, 0, True),
+        (536129, 216, 50000, 4, False),
+        (836129, 640, 36000, 6, False),
+    ):
+        data, _ = make_case(Random(seed), legs, rotations, bases, singles)
+        path = folder / f"stress-{legs}-{rotations}-{seed}.json"
+        path.write_text(json.dumps(data, separators=(",", ":")))
+        cases.append(Instance(path.stem, path, min(60, limit)))
+    return cases
 
 
 def verify_rotations(data, solution):

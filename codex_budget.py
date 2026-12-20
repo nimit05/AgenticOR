@@ -13,6 +13,10 @@ from pathlib import Path
 
 WEEKLY_POINTS = 10
 WEEK_MINUTES = 7 * 24 * 60
+# The same account reported an early window change on 20 December.
+# Charge the entire replacement reading to both windows until the old one ends.
+DEC22_RESET = 1797911787
+DEC27_RESET = 1798321976
 STATE_DIR = Path.home() / ".local" / "state" / "frontieror"
 
 
@@ -84,7 +88,7 @@ def _read_meter():
     return fingerprint, window["usedPercent"], window["resetsAt"]
 
 
-def _snapshot(*, initialize=False):
+def _snapshot(*, initialize=False, extra_points=None):
     """Called under the lock. A restart or lower reading cannot reopen a spent budget."""
     try:
         identity, used, reset = _read_meter()
@@ -94,6 +98,8 @@ def _snapshot(*, initialize=False):
         if type(reset) is not int or not now < reset <= now + WEEK_MINUTES * 60 + 60:
             raise BudgetStop("Stale or invalid weekly reset time")
         path = STATE_DIR / "codex-weekly.json"
+        extra = 0
+        overlap = None
         if path.exists():
             saved = json.loads(path.read_bytes())
             if saved["account"] != identity:
@@ -105,9 +111,38 @@ def _snapshot(*, initialize=False):
                 raise BudgetStop("Invalid saved weekly reset time")
             # The CLI converts a remaining duration to a timestamp and may
             # round differently on successive polls. Keep the original anchor.
-            if abs(prior - reset) <= 60:
+            if prior == DEC22_RESET and abs(reset - DEC27_RESET) <= 60:
+                overlap = saved.get("overlap", {"base": saved["peak"], "peak": 0})
+                base = overlap["base"]
+                if (
+                    saved["start"] != 4
+                    or saved.get("extra_points") not in (10, 15)
+                    or not 22 <= base <= saved["peak"] <= 100
+                    or not 0 <= overlap["peak"] <= 100
+                    or min(100, base + overlap["peak"]) != saved["peak"]
+                ):
+                    raise BudgetStop("Invalid overlapping weekly usage record")
+                used = max(used, overlap["peak"])
+                if now < prior:
+                    start, reset = saved["start"], prior
+                    overlap = {"base": base, "peak": used}
+                    used = min(100, base + used)
+                    extra = saved["extra_points"]
+                    if extra_points is not None and not (
+                        extra_points == extra
+                        or (extra_points == 15 and 24 <= used < 29)
+                    ):
+                        raise BudgetStop("Outside approved December extension")
+                else:
+                    start, reset, overlap = 0, DEC27_RESET, None
+                    if extra_points is not None:
+                        raise BudgetStop("Do not transfer the December extension")
+            elif "overlap" in saved and now < DEC27_RESET:
+                raise BudgetStop("Unexpected change during overlapping usage windows")
+            elif abs(prior - reset) <= 60:
                 reset = prior
                 start, peak = saved["start"], saved["peak"]
+                extra = saved.get("extra_points", 0)
                 if (
                     any(type(p) not in (int, float) for p in (start, peak))
                     or not 0 <= start <= peak <= 100
@@ -125,11 +160,25 @@ def _snapshot(*, initialize=False):
             raise BudgetStop(
                 "Missing weekly budget. Initialize it with python3 codex_budget.py --init"
             )
-        record = {"account": identity, "reset": reset, "start": start, "peak": used}
+        if extra_points is not None:
+            extra = extra_points
+        if type(extra) is not int or not 0 <= extra <= 100 - WEEKLY_POINTS:
+            raise BudgetStop("Invalid weekly allowance extension")
+        record = {
+            "account": identity,
+            "reset": reset,
+            "start": start,
+            "peak": used,
+            "extra_points": extra,
+        }
+        cutoff = min(start + WEEKLY_POINTS + extra, 100)
+        if overlap is not None:
+            record["overlap"] = overlap
+            cutoff = min(cutoff, overlap["base"] + WEEKLY_POINTS)
         with tempfile.NamedTemporaryFile(mode="w", dir=STATE_DIR, delete=False) as temp:
             json.dump(record, temp)
         os.replace(temp.name, path)
-        return used, min(start + WEEKLY_POINTS, 100), reset
+        return used, cutoff, reset
     except (
         OSError,
         ValueError,
@@ -172,7 +221,17 @@ def guard(url):
             )
         try:
             yield
-        finally:
+        except BaseException:
+            # A simultaneous meter outage must not turn a fatal request error
+            # (for example failed authentication) into a routine budget stop.
+            try:
+                _snapshot()
+            except BudgetStop:
+                raise RuntimeError(
+                    "Model request and usage check both failed"
+                ) from None
+            raise
+        else:
             _snapshot()
 
 
@@ -185,9 +244,16 @@ if __name__ == "__main__":
         action="store_true",
         help="Set the first baseline, preserving existing limits",
     )
+    parser.add_argument(
+        "--extra-points",
+        type=int,
+        help="Set the total extra percentage points for this window only. Repeating the same value does not stack.",
+    )
     args = parser.parse_args()
     with _exclusive():
-        used, cutoff, reset = _snapshot(initialize=args.init)
+        used, cutoff, reset = _snapshot(
+            initialize=args.init, extra_points=args.extra_points
+        )
     print(
         f"Weekly Codex usage {used}%, FrontierOR stop at {cutoff}%, "
         f"{max(0, cutoff - used)} percentage points left. "

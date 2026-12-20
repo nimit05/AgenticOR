@@ -15,9 +15,12 @@ from frontieror.data import Problem
 from frontieror.tools import Tools
 
 from codex_budget import BudgetStop, guard
+from docker_replay import previous_failures, regression_cases
+from incumbents import choose, comparison_cases, measure
 from policy import (
     MODULES,
     Rejected,
+    VerificationUnavailable,
     context_hash,
     digest,
     executable,
@@ -26,8 +29,18 @@ from policy import (
     require_environment,
     verified_results,
 )
+from release import checked_candidate
 
 ROOT = Path(__file__).resolve().parent
+DEFAULT_SHORTLIST = 3
+
+
+class ModelUnavailable(Rejected):
+    """The model returned no usable response. Safe to log without the payload."""
+
+    def __init__(self, message, *, retry=True):
+        super().__init__(message)
+        self.retry = retry
 
 
 def write_json(path, data):
@@ -73,11 +86,34 @@ def ask(model, prompt):
             json=payload,
         )
         response.raise_for_status()
-        reply = response.json()["choices"][0]["message"]["content"]
-    if not isinstance(reply, str) or len(reply.encode()) > 256_000:
-        raise Rejected("Missing or excessive model response")
-    require_clean_text(reply)
+        try:
+            reply = response.json()["choices"][0]["message"]["content"]
+        except (ValueError, KeyError, IndexError, TypeError):
+            raise ModelUnavailable("Malformed model response") from None
+        if isinstance(reply, str):
+            require_clean_text(reply)
+    if not isinstance(reply, str) or not reply.strip() or len(reply.encode()) > 256_000:
+        raise ModelUnavailable("Missing or excessive model response")
     return reply
+
+
+def request_proposal(model, prompt):
+    """Classify transient errors without recording headers, URLs or response bodies."""
+    try:
+        return ask(model, prompt)
+    except httpx.HTTPStatusError as exc:
+        status = exc.response.status_code
+        if status == 429:
+            raise ModelUnavailable("Model rate limit reached", retry=False) from None
+        if status != 408 and not 500 <= status < 600:
+            raise
+        raise ModelUnavailable(f"Model request failed with HTTP {status}") from None
+    except (
+        httpx.TimeoutException,
+        httpx.NetworkError,
+        httpx.RemoteProtocolError,
+    ) as exc:
+        raise ModelUnavailable(type(exc).__name__) from None
 
 
 def require_clean_text(*texts):
@@ -113,18 +149,29 @@ ROUND_GUIDANCE = {
         "zero-based indices, the declared dimensions and unique in-range legs "
         "per column. Preserve base constraints, including fractional weights. "
         "Deduplicate only equivalent coverage and base profiles. Handle tens "
-        "of thousands of rotations with sparse data. Try forced columns, "
+        "of thousands of rotations with sparse data. Before cost-based pruning, "
+        "look for a feasible cover on the full column set. When two-leg "
+        "rotations can cover the remaining legs, try time-bounded maximum "
+        "cardinality matching on the full general graph, including odd cycles. "
+        "An expensive rotation joining two groups may be essential. When "
+        "choosing longer rotations before matching, check the parity of "
+        "uncovered legs within each pair component lacking singletons. "
+        "For mixed lengths or binding base limits, reserve time for a feasibility search "
+        "that can still use costly rotations. Check every incumbent before "
+        "retaining it and preserve it through later search failures. Try forced columns, "
         "cheap singleton completion when available, and a time-bounded "
         "exact-cover search for an early feasible incumbent. Improve by "
-        "cost-aware exchanges and restricted optimization retaining the "
-        "incumbent's columns. Consider LP guidance or independent components. "
+        "cost-aware exchanges. For moderate sparse models, keep all eligible "
+        "rotations in the integer search when time permits. For large models, "
+        "start with a restricted set guided by the LP relaxation, retain the "
+        "best feasible schedule and widen the set if progress stalls. Matching "
+        "the full LP bound does not mean a restricted set retains a good "
+        "integer solution. Consider independent components where separable. "
         "Do not rely on singleton availability. Avoid large unrestricted MIP "
         "presolve or late fallback model construction. Bound every phase "
         "against one monotonic deadline, including preprocessing, imports, "
         "model construction and output. Native solver limits can overrun. "
         "For a 60 s budget aim to finish search by 43 s and exit by 50 s. "
-        "Choose one native optimization backend. The pinned Linux wheels for "
-        "highspy and OR-Tools conflict when imported together in either order. "
         "Verify exact coverage and base bounds before replacing a solution. "
         "Output both selected_rotations and consistent variable_values."
     ),
@@ -157,6 +204,11 @@ ROUND_GUIDANCE = {
     "nagy2015": (
         "Consider simultaneous delivery then pickup at same location where "
         "feasible, route savings, multistart, local search or OR-Tools to improve. "
+        "Constraint 15 forbids the direct arc n+i -> i for every customer i, "
+        "even when both visits fit in capacity and the distance is zero. "
+        "Check every adjacent pair after route changes, before accepting an "
+        "incumbent and again before returning it. For consecutive visits to "
+        "the same customer, deliver first, then pick up. Retain a verified fallback. "
         "Respect load at every step and required visits of expanded nodes. Include "
         "accurate detailed output. Up to 200+ customers."
     ),
@@ -214,21 +266,147 @@ Prioritize a simple valid solution before optimization. Check required decisions
 consistent and satisfy the minimum sizes and constraints even when time is short.
 Prefer short functions. Verify the syntax and all dictionary lookups before responding.
 Allowed imports {", ".join(sorted(MODULES))}.
+The published image cannot load both highspy and OR-Tools. Use at most one of them,
+including in fallback paths. Avoid double underscore names and identifiers such as
+requests, open, input, vars and getattr even for ordinary variables. Keep JSON field names intact.
 """
     if extended and problem.slug in ROUND_GUIDANCE:
         prompt += "\n" + ROUND_GUIDANCE[problem.slug] + "\n"
         prompt += (
             "The provided Python environment includes SciPy 1.18.1, NumPy 2.5.3, "
             "OR-Tools 9.15.6755, HiGHS 1.15.1 and networkx 3.7. Use in-process solvers "
-            "only, set solver thread limits to 1 or 2. Avoid names open, vars, eval, "
-            "exec, compile, getattr, os, sys, any double underscore methods, "
+            "only, set solver thread limits to 1 or 2. Avoid names eval, "
+            "exec, compile, os, sys, "
             "attributes load/save. Avoid I/O, prints, comments about specific "
             "instances, try to be compact. Return only the complete new Python file."
         ) + "\n"
     return prompt
 
 
-def search(problem, tools, settings, folder, model):
+def design_prompt(
+    slug, base, index_in_phase, *, extended=False, parent=None, training=None
+):
+    """Return the design goal and initial prompt. Repairs reuse the same goal."""
+    if slug == "fischetti1998":
+        from orienteering import design
+
+        instruction = design(
+            index_in_phase, improving=parent is not None, extended=extended
+        )
+    elif parent:
+        instruction = "Improve the complete algorithm, including logic or parameters."
+    elif index_in_phase == 0:
+        instruction = "Prioritize robust feasibility."
+    else:
+        instruction = (
+            "Try an independent design using local improvement or decomposition."
+        )
+    goal = base + "\nDesign goal: " + instruction
+    prompt = goal
+    if parent:
+        prompt += (
+            "\nPreserve the working checks and input parsing in this parent. "
+            f"Training results {json.dumps(training[parent['id']])}.\n{parent['code']}"
+            "\nReturn the complete improved solver as Python code only."
+        )
+    return goal, prompt
+
+
+def repair_prompt(goal, reply, error):
+    return (
+        goal
+        + "\nRepair this previous response and retain the design goal.\n"
+        + reply
+        + "\nFailure: "
+        + str(error)
+        + "\nReturn a complete replacement as Python code only."
+    )
+
+
+def shortlist(population, training, direction, size=DEFAULT_SHORTLIST):
+    """Keep the baseline first and include each of the top training IDs once."""
+    if type(size) is not int or size < 1:
+        raise Rejected("Shortlist size must be a positive integer")
+    if not population:
+        raise Rejected("No feasible agent-generated seed")
+    if any(key not in training for key in population):
+        raise Rejected("Missing training results for a candidate")
+    baseline = next(iter(population))
+    reference = training[baseline]
+    order = sorted(
+        population, key=lambda k: rank(training[k], reference, direction), reverse=True
+    )
+    return list(dict.fromkeys([baseline, *order[:size]]))
+
+
+def selection_winner(selection, direction):
+    """Rank successful candidates against the first survivor in evaluation order."""
+    if not selection:
+        raise Rejected("No shortlisted candidate passed selection")
+    reference = next(iter(selection.values()))
+    return max(selection, key=lambda k: rank(selection[k], reference, direction))
+
+
+def public_average(first, repeat):
+    """Average measurements before converting objectives to bounded ratios."""
+    if not first or first.keys() != repeat.keys():
+        raise VerificationUnavailable("Different public cases on repeat")
+    rows = {}
+    for case, a in first.items():
+        b = repeat[case]
+        if a["limit"] != b["limit"]:
+            raise VerificationUnavailable("Different public time limits on repeat")
+        rows[case] = {
+            "objective": a["objective"] / 2 + b["objective"] / 2,
+            "seconds": (a["seconds"] + b["seconds"]) / 2,
+            "limit": a["limit"],
+        }
+    return rows
+
+
+def select_candidate(population, training, direction, size, folder, evaluate, holdout):
+    """Compare finalists on held-out cases or check repeatability on public data."""
+    candidates = shortlist(population, training, direction, size)
+    mode = "holdout" if holdout else "public_repeat"
+    if not holdout and len(candidates) == 1:
+        # The mandatory final public test is already a second run for a sole finalist.
+        mode = "single_finalist"
+    write_json(
+        folder / "shortlist.json",
+        {
+            "baseline": next(iter(population)),
+            "size": size,
+            "candidates": candidates,
+            "mode": mode,
+        },
+    )
+    if mode == "single_finalist":
+        return candidates[0]
+
+    selection = {}
+    rejected = {}
+    split = "select" if holdout else "public_repeat"
+    for key in candidates:
+        try:
+            selection[key] = evaluate(population[key]["code"], split, split + "-" + key)
+        except VerificationUnavailable:
+            raise
+        except Rejected as error:
+            rejected[key] = str(error)
+    write_json(folder / "selection.json", selection)
+    if rejected:
+        write_json(folder / "selection-rejections.json", rejected)
+    if not holdout:
+        # Only include candidates that passed both runs. Never mix training
+        # data into held-out selection.
+        selection = {
+            key: public_average(training[key], repeat)
+            for key, repeat in selection.items()
+        }
+    return selection_winner(selection, direction)
+
+
+def search(problem, tools, settings, folder, model, incumbent=None):
     runner = tools._runner
     direction = problem.objective
     extended = model == "gpt-6.3-astra"
@@ -236,6 +414,7 @@ def search(problem, tools, settings, folder, model):
     attempts = 0
     population = {}
     training = {}
+    seen = set()
     seed = secrets.randbits(64)
     write_json(
         folder / "job.json", {"model": model, "settings": settings, "case_seed": seed}
@@ -251,68 +430,76 @@ def search(problem, tools, settings, folder, model):
         splits["train"] = [*problem.instances, *splits["train"]]
     else:
         # Published cases are development data. Never represent them as a blind suite.
-        splits = {"train": problem.instances}
+        splits = {"train": problem.instances, "public_repeat": problem.instances}
+
+    quick_check = None
+    if problem.slug == "nagy2015":
+        from routing import paired_demand_cases
+
+        # Reject bad moves before running the two long public cases. Keep
+        # synthetic costs out of the public-repeat ranking.
+        quick_check = replace(
+            problem, instances=[paired_demand_cases(folder, problem)[0]]
+        )
 
     def evaluate(code, split, label):
+        if split == "train" and quick_check is not None:
+            probe = Tools(
+                Project(folder / ("probe-" + label), [], {}), quick_check, runner
+            )
+            verified_results(quick_check, probe.test(code), feedback=True)
         subset = replace(problem, instances=splits[split])
         trial = Tools(Project(folder / label, [], {}), subset, runner)
         return verified_results(subset, trial.test(code), feedback=split == "train")
 
     def generate(index_in_phase, parent=None):
         nonlocal attempts
-        if problem.slug == "fischetti1998":
-            from orienteering import design
-
-            instruction = design(
-                index_in_phase, improving=parent is not None, extended=extended
-            )
-        elif parent:
-            instruction = (
-                "Improve the complete algorithm, including logic or parameters."
-            )
-        elif index_in_phase == 0:
-            instruction = "Prioritize robust feasibility."
-        else:
-            instruction = (
-                "Try an independent design using local improvement or decomposition."
-            )
-        goal = base + "\nDesign goal: " + instruction
-        prompt = goal
+        goal, prompt = design_prompt(
+            problem.slug,
+            base,
+            index_in_phase,
+            extended=extended,
+            parent=parent,
+            training=training,
+        )
         parent_hash = parent["id"] if parent else None
-        if parent:
-            prompt += (
-                "\nPreserve the working checks and input parsing in this parent. "
-                f"Training results {json.dumps(training[parent_hash])}.\n{parent['code']}"
-                "\nReturn the complete improved solver as Python code only."
-            )
-        for _ in range(settings["repairs"] + 1):
+        for repair in range(settings["repairs"] + 1):
             index = attempts
             attempts += 1
-            reply = ask(model, prompt)
+            path = folder / f"attempt-{index}.json"
+            phase = "evolve" if parent else "seed"
+            if not parent and index_in_phase >= settings["seeds"]:
+                phase = "recovery"
             event = {
                 "model": model,
-                "prompt": prompt,
-                "reply": reply,
+                "phase": phase,
+                "repair": repair,
                 "parent": parent_hash,
             }
+            try:
+                reply = request_proposal(model, prompt)
+            except ModelUnavailable as error:
+                write_json(path, {**event, "request_error": str(error)})
+                if not error.retry or repair == settings["repairs"]:
+                    raise
+                # Retry the same prompt within this slot's existing call cap.
+                continue
+            event.update(prompt=prompt, reply=reply)
             try:
                 code = model_source(reply)
                 key = digest(code.encode())
                 event["source_sha256"] = key
-                if key in population:
+                if key in seen:
                     raise Rejected("Duplicate candidate")
+                seen.add(key)
                 rows = evaluate(code, "train", f"train-{index}")
                 event["training"] = rows
+            except VerificationUnavailable as error:
+                event["verification_error"] = str(error)
+                raise
             except Rejected as error:
                 event["rejection"] = str(error)
-                prompt = (
-                    goal
-                    + "\nRepair this previous response and retain the design goal.\n"
-                    + reply
-                    + "\nFailure: "
-                    + str(error)
-                    + "\nReturn a complete replacement as Python code only."
-                )
+                prompt = repair_prompt(goal, reply, error)
                 parent_hash = event.get("source_sha256")
             else:
                 training[key] = rows
@@ -327,52 +514,93 @@ def search(problem, tools, settings, folder, model):
                 }
                 return
             finally:
-                write_json(folder / f"attempt-{index}.json", event)
+                write_json(path, event)
 
     try:
         for i in range(settings["seeds"]):
             generate(i)
-        islands = len(population)
-        if islands:
-            for i in range(settings["iterations"]):
-                parent = parent_for(population, islands, i)
-                generate(i, parent)
-    except BudgetStop as error:
+        islands = len(population) or 1
+        iteration = 0
+        for slot in range(settings["iterations"]):
+            if not population:
+                # A failed first generation leaves no parent to improve.
+                # Spend the next existing slot on an independent design.
+                generate(settings["seeds"] + slot)
+                continue
+            parent = parent_for(population, islands, iteration)
+            generate(iteration, parent)
+            iteration += 1
+    except (BudgetStop, ModelUnavailable) as error:
         tools.log(str(error))
-        write_json(folder / "budget-stop.json", {"reason": str(error)})
+        filename = (
+            "budget-stop.json" if isinstance(error, BudgetStop) else "model-stop.json"
+        )
+        write_json(folder / filename, {"reason": str(error)})
         if not population:
             raise
     if not population:
         raise Rejected("No feasible agent-generated seed")
 
-    baseline = next(iter(population))
-    reference = training[baseline]
-    order = sorted(
-        population, key=lambda k: rank(training[k], reference, direction), reverse=True
+    winner = select_candidate(
+        population,
+        training,
+        direction,
+        settings.get("shortlist", DEFAULT_SHORTLIST),
+        folder,
+        evaluate,
+        "select" in splits,
     )
-    winner = order[0]
-    if "select" in splits:
-        shortlist = list(dict.fromkeys([baseline, *order[:3]]))
-        selection = {}
-        rejected = {}
-        for key in shortlist:
-            try:
-                selection[key] = evaluate(
-                    population[key]["code"], "select", "select-" + key
-                )
-            except Rejected as error:
-                rejected[key] = str(error)
-        write_json(folder / "selection.json", selection)
-        if rejected:
-            write_json(folder / "selection-rejections.json", rejected)
-        if not selection:
-            raise Rejected("No shortlisted candidate passed selection")
-        reference = next(iter(selection.values()))
-        winner = max(selection, key=lambda k: rank(selection[k], reference, direction))
-        write_json(folder / "winner.json", {"source_sha256": winner})
-        blind = evaluate(population[winner]["code"], "blind", "blind")
+    code = population[winner]["code"]
+    if incumbent is not None and executable(code) != incumbent[0]:
+        original, attempt = incumbent
+        earlier = model_source(json.loads(attempt.read_bytes())["reply"])
+        if executable(earlier) != original:
+            raise Rejected("Incumbent changed during generation")
+        cases = comparison_cases(problem, folder, seed)
+        results = {}
+        for candidate in (original, executable(code)):
+            key = digest(candidate)
+            results[key] = measure(
+                problem,
+                runner,
+                folder / "comparison" / key,
+                cases,
+                candidate,
+                tools.project.runs_dir,
+            )
+        selected, quality = choose(results, cases, direction)
+        write_json(
+            folder / "comparison.json",
+            {
+                "incumbent": digest(original),
+                "challenger": digest(executable(code)),
+                "quality": quality,
+                "winner": selected,
+            },
+        )
+        if selected == digest(original):
+            code = earlier
+    write_json(folder / "winner.json", {"source_sha256": digest(code.encode())})
+    if "blind" in splits:
+        blind = evaluate(code, "blind", "blind")
         write_json(folder / "blind.json", blind)
-    return population[winner]["code"]
+    return code
+
+
+def search_settings(slug, configured):
+    """Apply only the requested problem's budget, leaving other searches unchanged."""
+    settings = {"shortlist": DEFAULT_SHORTLIST, **configured}
+    overrides = settings.pop("overrides", {})
+    minima = {"seeds": 1, "repairs": 0, "iterations": 0, "shortlist": 1}
+    if not isinstance(overrides, dict) or settings.keys() != minima.keys():
+        raise Rejected("Invalid search budget")
+    for budget in (settings, *overrides.values()):
+        if not isinstance(budget, dict) or any(
+            k not in minima or type(value) is not int or value < minima[k]
+            for k, value in budget.items()
+        ):
+            raise Rejected("Invalid search budget")
+    return settings | overrides.get(slug, {})
 
 
 def find_algorithm(problem: Problem, tools: Tools, settings: dict) -> None:
@@ -381,19 +609,50 @@ def find_algorithm(problem: Problem, tools: Tools, settings: dict) -> None:
     if not model or not os.environ.get("FRONTIEROR_MODEL_URL"):
         raise Rejected("Set FRONTIEROR_MODEL and FRONTIEROR_MODEL_URL explicitly")
     require_clean_text(model)
-    if set(settings) != {"seeds", "repairs", "iterations"} or not all(
-        type(settings.get(k)) is int and settings[k] >= minimum
-        for k, minimum in (("seeds", 1), ("repairs", 0), ("iterations", 0))
-    ):
-        raise Rejected("Invalid search budget")
+    settings = search_settings(problem.slug, settings)
     runner = tools._runner
     runner.setup()
     runner.setup_checker()
     fingerprint = context_hash(problem, runner.image)
+    incumbent = None
+    if (tools.algorithm_folder / "solve.py").exists():
+        incumbent = checked_candidate(tools.project, problem, runner.image)
     folder = tools.runs_dir / "generation" / str(time.time_ns())
     folder.mkdir(mode=0o700, parents=True)
     tools.log(f"Generation record {folder}")
-    code = search(problem, tools, settings, folder, model)
+    code = search(problem, tools, settings, folder, model, incumbent)
+    failures = previous_failures(
+        tools.project.runs_dir, {problem.slug: executable(code)}
+    )
+    if failures:
+        raise Rejected("\n".join(failures))
+    if incumbent is not None:
+        cases = regression_cases(folder, problem)
+        if cases:
+            subset = replace(problem, instances=cases)
+            test = Tools(Project(folder / "regression", [], {}), subset, runner)
+            require_environment(subset, test)
+            write_json(
+                folder / "regression.json", verified_results(subset, test.test(code))
+            )
+        if checked_candidate(tools.project, problem, runner.image) != incumbent:
+            raise Rejected("Incumbent changed during generation")
+        if executable(code) == incumbent[0]:
+            stage = Tools(Project(folder / "final", [], {}), problem, runner)
+            write_json(
+                folder / "retained.json", verified_results(problem, stage.test(code))
+            )
+            tools.log("Retained previously verified solver and its original receipt")
+            return
+    validate_and_save(problem, tools, model, folder, code, fingerprint)
+
+
+def validate_and_save(problem, tools, model, folder, code, fingerprint):
+    """Test the selected model response again before publishing it locally."""
+    require_environment(problem, tools)
+    runner = tools._runner
+    if model_source(code) != code:
+        raise Rejected("Winner must be the validated, unmodified source")
     # Use a fresh project for the final test so old candidate files can't be included.
     stage = Tools(Project(folder / "final", [], {}), problem, runner)
     public = verified_results(problem, stage.test(code))
@@ -430,3 +689,33 @@ def find_algorithm(problem: Problem, tools: Tools, settings: dict) -> None:
     saved.replace(file)
     write_json(tools.runs_dir / "verified.json", receipt)
     tools.log(f"Validated {len(public)} public cases. Saved {file}")
+
+
+if __name__ == "__main__":
+    import argparse
+
+    from release import replay_responses
+
+    parser = argparse.ArgumentParser(
+        description="Rebuild a reviewed ZIP from frozen model responses offline."
+    )
+    parser.add_argument(
+        "--replay",
+        required=True,
+        type=Path,
+        help="Directory containing review.json and responses.json",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        help="Optional new ZIP path. Never overwrites an existing file.",
+    )
+    args = parser.parse_args()
+    payload = replay_responses(args.replay)
+    original = args.replay / "submission.zip"
+    if original.exists() and original.read_bytes() != payload:
+        parser.error("Reconstruction differs from the saved archive")
+    if args.output:
+        with args.output.open("xb") as stream:
+            stream.write(payload)
+    print(f"Reconstructed {len(payload)} bytes, SHA-256 {digest(payload)}")

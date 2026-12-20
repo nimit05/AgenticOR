@@ -6,6 +6,7 @@ import json
 import tempfile
 import time
 import zipfile
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -14,9 +15,9 @@ from frontieror.api import api
 from frontieror.config import Project, load_env, load_project
 from frontieror.constants import DEFAULT_API_URL, IMAGE, MAX_ARCHIVE_BYTES
 from frontieror.data import download_data, load_image
-from frontieror.testing import Runner
 from frontieror.tools import Tools
 
+from docker_replay import docker_runner, previous_failures, regression_cases
 from policy import (
     Rejected,
     context_hash,
@@ -53,6 +54,10 @@ def round_status(me):
 
 
 def checked_source(project, problem, image):
+    return checked_candidate(project, problem, image)[0]
+
+
+def checked_candidate(project, problem, image):
     """Cross-check current bytes with the model reply, verification record and live problem."""
     slug = problem.slug
     validate_slug(slug)
@@ -91,12 +96,20 @@ def checked_source(project, problem, image):
             and event["source_sha256"] == receipt["source_sha256"]
             and event["model"] == receipt["model"]
         ):
+            if "origin" in event:
+                for entry in event["origin"].values():
+                    path = (project.runs_dir / entry["path"]).resolve()
+                    if (
+                        not path.is_relative_to(project.runs_dir.resolve())
+                        or digest(path.read_bytes()) != entry["sha256"]
+                    ):
+                        raise Rejected(f"{slug} source evidence changed")
             code = model_source(event["reply"])
             if (
                 digest(code.encode()) == receipt["source_sha256"]
                 and executable(code) == source
             ):
-                return source
+                return source, attempt
     raise Rejected(f"{slug} has no matching accepted model output")
 
 
@@ -129,17 +142,45 @@ def build_archive(sources):
     return payload
 
 
+def replay_responses(folder):
+    """Reconstruct the archive in memory, independently of algorithms/ and runs/."""
+    review = json.loads((folder / "review.json").read_bytes())
+    frozen = (folder / "responses.json").read_bytes()
+    if digest(frozen) != review["responses_sha256"]:
+        raise Rejected("Saved model response bundle changed")
+    responses = json.loads(frozen)
+    if responses.keys() != review["files"].keys():
+        raise Rejected("Response bundle does not cover the reviewed solvers")
+    sources = {}
+    for slug, item in responses.items():
+        validate_slug(slug)
+        code = model_source(item["reply"])
+        source = executable(code)
+        if (
+            digest(code.encode()) != item["source_sha256"]
+            or digest(source) != review["files"][slug]
+            or item["run"] != review["generation"][slug]
+        ):
+            raise Rejected(f"Reconstruction failed for {slug}")
+        sources[slug] = source
+    payload = build_archive(sources)
+    if digest(payload) != review["sha256"]:
+        raise Rejected("Reconstructed archive does not match review")
+    return payload
+
+
 def prepare(project, acknowledge_missing):
     if project.requirements or api.base_url != DEFAULT_API_URL:
         raise Rejected("Use the official portal and image without extra dependencies")
     if not project.algorithms_dir.is_dir() or not any(project.algorithms_dir.iterdir()):
         raise Rejected("No generated algorithms to review")
     first = round_status(api.me())
-    with tempfile.TemporaryDirectory() as scratch:
+    # Colima shares the project's runs/ directory with the Docker VM.
+    project.runs_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=project.runs_dir) as scratch:
         fresh = Project(Path(scratch), [], {})
         problems = download_data(fresh)
         image = load_image(fresh)
-        runner = Runner(fresh, image, docker=True)
         present = {p.name for p in project.algorithms_dir.iterdir()}
         active = {p.slug for p in problems}
         missing = sorted(active - present)
@@ -151,36 +192,73 @@ def prepare(project, acknowledge_missing):
             raise Rejected(
                 f"Missing problems score zero: {missing}. Review before --acknowledge-missing."
             )
-        sources = {}
+        sources = {
+            p.slug: checked_source(project, p, image)
+            for p in problems
+            if p.slug in present
+        }
+        failures = previous_failures(project.runs_dir, sources)
+        if failures:
+            raise Rejected("\n".join(failures))
+        runner, environment = docker_runner(fresh, image)
         checks = {}
-        for problem in problems:
+        stress = {}
+        responses = {}
+        for problem in sorted(problems, key=lambda p: p.slug != "hoffman1993"):
             if problem.slug not in present:
                 continue
             tools = Tools(fresh, problem, runner)
             require_environment(problem, tools)
-            source = checked_source(project, problem, image)
+            source = sources[problem.slug]
             report = tools.test(source.decode(), add_data_loader=False)
             checks[problem.slug] = verified_results(problem, report)
-            if checked_source(project, problem, image) != source:
+            cases = regression_cases(fresh.root, problem)
+            if cases:
+                extra = replace(problem, instances=cases)
+                trial = Tools(Project(fresh.root / "stress", [], {}), extra, runner)
+                require_environment(extra, trial)
+                stress[problem.slug] = verified_results(
+                    extra,
+                    trial.test(source.decode(), add_data_loader=False),
+                    feedback=True,
+                )
+            final, path = checked_candidate(project, problem, image)
+            if final != source:
                 raise Rejected("Candidate changed during release tests")
-            sources[problem.slug] = source
+            event = json.loads(path.read_bytes())
+            responses[problem.slug] = {
+                "run": path.parent.name,
+                "model": event["model"],
+                "source_sha256": event["source_sha256"],
+                "origin": event.get("origin", {}),
+                "attempt": str(path.relative_to(project.runs_dir)),
+                "reply": event["reply"],
+            }
         archive = build_archive(sources)
     last = api.me()
     if round_status(last) != first:
         raise Rejected("Team or round changed during release tests")
     destination = project.runs_dir / "releases" / str(time.time_ns())
     destination.mkdir(mode=0o700, parents=True)
+    frozen = json.dumps(responses, indent=2).encode()
+    (destination / "responses.json").write_bytes(frozen)
     manifest = {
         "image": IMAGE,
+        "environment": environment,
+        "stress": stress,
         "round": first[2],
         "closes": first[3],
         "remaining": last["submissions_left_today"],
         "missing": missing,
         "sha256": digest(archive),
         "files": {k: digest(v) for k, v in sources.items()},
+        "generation": {slug: item["run"] for slug, item in responses.items()},
+        "responses_sha256": digest(frozen),
         "checks": checks,
     }
     (destination / "review.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    if replay_responses(destination) != archive:
+        raise Rejected("Saved responses did not reproduce the reviewed archive")
     (destination / "submission.zip").write_bytes(archive)
     print(
         f"Local archive for team review only: {destination}. Missing problems: {missing}. No upload."
