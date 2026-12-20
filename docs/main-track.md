@@ -52,7 +52,7 @@ Generated solvers must define and call `construct_feasible` and `is_feasible`. A
 
 After calibration with the published checker, a few dictionary keys from the smallest synthetic training witness illustrate index bases and formatting for the validator and solvers. No corresponding decision values are supplied. Selection and blind examples stay separate.
 
-The harness reads a bounded sample of arithmetic expressions from the published Python checker as text. The planner, generator, validator and solver use these expressions to resolve ambiguities about units and weights. This heuristic can miss objective terms. Each helper and candidate must still implement its own logic and pass Docker validation.
+The harness parses the published Python checker without executing it. It supplies a bounded sample of objective arithmetic and numbered rule descriptions from the module documentation when a corresponding diagnostic label appears in the code. The planner, generator, validator and solvers receive this evidence. For example, Vehicle Routing's published checks forbid the direct pickup-to-delivery move at the same customer even when the load would fit. Matching labels can miss checks or describe inactive rules. Each helper and candidate must still implement its own logic and pass Docker validation.
 
 All generated programs run with the starter's Docker restrictions. The published checker remains authoritative. Independent checks provide a second opinion. The synthetic examples do not guarantee coverage of every constraint or private instance. A new round needs fresh inputs and solver generation.
 

@@ -710,6 +710,42 @@ class AdaptiveTests(unittest.TestCase):
             self.assertNotIn("not executed", call.args[1])
             self.assertNotIn("unrelated =", call.args[1])
 
+    def test_numbered_checker_rules_reach_all_roles_even_without_arithmetic(self):
+        self.p.checker.write_text(
+            '"""Public checks\n'
+            "  Constraint 1: avoid repeated tasks\n"
+            "  Constraint 2: optional unused bound\n"
+            "  Constraint 31 (a): no reverse transition\n"
+            '"""\n'
+            "raise ValueError('never execute this file')\n"
+            "record('Constraint 1: duplicate')\n"
+            "record(f'Constraint 31: forbidden edge {edge}')\n"
+            "record('Constraint 20: no heading')\n"
+        )
+        self.generate()
+        for call in self.ask.call_args_list:
+            text = call.args[1]
+            self.assertIn("avoid repeated tasks", text)
+            self.assertIn("no reverse transition", text)
+            self.assertNotIn("optional unused bound", text)
+            self.assertNotIn("forbidden edge", text)
+            self.assertNotIn("never execute", text)
+
+    def test_diagnosis_distinguishes_construction_from_python_errors(self):
+        for message in (
+            "No complete feasible selection found",
+            "No verified exact partition was found within the budget",
+            "No verified complete crew assignment found within the budget",
+            "No complete verified assignment was established",
+        ):
+            self.assertEqual(
+                adaptive.diagnosis("crash ValueError: " + message), "feasibility"
+            )
+        self.assertEqual(adaptive.diagnosis("crash KeyError"), "execution")
+        self.assertEqual(
+            adaptive.diagnosis("Unsupported import. The loader handles JSON."), "source"
+        )
+
     def test_enforces_metered_astra_on_real_transport(self):
         with patch("harness.httpx.Client") as client:
             for model, url in [
