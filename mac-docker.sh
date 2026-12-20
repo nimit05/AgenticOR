@@ -13,6 +13,13 @@ if ! docker version --format '{{.Server.Version}}' >/dev/null 2>&1; then
         --activate=false --ssh-config=false
 fi
 docker version --format 'Docker Engine {{.Server.Version}}'
+if [ "${1:-}" = "--benchmark" ]; then
+    shift
+    exec starter/.venv/bin/python -Bu benchmark.py "$@"
+fi
+if [ "${1:-}" = "--smoke" ]; then
+    exec starter/.venv/bin/python -Bu adaptive_checks.py
+fi
 if [ "${1:-}" = "--release" ]; then
     shift
     exec starter/.venv/bin/python -u release.py "$@"

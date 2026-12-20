@@ -1,22 +1,50 @@
 # AgenticOR
 
-[Main-track architecture and rules](docs/main-track.md) · [Diagram](docs/main-track.svg)
+[Main-track architecture and rules](docs/main-track.md)
 
-The competition agent asks a model to write complete Python solvers, checks them in Docker, and uses OpenEvolve to choose parents for further model-generated revisions. The separate Orienteering experiment remains a local diagnostic. No project command below uploads a competition entry.
+One [harness](harness.py) turns the statement and schemas for each problem into a plan, generated test cases, an independent validator and competing solvers. It uses metered GPT Astra for generation and the published Docker checker for feasibility. The default adaptive controller runs in the starter environment. OpenEvolve is optional. No command below uploads a submission.
 
 ## Local setup and offline tests
 
-Run from the project root. The [pinned starter](https://github.com/Alpha-Z-Pte-Ltd/frontieror-challenge-starter/tree/5ba3093645b17d9994fcc24e4990073f5809392b) and its toolkit stay unchanged.
+The [pinned starter](https://github.com/Alpha-Z-Pte-Ltd/frontieror-challenge-starter/tree/5ba3093645b17d9994fcc24e4990073f5809392b) supplies Python 3.14 and the sandbox toolkit. Run from the project root.
+
+```sh
+sh setup_starter.sh
+starter/.venv/bin/python -B -m unittest -v smoke_harness adaptive_checks
+```
+
+For the optional OpenEvolve comparison and historical tests only, install the separate Python 3.12 environment.
 
 ```sh
 uv venv --python 3.12 .venv
 uv pip install -r requirements.txt
-sh setup_starter.sh
-.venv/bin/python -m unittest -v
-starter/.venv/bin/python -m unittest -v smoke_harness main_track_checks
+.venv/bin/python -B -m unittest -q
+starter/.venv/bin/python -B -m unittest -q main_track_checks
 ```
 
-The starter uses Python 3.14. The Python 3.12 environment runs OpenEvolve. Offline tests use a trusted native fixture, simulated model replies and simulated Docker and portal results. They require no account or GPU.
+## Test on a fresh problem set
+
+The Docker smoke test uses a toy integer task, fixed test responses, the starter sandbox and a fixture checker. It needs existing image metadata under `data/image`. It spends no model budget. The live commands refresh public data using the local token and run the configured agent in a separate directory. They neither read existing solvers as parents nor change the current working algorithms.
+
+```sh
+sh mac-docker.sh --smoke
+# The following commands make metered model requests.
+sh mac-docker.sh --benchmark --problem barnhart2000 --pilot
+sh mac-docker.sh --benchmark --all
+```
+
+The pilot allows two initial designs, one additional proposal and up to eight total requests. A full run uses [frontieror.toml](frontieror.toml). The report under `runs/benchmarks/<id>/report.json` lists the requested problems, model calls, public and blind measurements, solver hashes and Docker environment. A failed check or exhausted request allowance stops the batch. Only a completed non-pilot run covering the current round can reach local release review.
+
+```sh
+# If a full run was interrupted, use its ID to resume after resolving the issue.
+sh mac-docker.sh --benchmark --resume <id>
+# For a completed full run, prepare and verify the review archive.
+sh mac-docker.sh --release --benchmark <id>
+sh mac-docker.sh runs/releases/<release-id>/submission.zip
+starter/.venv/bin/python -B harness.py --replay runs/releases/<release-id>
+```
+
+Replace the bracketed IDs with the numeric directory names. Resuming rechecks settings, environment, current data and completed solver receipts. It restarts an unfinished problem within its remaining request allowance. The last command reconstructs the exact ZIP in memory from reviewed responses without contacting Astra. Keep the response bundle private. Only the ZIP contains submission files.
 
 ## Replay a saved ZIP on this Mac
 
@@ -37,7 +65,7 @@ Replays are local diagnostics. They consume no attempts and cannot show whether 
 
 1. Have Docker running with linux/amd64 support and access to the published images. Generated code is never run through the native runner by the configured agent.
 2. For a new practice round, run `starter/.venv/bin/frontieror init` to refresh public data. Keep `FRONTIEROR_TOKEN` in the local ignored `.env` or the controller environment. Browser login replaces the account's previous token, including if an existing token is invalid. Skip the starter's OpenRouter prompt for this workflow.
-3. Configure `FRONTIEROR_MODEL` with your model ID and `FRONTIEROR_MODEL_URL` with a full chat completions endpoint over HTTPS or loopback HTTP. Set `FRONTIEROR_MODEL_KEY` only if needed. Use a provider authorized to process competition material. The model receives the problem specification, previous code and bounded development feedback. External calls can incur charges. No provider is selected by default.
+3. Load the authorized controller environment with `FRONTIEROR_MODEL=gpt-6.3-astra`, `FRONTIEROR_MODEL_URL=http://127.0.0.1:8317/v1/chat/completions` and the matching `FRONTIEROR_MODEL_KEY`. The benchmark also needs this environment. The meter checks the account before and after each request. Use only an authorized provider. The model receives the problem specification, parent programs and bounded training feedback.
 
 ```sh
 starter/.venv/bin/frontieror find-algorithms --docker fischetti1998
@@ -48,9 +76,9 @@ Omitting the slug in the first command starts jobs for every downloaded problem 
 
 ## Keep verified solvers across revisions
 
-The project has one generation entry point, `harness:find_algorithm`. Each problem has its own winner and generation receipt. A targeted `--force` search checks the existing source, accepted response and problem fingerprint before asking for new proposals. The [comparison code](incumbents.py) then tests the existing solver and the strongest new finalist twice each in the same Docker runner. Crew uses separate generated cases with 13,000 and 45,000 rotations at up to 60 seconds. Other problems use their public inputs.
+The project has one generation entry point, `harness:find_algorithm`. Each problem has its own winner and generation receipt. A targeted `--force` search checks the existing source, accepted response and problem fingerprint before asking for new proposals. The [controller](adaptive.py) evaluates the existing solver and new finalists on the same generated selection cases twice. It uses the same runner and time limits for every candidate.
 
-Each repeat averages direction-aware objective ratios across the matched inputs. A challenger must match or beat the incumbent on both repeat averages and improve on at least one. Exact ties retain the incumbent, even if the challenger ran faster. A missing result, changed input, failed checker or failed comparison stops replacement. Only the frozen winner proceeds to blind evaluation where applicable. The workflow preserves the old solver and its original receipt when it wins.
+Each repeat averages direction-aware objective ratios across the matched inputs. A challenger must match or beat the incumbent on both repeat averages and improve on at least one. Exact ties retain the incumbent. A missing result, failed checker or failed incumbent check stops replacement. Only the frozen winner proceeds to blind evaluation. The workflow preserves the old solver and its original receipt when it wins.
 
 For historical projects, `incumbents.restore` seeds an empty problem from the saved Astra response, original ZIP and a matching successful Docker replay. The archive, response and report stay under private `runs/` storage. The harness checks previous portal failures for that solver and records the evidence hashes. Fresh release checks still apply. A different problem fingerprint requires a fresh generation record.
 
@@ -58,28 +86,17 @@ The release manifest maps each slug to a generation run and a file hash. The ZIP
 
 ## Compare search settings
 
-`seeds` sets the initial number of independent designs and `iterations` budgets subsequent proposals. The default is two plus three. [Crew calibration](docs/crew-tuning.md) selected one plus four for Crew only. If all initial designs fail, search spends the next available slot on another design until it has a parent or exhausts the budget. Evolution starts as soon as a parent exists after the initial phase. Each slot permits one repair by default. The random seed in `job.json` controls the synthetic inputs independently of these counts.
+The default `controller = "adaptive"` uses the same settings and prompts for every problem. Set `controller = "openevolve"` to use the Python 3.12 parent sampler with the same planning, evaluation and selection logic. Per-problem overrides are disabled in both modes. The earlier specialized workflow remains available for historical tests under `legacy` with its older settings.
 
-Every problem shortlists the top `shortlist` training leaders plus the first successful design, counting each once. A size of one gives one finalist if the baseline leads and two otherwise. The generation folder records the effective settings in `job.json`, the proposal phase in each attempt, and the finalists and comparison method in `shortlist.json`.
-
-| Method | How the winner is checked |
+| Setting | Effect |
 |---|---|
-| `holdout` | Crew and Orienteering have separate selection sets. Only the winner reaches the blind set. |
-| `public_repeat` | With multiple finalists and public data only, repeat every public case for each finalist. Drop failures and average each survivor's two measurements per case before ranking. This checks repeatability on known inputs. |
-| `single_finalist` | If only one finalist remains on a public-only task, its mandatory final replay supplies the second check. |
+| `max_calls` | Total per-problem request cap across planning, both helpers, proposals, retries and repairs. The account meter can stop requests sooner. |
+| `seeds` and `iterations` | Initial independent approaches followed by adaptive proposal slots. Failed designs leave later slots available for recovery. |
+| `patience` | Stop after this many consecutive slots without a training gain once the proposed families have been explored. |
+| `repairs` | Maximum additional attempts per artifact or proposal. |
+| `shortlist` | Number of training leaders to compare alongside the first feasible design, deduplicated. |
 
-Every winner still needs a fresh final public check before saving. A failed checker or incomplete report stops the job. A transient model error can use the current slot's repair allowance to retry the identical request. Exhausted retries or a rate limit stop new requests while leaving accepted candidates eligible for the remaining checks. Authentication errors and credential exposure abort the job.
-
-The [eight-problem harness evaluation](docs/harness-evaluation.md) separates tests of recovery and shortlist behavior from comparisons of solver quality. The shared counts remain provisional.
-
-Use an `[agent.overrides.<slug>]` table in [frontieror.toml](frontieror.toml) to change a problem's settings independently. Unspecified values inherit the global settings. Keep `seeds + iterations` constant when comparing how to allocate a fixed number of proposals.
-
-The [Crew calibration analysis](tune_crew.py) replays saved, matched development measurements without calling a model or executing any solver. The local records stay under ignored `runs/`.
-
-```sh
-starter/.venv/bin/python tune_crew.py runs/crew-tuning/development.json
-starter/.venv/bin/python tune_crew.py runs/crew-tuning/confirmation-input.json --confirm runs/crew-tuning/grid.json
-```
+The [earlier eight-problem evaluation](docs/harness-evaluation.md) and [Crew calibration](docs/crew-tuning.md) describe the previous workflow. A comparison of controller quality needs repeated runs on matched instances with the same model budget. Each independent benchmark draws new synthetic cases. Comparing raw objectives across different cases would misstate the result.
 
 ## Weekly Codex budget
 

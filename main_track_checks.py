@@ -532,10 +532,11 @@ class WorkflowTests(unittest.TestCase):
             patch.dict(
                 os.environ,
                 FRONTIEROR_MODEL="test-model",
-                FRONTIEROR_MODEL_URL="http://localhost/model",
+                FRONTIEROR_MODEL_URL="http://127.0.0.1:8317/v1/chat/completions",
                 FRONTIEROR_TOKEN="fo_testsecret",
             )
         )
+        self.enterContext(patch("harness.guard"))
         self.ask = self.enterContext(patch("harness.ask", return_value=SEED))
 
     def fake_run(self, algorithm, problem, instance, keep):
@@ -554,7 +555,9 @@ class WorkflowTests(unittest.TestCase):
         )
 
     def generate(self, **budget):
-        harness.find_algorithm(self.problem, self.tools, BUDGET | budget)
+        harness.find_algorithm(
+            self.problem, self.tools, BUDGET | {"controller": "legacy"} | budget
+        )
         return self.tools.algorithm_folder / "solve.py"
 
     def test_incumbent_wins_regression_and_tie_without_changing_receipt(self):
@@ -1198,6 +1201,7 @@ class WorkflowTests(unittest.TestCase):
                 release.round_status(ACCOUNT | change)
 
     def _model_post(self):
+        self.enterContext(patch.dict(os.environ, FRONTIEROR_MODEL="gpt-6.3-astra"))
         self.ask.side_effect = request_model
         self.enterContext(
             patch.dict(os.environ, FRONTIEROR_MODEL_KEY="", CLIPROXY_BASE_URL="")
@@ -1209,7 +1213,9 @@ class WorkflowTests(unittest.TestCase):
     def _model_reply(content, status=200):
         return harness.httpx.Response(
             status,
-            request=harness.httpx.Request("POST", "http://localhost/model"),
+            request=harness.httpx.Request(
+                "POST", "http://127.0.0.1:8317/v1/chat/completions"
+            ),
             json={"choices": [{"message": {"content": content}}]},
         )
 
@@ -1217,7 +1223,9 @@ class WorkflowTests(unittest.TestCase):
         post = self._model_post()
         malformed = harness.httpx.Response(
             200,
-            request=harness.httpx.Request("POST", "http://localhost/model"),
+            request=harness.httpx.Request(
+                "POST", "http://127.0.0.1:8317/v1/chat/completions"
+            ),
             json={"choices": [{}]},
         )
         post.side_effect = [malformed, self._model_reply(SEED)]
@@ -1303,17 +1311,17 @@ class WorkflowTests(unittest.TestCase):
                 "choices": [{"message": {"content": SEED}}]
             }
             with patch.dict(os.environ, FRONTIEROR_MODEL_KEY="model-secret"):
-                self.assertEqual(request_model("test-model", "spec"), SEED)
+                self.assertEqual(request_model("gpt-6.3-astra", "spec"), SEED)
                 self.assertNotIn("fo_testsecret", str(post.call_args))
                 with self.assertRaises(Rejected):
-                    request_model("test-model", "fo_testsecret")
+                    request_model("gpt-6.3-astra", "fo_testsecret")
                 with self.assertRaises(Rejected):
-                    request_model("test-model", "model-secret")
+                    request_model("gpt-6.3-astra", "model-secret")
             with (
                 patch.dict(os.environ, FRONTIEROR_MODEL_KEY="fo_testsecret"),
                 self.assertRaises(Rejected),
             ):
-                request_model("test-model", "spec")
+                request_model("gpt-6.3-astra", "spec")
             post.assert_called_once()
 
     def test_blind_failure_stops_search_without_feedback(self):

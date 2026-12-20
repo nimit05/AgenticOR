@@ -241,7 +241,7 @@ def executable(code):
     return (code.rstrip() + DATA_LOADER).rstrip().encode() + b"\n"
 
 
-def verified_results(problem, report, *, feedback=False):
+def verified_results(problem, report, *, feedback=False, specialized=True):
     cases = {i.name: i for i in problem.instances}
     if (
         not cases
@@ -294,14 +294,14 @@ def verified_results(problem, report, *, feedback=False):
             "seconds": r.wall_s,
             "limit": case.time_limit_s,
         }
-        if problem.slug == "fischetti1998":
+        if specialized and problem.slug == "fischetti1998":
             from orienteering import check_growth, verify_tour
 
             data = json.loads(case.path.read_bytes())
             rows[r.instance].update(verify_tour(data, solution))
             if feedback:
                 check_growth(data, solution, rows[r.instance])
-        elif problem.slug == "hoffman1993":
+        elif specialized and problem.slug == "hoffman1993":
             from crew import verify_rotations
 
             data = json.loads(case.path.read_bytes())

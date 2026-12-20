@@ -169,9 +169,40 @@ def replay_responses(folder):
     return payload
 
 
-def prepare(project, acknowledge_missing):
+def benchmark_folder(root, run):
+    if not run.isascii() or not run.isdecimal():
+        raise Rejected("Use a numeric benchmark directory ID")
+    folder = root.runs_dir / "benchmarks" / run
+    if folder.is_symlink() or not folder.resolve().is_relative_to(
+        root.runs_dir.resolve()
+    ):
+        raise Rejected("Unexpected benchmark location")
+    return folder
+
+
+def benchmark_project(root, run):
+    """Resolve a complete isolated run without changing the working algorithms."""
+    folder = benchmark_folder(root, run)
+    summary = json.loads((folder / "report.json").read_bytes())
+    if (
+        summary.get("passed") is not True
+        or summary.get("scope") != "all"
+        or summary.get("pilot") is not False
+        or not summary.get("requested")
+        or set(summary["requested"]) != summary["completed"].keys()
+    ):
+        raise Rejected("A complete non-pilot benchmark is required")
+    return Project(folder, [], {}), summary["completed"]
+
+
+def prepare(project, acknowledge_missing, *, benchmark=None):
     if project.requirements or api.base_url != DEFAULT_API_URL:
         raise Rejected("Use the official portal and image without extra dependencies")
+    history = project.runs_dir
+    expected = None
+    if benchmark is not None:
+        project, expected = benchmark_project(project, benchmark)
+        acknowledge_missing = False
     if not project.algorithms_dir.is_dir() or not any(project.algorithms_dir.iterdir()):
         raise Rejected("No generated algorithms to review")
     first = round_status(api.me())
@@ -197,7 +228,11 @@ def prepare(project, acknowledge_missing):
             for p in problems
             if p.slug in present
         }
-        failures = previous_failures(project.runs_dir, sources)
+        if expected is not None and {s: digest(v) for s, v in sources.items()} != {
+            s: r["sha256"] for s, r in expected.items()
+        }:
+            raise Rejected("Benchmark solver selection changed")
+        failures = previous_failures(history, sources)
         if failures:
             raise Rejected("\n".join(failures))
         runner, environment = docker_runner(fresh, image)
@@ -231,14 +266,14 @@ def prepare(project, acknowledge_missing):
                 "model": event["model"],
                 "source_sha256": event["source_sha256"],
                 "origin": event.get("origin", {}),
-                "attempt": str(path.relative_to(project.runs_dir)),
+                "attempt": str(path.relative_to(history)),
                 "reply": event["reply"],
             }
         archive = build_archive(sources)
     last = api.me()
     if round_status(last) != first:
         raise Rejected("Team or round changed during release tests")
-    destination = project.runs_dir / "releases" / str(time.time_ns())
+    destination = history / "releases" / str(time.time_ns())
     destination.mkdir(mode=0o700, parents=True)
     frozen = json.dumps(responses, indent=2).encode()
     (destination / "responses.json").write_bytes(frozen)
@@ -252,6 +287,7 @@ def prepare(project, acknowledge_missing):
         "missing": missing,
         "sha256": digest(archive),
         "files": {k: digest(v) for k, v in sources.items()},
+        "benchmark": benchmark,
         "generation": {slug: item["run"] for slug, item in responses.items()},
         "responses_sha256": digest(frozen),
         "checks": checks,
@@ -267,11 +303,15 @@ def prepare(project, acknowledge_missing):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--acknowledge-missing", action="store_true")
+    inputs = parser.add_mutually_exclusive_group()
+    inputs.add_argument("--acknowledge-missing", action="store_true")
+    inputs.add_argument(
+        "--benchmark", help="Complete non-pilot benchmark ID under runs/benchmarks"
+    )
     args = parser.parse_args()
     project = load_project()
     load_env(project.root)
     try:
-        prepare(project, args.acknowledge_missing)
+        prepare(project, args.acknowledge_missing, benchmark=args.benchmark)
     except (Rejected, FileNotFoundError) as error:
         parser.error(str(error))

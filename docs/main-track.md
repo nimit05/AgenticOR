@@ -1,10 +1,20 @@
 # AgenticOR — FrontierOR Main track
 
-Reviewed against the published rules on **18 December 2026**. This page supersedes the earlier architecture sketches. It describes our qualification workflow. Only the organizers can decide eligibility. The full model-to-Docker run is still pending.
+[Setup, benchmarks and local release](../README.md)
 
-![A model writes complete solvers, the starter checks them in Docker, and the team reviews a local round archive](main-track.svg)
-
-[High-resolution diagram](main-track.png) · [Setup and commands](../README.md)
+```mermaid
+flowchart LR
+    A[Published statement and schemas] --> B[Formulation and algorithm families]
+    B --> C[Synthetic cases and independent validator]
+    C --> D[Calibrate against published checker]
+    D --> E[Generate competing solvers]
+    E --> F[Docker training checks]
+    F -->|Repair, improve or explore| E
+    F --> G[Repeated selection]
+    G --> H[Blind and final checks]
+    H --> I[One solver per problem]
+    I --> J[Review ZIP and exact Docker replay]
+```
 
 ## Rules and implementation
 
@@ -21,12 +31,20 @@ Reviewed against the published rules on **18 December 2026**. This page supersed
 
 ## How a solver reaches review
 
-1. **Generate.** The official starter dispatches one job per problem. The default prompt includes the statement, schemas, optimization direction, constraints and time classes. Orienteering uses a shorter prompt with the input schema, route constraints, objective and output fields. Most problems start with two initial designs and reserve three slots for improvements. Crew starts with one design and reserves four. When no parent survives, each remaining slot can request an independent design until one succeeds. A repair retains the design goal and adds training diagnostics. Temporary service failures can use the same repair allowance to retry the original request. The configured ceiling remains ten model calls per problem.
-2. **Evaluate.** The starter runs the solver and published checker in separate Docker containers. The official environment uses x86-64, 2 vCPUs, 4 GB with no swap, no network, 256 processes and threads, 1,024 open files, read-only inputs and algorithm files, 1 GB for work and 64 MB for temporary files. Only the output directory and temporary space are writable. Time classes are 10, 60 and 300 seconds. Local Docker is an approximation. We conservatively count the measured wall time including container startup. Stop if Docker, the image or checker is unavailable.
-3. **Evolve.** The first feasible model program is the baseline. The Python 3.12 [OpenEvolve adapter](../population.py) reconstructs the population from successful source strings and training scores and samples a parent by island. The model proposes the entire replacement program. Automated changes may affect parameters alone. The terms do not expressly settle whether tuning a predefined solver suffices. Our pilot is excluded from generation, fallback and release. Neither a particular optimizer nor multiple agents are compulsory.
-4. **Select.** Every problem compares the first feasible program and the top `shortlist` training leaders, counting each once. The default score uses signed, direction-aware objective ratios against the first survivor, capped at two. Orienteering uses the mean fraction of available prize collected. Lower mean runtime share breaks ties. Orienteering and airline crew scheduling have separate synthetic holdouts. Only their selection winner goes to blind evaluation. For public-only problems with multiple finalists, the harness repeats the public cases, rejects candidates that fail and ranks the survivors using the mean objective and runtime for each case across both runs. A single public-only finalist goes straight to final verification. See the [eight-problem evaluation](harness-evaluation.md) for the evidence and extra work involved.
-5. **Compare and verify.** If a verified solver exists, [compare it with the new finalist](../README.md#keep-verified-solvers-across-revisions) before blind evaluation. Test the frozen solver on every public case with the official loader. Save only matching bytes. Keep prompts, replies, parent hashes, settings, case seed, checks and verification receipts under ignored `runs/`. Preserve the framework source and environment pins separately. The receipts detect accidental drift. They cannot prove authorship against someone rewriting the entire record.
-6. **Prepare locally.** Refresh public data in a temporary project. Compare statement, schemas, checker files, cases, time limits, image metadata and saved source against the recorded run. Reconstruct the exact file from the accepted model response and loader. Retest those bytes in Docker before building the archive. Produce a separate review manifest. No code in this release command sends a submission.
+1. **Plan.** [Astra](../harness.py) receives the problem statement, optimization direction, data formats and time limits. The [controller](../adaptive.py) checks the direction, variables, constraint descriptions and at least three distinct named approaches. This checks the structure of the response. It cannot establish mathematical completeness.
+2. **Calibrate.** Separate Astra requests produce a deterministic case generator and a validator. Both use the same Docker sandbox and source policy as the candidates. The [probe runner](../probes.py) checks that each input is distinct and that the published checker accepts its witness and rejects a schema-valid negative example. The validator must independently classify both and reproduce the witness objective. Some published checkers need per-instance assets. If a new case cannot be checked, the job stops. A witness establishes feasibility only.
+3. **Search.** The first slots explore different designs. Later slots improve the strongest training score, try a new family when improvement stalls, or recover when no design succeeds. Repair prompts classify training errors. The controller records decisions in `schedule.json` and charged attempts in `usage.json`. Only training measurements enter solver prompts. The optional [OpenEvolve sampler](../population.py) changes parent choice.
+4. **Select.** Test the first valid candidate, training leaders and any earlier verified solver twice. Each repeat averages objective ratios with the correct optimization direction against the prior solver or first survivor. Prefer the better weaker repeat, then mean quality, worst case and runtime headroom. A prior solver wins a tie. Checker outages and independent-validator disagreements stop the run.
+5. **Verify.** Only the frozen winner sees blind cases. It must pass a fresh public replay, and the established Crew and Vehicle Routing regression suites still apply as additional checks. Keep raw prompts, responses, generated cases, validation results and receipts under private `runs/`. These records detect accidental drift.
+6. **Release.** The harness reconstructs each solver from its accepted reply, retests on current data and writes a review archive. Replay that exact ZIP on the Mac before any upload. Only standalone solvers go into the ZIP.
+
+| Split | Cases | Solver time limit |
+|---|---|---|
+| Training | Public cases plus tiny, random and boundary cases | Public limits, up to 10 seconds for synthetic cases |
+| Selection | Random, adversarial and stress cases, two repeats per finalist | Shortest published limit for the problem |
+| Blind | Separate boundary and stress cases | Same limit as selection |
+
+All generated programs run with the starter's Docker restrictions. The published checker remains authoritative. Independent checks provide a second opinion. The eight synthetic examples do not guarantee coverage of every constraint or private instance. A new round needs fresh inputs and solver generation.
 
 ### Native library compatibility
 
@@ -34,7 +52,11 @@ The published Python 3.14.7 solver image combines OR-Tools 9.15.6755 with highsp
 
 The source check rejects a program that imports both OR-Tools and highspy, including imports inside fallback functions. This conservative check also excludes programs whose two paths might never run together. The release workflow repeats the check on the winning model response. Revisit this restriction when the published image changes.
 
-## Orienteering search
+## Historical specialized searches
+
+The following two sections describe the legacy controller. Generic generation uses the same case-generation protocol across problems.
+
+### Orienteering search
 
 The [Orienteering workflow](../orienteering.py) asks the model to keep an affordable triangle as a fallback and build variable-length routes. The compact prompts try greedy walks with different tradeoffs between prize and distance. For GPT-6.3 Astra the harness defaults to medium reasoning and gives the model room for iterated local search, route perturbations and exchanges. All executable algorithm code comes from model responses.
 
@@ -49,7 +71,7 @@ Each search generates fresh small Euclidean cases and larger cases with shortest
 
 Selection and blind results stay out of model prompts. The local fraction of prize is useful for comparing candidates on the same cases. A competition score uses a separate reference objective.
 
-## Airline crew scheduling
+### Airline crew scheduling
 
 The [Crew search experiment](crew-tuning.md) compares 25 allocations of initial designs, evolutionary iterations and selection effort. The workflow can set a problem-specific budget in `[agent.overrides.hoffman1993]` in [frontieror.toml](../frontieror.toml).
 
@@ -79,7 +101,7 @@ Revision 7 passed the public Vehicle Routing case on this Mac, then failed Const
 
 [Six generated cases](../routing.py) keep locations and distances from the largest public input and vary delivery and pickup quantities. Each demand is between 10% and 50% of capacity for the current data. Either visit order can therefore fit in an otherwise empty vehicle. Only delivery followed by pickup is allowed when those visits are consecutive. The published checker rejected revision 7 on all six cases in Docker and accepted revision 3 on all six.
 
-The harness runs the first 10-second case before public training and sends any feasibility error to the normal repair step. Synthetic costs do not affect the public ranking. Release preparation and exact ZIP replay require all six cases. These tests cover the observed failure mode. A pass cannot guarantee that every possible output is feasible.
+The legacy controller runs the first 10-second case before public training and sends any feasibility error to the normal repair step. Synthetic costs do not affect the public ranking. Release preparation and exact ZIP replay require all six cases. These tests cover the observed failure mode. A pass cannot guarantee that every possible output is feasible.
 
 ## Human review before any upload
 

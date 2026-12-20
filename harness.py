@@ -14,6 +14,7 @@ from frontieror.config import Project
 from frontieror.data import Problem
 from frontieror.tools import Tools
 
+from adaptive import ModelUnavailable, Study, diagnosis
 from codex_budget import BudgetStop, guard
 from docker_replay import previous_failures, regression_cases
 from incumbents import choose, comparison_cases, measure
@@ -35,14 +36,6 @@ ROOT = Path(__file__).resolve().parent
 DEFAULT_SHORTLIST = 3
 
 
-class ModelUnavailable(Rejected):
-    """The model returned no usable response. Safe to log without the payload."""
-
-    def __init__(self, message, *, retry=True):
-        super().__init__(message)
-        self.retry = retry
-
-
 def write_json(path, data):
     path.write_text(json.dumps(data, indent=2, allow_nan=False) + "\n")
 
@@ -51,27 +44,33 @@ def ask(model, prompt):
     """Explicit chat-completions endpoint, separate from competition authentication."""
     url = os.environ.get("FRONTIEROR_MODEL_URL", "")
     parsed = urlsplit(url)
-    local = parsed.hostname in {"localhost", "127.0.0.1", "::1"}
+    if (
+        model != "gpt-6.3-astra"
+        or parsed.hostname not in {"localhost", "127.0.0.1", "::1"}
+        or parsed.port != 8317
+    ):
+        raise Rejected(
+            "Use GPT Astra through the metered controller on loopback port 8317"
+        )
     if (
         not parsed.hostname
         or parsed.username
         or parsed.password
         or parsed.query
         or parsed.fragment
-        or not (parsed.scheme == "https" or local and parsed.scheme == "http")
+        or parsed.scheme not in {"https", "http"}
     ):
-        raise Rejected("Configure an HTTPS model endpoint or a local HTTP endpoint")
+        raise Rejected("Invalid metered controller endpoint")
     key = os.environ.get("FRONTIEROR_MODEL_KEY")
     if key and (key.startswith("fo_") or key == os.environ.get("FRONTIEROR_TOKEN")):
         raise Rejected("Use separate model credentials")
     require_clean_text(model, prompt)
     headers = {"Authorization": f"Bearer {key}"} if key else {}
     payload = {"model": model, "messages": [{"role": "user", "content": prompt}]}
-    if model == "gpt-6.3-astra":
-        effort = os.environ.get("FRONTIEROR_REASONING", "medium")
-        if effort not in {"low", "medium", "high"}:
-            raise Rejected("Invalid FRONTIEROR_REASONING")
-        payload["reasoning_effort"] = effort
+    effort = os.environ.get("FRONTIEROR_REASONING", "medium")
+    if effort not in {"low", "medium", "high"}:
+        raise Rejected("Invalid FRONTIEROR_REASONING")
+    payload["reasoning_effort"] = effort
     with (
         guard(parsed),
         httpx.Client(
@@ -227,11 +226,7 @@ ROUND_GUIDANCE = {
 }
 
 
-def task(problem, *, extended=False):
-    if problem.slug == "fischetti1998":
-        from orienteering import task as route_task
-
-        return route_task(problem, extended=extended)
+def specification(problem):
     # Show the serialization of nested dictionary keys, without sending case values.
     sample = min(problem.instances, key=lambda i: i.path.stat().st_size)
     data = json.loads(sample.path.read_bytes())
@@ -244,7 +239,7 @@ def task(problem, *, extended=False):
         if isinstance(data, dict)
         else {}
     )
-    prompt = f"""Design an original, general solver for {problem.slug}. Direction {problem.objective}.
+    return f"""Problem {problem.slug}. Direction {problem.objective}.
 Statement
 {problem.description}
 Input schema
@@ -255,8 +250,19 @@ Output schema
 {problem.solution_schema}
 JSON schema
 {problem.solution_json_schema}
+Time limits in seconds {sorted({i.time_limit_s for i in problem.instances})}. Two CPUs and 4 GB RAM.
+"""
 
-Write complete Python 3.14 source with solve(instance, time_limit_s) returning a JSON-compatible
+
+def task(problem, *, extended=False, generic=False):
+    if not generic and problem.slug == "fischetti1998":
+        from orienteering import task as route_task
+
+        return route_task(problem, extended=extended)
+    prompt = (
+        specification(problem)
+        + f"""
+Design an original, general solver. Write complete Python 3.14 source with solve(instance, time_limit_s) returning a JSON-compatible
 dict including the exact numeric objective_value. A fixed loader handles the CLI and files.
 Return only code. No hardcoded cases, network, system calls, file access, private data,
 evaluation interference, commercial dependencies, input/output code or main block.
@@ -270,7 +276,8 @@ The published image cannot load both highspy and OR-Tools. Use at most one of th
 including in fallback paths. Avoid double underscore names and identifiers such as
 requests, open, input, vars and getattr even for ordinary variables. Keep JSON field names intact.
 """
-    if extended and problem.slug in ROUND_GUIDANCE:
+    )
+    if not generic and extended and problem.slug in ROUND_GUIDANCE:
         prompt += "\n" + ROUND_GUIDANCE[problem.slug] + "\n"
         prompt += (
             "The provided Python environment includes SciPy 1.18.1, NumPy 2.5.3, "
@@ -406,11 +413,13 @@ def select_candidate(population, training, direction, size, folder, evaluate, ho
     return selection_winner(selection, direction)
 
 
-def search(problem, tools, settings, folder, model, incumbent=None):
+def search(
+    problem, tools, settings, folder, model, incumbent=None, study=None, history=None
+):
     runner = tools._runner
     direction = problem.objective
     extended = model == "gpt-6.3-astra"
-    base = task(problem, extended=extended)
+    base = task(problem, extended=extended, generic=study is not None)
     attempts = 0
     population = {}
     training = {}
@@ -419,7 +428,9 @@ def search(problem, tools, settings, folder, model, incumbent=None):
     write_json(
         folder / "job.json", {"model": model, "settings": settings, "case_seed": seed}
     )
-    if problem.slug == "fischetti1998":
+    if study:
+        splits = study.prepare(specification(problem), seed)
+    elif problem.slug == "fischetti1998":
         from orienteering import suites
 
         splits = suites(folder, seed, min(i.time_limit_s for i in problem.instances))
@@ -433,7 +444,7 @@ def search(problem, tools, settings, folder, model, incumbent=None):
         splits = {"train": problem.instances, "public_repeat": problem.instances}
 
     quick_check = None
-    if problem.slug == "nagy2015":
+    if not study and problem.slug == "nagy2015":
         from routing import paired_demand_cases
 
         # Reject bad moves before running the two long public cases. Keep
@@ -450,18 +461,31 @@ def search(problem, tools, settings, folder, model, incumbent=None):
             verified_results(quick_check, probe.test(code), feedback=True)
         subset = replace(problem, instances=splits[split])
         trial = Tools(Project(folder / label, [], {}), subset, runner)
-        return verified_results(subset, trial.test(code), feedback=split == "train")
+        if study:
+            study.check_inputs(subset.instances)
+        report = trial.test(code)
+        if study:
+            study.check_inputs(subset.instances)
+        rows = verified_results(
+            subset, report, feedback=split == "train", specialized=not study
+        )
+        if study:
+            study.validator.verify(folder / label / "independent", subset, report)
+        return rows
 
     def generate(index_in_phase, parent=None):
         nonlocal attempts
-        goal, prompt = design_prompt(
-            problem.slug,
-            base,
-            index_in_phase,
-            extended=extended,
-            parent=parent,
-            training=training,
-        )
+        if study:
+            family, goal, prompt = study.design(base, index_in_phase, parent, training)
+        else:
+            goal, prompt = design_prompt(
+                problem.slug,
+                base,
+                index_in_phase,
+                extended=extended,
+                parent=parent,
+                training=training,
+            )
         parent_hash = parent["id"] if parent else None
         for repair in range(settings["repairs"] + 1):
             index = attempts
@@ -476,8 +500,11 @@ def search(problem, tools, settings, folder, model, incumbent=None):
                 "repair": repair,
                 "parent": parent_hash,
             }
+            if study:
+                event["family"] = family
+                event["phase"] = "improve" if parent else "explore"
             try:
-                reply = request_proposal(model, prompt)
+                reply = study.ask(prompt) if study else request_proposal(model, prompt)
             except ModelUnavailable as error:
                 write_json(path, {**event, "request_error": str(error)})
                 if not error.retry or repair == settings["repairs"]:
@@ -492,6 +519,10 @@ def search(problem, tools, settings, folder, model, incumbent=None):
                 if key in seen:
                     raise Rejected("Duplicate candidate")
                 seen.add(key)
+                if study and previous_failures(
+                    history or tools.project.runs_dir, {problem.slug: executable(code)}
+                ):
+                    raise Rejected("Known portal failure for this solver")
                 rows = evaluate(code, "train", f"train-{index}")
                 event["training"] = rows
             except VerificationUnavailable as error:
@@ -499,7 +530,10 @@ def search(problem, tools, settings, folder, model, incumbent=None):
                 raise
             except Rejected as error:
                 event["rejection"] = str(error)
+                event["diagnosis"] = diagnosis(error)
                 prompt = repair_prompt(goal, reply, error)
+                if study:
+                    prompt += "\nFocus this repair on " + event["diagnosis"] + "."
                 parent_hash = event.get("source_sha256")
             else:
                 training[key] = rows
@@ -512,24 +546,29 @@ def search(problem, tools, settings, folder, model, incumbent=None):
                     "island": parent["island"] if parent else len(population),
                     "parent": parent["id"] if parent else None,
                 }
+                if study:
+                    population[key]["family"] = family
                 return
             finally:
                 write_json(path, event)
 
     try:
-        for i in range(settings["seeds"]):
-            generate(i)
-        islands = len(population) or 1
-        iteration = 0
-        for slot in range(settings["iterations"]):
-            if not population:
-                # A failed first generation leaves no parent to improve.
-                # Spend the next existing slot on an independent design.
-                generate(settings["seeds"] + slot)
-                continue
-            parent = parent_for(population, islands, iteration)
-            generate(iteration, parent)
-            iteration += 1
+        if study:
+            study.allocate(generate, population, parent_for)
+        else:
+            for i in range(settings["seeds"]):
+                generate(i)
+            islands = len(population) or 1
+            iteration = 0
+            for slot in range(settings["iterations"]):
+                if not population:
+                    # A failed first generation leaves no parent to improve.
+                    # Spend the next existing slot on an independent design.
+                    generate(settings["seeds"] + slot)
+                    continue
+                parent = parent_for(population, islands, iteration)
+                generate(iteration, parent)
+                iteration += 1
     except (BudgetStop, ModelUnavailable) as error:
         tools.log(str(error))
         filename = (
@@ -541,45 +580,51 @@ def search(problem, tools, settings, folder, model, incumbent=None):
     if not population:
         raise Rejected("No feasible agent-generated seed")
 
-    winner = select_candidate(
-        population,
-        training,
-        direction,
-        settings.get("shortlist", DEFAULT_SHORTLIST),
-        folder,
-        evaluate,
-        "select" in splits,
-    )
-    code = population[winner]["code"]
-    if incumbent is not None and executable(code) != incumbent[0]:
-        original, attempt = incumbent
-        earlier = model_source(json.loads(attempt.read_bytes())["reply"])
-        if executable(earlier) != original:
-            raise Rejected("Incumbent changed during generation")
-        cases = comparison_cases(problem, folder, seed)
-        results = {}
-        for candidate in (original, executable(code)):
-            key = digest(candidate)
-            results[key] = measure(
-                problem,
-                runner,
-                folder / "comparison" / key,
-                cases,
-                candidate,
-                tools.project.runs_dir,
-            )
-        selected, quality = choose(results, cases, direction)
-        write_json(
-            folder / "comparison.json",
-            {
-                "incumbent": digest(original),
-                "challenger": digest(executable(code)),
-                "quality": quality,
-                "winner": selected,
-            },
+    if study:
+        keys = shortlist(population, training, direction, settings["shortlist"])
+        code = study.select(
+            {k: population[k]["code"] for k in keys}, incumbent, evaluate
         )
-        if selected == digest(original):
-            code = earlier
+    else:
+        winner = select_candidate(
+            population,
+            training,
+            direction,
+            settings.get("shortlist", DEFAULT_SHORTLIST),
+            folder,
+            evaluate,
+            "select" in splits,
+        )
+        code = population[winner]["code"]
+        if incumbent is not None and executable(code) != incumbent[0]:
+            original, attempt = incumbent
+            earlier = model_source(json.loads(attempt.read_bytes())["reply"])
+            if executable(earlier) != original:
+                raise Rejected("Incumbent changed during generation")
+            cases = comparison_cases(problem, folder, seed)
+            results = {}
+            for candidate in (original, executable(code)):
+                key = digest(candidate)
+                results[key] = measure(
+                    problem,
+                    runner,
+                    folder / "comparison" / key,
+                    cases,
+                    candidate,
+                    tools.project.runs_dir,
+                )
+            selected, quality = choose(results, cases, direction)
+            write_json(
+                folder / "comparison.json",
+                {
+                    "incumbent": digest(original),
+                    "challenger": digest(executable(code)),
+                    "quality": quality,
+                    "winner": selected,
+                },
+            )
+            if selected == digest(original):
+                code = earlier
     write_json(folder / "winner.json", {"source_sha256": digest(code.encode())})
     if "blind" in splits:
         blind = evaluate(code, "blind", "blind")
@@ -603,13 +648,38 @@ def search_settings(slug, configured):
     return settings | overrides.get(slug, {})
 
 
-def find_algorithm(problem: Problem, tools: Tools, settings: dict) -> None:
+def find_algorithm(
+    problem: Problem,
+    tools: Tools,
+    settings: dict,
+    *,
+    execution_image=None,
+    history=None,
+) -> None:
     require_environment(problem, tools)
     model = os.environ.get("FRONTIEROR_MODEL", "").strip()
     if not model or not os.environ.get("FRONTIEROR_MODEL_URL"):
         raise Rejected("Set FRONTIEROR_MODEL and FRONTIEROR_MODEL_URL explicitly")
     require_clean_text(model)
-    settings = search_settings(problem.slug, settings)
+    settings = dict(settings)
+    controller = settings.pop("controller", "adaptive")
+    if controller not in ("legacy", "adaptive", "openevolve"):
+        raise Rejected("Unknown search controller")
+    if controller == "legacy":
+        settings = search_settings(problem.slug, settings)
+    else:
+        cap = settings.pop("max_calls", 10)
+        patience = settings.pop("patience", 3)
+        if (
+            "overrides" in settings
+            or type(cap) is not int
+            or cap < 4
+            or type(patience) is not int
+            or patience < 1
+        ):
+            raise Rejected("Invalid adaptive budget")
+        settings = search_settings(problem.slug, settings)
+        settings.update(controller=controller, max_calls=cap, patience=patience)
     runner = tools._runner
     runner.setup()
     runner.setup_checker()
@@ -620,13 +690,22 @@ def find_algorithm(problem: Problem, tools: Tools, settings: dict) -> None:
     folder = tools.runs_dir / "generation" / str(time.time_ns())
     folder.mkdir(mode=0o700, parents=True)
     tools.log(f"Generation record {folder}")
-    code = search(problem, tools, settings, folder, model, incumbent)
+    study = None
+    if controller != "legacy":
+        study = Study(
+            problem,
+            execution_image or runner.image,
+            folder,
+            settings,
+            lambda prompt: request_proposal(model, prompt),
+        )
+    code = search(problem, tools, settings, folder, model, incumbent, study, history)
     failures = previous_failures(
-        tools.project.runs_dir, {problem.slug: executable(code)}
+        history or tools.project.runs_dir, {problem.slug: executable(code)}
     )
     if failures:
         raise Rejected("\n".join(failures))
-    if incumbent is not None:
+    if incumbent is not None or study:
         cases = regression_cases(folder, problem)
         if cases:
             subset = replace(problem, instances=cases)
@@ -635,19 +714,32 @@ def find_algorithm(problem: Problem, tools: Tools, settings: dict) -> None:
             write_json(
                 folder / "regression.json", verified_results(subset, test.test(code))
             )
+    if incumbent is not None:
         if checked_candidate(tools.project, problem, runner.image) != incumbent:
             raise Rejected("Incumbent changed during generation")
         if executable(code) == incumbent[0]:
             stage = Tools(Project(folder / "final", [], {}), problem, runner)
-            write_json(
-                folder / "retained.json", verified_results(problem, stage.test(code))
-            )
+            report = stage.test(code)
+            retained = verified_results(problem, report)
+            if study:
+                study.validator.verify(
+                    folder / "final" / "independent", problem, report
+                )
+            write_json(folder / "retained.json", retained)
             tools.log("Retained previously verified solver and its original receipt")
             return
-    validate_and_save(problem, tools, model, folder, code, fingerprint)
+    validate_and_save(
+        problem,
+        tools,
+        model,
+        folder,
+        code,
+        fingerprint,
+        study.validator if study else None,
+    )
 
 
-def validate_and_save(problem, tools, model, folder, code, fingerprint):
+def validate_and_save(problem, tools, model, folder, code, fingerprint, validator=None):
     """Test the selected model response again before publishing it locally."""
     require_environment(problem, tools)
     runner = tools._runner
@@ -655,7 +747,10 @@ def validate_and_save(problem, tools, model, folder, code, fingerprint):
         raise Rejected("Winner must be the validated, unmodified source")
     # Use a fresh project for the final test so old candidate files can't be included.
     stage = Tools(Project(folder / "final", [], {}), problem, runner)
-    public = verified_results(problem, stage.test(code))
+    report = stage.test(code)
+    public = verified_results(problem, report)
+    if validator:
+        validator.verify(folder / "final" / "independent", problem, report)
     saved = stage.save(code)
     source = executable(code)
     if saved.read_bytes() != source or fingerprint != context_hash(
