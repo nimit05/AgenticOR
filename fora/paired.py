@@ -8,7 +8,11 @@ Generic: nothing here names a problem. The pieces it builds on: the one comparis
 registry with eligibility (fora.registry, fora.release), the evaluator-only suite store (fora.suites) and C5 bound to
 one winner (fora.coordinator._Run.release).
 
-1. Freeze at run start (prepare): the experiment (the pinned model pair, fora.toml [paired]: Opus authors track
+1. Freeze at run start (prepare; fora.run --paired at launch): the evaluation protocol (protocol.json, read-only: the
+   resolved selection weights, thresholds, minimum case counts, repeat schedule and retries, the suite minimums and
+   draw knobs, the reviewer and audit settings, the resource limits, the problem's specification and the code
+   revision, with its digest, fora.config.protocol_digest; finalize uses it, or holds with a difference report when
+   the code or the problem changed), the experiment (the pinned model pair, fora.toml [paired]: Opus authors track
    opus-author and is A5 of gpt-author; one GPT model, pinned, authors gpt-author and is A5 of opus-author; no fallback
    list), the problem's ONE declared budget (budget.json), and the registry's eligible incumbent (pin.json): its exact
    bytes copied read-only to pinned/solve.py with their SHA-256 and the registry token; its recovery (the recorded
@@ -63,6 +67,7 @@ from fora.types import (ADV_VALIDATION, PASS, PUBLIC, REGRESSION, STRESS, TINY, 
 
 PIN = "pin.json"
 BUDGET = "budget.json"
+PROTOCOL = "protocol.json"
 RECORD = "paired.json"
 FINAL = "final"
 PINNED = "pinned"
@@ -182,6 +187,104 @@ def pin_incumbent(settings, problem, run_dir: Path, *, python: str, log=print, q
     _write_once(run_dir / PIN, json.dumps(pin, indent=2, default=str).encode())
     log(f"pin: incumbent {sha[:12]} ({pin.get('version')}): {pin.get('why')}; qualified {pin.get('qualified')}")
     return pin
+
+
+# ------------------------------------------------------------------------------------------- protocol
+
+
+def resolved_protocol(settings, problem, *, code: dict | None = None) -> dict:
+    """The evaluation protocol a paired run is judged by (issue 14), resolved from the settings with every default
+    filled in: the selection policy (weights, thresholds, minimum case counts, repeat schedule, retries, screen), the
+    suite minimums and the knobs of fresh draws, the reviewer and audit settings, the resource limits, the release
+    settings, the problem's specification and the code revision (fora.config.code_revision)."""
+    from dataclasses import asdict
+
+    policy = selection.Policy.from_settings(settings)
+    data = settings.data or {}
+    found = data.get("suites") or {}
+    cfg, tcfg = settings.paired, settings.tracks
+    experiment = config.paired_experiment(cfg)
+    return {
+        "version": 1,
+        "selection": asdict(policy),
+        "suites": {"validation_min": int(found.get("validation_min", suites.MINIMUM[VALIDATION])),
+                   "adversarial_min": int(found.get("adversarial_min", suites.MINIMUM[ADV_VALIDATION])),
+                   "final_min": int(found.get("final_min", suites.MINIMUM[suites.FINAL])),
+                   "final_typical": int(found.get("final_typical", 1))},
+        "datasets": {k: data.get(k) for k in ("validation", "adversarial_validation", "final_stress", "tiny_cases",
+                                              "checker_share")},
+        "review": {"experiment": experiment["id"], "pair": experiment["pair"], "tracks": experiment["tracks"],
+                   "cross_reviewer": "opposite", "cross_calls": int(tcfg.get("cross_calls", 6)),
+                   "audit": str(cfg.get("audit", AUDIT_DEFAULT)).lower(), "audit_calls": int(cfg.get("audit_calls", 2))},
+        "limits": {"time_limits": {c.name: int(c.time_limit) for c in problem.public},
+                   "workers": int(settings.run.get("workers", 2)), "docker": bool(settings.run.get("docker", True)),
+                   "docker_stress": settings.run.get("docker_stress", "all"),
+                   "docker_regressions": settings.run.get("docker_regressions", "all"),
+                   "memory_mb": engine.MEMORY_MB, "solution_bytes": engine.MAX_SOLUTION_BYTES,
+                   "open_files": engine.MAX_OPEN_FILES, "checker_timeout_s": engine.CHECKER_TIMEOUT_S,
+                   "host_sleep_s": engine.HOST_SLEEP_S, "host_sleep_reruns": engine.HOST_SLEEP_RERUNS},
+        "release": {"post_check": str(selection.section(settings, "release").get("post_check", "public")),
+                    "fallback_reserve_minutes": float(selection.section(settings, "fallback").get("reserve_minutes", 10))},
+        "problem": {"slug": problem.slug, "specification": registry.spec_digest(problem)},
+        "code": dict(code) if code is not None else config.code_revision(),
+    }
+
+
+def protocol_overrides(saved: dict) -> dict:
+    """The fora.toml sections (as --set overrides) that reproduce a saved protocol's settings."""
+    review, limits, release = saved.get("review") or {}, saved.get("limits") or {}, saved.get("release") or {}
+    out = {"selection": dict(saved.get("selection") or {}),
+           "data": {"suites": dict(saved.get("suites") or {})}
+           | {k: v for k, v in (saved.get("datasets") or {}).items() if v is not None},
+           "paired": {k: review[k] for k in ("audit", "audit_calls") if k in review},
+           "tracks": {"cross_reviewer": "opposite"} | ({"cross_calls": review["cross_calls"]} if "cross_calls" in review else {}),
+           "run": {k: limits[k] for k in ("workers", "docker", "docker_stress", "docker_regressions") if k in limits},
+           "release": {"post_check": release["post_check"]} if "post_check" in release else {},
+           "fallback": {"reserve_minutes": release["fallback_reserve_minutes"]}
+           if "fallback_reserve_minutes" in release else {}}
+    if review.get("pair"):
+        out["paired"] |= {side: model for side, model in review["pair"].items()}
+    if review.get("tracks"):
+        out["paired"]["tracks"] = dict(review["tracks"])
+    return {k: v for k, v in out.items() if v}
+
+
+def freeze_protocol(settings, problem, run_dir: Path, *, sets: list[str] | None = None, log=print) -> dict:
+    """Save the resolved evaluation protocol at launch (protocol.json, read-only, written once) with its digest
+    (fora.config.protocol_digest). Finalization uses it (apply_protocol)."""
+    path = Path(run_dir) / PROTOCOL
+    if path.is_file():
+        return _read(path, {}) or {}
+    protocol = resolved_protocol(settings, problem) | {"time": _now(), "sets": list(sets or [])}
+    protocol["digest"] = config.protocol_digest(protocol)
+    _write_once(path, json.dumps(protocol, indent=2, default=str).encode())
+    log(f"protocol: frozen {protocol['digest'][:12]} (code {protocol['code']['digest'][:12]}"
+        + (f", commit {str(protocol['code']['commit'])[:12]}" if protocol["code"].get("commit") else "") + ")")
+    return protocol
+
+
+def apply_protocol(saved: dict | None, overrides: dict, problem, root) -> tuple[dict, dict]:
+    """(overrides, report) for finalize: the saved protocol's settings laid over `overrides` (the finalize process's
+    own --set items), and the difference report: every field changed since launch ("differences", reproduced from
+    the saved protocol), and what the saved protocol cannot restore ("unrestorable": the code revision, the problem's
+    specification or limits, a setting no override reaches): then "held"."""
+    from fora import tracks
+
+    code = config.code_revision()
+    now = resolved_protocol(tracks._load(overrides, None, root), problem, code=code)
+    if not saved:
+        return overrides, {"frozen": False, "held": False, "digest_now": config.protocol_digest(now),
+                           "why": "no protocol.json (a run prepared before protocol freezing): the current settings apply"}
+    merged = {section: dict(values) for section, values in overrides.items()}
+    for section, values in protocol_overrides(saved).items():
+        merged[section] = {**merged.get(section, {}), **values}
+    effective = resolved_protocol(tracks._load(merged, None, root), problem, code=code)
+    changed = config.protocol_differences(saved, now)
+    left = config.protocol_differences(saved, effective)
+    return merged, {"frozen": True, "digest": saved.get("digest"), "digest_now": config.protocol_digest(now),
+                    "digest_used": config.protocol_digest(effective), "differences": changed,
+                    "applied": "saved protocol" if changed else "unchanged", "unrestorable": left, "held": bool(left),
+                    "code": {"launch": saved.get("code"), "now": code}}
 
 
 # ------------------------------------------------------------------------------------------- budget
@@ -318,6 +421,7 @@ def declare_budget(settings, problem, pin: dict, run_dir: Path, *, started: floa
               "contenders": {"nominees": nominees, "control": 1 if pin.get("sha256") else 0,
                              "historical": len(historical), "historical_hashes": historical, "total": contenders},
               "reduction_rule": REDUCTION_RULE,
+              "protocol_digest": (_read(Path(run_dir) / PROTOCOL, {}) or {}).get("digest"),
               "estimate": estimate, "incumbent_public_seconds": measured,
               "tracks": {n: {"window_s": round(window, 1), "calls": calls, "starting_points": list(LINES)
                              if pin.get("sha256") else ["fresh"]} for n in names},
@@ -341,6 +445,7 @@ def prepare(settings, problem, run_dir: Path, *, python: str, log=print) -> tupl
     tracks start (run_all): the clock never runs while a problem waits for a slot."""
     run_dir = Path(run_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
+    freeze_protocol(settings, problem, run_dir, log=log)
     pin = pin_incumbent(settings, problem, run_dir, python=python, log=log)
     budget = declare_budget(settings, problem, pin, run_dir)
     announce(budget, log)
@@ -493,6 +598,8 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
     run_dir = Path(run_dir)
     overrides = coordinator.parse_sets(sets)
     overrides.setdefault("tracks", {})["cross_reviewer"] = "opposite"
+    # Issue 14: the protocol saved at launch, never the settings as they are now (or a hold with the difference report)
+    overrides, protocol = apply_protocol(_read(run_dir / PROTOCOL, None), overrides, problem, root)
     base = tracks._load(overrides, None, root)
     names = track_names(base)
     pin = _read(run_dir / PIN, None)
@@ -516,10 +623,21 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
                     "pin": {k: pin.get(k) for k in ("sha256", "version", "editable", "loader", "qualified", "token",
                                                     "why", "suspended")},
                     "tracks": {}, "shortlist": [], "held": [], "duplicates": [], "control": None, "reductions": [],
-                    "evidence": {}, "decision": None}
+                    "evidence": {}, "decision": None, "protocol": protocol}
 
     def save() -> None:
         (folder / RECORD).write_text(json.dumps(record, indent=2, default=str))
+
+    if protocol.get("held"):  # the code or the problem changed since launch: nothing is opened, nothing is decided
+        report = "; ".join(f"{d['path']}: {str(d['launch'])[:80]} -> {str(d['now'])[:80]}"
+                           for d in protocol["unrestorable"][:12])
+        why = f"hold: the evaluation protocol frozen at launch cannot be reproduced ({report})"
+        record["outcome"] = {"outcome": selection.HOLD, "winner": None, "ranking": [], "why": why, "suspend": None}
+        record["decision"] = {"released": None, "outcome": selection.HOLD, "kept": None, "why": why}
+        record["seconds"] = round(time.time() - started, 1)
+        save()
+        log(f"paired: {why}")
+        return record
 
     # 1. Both tracks closed: their nominees, audits, lines and the models that answered.
     states, kits = {}, {}
@@ -1023,6 +1141,7 @@ def run_all(slugs: list[str], *, root: Path, settings, python: str, data: str | 
         problem = problem_loader.load(coordinator.problem_dir(data_dir, slug))
         folder = runs_dir / slug / run_ids[slug]
         try:
+            freeze_protocol(settings, problem, folder, sets=sets, log=lambda m, s=slug: runner._say(f"[{s}] {m}"))
             pinned[slug] = (problem, pin_incumbent(settings, problem, folder, python=python,
                                                    log=lambda m, s=slug: runner._say(f"[{s}] {m}")))
         except Exception as error:  # noqa: BLE001 - one problem's pin never stops the others
