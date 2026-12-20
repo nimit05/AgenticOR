@@ -335,8 +335,8 @@ configured model stands in. `same_model` is any overlap, `same_family` the same 
 Inside a track a PASS with `same_model` true becomes HOLD (`tracks.reject_same_model`): the design's "reject a
 review by the authoring model, even through an alias or a fallback".
 
-**Fallback when a model is unavailable** (`fora/llm.py`). Each model of a role's list is retried (5 and
-10 s backoff) before the next one is tried. A 429 sets a per-process cool-down from its `Retry-After`; a
+**Fallback when a model is unavailable** (`fora/llm.py`). Each model of a role's list is tried three times
+(5, 10 and 20 s apart) on a transient error (timeout, connection, 429, 5xx) before the next one is tried. A 429 sets a per-process cool-down from its `Retry-After`; a
 cooling model is tried after the others in later calls; a `Retry-After` longer than 90 s moves to the next
 model at once, a shorter one is waited (at most 90 s, never past the deadline). Claude requests carry an
 explicit output cap (`max_tokens` 32,000; `FORA_CLAUDE_MAX_TOKENS`) and every call records its

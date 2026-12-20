@@ -345,6 +345,18 @@ class CrossTests(unittest.TestCase):
         self.assertIn("no verified baseline", record["tracks"]["opus-author"]["unresolved"][0])
         self.assertEqual(self.binding(record, "gpt-author")["reviewer_models_used"], [ASTRA])
 
+    def test_a_repeated_cross_step_keeps_the_earlier_record(self):
+        self.track("opus-author", None, authors=OPUS)
+        self.track("gpt-author", RATIO, authors=ASTRA)
+        first = self.cross()
+        second = self.cross()
+        kept = json.loads((self.run_dir / "cross" / "cross-1.json").read_text())
+        self.assertEqual(kept["time"], first["time"])
+        self.assertEqual(second["decision"]["track"], "gpt-author")
+        self.assertEqual(len(second["release_attempts"]), 1)
+        state = json.loads((self.run_dir / "cross" / "state.json").read_text())
+        self.assertEqual([r["attempt"] for r in state["releases"]], [1, 2])  # every C5 draws a fresh set
+
     def test_no_finalist_releases_nothing(self):
         self.track("opus-author", None, authors=OPUS)
         self.track("gpt-author", None, authors=ASTRA)

@@ -263,6 +263,11 @@ def cross(problem, run_dir: Path, *, python: str, sets: list[str] | None = None,
     cfg = base.tracks
     folder = Path(run_dir) / CROSS
     folder.mkdir(parents=True, exist_ok=True)
+    if (folder / RECORD).is_file():  # a repeated cross step keeps the earlier record as cross-<n>.json
+        n = 1
+        while (folder / f"cross-{n}.json").exists():
+            n += 1
+        (folder / RECORD).rename(folder / f"cross-{n}.json")
     started = time.time()
     deadline = started + 60.0 * float(cfg.get("cross_minutes", 40))
     workers = int(base.run.get("workers", 2))
