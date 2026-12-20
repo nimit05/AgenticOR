@@ -64,7 +64,7 @@ DEFAULTS = {
     "min_margin": 0.05,       # 1 - max(seconds / limit) over every timed run must stay at least this
     "min_ordinary": 3,        # referenced ordinary validation cases required, else HOLD
     "min_adversarial": 2,     # referenced adversarial validation cases required, else HOLD
-    "repeats": 1,             # extra rounds on the repeat subset (one difficult case per group, preselected)
+    "repeats": 1,             # extra rounds on the repeat subset (one difficult case per group); at least 1
     "repeat_cases": 0,        # further scored cases in the repeat subset (the cheapest first)
     "retries": 1,             # reruns of unmeasured rows (every contender, identical limits) before a HOLD
     "screen": True,           # progressive evaluation on development cases (comparison and A3/A4's evaluator)
@@ -122,7 +122,8 @@ class Policy:
         values = {k: raw.get(k, v) for k, v in DEFAULTS.items() if k != "weights"}
         return Policy(weights=weights, min_gain=float(values["min_gain"]), worst_drop=float(values["worst_drop"]),
                       min_margin=float(values["min_margin"]), min_ordinary=max(0, int(values["min_ordinary"])),
-                      min_adversarial=max(0, int(values["min_adversarial"])), repeats=max(0, int(values["repeats"])),
+                      min_adversarial=max(0, int(values["min_adversarial"])),
+                      repeats=max(1, int(values["repeats"])),  # the amendment: at least one repeat
                       repeat_cases=max(0, int(values["repeat_cases"])), retries=max(0, int(values["retries"])),
                       screen=bool(values["screen"]), screen_share=float(values["screen_share"]),
                       screen_min_s=max(1, int(values["screen_min_s"])), screen_cases=max(0, int(values["screen_cases"])),

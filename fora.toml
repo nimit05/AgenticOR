@@ -57,7 +57,7 @@ worst_drop = 0.05      # largest allowed score drop on any scored case
 min_margin = 0.05      # every timed run must leave at least 5% of its time limit unused
 min_ordinary = 3       # referenced ordinary validation cases required, else the decision is held
 min_adversarial = 2    # referenced adversarial validation cases required, else the decision is held
-repeats = 1            # extra rounds on the repeat subset: one difficult case per group, preselected
+repeats = 1            # extra rounds on the repeat subset: one difficult case per group, preselected (>= 1)
 repeat_cases = 0       # further scored cases in the repeat subset (cheapest first)
 retries = 1            # reruns of unmeasured rows (host sleep, runner failure) for every contender, then hold
 screen = true          # screen on cheap DEVELOPMENT cases at reduced limits first (never validation cases)
