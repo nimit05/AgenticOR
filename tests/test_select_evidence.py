@@ -144,5 +144,33 @@ class RetryKeepsMeasuredFailures(unittest.TestCase):
         self.assertEqual(decision["outcome"], selection.KEEP)  # the retry measured everything: a tie
 
 
+class IncompleteEvidenceStillSuspends(unittest.TestCase):
+    """Issue 06. Before: decide() returned HOLD before setting the suspension flag, so an incumbent with a confirmed
+    feasibility failure stayed eligible whenever another contender lacked a measurement."""
+
+    def test_a_held_comparison_still_suspends_an_incumbent_that_crashed_on_a_public_case(self):
+        table = {"incumbent": {"public-1": CRASH}, "challenger": {"v1": HOST_SLEPT}}
+        decision = compare(table)
+        self.assertEqual(decision["outcome"], selection.HOLD)
+        self.assertIn("incomplete measurement", decision["why"])
+        self.assertEqual(decision["suspend"], "incumbent")
+        self.assertEqual(decision["incumbent_failures"], ["public-1"])
+        self.assertIn("suspended", decision["why"])
+
+    def test_a_checker_error_or_a_missing_measurement_alone_never_suspends(self):
+        for value in (CHECKER_ERROR, HOST_SLEPT):
+            table = {"incumbent": {"public-1": value, "regression-1": value}, "challenger": {"v1": HOST_SLEPT}}
+            decision = compare(table)
+            self.assertEqual(decision["outcome"], selection.HOLD, value)
+            self.assertIsNone(decision["suspend"], value)
+            self.assertEqual(decision["incumbent_failures"], [], value)
+
+    def test_a_crash_the_retry_did_not_repeat_still_suspends_the_incumbent(self):
+        table = {"incumbent": {"public-1": [CRASH, REF]}, "challenger": {"public-1": [HOST_SLEPT, REF]}}
+        decision = compare(table)
+        self.assertEqual(decision["suspend"], "incumbent")
+        self.assertEqual(decision["incumbent_failures"], ["public-1"])
+
+
 if __name__ == "__main__":
     unittest.main()

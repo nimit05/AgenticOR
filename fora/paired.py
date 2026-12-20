@@ -710,7 +710,8 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
             if not control:
                 run.fallback(why)
         record["decision"] = {"released": None, "outcome": outcome, "kept": pin.get("version") if control and
-                              outcome in (selection.KEEP, selection.HOLD) else None, "why": why}
+                              outcome in (selection.KEEP, selection.HOLD) and not decision.get("suspend") else None,
+                              "why": why}
 
     # 6b. Decision 3: never unresolved. When nothing is eligible now, the best available solver is designated as the
     #     problem's fallback: the decision's own fallback ranking when it made one, else every contender, every

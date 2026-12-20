@@ -24,7 +24,8 @@ Order of a decision (head_to_head):
      oversized output, or empty decisions on a case known to be feasible blocks the contender; inconsistent
      feasibility across repeats blocks; less than `min_margin` of the limit left on any timed run blocks. A
      confirmed feasibility failure of the INCUMBENT suspends it (the caller records it in the registry) and the
-     no-incumbent rule applies.
+     no-incumbent rule applies; it is processed even when the decision holds (insufficient or incomplete evidence,
+     issue 06), while a checker error or a missing measurement alone never suspends anyone.
   4. Scores: objectives recomputed by the published checker, scored with the official direction-aware score
      against the fixed references; repeats averaged per case, cases averaged per group:
          V = mean ordinary score, A = mean adversarial score, Q = 0.70 V + 0.30 A
@@ -663,17 +664,23 @@ def decide(profiles: dict[str, dict], blockers: dict[str, list[str]], *, incumbe
     eligible incumbent and nothing qualifies). Returns {"outcome", "winner", "ranking", "rows", "why", "suspend"}."""
     out = {"outcome": HOLD, "winner": None, "ranking": [], "rows": {}, "why": "", "suspend": None,
            "settings": policy.record()}
-    if plan_.get("hold"):
-        return out | {"why": "hold: " + plan_["hold"]}
-    if incomplete:
-        shown = sorted({c for _, c in incomplete})
-        return out | {"why": f"hold: incomplete measurement after {policy.retries} retry(ies) under identical limits "
-                             f"(host sleep, an unavailable runner or a defective test the checker cannot judge): "
-                             f"{alias(shown, set(sealed))}"}
+    # A confirmed feasibility failure of the incumbent (a measured failure on a case feasible independently of it)
+    # is processed whether or not the quality ranking can finish (issue 06): the caller suspends the hash, records
+    # the witness and invalidates stale packages even when the decision below holds. Infrastructure failures
+    # (host sleep, an unavailable runner, a missing row, a checker error) never reach `incumbent_failures`.
     failed = list(incumbent_failures or [])
-    anchor = incumbent if incumbent in profiles and not failed else None
     if incumbent and failed:
         out["suspend"] = incumbent
+    prefix = (f"incumbent {incumbent} failed required feasible cases {alias(failed, set(sealed))}: suspended; "
+              if incumbent and failed else "")
+    if plan_.get("hold"):
+        return out | {"why": prefix + "hold: " + plan_["hold"]}
+    if incomplete:
+        shown = sorted({c for _, c in incomplete})
+        return out | {"why": prefix + f"hold: incomplete measurement after {policy.retries} retry(ies) under identical "
+                             f"limits (host sleep, an unavailable runner or a defective test the checker cannot judge): "
+                             f"{alias(shown, set(sealed))}"}
+    anchor = incumbent if incumbent in profiles and not failed else None
     rows = {}
     for name, prof in profiles.items():
         if name == incumbent:
@@ -690,8 +697,6 @@ def decide(profiles: dict[str, dict], blockers: dict[str, list[str]], *, incumbe
                                 "margin": prof["margin"], "name": name}
     qualified = order([r for r in rows.values() if r["accept"]], policy)
     ranking = [r["name"] for r in qualified]
-    prefix = (f"incumbent {incumbent} failed required feasible cases {alias(failed, set(sealed))}: suspended; "
-              if failed else "")
     if anchor is not None:
         if not qualified:
             why = "incumbent kept: " + ("; ".join(f"{n}: {r['why']}" for n, r in rows.items()) or "no challenger")
