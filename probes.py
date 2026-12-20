@@ -31,6 +31,8 @@ such as exceeding a capacity by a large margin. Avoid relying on order, symmetry
 redundant fields or optional conventions. Target the requested constraint in the
 instance design only. Use distinct, nondegenerate entities and positive quantities
 unless the statement requires otherwise. Vary the data with the seed even for small cases.
+Exercise each objective term in feasible witnesses across the suite. Where meaningful
+use non-unit quantities with nonzero costs so that missing factors change the objective.
 Support tiny (solve exactly when tractable), random, boundary, adversarial (tricky
 interactions), and stress (larger but bounded). Keep the entire JSON under 16 MB.
 """

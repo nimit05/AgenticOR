@@ -44,6 +44,8 @@ flowchart LR
 | Selection | Random, adversarial and stress cases, two repeats per finalist | Shortest published limit for the problem |
 | Blind | Separate boundary and stress cases | Same limit as selection |
 
+The harness reads a bounded sample of arithmetic expressions from the published Python checker as text. The planner, generator, validator and solver use these expressions to resolve ambiguities about units and weights. This heuristic can miss objective terms. Each helper and candidate must still implement its own logic and pass Docker validation.
+
 All generated programs run with the starter's Docker restrictions. The published checker remains authoritative. Independent checks provide a second opinion. The eight synthetic examples do not guarantee coverage of every constraint or private instance. A new round needs fresh inputs and solver generation.
 
 ### Native library compatibility

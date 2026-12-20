@@ -300,6 +300,18 @@ class AdaptiveTests(unittest.TestCase):
             harness.task(replace(self.p, slug="fischetti1998"), generic=True),
         )
 
+    def test_scoring_arithmetic_reaches_all_roles_without_executing_checker(self):
+        self.p.checker.write_text(
+            "raise RuntimeError('not executed')\n"
+            "total_cost += price * quantity\n"
+            "unrelated = 'ignored'\n"
+        )
+        self.generate()
+        for call in self.ask.call_args_list:
+            self.assertIn("price * quantity", call.args[1])
+            self.assertNotIn("not executed", call.args[1])
+            self.assertNotIn("unrelated =", call.args[1])
+
     def test_enforces_metered_astra_on_real_transport(self):
         with patch("harness.httpx.Client") as client:
             for model, url in [

@@ -14,7 +14,7 @@ from frontieror.config import Project
 from frontieror.data import Problem
 from frontieror.tools import Tools
 
-from adaptive import ModelUnavailable, Study, diagnosis
+from adaptive import ModelUnavailable, Study, diagnosis, scoring_notes
 from codex_budget import BudgetStop, guard
 from docker_replay import previous_failures, regression_cases
 from incumbents import choose, comparison_cases, measure
@@ -261,6 +261,7 @@ def task(problem, *, extended=False, generic=False):
         return route_task(problem, extended=extended)
     prompt = (
         specification(problem)
+        + (scoring_notes(problem.checker) if generic else "")
         + f"""
 Design an original, general solver. Write complete Python 3.14 source with solve(instance, time_limit_s) returning a JSON-compatible
 dict including the exact numeric objective_value. A fixed loader handles the CLI and files.
@@ -429,7 +430,9 @@ def search(
         folder / "job.json", {"model": model, "settings": settings, "case_seed": seed}
     )
     if study:
-        splits = study.prepare(specification(problem), seed)
+        splits = study.prepare(
+            specification(problem) + scoring_notes(problem.checker), seed
+        )
     elif problem.slug == "fischetti1998":
         from orienteering import suites
 
