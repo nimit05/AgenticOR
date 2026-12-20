@@ -58,6 +58,11 @@ def sha256(data: str | bytes) -> str:
 
 
 def folder(settings, slug: str) -> Path:
+    """The problem's ledger folder. Inside a track (fora.tracks) the track's own (its C5 only freezes its
+    finalist, beside its redirected algorithms_dir); the cross step publishes to the shared one."""
+    track = getattr(settings, "track", None)
+    if track:
+        return Path(settings.runs_dir) / "_tracks" / track / "releases" / slug
     return Path(settings.state_dir) / "releases" / slug
 
 

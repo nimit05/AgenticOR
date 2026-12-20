@@ -123,6 +123,23 @@ starter/.venv/bin/python -m fora.release verify hoffman1993 --repair --run   # p
 starter/.venv/bin/python -m fora.release adopt hoffman1993 runs/hoffman1993/<id>/release/solve.py --run-dir runs/hoffman1993/<id>
 ```
 
+Two cross-model tracks per problem (design section 2; off by default). `opus-author`: Opus 5.5 writes the
+literature review, formulation, solver, searches and A6's cases while Astra (then Sol) is A5; `gpt-author`:
+the reverse. Both run the whole pipeline in parallel in `runs/<slug>/<run id>/<track>/`; then each finalist is
+re-checked by the other track's A5 on fresh sealed cases neither track saw, the finalists run head-to-head,
+and one is released to `algorithms/<slug>/solve.py` (record: `runs/<slug>/<run id>/cross/cross.json`; details
+in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#two-track-mode-foratrackspy)):
+
+```sh
+starter/.venv/bin/python -m fora.run --tracks hoffman1993              # both tracks, both phases, cross step
+starter/.venv/bin/python -m fora.tracks cross hoffman1993 --run-id ID   # the cross step again
+starter/.venv/bin/python -m fora.tracks summary hoffman1993 --run-id ID # the tracks summary
+```
+
+Track definitions, the cross reviewer (`other-track` or `opposite`) and the cross step's limits are in
+`fora.toml [tracks]`. Each track spends the whole `[budget]`, so a two-track run costs about twice a single
+one in calls and tokens, half of them on Claude.
+
 A6's datasets for one problem on their own (analysis, generator, TRAIN and VALIDATION, coverage report; with
 `--incumbent`, the adversarial loop against that solver, which is run but never shown to A6):
 

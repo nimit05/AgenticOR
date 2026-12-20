@@ -4,6 +4,10 @@ OpenEvolve workers on Python 3.12). Owner: lead.
 Endpoint: FORA_LLM_BASE (default http://127.0.0.1:8317/v1); key: FORA_LLM_KEY (never written to files).
 Every call is appended to the run's calls.jsonl and to the shared usage ledger (state/usage.jsonl).
 Tests replace the network with set_responder().
+
+Fallback: each model of a role's list is retried with backoff, then the next is tried. A 429 starts a
+per-process cool-down from its Retry-After (a cooling model goes last in later calls; a wait over
+RATE_LIMIT_WAIT_S moves to the next model at once). claude-* requests carry an explicit output cap.
 """
 
 from __future__ import annotations
@@ -53,18 +57,42 @@ def _post(model: str, messages: list[dict], reasoning: str | None, timeout: floa
     for name in ("temperature", "max_tokens"):
         if kw.get(name) is not None:
             payload[name] = kw[name]
+    if model.startswith("claude") and "max_tokens" not in payload:  # Anthropic models need an explicit output cap
+        payload["max_tokens"] = int(os.environ.get("FORA_CLAUDE_MAX_TOKENS", CLAUDE_MAX_TOKENS))
     request = urllib.request.Request(
         base + "/chat/completions", data=json.dumps(payload).encode(),
         headers={"Content-Type": "application/json", **({"Authorization": f"Bearer {key}"} if key else {})},
     )
     with urllib.request.urlopen(request, timeout=timeout) as response:
         body = json.loads(response.read())
-    message = body["choices"][0]["message"]
+    choice = body["choices"][0]
+    message = choice["message"]
     text = message.get("content") or message.get("reasoning_content") or ""
-    return text, body.get("usage") or {}
+    usage = dict(body.get("usage") or {})
+    if choice.get("finish_reason"):
+        usage["finish_reason"] = choice["finish_reason"]  # "length": the reply was cut at the output cap
+    return text, usage
 
 
 MIN_CALL_S = 30.0  # the shortest request timeout worth sending when a deadline is near
+CLAUDE_MAX_TOKENS = 32_000  # output cap sent with claude-* requests (FORA_CLAUDE_MAX_TOKENS overrides)
+RATE_LIMIT_WAIT_S = 90.0  # the longest pause before retrying a model that answered 429
+_cooldown: dict[str, float] = {}  # model -> time until which it asked us to wait (429 Retry-After), this process
+
+
+def _retry_after(error: Exception) -> float | None:
+    """Seconds from a 429's Retry-After header (None when absent or not a number of seconds)."""
+    try:
+        value = float(error.headers.get("Retry-After"))  # type: ignore[attr-defined]
+    except (AttributeError, TypeError, ValueError):
+        return None
+    return max(0.0, value)
+
+
+def _order(models: list[str]) -> list[str]:
+    """The role's models in order, those still rate-limited (429 with a Retry-After in the future) last."""
+    now = time.time()
+    return sorted(models, key=lambda m: _cooldown.get(m, 0.0) > now)
 
 
 def chat(role: str, messages: list[dict], *, models: list[str], record: Path | None = None,
@@ -74,7 +102,8 @@ def chat(role: str, messages: list[dict], *, models: list[str], record: Path | N
     `deadline` (epoch seconds): no attempt starts after it and each request's timeout ends at it (at least
     MIN_CALL_S), so a slow or hung endpoint cannot hold the caller past its budget."""
     errors = []
-    for model in models:
+    order = _order(list(models))
+    for position, model in enumerate(order):
         for attempt in range(retries + 1):
             start = time.time()
             if deadline is not None and start >= deadline:
@@ -98,6 +127,8 @@ def chat(role: str, messages: list[dict], *, models: list[str], record: Path | N
                         detail += " " + error.read().decode(errors="replace")[:300]
                     except Exception:
                         pass
+                    finally:
+                        error.close()
                 errors.append(f"{model}: {detail}")
                 row |= {"error": detail, "seconds": round(time.time() - start, 2)}
                 if record:
@@ -106,10 +137,18 @@ def chat(role: str, messages: list[dict], *, models: list[str], record: Path | N
                 if not transient:
                     break
                 pause = min(60, 5 * 2**attempt)
+                if isinstance(error, urllib.error.HTTPError) and error.code == 429:  # rate-limited
+                    wait = _retry_after(error)
+                    _cooldown[model] = time.time() + (wait if wait is not None else pause)
+                    later = [m for m in order[position + 1:] if _cooldown.get(m, 0.0) <= time.time()]
+                    if later and wait is not None and wait > RATE_LIMIT_WAIT_S:
+                        break  # a long limit: fall back to the next model of the role now
+                    pause = min(RATE_LIMIT_WAIT_S, max(pause, wait or 0.0))
                 if deadline is not None:
                     pause = min(pause, max(0.0, deadline - time.time()))
                 time.sleep(pause)
                 continue
+            _cooldown.pop(model, None)
             row |= {"reply": text, "usage": usage, "seconds": round(time.time() - start, 2)}
             if record:
                 _append(record, row)

@@ -174,6 +174,50 @@ def run_phase(slug: str, phase: str, *, root: Path, runs_dir: Path, run_id: str,
         return -1
 
 
+def pipeline(units: list, phases: list[str], step, *, concurrency: int, group=None, finish=None) -> tuple[dict, dict]:
+    """Every unit's phases in order as one job (`step(unit, phase) -> exit code`), up to `concurrency` jobs at
+    once, with no barrier between units. With `group` (unit -> key) and `finish` (key -> exit code),
+    finish(key) runs once, in the same pool, as soon as every unit of that key has ended its phases (the
+    cross-track step of a problem after its tracks). Returns ({unit: {phase: code}}, {key: code})."""
+    codes: dict = {unit: {} for unit in units}
+    finished: dict = {}
+    remaining: dict = {}
+    for unit in units if group and finish else []:
+        remaining[group(unit)] = remaining.get(group(unit), 0) + 1
+    lock = threading.Lock()
+    later: list = []
+    pool = ThreadPoolExecutor(max_workers=max(1, concurrency))
+
+    def last(key) -> None:
+        finished[key] = finish(key)
+
+    def job(unit) -> None:
+        for phase in phases:
+            codes[unit][phase] = step(unit, phase)
+        if group and finish:
+            key = group(unit)
+            with lock:
+                remaining[key] -= 1
+                if remaining[key] == 0:
+                    later.append(pool.submit(last, key))
+
+    futures = [pool.submit(job, unit) for unit in units]
+    try:
+        for future in futures:
+            future.result()
+        for future in list(later):  # complete once every job has ended
+            future.result()
+    except KeyboardInterrupt:
+        _say("Interrupted: stopping every coordinator")
+        for future in futures + later:
+            future.cancel()
+        stop_all()
+        raise
+    finally:
+        pool.shutdown(wait=True)
+    return codes, finished
+
+
 def run_pipeline(phases: list[str], slugs: list[str], *, root: Path, runs_dir: Path, run_ids: dict[str, str],
                  python: str, data: str | None, sets: list[str], concurrency: int, settings=None,
                  phase_runner=None) -> dict[str, dict[str, int]]:
@@ -181,25 +225,15 @@ def run_pipeline(phases: list[str], slugs: list[str], *, root: Path, runs_dir: P
     No barrier between problems: each one moves to its next phase when its own previous phase ends."""
     runner = phase_runner or run_phase
 
-    def job(slug: str) -> dict[str, int]:
-        codes: dict[str, int] = {}
-        for phase in phases:
-            codes[phase] = runner(slug, phase, root=root, runs_dir=runs_dir, run_id=run_ids[slug], python=python,
-                                  data=data, sets=sets, settings=settings)
-            _say(f"[{slug}] {phase} phase done (exit {codes[phase]})"
-                 + (f"; next: {phases[phases.index(phase) + 1]}" if phase != phases[-1] else ""))
-        return codes
+    def step(slug: str, phase: str) -> int:
+        code = runner(slug, phase, root=root, runs_dir=runs_dir, run_id=run_ids[slug], python=python, data=data,
+                      sets=sets, settings=settings)
+        _say(f"[{slug}] {phase} phase done (exit {code})"
+             + (f"; next: {phases[phases.index(phase) + 1]}" if phase != phases[-1] else ""))
+        return code
 
-    with ThreadPoolExecutor(max_workers=max(1, concurrency)) as pool:
-        futures = [pool.submit(job, slug) for slug in slugs]
-        try:
-            return {slug: future.result() for slug, future in zip(slugs, futures, strict=True)}
-        except KeyboardInterrupt:
-            _say("Interrupted: stopping every coordinator")
-            for future in futures:
-                future.cancel()
-            stop_all()
-            raise
+    codes, _ = pipeline(slugs, phases, step, concurrency=concurrency)
+    return codes
 
 
 def reserve_run_ids(runs_dir: Path, slugs: list[str], stamp: str) -> dict[str, str]:
@@ -377,6 +411,8 @@ def main(argv=None) -> None:
     parser.add_argument("--python", help="the algorithm environment's interpreter (default: build or reuse .envs/)")
     parser.add_argument("--run-id", help="run id (default: a new one; for --phase improve, each problem's latest)")
     parser.add_argument("--set", action="append", default=[], metavar="SECTION.KEY=VALUE")
+    parser.add_argument("--tracks", action="store_true",
+                        help="run every fora.toml [tracks] track per problem, then the cross-track step (fora/tracks.py)")
     args = parser.parse_args(argv)
 
     sets = list(args.set) + (["run.docker=false"] if args.no_docker else [])
@@ -395,6 +431,13 @@ def main(argv=None) -> None:
         raise SystemExit("No algorithm environment: download the image (frontieror init) or pass --python")
     phases = ["baseline", "improve"] if args.phase == "all" else [args.phase]
     stamp = time.strftime("%Y%m%d-%H%M%S")
+    if args.tracks or settings.tracks.get("enabled"):
+        from fora import tracks
+
+        tracks.run_all(slugs, phases=phases, root=root, settings=settings, python=python, data=args.data, sets=sets,
+                       concurrency=args.concurrency or int(settings.run.get("concurrency", 4)), stamp=stamp,
+                       run_id=args.run_id)
+        return
     if args.run_id:
         run_ids = {slug: args.run_id for slug in slugs}
     elif phases == ["improve"]:
