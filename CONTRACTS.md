@@ -235,7 +235,7 @@ Only `validation` (70%) and `adversarial_validation` (30%) cases are scored, aga
 runs/<slug>/<run id>/        state.json, calls.jsonl, literature/ (dossier), a1/, a2/, a5_private/, reviews/C<k>-<n>.json,
                              cases/, solutions/<candidate id>/, evolution/, research/, comparison.json,
                              release/ (solve.py, docker.json, release.json)
-runs/<slug>/<run id>/        a paired run (fora.paired): pin.json, budget.json (both read-only), pinned/ (the incumbent's
+runs/<slug>/<run id>/        a paired run (fora.paired): protocol.json, pin.json, budget.json (read-only), pinned/ (the incumbent's
                              exact bytes, candidate and formulation), <track>/ (one coordinator run per track; reviews/AUDIT-<n>
                              is the audit of A5's tests), final/ (paired.json, the common comparison, C5 of the one winner)
 algorithms/<slug>/solve.py   the released solver (composed source)
