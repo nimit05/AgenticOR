@@ -70,6 +70,7 @@ class Harness:
         self.replayed: list[list[str]] = []
         self.docker_ready = False
         self.evaluations: list[tuple[str, list[Case]]] = []
+        self.gates: list[list[str]] = []
         self.count = 0
         tiny_path = self.problem.public[0].path
         self.kit = Kit(invariants=["I1: weight within capacity"], verifier="def verify(i, s):\n    return {}\n",
@@ -133,7 +134,7 @@ class Harness:
         path.write_text(json.dumps(data))
         return str(path)
 
-    def a6_build(self, problem, ctx, *, out_dir, seed, incumbent=None, spec=None):
+    def a6_build(self, problem, ctx, *, out_dir, seed, incumbent=None, spec=None, existing=None):
         self.order.append(("a6_build", bool(incumbent)))
         cases = {kind: [Case(f"{kind}-{i}", self.variant(f"{kind}-{i}"), 5, kind) for i in range(n)]
                  for kind, n in (("train", 2), ("validation", 1))}
@@ -150,13 +151,15 @@ class Harness:
         return replace(kit, stress=[c for c in kit.stress if c.name not in names] + fresh,
                        regression=kit.regression + moved)
 
-    def build(self, problem, f, m, ctx):
+    def build(self, problem, f, m, ctx, gate=()):
+        self.gates.append([c.name for c in gate])
         self.count += 1
         self.order.append(("build", m.name, f.version))
         return Candidate(solver=tagged(f"{m.name}b{self.count}"), origin="A2", method=m.name,
                          formulation_version=f.version, uses_mip=m.uses_mip)
 
-    def repair(self, problem, f, cand, rev, ctx, report=None):
+    def repair(self, problem, f, cand, rev, ctx, report=None, gate=()):
+        self.gates.append([c.name for c in gate])
         self.count += 1
         self.order.append(("repair", f.version, report))
         tag = re.search(r"# TAG:(\S+)", cand.solver).group(1)
@@ -717,7 +720,7 @@ class RealEngineTest(unittest.TestCase):
 
     def test_baseline_with_real_engine(self):
         h = Harness(self, real_engine=True)
-        h.mock_build.side_effect = lambda p, f, m, ctx: Candidate(solver=self.SOLVER, origin="A2", method=m.name)
+        h.mock_build.side_effect = lambda p, f, m, ctx, gate=(): Candidate(solver=self.SOLVER, origin="A2", method=m.name)
         h.mock_final_stress.side_effect = REAL_FINAL_STRESS
         h.kit = replace(h.kit, stress=[replace(c, time_limit=5) for c in h.kit.stress], generator=self.GENERATOR)
         state = coordinator.baseline_phase(h.problem, h.ctx)

@@ -32,7 +32,7 @@ from fora.types import BudgetExceeded, Context, Formulation, Method, Problem, Re
 FORMAT_RETRIES = 2  # further attempts after an unusable JSON reply
 REQUIREMENT_KINDS = ("constraint", "domain", "objective", "output")
 MODEL_KINDS = ("exact", "relaxation", "restriction")
-METHOD_ANSWERS = ("plan", "applies", "resources", "reproducible", "experiment")
+METHOD_ANSWERS = ("plan", "applies", "resources", "reproducible", "experiment")  # plus "feasibility" (_feasibility)
 
 
 class FormulationError(ValueError):
@@ -181,9 +181,32 @@ def _sources(row: dict, name: str, known: list[str] | None) -> list[str]:
     return ids
 
 
-def _methods(data: dict, known: list[str] | None = None, require: bool = False) -> list[Method]:
+def _feasibility(row: dict, name: str, constraint_ids: list[str], previous: dict[str, str] | None) -> str:
+    """The method's feasibility-first strategy (CONTRACTS.md): required, and it must name at least one
+    constraint requirement id (when the formulation has any). A revision that leaves it out keeps the earlier
+    strategy of a method of the same name."""
+    text = row.get("feasibility")
+    if isinstance(text, list) and all(isinstance(v, str) for v in text):
+        text = "\n".join(text)
+    if (text is None or (isinstance(text, str) and not text.strip())) and previous and previous.get(name):
+        return previous[name]
+    if not isinstance(text, str) or len(text.strip()) < 20:
+        raise ValueError(f'method "{name}": "feasibility" must state how the method first reaches a feasible '
+                         "solution that honours every hard constraint family (cite their requirement ids), the "
+                         "time it reserves for it and what it does when the construction fails")
+    if constraint_ids and not any(re.search(rf"\b{re.escape(rid)}\b", text) for rid in constraint_ids):
+        raise ValueError(f'method "{name}": "feasibility" names no constraint requirement id; say which of '
+                         f'{", ".join(constraint_ids[:12])} its first construction honours (all of them, including '
+                         "optional families)")
+    return text.strip()
+
+
+def _methods(data: dict, known: list[str] | None = None, require: bool = False,
+             constraint_ids: list[str] | None = None, previous: dict[str, str] | None = None) -> list[Method]:
     """`known`: the dossier ids sources may cite (None: no dossier, ids are not checked); `require`: at
-    least one method must cite the dossier."""
+    least one method must cite the dossier; `constraint_ids`: requirement ids of kind constraint (the
+    feasibility strategy must name one); `previous`: method name -> feasibility of the formulation revised."""
+    constraint_ids = list(constraint_ids or [])
     rows = data.get("methods")
     if not isinstance(rows, list) or not rows:
         raise ValueError('"methods" must be a non-empty list')
@@ -204,7 +227,8 @@ def _methods(data: dict, known: list[str] | None = None, require: bool = False) 
             raise ValueError(f'method "{name}": "uses_mip" must be true or false')
         answers = {key: _text(row, key, f'method "{name}": ') for key in METHOD_ANSWERS}
         out.append(Method(name=name, family=_text(row, "family", f'method "{name}": ').lower(),
-                          uses_mip=uses_mip, rank=rank, sources=_sources(row, name, known), **answers))
+                          uses_mip=uses_mip, rank=rank, sources=_sources(row, name, known),
+                          feasibility=_feasibility(row, name, constraint_ids, previous), **answers))
     if require and known and not any(m.sources for m in out):
         raise ValueError('no method cites the literature dossier: list in each method\'s "sources" the dossier '
                          "ids (L1, L2, ...) it follows")
@@ -257,7 +281,9 @@ def parse_formulation(data: dict, *, version: int, author: str = "A1",
         sets=_text(data, "sets"), parameters=_text(data, "parameters"), variables=_variables(data),
         objective=_text(data, "objective"), constraints=_constraints(data, requirements),
         output_reconstruction=_text(data, "output_reconstruction"), requirements=requirements,
-        model_kind=model_kind, methods=_methods(data, sources, require_sources),
+        model_kind=model_kind,
+        methods=_methods(data, sources, require_sources, [r.id for r in requirements if r.kind == "constraint"],
+                         {m.name: m.feasibility for m in previous.methods} if previous is not None else None),
         cut_families=_strings(data, "cut_families"),
         variant_differences=_strings(data, "variant_differences"), literature=cited,
         notes=_text(data, "notes", required=False),

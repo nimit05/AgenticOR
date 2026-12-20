@@ -6,6 +6,13 @@ output, retains a feasible fallback, and maps every requirement to a model const
 check. Repairs implementation defects reported by A5. Integrates A3/A4 changes (checks compatibility).
 The generated-solver contract is in CONTRACTS.md (model-facing text in a2_prompts.CONTRACT).
 
+Feasibility gate (A2's integration check before C1, improvement 6): build() and repair() take `gate`, A6's
+feature-rich TRAIN cases with a planted witness (every optional constraint family active). After the first
+public case runs, the candidate runs on them; an empty, infeasible, crashed or late answer there is A2's own
+defect with a witness (the case): it goes back to A2 (a2:fix) like a crash, within the same repair budget,
+and is recorded in Candidate.metrics["gate"]. A candidate that still fails the gate is kept only as the
+fallback (C1 then runs the same cases and A5 routes the failure).
+
 Model calls (all charged to role "a2"): a2:build (first version), a2:repair (answer to A5), a2:fix (A2's
 own follow-up after a reply that could not run). A reply is one ```python block (the whole solver) and one
 ```json block {"mapping": {requirement id: component}, "notes": str}. Generated code is only extracted
@@ -18,12 +25,12 @@ import dataclasses
 import json
 from pathlib import Path
 
-from fora import dossier, engine, safety
+from fora import dossier, engine, feasibility, safety
 from fora.agents import a2_prompts as prompts
 from fora.agents import a2_static as static
 from fora.agents.a1_text import code_block, json_block, public_stats
-from fora.types import (CHECKER_ERROR, INFEASIBLE, OK, BudgetExceeded, Candidate, Context, Formulation, Method,
-                        Problem, Report, Review, RunResult, digest)
+from fora.types import (CHECKER_ERROR, INFEASIBLE, OK, BudgetExceeded, Candidate, Case, Context, Formulation,
+                        Method, Problem, Report, Review, RunResult, digest)
 
 RUNNABLE = (OK, INFEASIBLE, CHECKER_ERROR)  # the program ran and wrote a usable output; the verdict is A5's
 HELPER = Path(__file__).with_name("a2_integration_check.py")
@@ -47,6 +54,13 @@ class _Attempt:
     candidate: Candidate | None = None
     report: Report | None = None
     runnable: bool = False
+    gate_failures: int = 0  # feature-rich training cases answered empty, infeasibly, late or not at all
+
+    @property
+    def rank(self) -> tuple:
+        """Fallback preference: fewer gate failures, then fewer contract gaps."""
+        gaps = len((self.candidate.metrics or {}).get("gaps", [])) if self.candidate else 99
+        return (self.gate_failures, gaps)
 
 
 # ------------------------------------------------------------------------------------------ helpers
@@ -87,9 +101,31 @@ def _run_first(problem: Problem, source: str, candidate_id: str, ctx: Context) -
                            checker=problem.checker, workers=1, keep=ctx.run_dir / "solutions" / candidate_id)
 
 
+def _run_gate(problem: Problem, source: str, candidate_id: str, ctx: Context, gate: list[Case]) -> tuple[Report, list]:
+    """The feasibility gate: run on the feature-rich witnessed TRAIN cases; returns (report, failures) where
+    failures are (case, result, classification) of a feasibility class (fora.feasibility.FEASIBILITY)."""
+    report = engine.evaluate(source, list(gate), slug=problem.slug, python=ctx.python, checker=problem.checker,
+                             workers=max(1, ctx.workers), keep=ctx.run_dir / "solutions" / candidate_id / "gate")
+    failures = []
+    for case, result in zip(gate, report.results):
+        info = feasibility.classify(result, case, direction=problem.direction)
+        if feasibility.is_feasibility_failure(info["class"]):
+            failures.append((case, result, info))
+    return report, failures
+
+
+def _gate_record(gate: list[Case], report: Report, failures: list) -> dict:
+    failed = {case.name: info for case, _result, info in failures}
+    return {"cases": [c.name for c in gate],
+            "results": [{"case": r.case, "status": r.status, "objective": r.objective, "seconds": r.seconds,
+                         "limit": r.limit, "class": (failed.get(r.case) or {}).get("class"),
+                         "message": (r.message or "")[:200]} for r in report.results],
+            "failed": sorted(failed), "witnesses": {c.name: c.path for c, _r, _i in failures}}
+
+
 def _attempt(reply: str, *, problem: Problem, formulation: Formulation, method: Method, ctx: Context,
              origin: str, parent: str | None, strengthening: str | None, previous: str | None,
-             needs_mip: bool) -> _Attempt:
+             needs_mip: bool, gate: list[Case] = ()) -> _Attempt:
     try:
         code = code_block(reply)
     except ValueError as error:
@@ -111,13 +147,21 @@ def _attempt(reply: str, *, problem: Problem, formulation: Formulation, method: 
         solver=code, origin=origin, method=method.name, parent=parent, strengthening=strengthening,
         mapping=mapping, uses_mip=facts.exports_model or (method.uses_mip and facts.mip_api),
         exports_model=facts.exports_model, formulation_version=formulation.version, notes=notes)
-    report = _run_first(problem, engine.compose(code, strengthening), candidate.id, ctx)
+    source = engine.compose(code, strengthening)
+    report = _run_first(problem, source, candidate.id, ctx)
     result = report.results[0]
     if result.status not in RUNNABLE:
         return _Attempt(prompts.failure_message(result), candidate, report)
     gaps = static.contract_gaps(facts, needs_mip=needs_mip)
     candidate.metrics = {"first_run": _first_run(result), "gaps": gaps,
                          "unmapped": [r.id for r in formulation.requirements if r.id not in mapping]}
+    failures: list = []
+    if gate:
+        gate_report, failures = _run_gate(problem, source, candidate.id, ctx, list(gate))
+        candidate.metrics["gate"] = _gate_record(list(gate), gate_report, failures)
+        report = Report(report.results + gate_report.results)
+    if failures:
+        return _Attempt(prompts.gate_message(result, failures, gaps), candidate, report, True, len(failures))
     if not gaps:
         return _Attempt(None, candidate, report, runnable=True)
     return _Attempt(prompts.fix_message(
@@ -127,30 +171,32 @@ def _attempt(reply: str, *, problem: Problem, formulation: Formulation, method: 
 
 def _develop(problem: Problem, formulation: Formulation, method: Method, ctx: Context, messages: list[dict], *,
              role: str, origin: str, parent: str | None = None, strengthening: str | None = None,
-             previous: str | None = None, needs_mip: bool = False) -> Candidate:
+             previous: str | None = None, needs_mip: bool = False, gate: list[Case] = ()) -> Candidate:
     """Ask, check and run; on a defect of A2's own (no code, unsafe, crash, timeout, memory, no or invalid
-    output, contract gaps) send it back, at most settings.budget["repairs"] times. A runnable candidate
-    with contract gaps is kept as the fallback."""
+    output, a failed feasibility gate, contract gaps) send it back, at most settings.budget["repairs"] times.
+    A runnable candidate that fails the gate or has contract gaps is kept as the fallback (fewest gate
+    failures first, then fewest gaps)."""
     if not problem.public:
         raise BuildFailed(f"{problem.slug} has no public instance to run")
     repairs = max(0, int(ctx.settings.budget.get("repairs", 3)))
     history: list[dict] = []
-    fallback: Candidate | None = None
+    fallback: _Attempt | None = None
     last: Report | None = None
     reply = ctx.ask(role, messages)
     attempt = 0
     while True:
         outcome = _attempt(reply, problem=problem, formulation=formulation, method=method, ctx=ctx,
                            origin=origin, parent=parent, strengthening=strengthening, previous=previous,
-                           needs_mip=needs_mip)
+                           needs_mip=needs_mip, gate=gate)
         status = outcome.report.results[0].status if outcome.report else "rejected"
         history.append({"attempt": attempt, "candidate": outcome.candidate.id if outcome.candidate else None,
-                        "status": status, "problem": (outcome.problem or "")[:400]})
+                        "status": status, "gate_failures": outcome.gate_failures,
+                        "problem": (outcome.problem or "")[:400]})
         last = outcome.report or last
         if outcome.runnable and outcome.problem is None:
             return _accept(outcome.candidate, history, ctx)
-        if outcome.runnable:
-            fallback = outcome.candidate
+        if outcome.runnable and (fallback is None or outcome.rank <= fallback.rank):
+            fallback = outcome
         ctx.log(f"A2 {role} attempt {attempt}: {status}")
         if attempt >= repairs:
             break
@@ -163,7 +209,7 @@ def _develop(problem: Problem, formulation: Formulation, method: Method, ctx: Co
                 raise
             break
     if fallback is not None:
-        return _accept(fallback, history, ctx)
+        return _accept(fallback.candidate, history, ctx)
     first_line = (history[-1]["problem"] or "").splitlines()[0] if history else ""
     raise BuildFailed(f"A2: no runnable solver for method {method.name!r} after {len(history)} attempt(s); "
                       f"last: {first_line}", last)
@@ -174,8 +220,11 @@ def _accept(candidate: Candidate, history: list[dict], ctx: Context) -> Candidat
     candidate.metrics["history"] = history
     ctx.save(f"a2/candidate-{candidate.id}.json", candidate.to_dict())
     first = candidate.metrics.get("first_run", {})
+    gate = candidate.metrics.get("gate") or {}
     ctx.log(f"A2: candidate {candidate.id} ({candidate.origin}, {candidate.method}) runnable: "
             f"{first.get('status')} on {first.get('case')} in {first.get('seconds')} s"
+            + (f"; feasibility gate {len(gate['cases']) - len(gate['failed'])}/{len(gate['cases'])}"
+               if gate.get("cases") else "")
             + (f"; open gaps: {len(candidate.metrics['gaps'])}" if candidate.metrics.get("gaps") else ""))
     return candidate
 
@@ -194,29 +243,34 @@ def _method_of(formulation: Formulation, candidate: Candidate) -> Method:
 # --------------------------------------------------------------------------------------- entry points
 
 
-def build(problem: Problem, formulation: Formulation, method: Method, ctx: Context) -> Candidate:
+def build(problem: Problem, formulation: Formulation, method: Method, ctx: Context, *,
+          gate: list[Case] | tuple = ()) -> Candidate:
     """Write the first runnable candidate for `method` from the reviewed formulation. 'Runnable' means:
     passes fora.safety.check, and on the first (smallest) public case finishes in time and writes a
     JSON object with a numeric objective_value (statuses ok or infeasible). Crash / timeout / no output /
-    invalid output are A2's own to repair (up to settings.budget["repairs"]); an infeasible verdict is
-    left for A5's first-run review. Candidate.origin "A2", .mapping requirement -> component, .uses_mip,
-    .exports_model, .formulation_version. Saves a2/candidate-<id>.json."""
+    invalid output are A2's own to repair (up to settings.budget["repairs"]); an infeasible verdict on the
+    public case is left for A5's first-run review. `gate`: the feasibility gate (module docstring): a
+    feasibility failure on a witnessed feature-rich case is A2's own to repair. Candidate.origin "A2",
+    .mapping requirement -> component, .uses_mip, .exports_model, .formulation_version, .metrics["gate"].
+    Saves a2/candidate-<id>.json."""
     messages = prompts.build_messages(problem, formulation, method, public_stats(problem),
-                                      dossier.section(ctx.run_dir, "a2", method=method))
+                                      dossier.section(ctx.run_dir, "a2", method=method), gate=gate)
     return _develop(problem, formulation, method, ctx, messages, role="a2:build", origin="A2",
-                    needs_mip=method.uses_mip)
+                    needs_mip=method.uses_mip, gate=list(gate))
 
 
 def repair(problem: Problem, formulation: Formulation, candidate: Candidate, review: Review, ctx: Context,
-           report: Report | None = None) -> Candidate:
+           report: Report | None = None, *, gate: list[Case] | tuple = ()) -> Candidate:
     """Fix the implementation per A5's feedback for A2 (raw decisions, variable domains, decoding,
-    serialization, deadline). Returns a new runnable candidate (parent = candidate.id)."""
+    serialization, deadline, feasibility-first construction). Returns a new runnable candidate (parent =
+    candidate.id), checked on `gate` like build()."""
     method = _method_of(formulation, candidate)
     messages = prompts.repair_messages(problem, formulation, method, candidate, review, report, public_stats(problem),
-                                       dossier.section(ctx.run_dir, "a2", method=method))
+                                       dossier.section(ctx.run_dir, "a2", method=method), gate=gate)
     return _develop(problem, formulation, method, ctx, messages, role="a2:repair",
                     origin=candidate.origin if candidate.strengthening else "A2", parent=candidate.id,
-                    strengthening=candidate.strengthening, previous=candidate.solver, needs_mip=method.uses_mip)
+                    strengthening=candidate.strengthening, previous=candidate.solver, needs_mip=method.uses_mip,
+                    gate=list(gate))
 
 
 def integrate(problem: Problem, solver: Candidate, strengthening: str, ctx: Context) -> tuple[Candidate | None, str]:

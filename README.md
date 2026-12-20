@@ -67,6 +67,14 @@ datasets' difficulty knobs in `[data]`, the adversarial loop's bounds in `[data.
 A5 review with a different model than the authors (the design's cross-review), give `a5` a different first
 model from `a1`..`a4`; every review record notes whether author and reviewer used the same model.
 
+**Feasibility first and failure-driven repair** (CONTRACTS.md, docs/ARCHITECTURE.md): generated solvers must
+reach a feasible solution that honours every hard constraint family before improving, and never answer with
+empty decisions on a feasible instance. `[data] gate` (default 2) builds A6's datasets in the baseline phase and
+makes every A2 build answer that many feature-rich witnessed TRAIN cases feasibly before C1.
+`[data.adversary] block` (default `"feasibility"`, or `"all"`, `"none"`) decides which A6 defeats become
+blocking regression cases; an incumbent that fails one is sent back to its author in the improve phase
+(`[budget] repair_switches` other methods at most) and is replaced only by a repair that passes C2 and C5.
+
 ## Literature
 
 A1's literature stage needs no key: it uses Crossref, arXiv and OpenCitations with a generic
@@ -168,5 +176,6 @@ method, path, verified, released, why), `verified` (earlier incumbents, for reve
 HOLD), `references` (the frozen baseline's objectives per case), `known` (kept solution paths), `cases`
 (train and validation), `datasets` (every dataset's maker, purpose, cases and content hashes: train,
 validation, adversarial, stress_c2, stress_c5 per release attempt), `coverage` (summary and gaps), `comparison`, `release` (the last passing C5 record), `releases` (every attempt),
-`hypotheses` (A4 families kept out of the solver), `unresolved` (reasons) and `history` (every review and
-decision with its time, phase and reason).
+`hypotheses` (A4 families kept out of the solver), `unresolved` (reasons), `gate` (A2's feasibility-gate
+cases), `repairs` (every failure-driven repair: failing cases, their sources, owner, attempts, outcome) and
+`history` (every review and decision with its time, phase and reason).

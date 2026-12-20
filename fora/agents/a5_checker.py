@@ -38,7 +38,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from fora import coverage, engine, instances, llm, safety
+from fora import coverage, engine, feasibility, instances, llm, safety
 from fora.problem import instance_stats
 from fora.types import (CHECKER_ERROR, CRASH, HOLD, INFEASIBLE, INVALID_JSON, MEMORY, NO_OUTPUT, OK, PASS,
                         PUBLIC, REGRESSION, REVISE, STRESS, TIMEOUT, TINY, TOO_LARGE, TRAIN, VALIDATION, BudgetExceeded,
@@ -184,13 +184,19 @@ verifier and the published checker may be A5's own error (owner A5). (5) Issue t
 separate, concrete action for A1 AND for A2, even on PASS. (6) Define the retest: the smallest failing
 example, a nearby case that should pass, all regression cases and the public suite.
 A feasible solution worse than a proven optimum is a performance gap, not a defect. An objective better
-than a proven optimum, or an infeasible solution accepted by any check, is a correctness defect.""",
+than a proven optimum, or an infeasible solution accepted by any check, is a correctness defect.
+EMPTY decisions on an instance with a known feasible solution (a planted witness or a proven optimum) are
+a feasibility-first defect, distinct from an infeasible answer: the construction gave up. Attribute it to
+A2 when the method's feasibility strategy covers the instance's constraint families and the code does not
+follow it, to A1 when the method or its feasibility strategy ignores a constraint family the statement
+defines (optional families included), or to both.""",
     "C2": """# Task: checkpoint C2, baseline
 Decide whether this candidate can be frozen as the verified baseline. Consider all public, tiny,
 regression and held-out results (held-out cases appear only as S<k> unless disclosed), time used against
 the limits, memory, earlier failures, and whether the tests are strong enough (forced choices, trivially
 easy cases). Attribute every deterministic finding (A1 model, A2 code, A1+A2, or A5 when A5's own test
-is suspect). A feasible solution worse than a proven optimum is a performance gap, not a defect.""",
+is suspect). A feasible solution worse than a proven optimum is a performance gap, not a defect. EMPTY
+decisions on a case with a known feasible solution are a feasibility-first defect (owner as at C1).""",
     "C3": """# Task: checkpoint C3, a proposed change to the incumbent
 Check for regressions against the incumbent, unexplained gains (could a gain come from an infeasible or
 misreported solution, a changed assumption or a relaxed requirement?), resource use and preservation of
@@ -1007,6 +1013,9 @@ def _classify(r: RunResult, case: Case | None, verdict: dict | None, direction: 
     verdict_ok = verdict is not None and not verdict.get("error")
     value, outcome = None, r.status
     unknown = kind in (STRESS, TRAIN, VALIDATION) and not known_feasible and not known_infeasible
+    # Failure class (fora.feasibility): empty or near-empty decisions are reported apart from "infeasible".
+    shape = feasibility.classify(r, case, direction=direction) if r.solution else {"class": None}
+    emptied = shape.get("class") == feasibility.EMPTY
     if r.status in FAIL_TO_RUN:
         if known_infeasible:
             outcome = "no output (instance infeasible by enumeration)"
@@ -1024,6 +1033,17 @@ def _classify(r: RunResult, case: Case | None, verdict: dict | None, direction: 
     elif r.status == INFEASIBLE:
         if known_infeasible:
             outcome = "rejected as expected (instance infeasible by enumeration)"
+        elif must and emptied:
+            outcome = "defect"
+            add("defect", f"{where}: EMPTY decisions: the solver returned empty or near-empty decisions "
+                          f"({shape.get('atoms')} decision entries"
+                          + (f" vs {shape['reference']} in the known feasible solution" if shape.get("reference") else "")
+                          + f") and the published checker rejects them: {r.message[:200].rstrip('. ')}."
+                          + (" The instance is known to be feasible." if known_feasible else ""),
+                severity="critical" if kind == PUBLIC else "major", locked=True,
+                hypothesis="the construction does not reach feasibility on this instance (e.g. it ignores a "
+                           "constraint family the instance activates) and the solver gives up instead of "
+                           "repairing or solving a feasibility model")
         elif must:
             outcome = "defect"
             add("defect", f"{where}: the published checker rejects the solution: {r.message[:260].rstrip('. ')}."
@@ -1100,6 +1120,13 @@ def _classify(r: RunResult, case: Case | None, verdict: dict | None, direction: 
                     outcome = "defect"
                     add("defect", f"{where}: A5's enumeration found no feasible solution, yet A5's verifier accepts this one.",
                         who="A5", hypothesis="A5's enumeration or verifier is wrong")
+        if emptied and known_feasible and outcome != "defect":
+            outcome = "defect"
+            add("defect", f"{where}: EMPTY decisions on an instance known to be feasible: the answer has "
+                          f"{shape.get('atoms')} decision entries"
+                          + (f" vs {shape['reference']} in the known feasible solution" if shape.get("reference") else "")
+                          + f" and scores {shape.get('score')} against it (objective {value}).",
+                locked=True, hypothesis="the construction gave up and returned a trivial answer")
         if optimum is not None and value is not None and outcome != "defect":
             if _close(value, optimum):
                 outcome = "optimal"
@@ -1122,8 +1149,11 @@ def _classify(r: RunResult, case: Case | None, verdict: dict | None, direction: 
                 blocking=False)
     else:
         add("unverified", f"{where}: unknown status {r.status}: {r.message[:200]}", who="engine")
+    if emptied and outcome == "defect":
+        outcome = "empty"
     row = {"case": r.case, "kind": kind, "status": r.status, "message": r.message[:300], "objective": r.objective,
            "claimed": r.claimed, "checked": r.checked, "verifier": verdict, "outcome": outcome,
+           "class": shape.get("class") if r.solution else (r.status if r.status != OK else None),
            "expected": {k: expected.get(k) for k in ("feasible", "objective", "why")} if expected else None,
            "seconds": r.seconds, "limit": r.limit, "peak_mb": r.peak_mb, "solution": r.solution}
     return row, issues

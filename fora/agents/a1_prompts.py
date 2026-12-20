@@ -25,6 +25,12 @@ objective_value equal to the objective recomputed from the returned decisions).
 some illegal solutions) or a restriction (excludes some legal solutions, usable only as a heuristic).
 - Recommend methods the team can build and run with these resources. Hidden instances can be much larger \
 than the public ones, and the shortest time limit applies to them too.
+- Feasibility first: every method must first obtain a feasible solution by a construction that honours EVERY \
+hard constraint family of the statement, including optional families that the public examples leave out \
+(flags, nullable blocks, "may include" side constraints): a solver that returns empty decisions on a feasible \
+instance scores zero. Say how each method reaches that first feasible solution, how much of the time limit it \
+reserves for it, and what it does when the construction fails (repair, or an exact feasibility model such as \
+CP-SAT or a HiGHS MIP with a simple objective); improvement comes only afterwards.
 - Never invent citations, sections or URLs. Leave a field empty or say what is uncertain instead."""
 
 FORMAT = """Reply with one JSON object in a ```json block and nothing else. Keys (all required unless marked):
@@ -49,6 +55,7 @@ FORMAT = """Reply with one JSON object in a ```json block and nothing else. Keys
     {"rank": 1, "name": "unique short name", "family": "constructive | local-search | mip | cp-sat | matheuristic | dp | exact | ...",
      "uses_mip": false,
      "plan": "what the programmer should build: data structures, phases, time split, fallback",
+     "feasibility": "feasibility-first strategy: the construction that gives the first feasible solution while honouring every hard constraint family (cite the requirement ids, including optional families such as side or base constraints), the share of the time limit reserved for it, and the repair or exact feasibility model used when it fails; empty decisions only when the instance is proven infeasible",
      "applies": "Q1: does it apply to this variant? compare its assumptions with the challenge",
      "resources": "Q2: why it fits this setting: pure Python with open-source solvers on 2 vCPU and 4 GB at the shortest time limit (often 60 s), including much larger hidden instances; sizes, memory and time to a first feasible solution; what changes from the paper's setting (hardware, commercial solver, hours of CPU)",
      "reproducible": "Q3: sources (paper, section or equation), missing details, proprietary or licensing concerns",
@@ -64,7 +71,8 @@ Rules checked automatically:
 - requirement ids are R1, R2, ... (unique); include at least one objective and one output requirement;
 - every constraint has a unique id C1, C2, ... and lists in "enforces" the requirement ids it enforces;
 - every requirement of kind "constraint" is enforced by at least one constraint;
-- every method answers the four questions; ranks are unique integers starting at 1; names are unique;
+- every method answers the four questions and states its "feasibility" strategy, naming the requirement ids \
+of every constraint family it honours; ranks are unique integers starting at 1; names are unique;
 - "uses_mip" is true only when the solver builds an explicit LP/MIP model (a solver-built model can later \
 take cutting planes);
 - when a literature dossier is given, "sources" may only name its ids (L1, L2, ...) and at least one method \
@@ -72,8 +80,9 @@ cites it; an UNVERIFIED entry is a hypothesis: never rely on it alone for a hard
 Method portfolio: when the problem supports them, include (a) a fast constructive method that gives a \
 feasible solution quickly, (b) a mathematical-programming baseline (MIP or CP-SAT) and (c) a specialized \
 improvement method (local search, large-neighbourhood search, matheuristic). Rank 1 must give the \
-programmer a feasible solution early on the largest instances at the shortest time limit; prefer a \
-robust construction plus improvement over an exact model that may not finish."""
+programmer a feasible solution early on the largest instances at the shortest time limit, with every \
+optional constraint family active; prefer a robust construction plus improvement over an exact model that \
+may not finish. Use the dossier's construction and repair ideas for the feasibility strategies."""
 
 
 def _stats(problem: Problem, stats: list[str]) -> str:

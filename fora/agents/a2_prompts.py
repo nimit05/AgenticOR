@@ -6,9 +6,12 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from fora import feasibility
+from fora import problem as problems
 from fora.agents.a1_text import clip
-from fora.types import (INVALID_JSON, MEMORY, NO_OUTPUT, STRESS, TIMEOUT, TOO_LARGE, VALIDATION, Candidate,
-                        Formulation, Method, Problem, Report, Review, RunResult)
+from fora.feasibility import EMPTY
+from fora.types import (INFEASIBLE, INVALID_JSON, MEMORY, NO_OUTPUT, STRESS, TIMEOUT, TOO_LARGE, VALIDATION, Candidate,
+                        Case, Formulation, Method, Problem, Report, Review, RunResult)
 
 CHECKER_CHARS = 24000
 SCHEMA_CHARS = 6000
@@ -19,8 +22,9 @@ HIDDEN_KINDS = (STRESS, VALIDATION)  # never shown to an author (CONTRACTS.md, d
 SYSTEM = """You are A2, the systems programmer of a team that builds optimization solvers for the FrontierOR \
 Challenge. You turn a reviewed mathematical formulation and a chosen method into one standalone, efficient \
 Python solver. It runs on unseen instances in a sandbox with Python 3.14, 2 vCPU, 4 GB of memory, no \
-network and a hard time limit per instance (10, 60 or 300 seconds). An infeasible, missing or late answer \
-scores zero, so feasibility and the deadline come first, then solution quality.
+network and a hard time limit per instance (10, 60 or 300 seconds). An infeasible, empty, missing or late \
+answer scores zero, and one failed public instance zeroes the whole problem, so feasibility and the deadline \
+come first, then solution quality.
 
 Good practice that always applies:
 - Scale: hidden instances can be ten or more times larger than the public ones and may get the shortest \
@@ -28,6 +32,10 @@ time limit. Use linear or near-linear data structures (dicts, lists, numpy array
 or worse loops over large sets, keep memory well below 4 GB, and make every expensive exact component \
 optional: if a model is too large to finish, skip it and return the heuristic solution.
 - One monotonic deadline for the whole run; every loop and every solver call respects it; leave a margin.
+- Feasibility first: obtain a feasible solution that honours EVERY hard constraint family of the statement, \
+including optional ones the public examples leave out (flags, nullable blocks, side or base constraints), \
+before any improvement. Hidden instances do activate them. Returning empty decisions because a heuristic \
+failed scores zero exactly like an infeasible answer.
 - Keep a feasible fallback from the start, keep the best feasible solution found so far, and never raise.
 - Deterministic: fixed seeds for every random generator and solver; no dependence on hash order or time \
 except for stopping.
@@ -53,6 +61,15 @@ output count against the limit; a late answer scores zero.
 possible, keep the best feasible solution found so far, and return it if a later phase fails or time runs \
 out. Before returning, check the solution with your own validation function; if it fails, return the best \
 solution that passed.
+4a. Feasibility first. The first phase finds a feasible solution with a construction that honours every hard \
+constraint family of the statement, optional families included, read from the instance (do not assume the \
+public examples' shape: when an optional block or flag is present, its constraints apply). Reserve time for \
+it before any improvement (for example up to half of the limit). If a fast greedy or heuristic construction \
+does not reach feasibility, repair it (constraint-aware moves that remove violations) and, failing that, \
+solve a dedicated feasibility model (CP-SAT, or a HiGHS MIP through scipy.optimize.milp / highspy, with a \
+simple objective and a time limit from the remaining time), using every constraint family. Only then \
+improve. Never return empty decisions unless the instance is proven infeasible (a feasibility model that \
+finished with "infeasible"); with no proof, return the best attempt that satisfies the most constraints.
 5. At most 2 solver threads: highspy option `threads` = 2; OR-Tools CP-SAT `parameters.num_workers = 2` \
 (scipy.optimize.milp needs no setting). Always set the solver's time limit from the remaining time.
 6. Imports: the Python standard library (no os, sys, subprocess, socket, pickle, ctypes, importlib, \
@@ -104,6 +121,16 @@ ADVICE = {
     INVALID_JSON: "The output was not a JSON object with a finite numeric objective_value. Return a plain "
                   "dict following the solution schema, with objective_value a finite number.",
     TOO_LARGE: "The solution file exceeded 16 MB. Return only the fields of the solution schema.",
+    EMPTY: "It returned empty (or nearly empty) decisions on an instance that has a feasible solution: its "
+           "construction failed and the solver gave up. Feasibility first (contract point 4a): build the first "
+           "solution with a construction that honours every hard constraint family the instance activates, "
+           "optional ones included; repair it when it fails; if it still fails, solve a feasibility model "
+           "(CP-SAT or a HiGHS MIP) with every constraint family and a time limit from the remaining time. Reserve "
+           "that time before improving. Never return empty decisions unless infeasibility is proven.",
+    INFEASIBLE: "The published checker rejected the answer on an instance that has a feasible solution. Check that "
+                "the construction and every improvement move enforce every hard constraint family the instance "
+                "activates (optional blocks included), and validate the final decisions against all of them "
+                "before returning (contract points 4 and 4a).",
 }
 
 
@@ -132,6 +159,7 @@ def method_text(method: Method) -> str:
             f"{', builds an explicit MIP' if method.uses_mip else ''})\n"
             f"Plan: {method.plan}\nApplies: {method.applies}\nResources: {method.resources}\n"
             f"Sources: {method.reproducible}\nExperiment: {method.experiment}"
+            + (f"\nFeasibility first (A1's strategy): {method.feasibility}" if getattr(method, "feasibility", "") else "")
             + (f"\nLiterature dossier ids: {', '.join(method.sources)}" if getattr(method, "sources", None) else ""))
 
 
@@ -144,18 +172,45 @@ def contract(method: Method) -> str:
     return CONTRACT + ("\n\n" + MIP_EXTENSION if method.uses_mip else "")
 
 
+GATE_CHARS = 2500
+
+
+def gate_text(gate: list[Case] | tuple = ()) -> str:
+    """Structure of the feature-rich generated training instances the build must answer feasibly (A6's TRAIN
+    cases with every optional feature active; never validation or held-out cases)."""
+    shown = []
+    for case in list(gate)[:2]:
+        try:
+            text = problems.instance_stats(case.path)
+        except (OSError, ValueError):
+            continue
+        shown.append(f"Instance {case.name} (time limit {case.time_limit} s):\n{clip(text, GATE_CHARS)}")
+    if not shown:
+        return ""
+    return ("## Feature-rich training instances (structure only; your solver must answer them feasibly before review)\n"
+            "Generated from the statement with every optional constraint family and field active; a feasible "
+            "solution of each is known. Hidden instances can look like these.\n\n" + "\n\n".join(shown))
+
+
+def _constraint_ids(formulation: Formulation) -> str:
+    ids = [r.id for r in formulation.requirements if r.kind == "constraint"]
+    return ", ".join(ids) if ids else "every constraint requirement"
+
+
 def _context(problem: Problem, formulation: Formulation, method: Method, stats: list[str],
-             literature: str = "") -> list[str]:
-    return [_spec(problem, stats), "## Reviewed formulation\n" + formulation.text(), method_text(method),
-            literature_text(literature), contract(method), _checker(problem)]
+             literature: str = "", gate=()) -> list[str]:
+    return [_spec(problem, stats), gate_text(gate), "## Reviewed formulation\n" + formulation.text(),
+            method_text(method), literature_text(literature), contract(method), _checker(problem)]
 
 
 def build_messages(problem: Problem, formulation: Formulation, method: Method, stats: list[str],
-                   literature: str = "") -> list[dict]:
-    parts = _context(problem, formulation, method, stats, literature)
-    parts.append("## Task\nImplement the method above as a complete solver that follows the contract. Start "
-                 "with a fast feasible construction, then improve it with the method in the remaining time.\n\n"
-                 + REPLY)
+                   literature: str = "", gate=()) -> list[dict]:
+    parts = _context(problem, formulation, method, stats, literature, gate)
+    parts.append("## Task\nImplement the method above as a complete solver that follows the contract. Feasibility "
+                 f"first (point 4a): the first phase must reach a solution that satisfies {_constraint_ids(formulation)} "
+                 "on every instance that has one, optional constraint families included, with a repair or "
+                 "feasibility-model fallback and reserved time; then improve it with the method in the remaining "
+                 "time.\n\n" + REPLY)
     return [{"role": "system", "content": SYSTEM}, {"role": "user", "content": "\n\n".join(p for p in parts if p)}]
 
 
@@ -169,6 +224,9 @@ def report_text(report: Report | None) -> str:
     if not rows:
         return ""
     lines = [Report(rows).summary()]
+    empty = [r.case for r in rows if r.solution and feasibility.emptiness(r.solution)["empty"]]
+    if empty:
+        lines.append(f"EMPTY decisions (the construction gave up) on: {', '.join(empty[:8])}. " + ADVICE[EMPTY])
     for r in rows:
         if not r.ok and r.log.strip():
             lines.append(f"Log tail of {r.case} ({r.status}):\n```\n{clip(r.log, 1200)}\n```")
@@ -176,8 +234,9 @@ def report_text(report: Report | None) -> str:
 
 
 def repair_messages(problem: Problem, formulation: Formulation, method: Method, candidate: Candidate,
-                    review: Review, report: Report | None, stats: list[str], literature: str = "") -> list[dict]:
-    parts = _context(problem, formulation, method, stats, literature)
+                    review: Review, report: Report | None, stats: list[str], literature: str = "",
+                    gate=()) -> list[dict]:
+    parts = _context(problem, formulation, method, stats, literature, gate)
     parts.append("## Current solver (candidate " + candidate.id + ")\n```python\n" + candidate.solver.rstrip()
                  + "\n```\nIts requirement mapping: " + (str(candidate.mapping) if candidate.mapping else "(none)"))
     lines = []
@@ -213,6 +272,35 @@ def failure_message(result: RunResult) -> str:
     else:
         text += "Find the cause in the log, fix it, and make sure no phase can raise.\n"
     return text + AGAIN
+
+
+def gate_message(public: RunResult, failures: list[tuple[Case, RunResult, dict]], gaps: list[str]) -> str:
+    """A2's integration check before C1: the build answered the first public case, but failed on feature-rich
+    training instances whose feasibility is known (planted witness accepted by the published checker)."""
+    lines = [f'The solver runs on the public case "{public.case}" (status {public.status}), but it fails on '
+             f"{len(failures)} generated training instance(s) that exercise every optional constraint family and "
+             "have a known feasible solution (planted by the generator, accepted by the published checker):"]
+    classes = set()
+    for case, result, info in failures:
+        klass = info.get("class")
+        classes.add(klass)
+        target = feasibility.witness_objective(case.expected)
+        lines.append(f"- {case.name} (time limit {case.time_limit} s, ran {result.seconds:.1f} s): "
+                     f"{feasibility.describe(klass).upper()} (status {result.status})"
+                     + (f"; checker: {clip(result.message, 400)}" if result.message and result.status != "ok" else "")
+                     + (f"; a feasible solution with objective {target:.10g} exists" if target is not None else ""))
+        if result.log.strip() and result.status != "ok":
+            lines.append(f"  log tail:\n```\n{clip(result.log, 1200)}\n```")
+        try:
+            lines.append("  structure:\n" + clip(problems.instance_stats(case.path), 1500))
+        except (OSError, ValueError):
+            pass
+    for klass in sorted(k for k in classes if k in ADVICE):
+        lines.append(ADVICE[klass])
+    if gaps:
+        lines.append("It also misses part of the contract:\n- " + "\n- ".join(gaps))
+    lines.append("Keep everything that works and fix the construction so that these instances get a feasible answer.")
+    return "\n".join(lines) + "\n" + AGAIN
 
 
 AGAIN = "Reply with the complete corrected solver and the JSON block, in the same format."
