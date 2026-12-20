@@ -1,7 +1,14 @@
 """Fixed cut validator, run as a script in the ALGORITHM environment (needs highspy):
     python cut_validator.py <program.py> <instance.json> <out.json> [--known s1.json ...] [--certify]
-        [--rounds 5] [--time-limit 60] [--tol 1e-6] [--max-cuts 200] [--max-certify 8]
+        [--rounds 5] [--time-limit 60] [--tol 1e-6] [--max-cuts 200] [--max-certify 0]
 Owner: SEARCH agent. Not imported by the framework. Not editable by A4's search.
+
+What a run can establish (issue 15). A refutation (a known feasible solution or a verified integer point that a cut
+removes) is conclusive for the family. A certificate is not a proof: it covers the cuts generated on THIS instance in
+THIS run (an individual use), and only when every one of them was certified (--max-certify 0, the default: every
+distinct cut, none skipped; a positive value certifies a sample and the family can then only stay "open"). It says
+nothing about the cuts the family would generate elsewhere: approving a family for the solver needs a reviewed
+general proof (fora.coordinator._Run.admit, A5's C4 review).
 
 Loads the composed program (runpy, run_name != "__main__"), builds the exported model of the instance
 (export_model), solves its LP relaxation with HiGHS, calls separate(instance, point, r) for a few rounds
@@ -12,15 +19,22 @@ mapping error and judges nothing); with --certify, maximizes the violation (a.x 
 model (time-limited HiGHS MIP, mip_rel_gap 0): a proven upper bound <= tolerance certifies the cut, a
 verified integer point with positive violation refutes it (the point is the witness), anything else is
 open. Cuts naming unknown variables are unmapped (held, never added). At most --max-cuts distinct cuts per
-family are kept for checking and --max-certify per family are certified. Writes per-family counts,
-statuses, witnesses and timings to out.json:
+family are kept for checking (the rest are "dropped": never checked) and every kept cut is certified (at most
+--max-certify per family when positive: a sample). Writes per-family counts, statuses, witnesses and timings to
+out.json:
 
     {"ok", "error", "instance", "model": {variables, constraints, integer}, "lp_status", "bound0",
      "final_bound", "bound_gain", "rounds": [{round, cuts, violated, seconds, bound}], "separation_seconds",
-     "separate_errors", "known_checked", "known_errors",
-     "families": {family: {status: refuted|certified|open, cuts, checked, violated_known, certified, refuted,
-                           open, unmapped, malformed, witness, notes, certify_seconds}},
+     "separate_errors", "known_checked", "known_errors", "max_certify",
+     "families": {family: {status: refuted|certified|open, scope: instance|sample|None, cuts, distinct, checked,
+                           dropped, violated_known, certified, refuted, open, unchecked, unmapped, malformed,
+                           refuted_cuts: [{index, source, cut, violation}], witness, notes, certify_seconds}},
      "seconds"}
+
+status "certified" = every distinct cut generated on this instance was certified (scope "instance": a certificate
+for this individual use, never a proof of the family); "open" with scope "sample" = only some were; "refuted" = a
+cut removes a feasible solution (refuted_cuts gives its 0-based index among the family's distinct cuts, in the
+order generated).
 """
 
 from __future__ import annotations
@@ -248,10 +262,23 @@ def certify_cut(model: Model, cut, limit: float, tol: float) -> tuple[str, dict 
 # ----------------------------------------------------------------------------------------------- main
 
 
+MAX_REFUTED_SHOWN = 5
+
+
 def new_family() -> dict:
-    return {"status": "open", "cuts": 0, "checked": 0, "violated_known": 0, "certified": 0, "refuted": 0,
-            "open": 0, "unmapped": 0, "malformed": 0, "witness": None, "notes": [], "certify_seconds": 0.0,
-            "_cuts": [], "_seen": set()}
+    return {"status": "open", "scope": None, "cuts": 0, "distinct": 0, "checked": 0, "dropped": 0, "violated_known": 0,
+            "certified": 0, "refuted": 0, "open": 0, "unchecked": 0, "unmapped": 0, "malformed": 0, "refuted_cuts": [],
+            "witness": None, "notes": [], "certify_seconds": 0.0, "_cuts": [], "_seen": set(), "_verdict": []}
+
+
+def refute(stats: dict, index: int, source: str, cut, model: Model, amount: float) -> None:
+    """Record cut `index` of a family as refuted (a feasible point violates it)."""
+    if stats["_verdict"][index] == "refuted":
+        return
+    stats["_verdict"][index] = "refuted"
+    if len(stats["refuted_cuts"]) < MAX_REFUTED_SHOWN:
+        stats["refuted_cuts"].append({"index": index, "source": source, "cut": describe_cut(cut, model),
+                                      "violation": amount})
 
 
 def validate(args, result: dict) -> None:
@@ -321,9 +348,14 @@ def validate(args, result: dict) -> None:
                 stats = family(cut[3])
                 stats["cuts"] += 1
                 key = (tuple(sorted(cut[0].items())), cut[1], cut[2])
-                if key not in stats["_seen"] and len(stats["_cuts"]) < args.max_cuts:
+                if key not in stats["_seen"]:
                     stats["_seen"].add(key)
-                    stats["_cuts"].append(cut)
+                    stats["distinct"] += 1
+                    if len(stats["_cuts"]) < args.max_cuts:
+                        stats["_cuts"].append(cut)
+                        stats["_verdict"].append("unchecked")
+                    else:
+                        stats["dropped"] += 1  # never checked: the family cannot be certified on this instance
                 amount, scale = violation(cut, x)
                 if amount > args.tol * scale:
                     violated += 1
@@ -373,45 +405,62 @@ def validate(args, result: dict) -> None:
                                           f"model variables, e.g. {unknown[:3]}")
         result["known_checked"] += 1
         for name, stats in families.items():
-            for cut in stats["_cuts"]:
+            for index, cut in enumerate(stats["_cuts"]):
                 amount, scale = violation(cut, x)
                 if amount > args.tol * scale:
                     stats["violated_known"] += 1
+                    refute(stats, index, "known", cut, model, amount)
                     if stats["witness"] is None:
                         values = {model.names[i]: x[i] for i in list(cut[0])[:MAX_WITNESS_ENTRIES]}
                         stats["witness"] = {"source": "known", "solution": path, "cut": describe_cut(cut, model),
                                             "violation": amount, "point": values}
 
-    # exact certification
+    # exact certification: every distinct kept cut (a positive --max-certify: a sample of each family)
+    result["max_certify"] = args.max_certify
     if args.certify:
-        pending = [(name, cut) for name, stats in families.items() for cut in stats["_cuts"][:args.max_certify]]
-        for k, (name, cut) in enumerate(pending):
+        sample = args.max_certify if args.max_certify > 0 else None
+        pending = [(name, index, cut) for name, stats in families.items()
+                   for index, cut in list(enumerate(stats["_cuts"]))[:sample]]
+        for k, (name, index, cut) in enumerate(pending):
             stats = families[name]
             if stats["refuted"] or stats["violated_known"]:
-                continue
+                continue  # the family is refuted already: its remaining cuts stay unchecked
             left = deadline - time.time()
             if left <= 0.5:
                 stats["open"] += 1
+                stats["_verdict"][index] = "open"
                 continue
             began = time.time()
             status, witness, note = certify_cut(model, cut, max(0.5, left / max(1, len(pending) - k)), args.tol)
             stats["certify_seconds"] = round(stats["certify_seconds"] + time.time() - began, 3)
             stats[status] += 1
-            if status == "refuted" and stats["witness"] is None:
-                stats["witness"] = witness
+            if status == "refuted":
+                refute(stats, index, "mip", cut, model, float((witness or {}).get("violation") or 0.0))
+                if stats["witness"] is None:
+                    stats["witness"] = witness
+            else:
+                stats["_verdict"][index] = status
             if status == "open" and len(stats["notes"]) < 5:
                 stats["notes"].append(note)
 
     for name, stats in families.items():
         stats["checked"] = len(stats["_cuts"])
+        stats["unchecked"] = sum(1 for v in stats["_verdict"] if v == "unchecked")
+        every = (args.certify and stats["checked"] > 0 and stats["certified"] == stats["checked"]
+                 and not stats["dropped"] and not stats["unmapped"] and not stats["malformed"])
         if stats["violated_known"] or stats["refuted"]:
             stats["status"] = "refuted"
-        elif (args.certify and stats["certified"] > 0 and stats["open"] == 0 and not stats["unmapped"]
-              and not stats["malformed"] and stats["certified"] == min(stats["checked"], args.max_certify)):
-            stats["status"] = "certified"
+        elif every:
+            stats["status"], stats["scope"] = "certified", "instance"
+            stats["notes"].append(f"all {stats['checked']} distinct cut(s) generated on this instance are certified: a "
+                                  "certificate for this use only, not a proof for other cuts of the family")
         else:
             stats["status"] = "open"
-        del stats["_cuts"], stats["_seen"]
+            if args.certify and stats["certified"]:
+                stats["scope"] = "sample"
+                stats["notes"].append(f"{stats['certified']} of {stats['distinct']} distinct cut(s) certified: a sample "
+                                      "check, not a certificate of this use and not a proof of the family")
+        del stats["_cuts"], stats["_seen"], stats["_verdict"]
     result["ok"] = True
 
 
@@ -426,7 +475,8 @@ def main(argv=None) -> int:
     parser.add_argument("--time-limit", type=float, default=60.0)
     parser.add_argument("--tol", type=float, default=1e-6)
     parser.add_argument("--max-cuts", type=int, default=200)
-    parser.add_argument("--max-certify", type=int, default=8)
+    parser.add_argument("--max-certify", type=int, default=0, help="0: certify every distinct cut (default); "
+                        "a positive number certifies a sample of that many per family (never a certificate)")
     args = parser.parse_args(argv)
     result = {"ok": False, "error": None, "instance": args.instance, "families": {}, "rounds": [],
               "separate_errors": [], "known_checked": 0, "known_errors": [], "bound0": None, "final_bound": None,
@@ -440,6 +490,7 @@ def main(argv=None) -> int:
         for stats in result.get("families", {}).values():
             stats.pop("_cuts", None)
             stats.pop("_seen", None)
+            stats.pop("_verdict", None)
     result["seconds"] = round(time.time() - start, 3)
     with open(args.out, "w") as handle:
         json.dump(result, handle, indent=1, default=str)

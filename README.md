@@ -190,7 +190,10 @@ be by the other model family; a defect the opposite-model audit confirms in A5's
 until A5's tests are corrected (`[paired] audit = "hold"`, the default). Both tracks close before one common comparison (fora.selection) on the suites their A5
 froze before search; C5 runs on the one winner; the registry publishes it (record:
 `runs/<slug>/<run id>/final/paired.json`; details in
-[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#paired-runs-amendment-p14-forapairedpy)):
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#paired-runs-amendment-p14-forapairedpy)). The evaluation protocol is
+frozen at launch (`protocol.json`): finalize uses it even when `fora.toml` or `--set` changed since (the differences
+are reported), and holds with a difference report when the code changed. The reserve covers every eligible
+historical version too; a final step short of time drops contenders by the rule declared in `budget.json`, or holds:
 
 ```sh
 starter/.venv/bin/python -m fora.run --paired hoffman1993                 # pin, budget, both tracks, finalize

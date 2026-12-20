@@ -369,12 +369,13 @@ class Strengthening:
     families: list[str]
     arguments: dict[str, str]  # family -> A4's validity argument
     metrics: dict = field(default_factory=dict)  # search fitness and proxy measures
-    admission: dict = field(default_factory=dict)  # family -> {"status": "refuted"|"certified"|"proved"|"open", ...}
+    admission: dict = field(default_factory=dict)  # family -> {"status": "refuted"|"open"|"proved", "checks",
+    #                                                "certificates", "proof", ...}
 
     def admitted(self) -> bool:
-        return bool(self.families) and all(
-            self.admission.get(f, {}).get("status") in ("certified", "proved") for f in self.families
-        )
+        """Every family is "proved": A5 accepted a general proof whose assumptions hold here (C4). Validator checks and
+        per-instance certificates are evidence about the cuts they saw, never an approval (issue 15)."""
+        return bool(self.families) and all(self.admission.get(f, {}).get("status") == "proved" for f in self.families)
 
     def to_dict(self) -> dict:
         return asdict(self)

@@ -133,6 +133,74 @@ def paired_models(paired: dict, name: str) -> dict[str, list[str]]:
     return {role: [author] for role in AUTHOR_ROLES} | {"a5": [checker], "audit": [author]}
 
 
+# ------------------------------------------------------------------------------------- evaluation protocol
+# A paired run freezes its evaluation protocol at launch (fora.paired.freeze_protocol, protocol.json): the resolved
+# selection weights, thresholds, minimum case counts, repeat schedule, reviewer and audit settings, resource limits,
+# the problem's specification and the code revision. Finalization uses the saved protocol, or holds with a
+# difference report when what cannot be restored (the code, the problem) changed (issue 14).
+
+PROTOCOL_VOLATILE = ("time", "digest", "code.commit", "code.dirty", "sets")  # recorded, never compared
+
+
+def code_revision(package: Path | None = None) -> dict:
+    """The code that judges a run: "digest", the sha256 over every fora/**/*.py (relative path and bytes; an
+    uncommitted edit changes it, a commit touching only documents does not), and the git "commit" and "dirty" flag
+    when git answers (informational, never compared)."""
+    import hashlib
+    import subprocess
+
+    package = Path(package or Path(__file__).resolve().parent)
+    digest = hashlib.sha256()
+    for path in sorted(package.rglob("*.py")):
+        if "__pycache__" in path.parts:
+            continue
+        digest.update(str(path.relative_to(package)).encode() + b"\0" + path.read_bytes() + b"\0")
+    out = {"digest": digest.hexdigest(), "commit": None, "dirty": None}
+    try:
+        head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=package.parent, capture_output=True, text=True,
+                              timeout=10)
+        if head.returncode == 0:
+            out["commit"] = head.stdout.strip() or None
+            status = subprocess.run(["git", "status", "--porcelain", "--", package.name], cwd=package.parent,
+                                    capture_output=True, text=True, timeout=10)
+            out["dirty"] = bool(status.stdout.strip()) if status.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return out
+
+
+def _flat(value, prefix: str = "") -> dict:
+    """{dotted path: leaf} of nested dicts (lists are leaves)."""
+    if isinstance(value, dict):
+        out = {}
+        for key in sorted(value, key=str):
+            out |= _flat(value[key], f"{prefix}.{key}" if prefix else str(key))
+        return out
+    return {prefix: value}
+
+
+def _canonical(value):
+    import json
+
+    return json.loads(json.dumps(value, sort_keys=True, default=str))
+
+
+def protocol_digest(protocol: dict) -> str:
+    """sha256 of a protocol's canonical JSON without its volatile fields (PROTOCOL_VOLATILE)."""
+    import hashlib
+    import json
+
+    flat = {k: v for k, v in _flat(_canonical(protocol)).items() if k not in PROTOCOL_VOLATILE}
+    return hashlib.sha256(json.dumps(flat, sort_keys=True).encode()).hexdigest()
+
+
+def protocol_differences(saved: dict, now: dict) -> list[dict]:
+    """Every field that differs between two protocols: [{"path", "launch", "now"}] (volatile fields left out)."""
+    a, b = _flat(_canonical(saved)), _flat(_canonical(now))
+    return [{"path": k, "launch": a.get(k), "now": b.get(k)} for k in sorted(set(a) | set(b))
+            if k not in PROTOCOL_VOLATILE and a.get(k) != b.get(k)]
+
+
 def track_names(tracks: dict) -> list[str]:
     """The track definitions of a [tracks] table (sub-tables with an `authors` list)."""
     return [name for name, spec in tracks.items() if isinstance(spec, dict) and "authors" in spec]
