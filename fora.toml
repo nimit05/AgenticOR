@@ -71,10 +71,12 @@ sealed = true          # the sealed C2 stress set joins the full comparison as a
 
 [registry]
 # The shared solver registry (fora/registry.py): immutable records per problem, specification, checker,
-# environment and SHA-256, and submission eligibility (incumbent, eligible, suspended). The environment variable
-# FORA_REGISTRY overrides this path; a relative path is resolved against the worktree root. Point every worktree
-# at the same folder to share one registry. Submissions are built from it: python -m fora.submission build.
-path = "state/registry"
+# environment and SHA-256, and submission eligibility (incumbent, eligible, suspended, fallback). Default: the
+# folder `registry` beside this worktree ("../registry", resolved against the worktree root), so every worktree
+# checked out under the same parent folder shares one registry with no setting. `path` (absolute, or relative to
+# the worktree root) or the environment variable FORA_REGISTRY overrides it. Submissions are built from it:
+# python -m fora.submission build.
+# path = "../registry"
 
 [plateau]
 # Unused A3 budget (fora/plateau.py): restart from the best with a new seed, restart on harder TRAIN cases

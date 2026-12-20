@@ -11,6 +11,7 @@ import stat
 import tempfile
 import unittest
 from dataclasses import replace
+from unittest import mock
 from pathlib import Path
 
 from fora import config, coordinator, registry, release, submission
@@ -65,6 +66,25 @@ class RegistryTests(unittest.TestCase):
         os.environ[registry.ENV_VAR] = str(self.root / "from-env")
         self.addCleanup(os.environ.pop, registry.ENV_VAR, None)
         self.assertEqual(registry.location(self.settings), self.root / "from-env")
+
+    def test_default_is_the_registry_beside_the_worktree_shared_by_sibling_worktrees(self):
+        """Decision 5: with no setting, every worktree under the same parent folder resolves <parent>/registry."""
+        self.assertFalse(Path(registry.SHARED_DEFAULT).is_absolute())  # never a hard-coded user path
+        parent = self.root / "frontierOR"
+        one, two = settings_at(parent / "AgenticOR-five"), settings_at(parent / "AgenticOR-five-mod-d")
+        for settings in (one, two):
+            settings.extra["sections"]["registry"] = {}  # no [registry] path: the code default applies
+        with mock.patch.object(registry, "DEFAULT_PATH", registry.SHARED_DEFAULT):
+            self.assertEqual(registry.location(one), parent / "registry")
+            self.assertEqual(registry.location(two), parent / "registry")
+            # a record saved through one worktree is seen through its sibling
+            registry.save_record(one, self.key, b"print('shared')\n", info={"origin": "A2"})
+            self.assertIsNotNone(registry.record(two, self.key, registry.sha256(b"print('shared')\n")))
+            os.environ[registry.ENV_VAR] = "scratch-registry"  # the override, relative to the worktree root
+            self.addCleanup(os.environ.pop, registry.ENV_VAR, None)
+            self.assertEqual(registry.location(two), parent / "AgenticOR-five-mod-d" / "scratch-registry")
+            os.environ[registry.ENV_VAR] = str(self.root / "absolute")
+            self.assertEqual(registry.location(one), self.root / "absolute")
 
     def test_records_are_immutable_and_keyed_by_spec_checker_environment_and_hash(self):
         entry = registry.save_record(self.settings, self.key, b"print(1)\n", info={"origin": "A2"},

@@ -131,9 +131,11 @@ starter/.venv/bin/python -m fora.release verify hoffman1993 --repair --run   # p
 starter/.venv/bin/python -m fora.release adopt hoffman1993 runs/hoffman1993/<id>/release/solve.py --run-dir runs/hoffman1993/<id>
 ```
 
-The shared registry (`fora/registry.py`) decides submission eligibility across worktrees: set
-`FORA_REGISTRY=/path/to/registry` (or `[registry] path`) in every worktree. A hash with a confirmed feasibility
-failure is suspended for good. Submission packages are built from it and never uploaded by fora:
+The shared registry (`fora/registry.py`) decides submission eligibility across worktrees. By default it is the
+folder `registry` beside the worktree (`../registry`, resolved against the worktree root), so every worktree checked
+out under the same parent folder shares it with no setting; `FORA_REGISTRY=/path/to/registry` (or `[registry] path`)
+overrides it. A hash with a confirmed feasibility failure is suspended for good. Submission packages are built from it
+and never uploaded by fora:
 
 ```sh
 starter/.venv/bin/python -m fora.registry import-ledger state/releases --runs runs   # migrate a worktree's ledger

@@ -1,9 +1,11 @@
 """The shared solver registry (amendment section 5): release history and submission eligibility, kept apart,
 in one place shared by every worktree. Standard library only.
 
-Location: the environment variable FORA_REGISTRY, else fora.toml [registry] path; a relative path is resolved
-against the worktree root (default "state/registry", per worktree). Point every worktree at the same folder to
-share it, e.g. `export FORA_REGISTRY=/Users/<you>/frontierOR/registry`.
+Location: the environment variable FORA_REGISTRY, else fora.toml [registry] path, else DEFAULT_PATH ("../registry");
+a relative path is resolved against the worktree root. The default is therefore the folder `registry` BESIDE the
+worktree: every worktree checked out as a sibling under the same parent folder (frontierOR/AgenticOR-five,
+frontierOR/AgenticOR-five-mod-d, ...) shares <parent>/registry without any setting. FORA_REGISTRY (absolute, or
+relative to the worktree root) overrides it, e.g. for a scratch registry.
 
 Records are keyed by problem, specification version (statement, schemas, direction, limits), checker version
 (the published checker's bytes), execution-environment digest (the official image description) and the solver's
@@ -56,7 +58,8 @@ from contextlib import contextmanager
 from pathlib import Path
 
 ENV_VAR = "FORA_REGISTRY"
-DEFAULT_PATH = "state/registry"
+SHARED_DEFAULT = "../registry"  # <parent of the worktree>/registry: shared by sibling worktrees
+DEFAULT_PATH = SHARED_DEFAULT  # the test suite sets this to "state/registry" (a registry per temporary root)
 ELIGIBILITY = "eligibility.json"
 HISTORY = "history.jsonl"
 PACKAGES = "packages.json"
@@ -86,13 +89,15 @@ def _digest(obj) -> str:
 
 
 def location(settings) -> Path:
-    """The registry folder: $FORA_REGISTRY, else fora.toml [registry] path (relative to the worktree root)."""
+    """The registry folder: $FORA_REGISTRY, else fora.toml [registry] path, else DEFAULT_PATH; a relative path is
+    resolved against the worktree root (settings.root) and normalised, so the default "../registry" is the folder
+    beside the worktree, shared by every sibling worktree."""
     raw = os.environ.get(ENV_VAR) or ""
     if not raw:
         sections = ((getattr(settings, "extra", None) or {}).get("sections") or {})
         raw = str((sections.get("registry") or {}).get("path") or DEFAULT_PATH)
     path = Path(raw).expanduser()
-    return path if path.is_absolute() else Path(settings.root) / path
+    return path if path.is_absolute() else Path(os.path.normpath(Path(settings.root) / path))
 
 
 def spec_digest(problem) -> str:
