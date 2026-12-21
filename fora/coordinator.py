@@ -1680,6 +1680,15 @@ class _Run:
         data = Path(path).read_bytes()
         return data.decode() if releases.sha256(data) == self.pin["sha256"] else None
 
+    def pin_suspended(self) -> bool:
+        """Whether the pinned incumbent is suspended: at its qualification (pin.json) or in the registry now."""
+        if self.pin.get("suspended"):
+            return True
+        try:
+            return self.pin.get("sha256") in registry.view(self.ctx.settings, self.key)["suspended"]
+        except Exception:  # noqa: BLE001 - an unreadable registry: the pin as recorded
+            return False
+
     def paired_parents(self) -> dict:
         """The track's two starting points: {"incumbent": {...}, "fresh": {...}}, each with "parent" (a Candidate or
         None) and "why". The incumbent copy is the pin's editable source when its assembly reproduces the pinned bytes
@@ -1698,6 +1707,10 @@ class _Run:
         pin = self.pin
         if not pin.get("sha256"):
             inc["why"] = pin.get("why") or "no eligible incumbent in the registry: fresh development only (a first run)"
+            return lines
+        if self.pin_suspended():  # issue 13: the starting points the budget planned (fora.paired.starting_points)
+            inc["why"] = (f"the pinned incumbent {pin['sha256'][:12]} is suspended (a confirmed failure): its copy is "
+                          "not developed and it is no control; fresh development only")
             return lines
         pinned = self.pinned_source()
         if pinned is None:

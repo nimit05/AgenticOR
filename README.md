@@ -191,9 +191,15 @@ until A5's tests are corrected (`[paired] audit = "hold"`, the default). Both tr
 froze before search; C5 runs on the one winner; the registry publishes it (record:
 `runs/<slug>/<run id>/final/paired.json`; details in
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#paired-runs-amendment-p14-forapairedpy)). The evaluation protocol is
-frozen at launch (`protocol.json`): finalize uses it even when `fora.toml` or `--set` changed since (the differences
-are reported), and holds with a difference report when the code changed. The reserve covers every eligible
-historical version too; a final step short of time drops contenders by the rule declared in `budget.json`, or holds:
+frozen at launch (`protocol.json`, binding the specification, checker and environment): finalize uses it even when
+`fora.toml` or `--set` changed since (the differences are reported), and holds before anything opens when the code,
+the checker or the environment changed, or when the protocol the launch recorded is missing, malformed or rewritten
+(issue 14). The budget is planned before dispatch
+(issue 13): it counts each track's real starting points and an eligible control only, keeps `[paired] dev_min_minutes`
+(default 60) for the tracks and the `[fallback]` reserve when nothing is eligible, and admits historical versions by a
+deterministic rotation (the rest deferred in the registry's `deferred.json`, taken first next run); when even the
+minimum plan cannot fit, the budget holds and no track starts (the guaranteed chain keeps a solver). A final step short
+of time drops contenders by the rule declared in `budget.json`, or holds:
 
 ```sh
 starter/.venv/bin/python -m fora.run --paired hoffman1993                 # pin, budget, both tracks, finalize

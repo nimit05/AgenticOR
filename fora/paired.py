@@ -10,9 +10,11 @@ one winner (fora.coordinator._Run.release).
 
 1. Freeze at run start (prepare; fora.run --paired at launch): the evaluation protocol (protocol.json, read-only: the
    resolved selection weights, thresholds, minimum case counts, repeat schedule and retries, the suite minimums and
-   draw knobs, the reviewer and audit settings, the resource limits, the problem's specification and the code
-   revision, with its digest, fora.config.protocol_digest; finalize uses it, or holds with a difference report when
-   the code or the problem changed), the experiment (the pinned model pair, fora.toml [paired]: Opus authors track
+   draw knobs, the reviewer and audit settings, the resource limits, the problem's registry key (specification,
+   checker, environment) and the code revision, with its digest, fora.config.protocol_digest, also in budget.json;
+   finalize authenticates it against that launch record (load_protocol: a lost, malformed or rewritten protocol
+   holds, issue 14) and uses it, or holds with a difference report when the code or the problem's key changed), the
+   experiment (the pinned model pair, fora.toml [paired]: Opus authors track
    opus-author and is A5 of gpt-author; one GPT model, pinned, authors gpt-author and is A5 of opus-author; no fallback
    list), the problem's ONE declared budget (budget.json), and the registry's eligible incumbent (pin.json): its exact
    bytes copied read-only to pinned/solve.py with their SHA-256 and the registry token; its recovery (the recorded
@@ -25,7 +27,13 @@ one winner (fora.coordinator._Run.release).
    starting points; before any search, the time of the common comparison (every possible contender: two nominees per
    track, the control and every distinct eligible historical version of the registry, on the scored suites and gates
    with the registry's required regressions, the repeats and retries) and of C5 with Docker replay is reserved
-   (`final_minutes` at least), and the rule that reduces the shortlist when time runs short is declared. The tracks get
+   (`final_minutes` at least), and the rule that reduces the shortlist when time runs short is declared. Issue 13: the
+   plan (plan_budget) counts only what can run (each track's real starting points, an ELIGIBLE control: never a
+   suspended pin), keeps the [fallback] reserve apart when there is no eligible control and protects [paired]
+   dev_min_minutes for the tracks: the historical batch is reduced first by a deterministic rotation (the rest deferred,
+   recorded in the registry's deferred.json and taken first next time), then the reserved nominee slots down to one per
+   track; when even that cannot fit the budget HOLDS ("hold"): no track starts, the eligible incumbent stays, and with
+   none the guaranteed chain designates a solver at finalize (held_budget). The tracks get
    the rest as an absolute deadline ([run] deadline_at); each track splits its window, A3/A4 iterations and calls
    between its starting points, a line's unused share passing to the next (recorded per line). The clock starts when
    the problem's work starts: fora.run --paired pins every problem at launch, but declares a problem's budget only
@@ -192,20 +200,26 @@ def pin_incumbent(settings, problem, run_dir: Path, *, python: str, log=print, q
 # ------------------------------------------------------------------------------------------- protocol
 
 
+PROTOCOL_VERSION = 2  # 2: the problem section binds the whole registry key (specification, checker, environment)
+PROTOCOL_VERSIONS = (PROTOCOL_VERSION,)  # the versions finalize can authenticate (issue 14); any other holds
+
+
 def resolved_protocol(settings, problem, *, code: dict | None = None) -> dict:
     """The evaluation protocol a paired run is judged by (issue 14), resolved from the settings with every default
     filled in: the selection policy (weights, thresholds, minimum case counts, repeat schedule, retries, screen), the
     suite minimums and the knobs of fresh draws, the reviewer and audit settings, the resource limits, the release
-    settings, the problem's specification and the code revision (fora.config.code_revision)."""
+    settings, the problem's registry key (specification, checker and environment digests, fora.registry.key_of) and
+    the code revision (fora.config.code_revision)."""
     from dataclasses import asdict
 
+    key = registry.key_of(problem, settings)
     policy = selection.Policy.from_settings(settings)
     data = settings.data or {}
     found = data.get("suites") or {}
     cfg, tcfg = settings.paired, settings.tracks
     experiment = config.paired_experiment(cfg)
     return {
-        "version": 1,
+        "version": PROTOCOL_VERSION,
         "selection": asdict(policy),
         "suites": {"validation_min": int(found.get("validation_min", suites.MINIMUM[VALIDATION])),
                    "adversarial_min": int(found.get("adversarial_min", suites.MINIMUM[ADV_VALIDATION])),
@@ -225,7 +239,8 @@ def resolved_protocol(settings, problem, *, code: dict | None = None) -> dict:
                    "host_sleep_s": engine.HOST_SLEEP_S, "host_sleep_reruns": engine.HOST_SLEEP_RERUNS},
         "release": {"post_check": str(selection.section(settings, "release").get("post_check", "public")),
                     "fallback_reserve_minutes": float(selection.section(settings, "fallback").get("reserve_minutes", 10))},
-        "problem": {"slug": problem.slug, "specification": registry.spec_digest(problem)},
+        "problem": {"slug": problem.slug, "specification": key["spec"], "checker": key["checker"],
+                    "environment": key["env"], "key_id": registry.key_id(key)},
         "code": dict(code) if code is not None else config.code_revision(),
     }
 
@@ -263,25 +278,71 @@ def freeze_protocol(settings, problem, run_dir: Path, *, sets: list[str] | None 
     return protocol
 
 
-def apply_protocol(saved: dict | None, overrides: dict, problem, root) -> tuple[dict, dict]:
+def load_protocol(run_dir: Path, budget: dict) -> tuple[dict | None, list[str]]:
+    """The protocol frozen at launch, authenticated against the launch record (issue 14): (saved, problems), problems
+    non-empty -> finalize holds before anything opens. When budget.json (read first) records a protocol digest,
+    protocol.json must be readable, a JSON object of a version this code reads (PROTOCOL_VERSIONS), and its
+    recomputed digest must equal both its own recorded digest and the launch record's. (None, []) only for a run
+    demonstrably prepared before freezing existed: no digest in its launch record and no protocol file."""
+    path = Path(run_dir) / PROTOCOL
+    launch = budget.get("protocol_digest")
+    if not launch:
+        if path.exists():
+            return None, [f"{PROTOCOL} exists but the launch record (budget.json) names no protocol digest: it cannot "
+                          "be authenticated"]
+        return None, []
+    if not path.is_file():
+        return None, [f"{PROTOCOL} is missing although the launch record names protocol {str(launch)[:12]}"]
+    try:
+        saved = json.loads(path.read_text())
+    except (OSError, ValueError) as error:
+        return None, [f"{PROTOCOL} is unreadable or malformed ({type(error).__name__})"]
+    if not isinstance(saved, dict):
+        return None, [f"{PROTOCOL} is malformed (a JSON {type(saved).__name__}, not an object)"]
+    problems = []
+    if saved.get("version") not in PROTOCOL_VERSIONS:
+        problems.append(f"{PROTOCOL} has version {saved.get('version')!r}; this code authenticates "
+                        f"{list(PROTOCOL_VERSIONS)} only")
+    recomputed = config.protocol_digest(saved)
+    if saved.get("digest") != recomputed:
+        problems.append(f"{PROTOCOL} changed after it was frozen: its recorded digest {str(saved.get('digest'))[:12]} "
+                        f"does not match its content ({recomputed[:12]})")
+    if recomputed != launch:
+        problems.append(f"{PROTOCOL} is not the protocol frozen at launch: its content digest {recomputed[:12]} differs "
+                        f"from the launch record's {str(launch)[:12]}")
+    return saved, problems
+
+
+def apply_protocol(saved: dict | None, overrides: dict, problem, root, *,
+                   integrity: list[str] | None = None) -> tuple[dict, dict]:
     """(overrides, report) for finalize: the saved protocol's settings laid over `overrides` (the finalize process's
     own --set items), and the difference report: every field changed since launch ("differences", reproduced from
     the saved protocol), and what the saved protocol cannot restore ("unrestorable": the code revision, the problem's
-    specification or limits, a setting no override reaches): then "held"."""
+    registry key (specification, checker, environment) or limits, a setting no override reaches): then "held".
+    `integrity` (load_protocol's problems: a protocol the launch recorded is missing, malformed, of an unknown version
+    or rewritten) holds too, with nothing applied (issue 14)."""
     from fora import tracks
 
     code = config.code_revision()
     now = resolved_protocol(tracks._load(overrides, None, root), problem, code=code)
+    if integrity:
+        return overrides, {"frozen": True, "held": True, "integrity": list(integrity),
+                           "digest": (saved or {}).get("digest"), "digest_now": config.protocol_digest(now),
+                           "differences": config.protocol_differences(saved, now) if saved else [],
+                           "applied": "nothing: the protocol frozen at launch cannot be authenticated",
+                           "unrestorable": [], "code": {"launch": (saved or {}).get("code"), "now": code}}
     if not saved:
-        return overrides, {"frozen": False, "held": False, "digest_now": config.protocol_digest(now),
-                           "why": "no protocol.json (a run prepared before protocol freezing): the current settings apply"}
+        return overrides, {"frozen": False, "held": False, "integrity": [], "digest_now": config.protocol_digest(now),
+                           "why": "no protocol digest in the launch record and no protocol.json (a run prepared before "
+                                  "protocol freezing): the current settings apply"}
     merged = {section: dict(values) for section, values in overrides.items()}
     for section, values in protocol_overrides(saved).items():
         merged[section] = {**merged.get(section, {}), **values}
     effective = resolved_protocol(tracks._load(merged, None, root), problem, code=code)
     changed = config.protocol_differences(saved, now)
     left = config.protocol_differences(saved, effective)
-    return merged, {"frozen": True, "digest": saved.get("digest"), "digest_now": config.protocol_digest(now),
+    return merged, {"frozen": True, "integrity": [], "digest": saved.get("digest"),
+                    "digest_now": config.protocol_digest(now),
                     "digest_used": config.protocol_digest(effective), "differences": changed,
                     "applied": "saved protocol" if changed else "unchanged", "unrestorable": left, "held": bool(left),
                     "code": {"launch": saved.get("code"), "now": code}}
@@ -305,7 +366,9 @@ REDUCTION_RULE = (
     "the most recently imported first, then the qualified and eligible historical versions, the longest-eligible "
     "first; the control never; when the control and one challenger still do not fit, the comparison is held (its "
     "suites stay unopened for the next comparison). The guaranteed fallback chain is separate: with no eligible "
-    "incumbent its own [fallback] reserve_minutes is kept out of the comparison's time")
+    "incumbent its own [fallback] reserve_minutes is kept out of the comparison's time. The historical versions are "
+    "only those of the batch the budget plan admitted before dispatch (issue 13: budget.json plan.historical, the "
+    "rotation); every other one is deferred unrun and carried forward")
 
 
 def _cap(value, count: int) -> int:
@@ -386,9 +449,161 @@ def final_need(labels: list[str], *, seconds: dict, settings, problem, cases: in
     return sum(parts.values()) + c5["native_s"] + c5["docker_s"] + REVIEW_S
 
 
+DEV_MIN_MINUTES = 60.0  # [paired] dev_min_minutes: the tracks' window the plan protects (issue 13)
+DEFERRED = "deferred.json"  # <registry>/<slug>/<key id>/deferred.json: historical hashes left out, carried forward
+ROTATION = ("the registry's historical versions (eligible, qualified and archived ones awaiting qualification, each once) "
+            "are taken least recently compared first: never compared before compared, the longest-deferred first among "
+            "those never compared, ties by SHA-256 (deferred.json in the key's registry folder keeps the comparison and "
+            "deferral serials); the first ones that fit join this run's comparison, the rest are deferred, recorded and "
+            "taken first by the next run")
+
+
+def deferred_record(settings, key: dict) -> dict:
+    """The key's rotation record (issue 13), <registry>/<slug>/<key id>/deferred.json:
+    {"version": 1, "problem", "key_id", "serial", "updated",
+     "deferred": [{"sha256", "reason", "run" ("<slug>/<run id>"), "time", "since", "serial", "first_serial"}],
+     "compared": {"<sha256>": {"run", "time", "serial"}}}
+    "deferred": the hashes waiting for a comparison, the longest-waiting first ("since"/"first_serial": the first
+    deferral; "reason", "run", "time": the latest). "compared": the last common comparison that measured each hash.
+    Times are Unix seconds; serials order events without relying on the clock. Empty when there is none."""
+    data = registry._read_json(registry.home(settings, key) / DEFERRED, {})
+    return data if isinstance(data, dict) else {}
+
+
+def rotation_order(record: dict, hashes: list[str]) -> list[str]:
+    """`hashes` in rotation order (ROTATION): least recently compared first; among those never compared, the
+    longest-deferred first; ties by SHA-256. Deterministic for a given record."""
+    compared = record.get("compared") or {}
+    waiting = {e.get("sha256"): e for e in record.get("deferred") or [] if isinstance(e, dict)}
+
+    def order(sha: str) -> tuple:
+        done = compared.get(sha) or {}
+        since = waiting.get(sha) or {}
+        return (int(done.get("serial") or 0), int(since.get("first_serial") or since.get("serial") or 10 ** 12), sha)
+
+    return sorted(dict.fromkeys(hashes), key=order)
+
+
+def note_rotation(settings, key: dict, *, run: str, compared=(), deferred: dict | None = None,
+                  current: list[str] | None = None) -> dict:
+    """Update the key's deferred.json under the key's lock (fora.registry.locked; never an eligibility change, so no
+    token change): `compared` hashes get this comparison's stamp and leave the deferred list; `deferred` ({sha: reason})
+    are added or updated (the first deferral kept as "since"); with `current` (every historical hash a plan saw), an
+    entry no longer among them leaves the list (published, suspended or gone). Returns the record."""
+    folder = registry.home(settings, key)
+    with registry.locked(settings, key):
+        data = deferred_record(settings, key)
+        serial = int(data.get("serial") or 0)
+        waiting = {e["sha256"]: e for e in data.get("deferred") or [] if isinstance(e, dict) and e.get("sha256")}
+        done = dict(data.get("compared") or {})
+        now = _now()
+        for sha in compared:
+            serial += 1
+            done[sha] = {"run": run, "time": now, "serial": serial}
+            waiting.pop(sha, None)
+        for sha, reason in (deferred or {}).items():
+            serial += 1
+            before = waiting.get(sha) or {}
+            waiting[sha] = {"sha256": sha, "reason": str(reason), "run": run, "time": now,
+                            "since": before.get("since") or now, "first_serial": before.get("first_serial") or serial,
+                            "serial": serial}
+        if current is not None:
+            waiting = {sha: e for sha, e in waiting.items() if sha in set(current)}
+        data = {"version": 1, "problem": key["problem"], "key_id": registry.key_id(key), "serial": serial,
+                "updated": now, "rotation": ROTATION,
+                "deferred": sorted(waiting.values(), key=lambda e: (int(e.get("first_serial") or 0), e["sha256"])),
+                "compared": done}
+        registry._write_json(folder / DEFERRED, data)
+    return data
+
+
+DEFER_UNPLANNED = "not in this run's historical batch (the budget plan's rotation): never run here, taken first next time"
+
+
+def rotate_after(settings, key: dict, run: str, historical: dict, contenders: list[str], *, ran: bool,
+                 reductions: list[dict], unplanned: dict) -> dict:
+    """After the time check of the common comparison (issue 13): the historical versions that run are stamped as
+    compared (they move to the back of the rotation); those left out (not in the plan's batch, dropped by the declared
+    time rule, or every one when the comparison holds for time) are deferred and carried forward. Never fatal."""
+    compared = [historical[n]["sha256"] for n in contenders if n in historical] if ran else []
+    deferred = dict(unplanned)
+    for row in reductions:
+        if row.get("dropped") in historical:
+            deferred[historical[row["dropped"]]["sha256"]] = "dropped by the declared time rule before validation opened"
+    if not ran:
+        deferred |= {historical[n]["sha256"]: "the comparison held for time: nothing ran" for n in contenders
+                     if n in historical}
+    out = {"compared": compared, "deferred": [{"sha256": sha, "reason": why} for sha, why in deferred.items()]}
+    if compared or deferred:
+        try:
+            note_rotation(settings, key, run=run, compared=compared, deferred=deferred)
+        except Exception as error:  # noqa: BLE001 - the record is advisory; the comparison stands
+            out["error"] = f"{type(error).__name__}: {error}"
+    return out
+
+
+def starting_points(settings, pin: dict, suspended: dict | None = None) -> dict:
+    """What a paired run can actually develop and compare (issue 13), fixed before dispatch: each track's starting
+    points ("lines") and whether the pin is an ELIGIBLE control. No incumbent, or a suspended pin (in pin.json or in the
+    registry now): the fresh start only, no control (the guaranteed chain's reserve applies). An editable pin: its copy
+    and the fresh start, the pinned bytes as the control. A pin without editable source: a replay control only when it
+    qualified; its line exists only through A2's migration into a NEW candidate ([paired] migrate)."""
+    sha = pin.get("sha256")
+    if not sha:
+        return {"lines": ["fresh"], "control": 0, "why": pin.get("why") or "no eligible incumbent: the fresh start only"}
+    if pin.get("suspended") or sha in (suspended or {}):
+        return {"lines": ["fresh"], "control": 0,
+                "why": f"the pinned incumbent {sha[:12]} is suspended (a confirmed failure): no control and no copy to "
+                       "develop; the fresh start only"}
+    if pin.get("editable"):
+        return {"lines": list(LINES), "control": 1,
+                "why": f"the pinned incumbent {sha[:12]} is the control; its editable copy and the fresh start are developed"}
+    control = 1 if pin.get("qualified") else 0
+    migrate = bool(settings.paired.get("migrate", True))
+    return {"lines": list(LINES) if migrate else ["fresh"], "control": control,
+            "why": (f"the pinned incumbent {sha[:12]} has no editable source: "
+                    + ("a qualified replay control" if control else "not qualified as a replay control (no control)")
+                    + ("; A2 may migrate it into a new candidate (a second starting point)" if migrate
+                       else "; migration off: the fresh start only"))}
+
+
+def plan_budget(total: float, *, tracks: list[str], lines: list[str], control: int, historical: list[str],
+                estimate, final_s: float, dev_min_s: float, fallback_s: float) -> dict:
+    """The plan fixed before dispatch (issue 13): the largest comparison whose reserve leaves both tracks at least
+    `dev_min_s` (and a positive window), with `fallback_s` (the guaranteed chain's [fallback] reserve, when there is no
+    eligible control) kept apart. Reduced in this order: the historical batch (in `historical`'s rotation order, the
+    first ones kept), then the reserved nominee slots down to one per author track; the control is never dropped.
+    `estimate(contenders, historical)` -> final_estimate's dict. Returns {"chosen": step or None, "steps": [...],
+    "minimum": the smallest step}."""
+    steps: list[dict] = []
+    full = len(tracks) * len(lines)
+    floor = len(tracks)  # one nominee per author track: both tracks keep a place in the comparison
+
+    def step(nominees: int, batch: int) -> dict:
+        found = estimate(nominees + control + batch, batch)
+        comparison = max(final_s, float(found["seconds"]))
+        reserve = comparison + fallback_s
+        window = total - reserve
+        row = {"contenders": nominees + control + batch, "nominees": nominees, "control": control, "historical": batch,
+               "comparison_s": round(comparison, 1), "reserve_s": round(reserve, 1), "window_s": round(window, 1),
+               "fits": window > 0 and window >= dev_min_s, "estimate": found}
+        steps.append(row)
+        return row
+
+    sizes = [(full, k) for k in range(len(historical), -1, -1)] + [(n, 0) for n in range(full - 1, floor - 1, -1)]
+    for nominees, batch in sizes:
+        row = step(nominees, batch)
+        if row["fits"]:
+            return {"chosen": row, "steps": steps, "minimum": steps[-1]}
+    return {"chosen": None, "steps": steps, "minimum": steps[-1]}
+
+
 def declare_budget(settings, problem, pin: dict, run_dir: Path, *, started: float | None = None) -> dict:
-    """The problem's ONE declared budget for both tracks and both starting points (module docstring, step 2).
-    Writes budget.json (read-only) and returns it."""
+    """The problem's ONE declared budget for both tracks and both starting points (module docstring, step 2), planned
+    before dispatch (issue 13, plan_budget): the starting points and the eligible control counted as they will run, the
+    development minimum and the fallback reserve protected, the historical batch reduced by the rotation (the rest
+    deferred and carried forward in the registry's deferred.json), or an explicit budget HOLD ("hold"): no track
+    starts. Writes budget.json (read-only) and returns it."""
     cfg = settings.paired
     started = time.time() if started is None else started
     total = 60.0 * float(cfg.get("compute_minutes", 200))
@@ -399,45 +614,103 @@ def declare_budget(settings, problem, pin: dict, run_dir: Path, *, started: floa
     if values:
         measured = max(values)
     names = track_names(settings)
+    key, rotation, view = None, {}, {}
     try:  # every distinct historical version that may join the common comparison: its time is reserved too
         key = registry.key_of(problem, settings)  # eligible, qualified and awaiting archived ones, each once (issue 03)
+        view = registry.view(settings, key)
         historical = [sha for sha, _ in registry.contenders(settings, key, exclude={pin.get("sha256")}, awaiting=True)]
-        regressions = int(registry.view(settings, key).get("regression") or 0)
+        regressions = int(view.get("regression") or 0)
+        rotation = deferred_record(settings, key)
     except Exception:  # noqa: BLE001 - no readable registry: nothing historical to reserve for
         historical, regressions = [], 0
-    nominees = 2 * len(names)
-    contenders = nominees + (1 if pin.get("sha256") else 0) + len(historical)
-    estimate = final_estimate(settings, problem, contenders=contenders, measured=measured, regressions=regressions,
-                              historical=len(historical))
-    reserve = max(60.0 * float(cfg.get("final_minutes", 20)), estimate["seconds"])
-    window = total - reserve
+    historical = rotation_order(rotation, historical)
+    start = starting_points(settings, pin, view.get("suspended"))
+    fallback_s = 0.0 if start["control"] else 60.0 * float(selection.section(settings, "fallback").get("reserve_minutes", 10))
+    dev_min_s = 60.0 * float(cfg.get("dev_min_minutes", DEV_MIN_MINUTES))
+
+    def estimate(contenders: int, batch: int) -> dict:
+        return final_estimate(settings, problem, contenders=contenders, measured=measured, regressions=regressions,
+                              historical=batch)
+
+    plan = plan_budget(total, tracks=names, lines=start["lines"], control=start["control"], historical=historical,
+                       estimate=estimate, final_s=60.0 * float(cfg.get("final_minutes", 20)), dev_min_s=dev_min_s,
+                       fallback_s=fallback_s)
+    chosen = plan["chosen"]
+    run_key = f"{problem.slug}/{Path(run_dir).name}"
+    hold = None
+    if chosen is None:
+        minimum = plan["minimum"]
+        hold = {"why": f"even the minimum plan ({minimum['contenders']} contender(s): the control and one nominee per "
+                       f"author track, no historical version) leaves {minimum['window_s'] / 60:.1f} min for the tracks, "
+                       f"below the development minimum of {dev_min_s / 60:.1f} min ([paired] dev_min_minutes) out of "
+                       f"{total / 60:.0f} min with {minimum['comparison_s']:.0f} s for the comparison and C5"
+                       + (f" and {fallback_s:.0f} s for the guaranteed chain" if fallback_s else ""),
+                "minimum_plan": {k: minimum[k] for k in ("contenders", "nominees", "control", "historical",
+                                                         "reserve_s", "window_s")},
+                "dev_min_s": dev_min_s, "eligible_incumbent": bool(view.get("incumbent")),
+                "fallback": "no track starts; the eligible incumbent stays" if view.get("incumbent") else
+                            "no track starts; the guaranteed chain designates the best available solver at finalize "
+                            "(decision 3)"}
+        used = minimum
+        batch: list[str] = []
+        reserve, window = total, 0.0
+    else:
+        used = chosen
+        batch = historical[:chosen["historical"]]
+        reserve, window = chosen["reserve_s"], chosen["window_s"]
+    left_out = {sha: ("the budget held: no comparison in this run" if hold else
+                      f"rotation: the plan admitted {len(batch)} of {len(historical)} historical version(s) to keep "
+                      f"{dev_min_s / 60:.0f} min of development") for sha in historical if sha not in batch}
     share = float(cfg.get("calls_per_track", 1.0))
     calls = {role: int(round(share * int(n))) for role, n in (settings.budget.get("calls") or {}).items()}
+    contenders = used["nominees"] + used["control"] + len(batch)
     budget = {"declared": _now(), "problem": problem.slug, "experiment": pin["experiment"]["id"],
               "compute_minutes": total / 60.0, "deadline": round(started + total, 3),
               "tracks_deadline": round(started + window, 3), "reserve_s": round(reserve, 1),
-              "reserve_rule": "max(final_minutes, estimate of the common comparison of every possible contender (the "
-                              "nominees, the control and the registry's eligible historical versions) with the required "
-                              "regressions, its repeats and retries, and C5 with Docker replay), fixed before any search",
-              "contenders": {"nominees": nominees, "control": 1 if pin.get("sha256") else 0,
-                             "historical": len(historical), "historical_hashes": historical, "total": contenders},
+              "reserve_rule": "max(final_minutes, estimate of the common comparison of the planned contenders (the "
+                              "reserved nominees, the eligible control and the admitted historical versions) with the "
+                              "required regressions, its repeats and retries, and C5 with Docker replay), plus the "
+                              "[fallback] reserve when there is no eligible control, fixed before any search; the tracks "
+                              "keep at least [paired] dev_min_minutes or the budget holds (issue 13)",
+              "contenders": {"nominees": used["nominees"], "control": used["control"], "historical": len(batch),
+                             "historical_hashes": batch, "total": contenders},
               "reduction_rule": REDUCTION_RULE,
+              "plan": {"dev_min_s": dev_min_s, "fallback_reserve_s": fallback_s,
+                       "final_min_s": 60.0 * float(cfg.get("final_minutes", 20)),
+                       "control": {"count": start["control"], "why": start["why"]}, "lines": start["lines"],
+                       "nominee_lines": len(names) * len(start["lines"]), "historical": batch,
+                       "historical_available": len(historical), "rotation": ROTATION,
+                       "deferred": [{"sha256": sha, "reason": why} for sha, why in left_out.items()],
+                       "steps": [{k: v for k, v in row.items() if k != "estimate"} for row in plan["steps"]],
+                       "order": "historical versions first (rotation), then nominee slots down to one per author track; "
+                                "never the control"},
+              "hold": hold,
               "protocol_digest": (_read(Path(run_dir) / PROTOCOL, {}) or {}).get("digest"),
-              "estimate": estimate, "incumbent_public_seconds": measured,
-              "tracks": {n: {"window_s": round(window, 1), "calls": calls, "starting_points": list(LINES)
-                             if pin.get("sha256") else ["fresh"]} for n in names},
+              "estimate": used["estimate"], "incumbent_public_seconds": measured,
+              "tracks": {n: {"window_s": round(window, 1), "calls": calls, "starting_points": list(start["lines"])}
+                         for n in names},
               "calls_total": {role: n * len(names) for role, n in calls.items()},
               "short": window < 0.4 * total,
               "per_line": "each track splits its search window, A3/A4 iterations and calls between its starting points; "
                           "a line's unused share passes to the next; A4's share moves to A3 when A4 is not applicable"}
-    _write_once(Path(run_dir) / BUDGET, json.dumps(budget, indent=2).encode())
+    _write_once(Path(run_dir) / BUDGET, json.dumps(budget, indent=2, default=str).encode())
+    if key is not None and historical:  # carried forward: the next run takes the deferred hashes first
+        try:
+            note_rotation(settings, key, run=run_key, deferred=left_out, current=historical)
+        except Exception as error:  # noqa: BLE001 - the plan stands; the record is advisory
+            budget["deferred_record_error"] = f"{type(error).__name__}: {error}"
     return budget
 
 
 def announce(budget: dict, log=print) -> None:
+    if budget.get("hold"):
+        log(f"budget: HOLD, no track starts: {budget['hold']['why']}; {budget['hold']['fallback']}")
+        return
+    deferred = len((budget.get("plan") or {}).get("deferred") or [])
     log(f"budget: {budget['compute_minutes']:.0f} min for both tracks and starting points; {budget['reserve_s']:.0f} s "
-        f"reserved for the common comparison and C5 before search; tracks end by "
-        f"{time.strftime('%H:%M:%S', time.localtime(budget['tracks_deadline']))}")
+        f"reserved for the common comparison of {budget['contenders']['total']} contender(s) and C5 before search"
+        + (f" ({deferred} historical version(s) deferred by the rotation)" if deferred else "")
+        + f"; tracks end by {time.strftime('%H:%M:%S', time.localtime(budget['tracks_deadline']))}")
 
 
 def prepare(settings, problem, run_dir: Path, *, python: str, log=print) -> tuple[dict, dict]:
@@ -591,22 +864,77 @@ def _calls_by_role(folder: Path) -> dict[str, int]:
     return out
 
 
+def held_budget(problem, run_dir: Path, pin: dict, budget: dict, *, overrides: dict, python: str, log=print,
+                root: Path | None = None) -> dict:
+    """Finalize of a run whose budget HELD at dispatch (issue 13, budget.json "hold"): no track started and nothing is
+    opened or compared; the paired record and final/state.json ("budget_hold") say why. The eligible incumbent stays;
+    with none, decision 3 applies: the guaranteed chain runs at the problem level in final/ (coordinator.rescue_phase
+    on the shared registry: a rechecked rollback, else the best available solver, else A2's feasible construction)."""
+    from fora import coordinator, tracks
+
+    folder = Path(run_dir) / FINAL
+    folder.mkdir(parents=True, exist_ok=True)
+    base = tracks._load(overrides, None, root)
+    hold = dict(budget["hold"])
+    why = f"budget hold: {hold.get('why')}"
+    try:
+        incumbent = registry.view(base, registry.key_of(problem, base))["incumbent"]
+    except Exception:  # noqa: BLE001 - unreadable registry: the chain decides
+        incumbent = None
+    kept = pin.get("version") if incumbent and incumbent == pin.get("sha256") else incumbent
+    record: dict = {"problem": problem.slug, "run": Path(run_dir).name, "time": _now(), "experiment": pin.get("experiment"),
+                    "pin": {k: pin.get(k) for k in ("sha256", "version", "editable", "loader", "qualified", "token",
+                                                    "why", "suspended")},
+                    "budget_hold": hold, "tracks": {}, "shortlist": [], "held": [], "duplicates": [], "control": None,
+                    "historical": [], "archived": [], "reductions": [], "contenders": [],
+                    "outcome": {"outcome": selection.HOLD, "winner": None, "ranking": [], "why": why, "suspend": None},
+                    "decision": {"released": None, "outcome": selection.HOLD, "kept": kept, "why": why}}
+    state = coordinator.load_state(folder) or coordinator.new_state(problem.slug, FINAL)
+    state.update(status="held", budget_hold=hold | {"time": _now()})
+    state.setdefault("history", []).append({"time": _now(), "phase": FINAL, "stage": "budget", "event": "hold",
+                                            "why": why[:600]})
+    coordinator.save_state(folder, state)
+    (folder / RECORD).write_text(json.dumps(record, indent=2, default=str))
+    log(f"paired: {why}")
+    if incumbent is None:  # decision 3: never without a solver
+        ctx = Context(run_dir=folder, settings=base, python=python, log=log, workers=int(base.run.get("workers", 2)),
+                      budget=Budget(dict(base.budget.get("calls") or {}), None))
+        try:
+            state = coordinator.rescue_phase(problem, ctx) or {}
+            chosen = state.get("fallback") or {}
+            record["fallback"] = {"status": state.get("status"), **{k: chosen.get(k) for k in ("tier", "sha256", "why")}}
+        except Exception as error:  # noqa: BLE001 - recorded; the package builder still ranks the recorded evidence
+            record["fallback"] = {"error": f"{type(error).__name__}: {error}"}
+        (folder / RECORD).write_text(json.dumps(record, indent=2, default=str))
+    return record
+
+
 def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = None, log=print,
              root: Path | None = None) -> dict:
     """The common comparison of a paired run (module docstring, step 4). Returns the record (also paired.json)."""
     from fora import coordinator, tracks
 
     run_dir = Path(run_dir)
-    overrides = coordinator.parse_sets(sets)
-    overrides.setdefault("tracks", {})["cross_reviewer"] = "opposite"
-    # Issue 14: the protocol saved at launch, never the settings as they are now (or a hold with the difference report)
-    overrides, protocol = apply_protocol(_read(run_dir / PROTOCOL, None), overrides, problem, root)
-    base = tracks._load(overrides, None, root)
-    names = track_names(base)
+    # The launch metadata first (issues 13 and 14): what the run declared at launch decides what finalize may open.
     pin = _read(run_dir / PIN, None)
     budget = _read(run_dir / BUDGET, None)
     if not pin or not budget:
         raise SystemExit(f"{run_dir}: no {PIN} / {BUDGET}: not a paired run (fora.paired prepare makes them)")
+    overrides = coordinator.parse_sets(sets)
+    overrides.setdefault("tracks", {})["cross_reviewer"] = "opposite"
+    if budget.get("hold"):  # issue 13: the budget held at dispatch: no track started, nothing is opened or compared
+        return held_budget(problem, run_dir, pin, budget, overrides=overrides, python=python, log=log, root=root)
+    # Issue 14: the protocol saved at launch, authenticated against the launch record, never the settings as they are
+    # now (or a hold with the difference report); the specification, checker and environment are those of launch.
+    saved, integrity = load_protocol(run_dir, budget)
+    overrides, protocol = apply_protocol(saved, overrides, problem, root, integrity=integrity)
+    base = tracks._load(overrides, None, root)
+    names = track_names(base)
+    launch_key, key_now = pin.get("key_id"), registry.key_id(registry.key_of(problem, base))
+    if launch_key and launch_key != key_now:  # the pin's registry key: the same key throughout, legacy runs included
+        protocol["held"] = True
+        protocol["integrity"] = [*(protocol.get("integrity") or []), f"the registry key changed since launch "
+                                 f"({launch_key} -> {key_now}): the specification, checker or environment differs"]
     folder = run_dir / FINAL
     folder.mkdir(parents=True, exist_ok=True)
     if (folder / RECORD).is_file():  # a repeated finalize keeps the earlier record
@@ -629,9 +957,11 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
     def save() -> None:
         (folder / RECORD).write_text(json.dumps(record, indent=2, default=str))
 
-    if protocol.get("held"):  # the code or the problem changed since launch: nothing is opened, nothing is decided
-        report = "; ".join(f"{d['path']}: {str(d['launch'])[:80]} -> {str(d['now'])[:80]}"
-                           for d in protocol["unrestorable"][:12])
+    if protocol.get("held"):  # the protocol is lost or rewritten, or the code or the problem's key changed since launch:
+        #                       nothing is opened, nothing is decided (issue 14)
+        report = "; ".join([*(protocol.get("integrity") or []),
+                            *(f"{d['path']}: {str(d['launch'])[:80]} -> {str(d['now'])[:80]}"
+                              for d in (protocol.get("unrestorable") or [])[:12])])
         why = f"hold: the evaluation protocol frozen at launch cannot be reproduced ({report})"
         record["outcome"] = {"outcome": selection.HOLD, "winner": None, "ranking": [], "why": why, "suspend": None}
         record["decision"] = {"released": None, "outcome": selection.HOLD, "kept": None, "why": why}
@@ -713,11 +1043,19 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
     # re-published through the registry.
     historical: dict[str, dict] = {}
     taken = {e["sha256"] for e in candidates.values()} | ({pin["sha256"]} if control else set())
+    # Issue 13: only the historical batch the budget plan admitted before dispatch runs (budget.json "plan"); every
+    # other historical hash is deferred (never run here) and carried forward in the registry's deferred.json.
+    planned = set((budget.get("plan") or {}).get("historical") or []) if budget.get("plan") else None
+    unplanned: dict[str, str] = {}
     for sha, info in registry.contenders(base, key):
         if sha in view["suspended"]:
             continue
         if sha in taken:
             record["historical"].append({"sha256": sha, "duplicate": True})
+            continue
+        if planned is not None and sha not in planned:
+            unplanned[sha] = DEFER_UNPLANNED
+            record["historical"].append({"sha256": sha, "name": f"hist/{sha[:12]}", "deferred": DEFER_UNPLANNED})
             continue
         try:
             text = registry.solver_bytes(base, key, sha).decode()
@@ -741,6 +1079,12 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
     for entry in coordinator.archived_versions(base, key, taken, prefix="arch/"):
         if entry.get("excluded"):
             record["archived"].append({k: entry.get(k) for k in ("name", "sha256", "label", "excluded")})
+            continue
+        if planned is not None and entry["sha256"] not in planned:  # issue 13: deferred, still awaiting qualification
+            unplanned[entry["sha256"]] = DEFER_UNPLANNED
+            record["historical"].append({"sha256": entry["sha256"], "name": entry["name"], "deferred": DEFER_UNPLANNED})
+            record["archived"].append({k: entry.get(k) for k in ("name", "sha256", "label")}
+                                      | {"outcome": "deferred", "why": DEFER_UNPLANNED})
             continue
         taken.add(entry["sha256"])
         historical[entry["name"]] = entry | {"public_seconds": None}
@@ -883,6 +1227,9 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
     else:
         decision = {"outcome": selection.UNRESOLVED, "winner": None, "ranking": [], "rows": {}, "why": "no contender",
                     "suspend": None, "plan": plan, "runs": {}, "profiles": {}, "blockers": {}, "incumbent_failures": []}
+    record["rotation"] = rotate_after(base, key, f"{problem.slug}/{run_dir.name}", historical, contenders,
+                                      ran=bool(contenders) and not held, reductions=record["reductions"],
+                                      unplanned=unplanned)  # issue 13: carried forward to the next run
     if decision.get("suspend") and control is not None:
         failing = [c for c in cases if c.name in decision["incumbent_failures"]]
         run.suspend_hash(pin["sha256"], "confirmed feasibility failure in the paired run's common comparison on "
@@ -1247,6 +1594,8 @@ def run_all(slugs: list[str], *, root: Path, settings, python: str, data: str | 
             exits[slug]["budget"] = -1
             return False
         announce(budget=budgets[slug], log=lambda m: runner._say(f"[{slug}] {m}"))
+        if budgets[slug].get("hold"):  # issue 13: neither track starts; finalize records it and keeps a solver
+            exits[slug]["budget"] = "hold"
         return True
 
     def step(unit, phase) -> int:
@@ -1254,6 +1603,14 @@ def run_all(slugs: list[str], *, root: Path, settings, python: str, data: str | 
         budget = budgets[slug]
         folder = runs_dir / slug / run_ids[slug]
         track_dir = folder / name
+        if budget.get("hold"):  # issue 13: both tracks start with enough time or neither starts
+            exits[slug][f"{name}:{phase}"] = "held"
+            return "held"
+        if float(budget["tracks_deadline"]) <= time.time():  # issue 13: an expired phase is never launched
+            runner._say(f"[{slug}] the {phase} phase of track {name} is not launched: the tracks' window ended "
+                        f"{time.time() - float(budget['tracks_deadline']):.0f} s ago")
+            exits[slug][f"{name}:{phase}"] = "expired"
+            return "expired"
         timeout = max(60.0, float(budget["tracks_deadline"]) - time.time()) + runner.WATCHDOG_SLACK_S
         try:
             code = runner.run_coordinator(slug, phase, root=root, run_id=f"{run_ids[slug]}/{name}", python=python,

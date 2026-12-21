@@ -236,6 +236,12 @@ tracks = { opus-author = "opus", gpt-author = "gpt" }
 compute_minutes = 200      # ONE wall-clock budget per problem: both tracks (in parallel) and both starting points
 final_minutes = 20         # at least this is reserved before search for the common comparison, its repeats and C5
                            # with Docker replay (more when the estimate from the problem's limits is larger)
+dev_min_minutes = 60       # issue 13: the tracks' development window the budget plan protects. Before dispatch the
+                           # plan counts the real starting points and the eligible control, keeps the [fallback]
+                           # reserve apart when there is no eligible control, then reduces the historical batch by a
+                           # deterministic rotation (the rest deferred, in the registry's deferred.json, taken first
+                           # next run), then the reserved nominee slots down to one per track; if even that leaves
+                           # less than this, the budget HOLDS: no track starts (the guaranteed chain keeps a solver)
 nominate_minutes = 8       # reserved in each track for its development comparisons and nominee reviews
 calls_per_track = 1.0      # each track's model calls = this x [budget] calls (one declaration for the problem)
 migrate = true             # a legacy solve.py without editable source: A2 may migrate it into a new candidate
