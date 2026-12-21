@@ -89,7 +89,7 @@ class ArchivedInThePairedComparison(unittest.TestCase):
         registry.add_regressions(h.base, self.key, [restored], why="restored from an earlier run's test kit")
         row_name = registry.regression_cases(h.base, self.key)[0].name
         sha = archive(h, "qbad")
-        h.blocked = {"qbad": {f"reg-{row_name}"}}  # infeasible on the restored case only
+        h.blocked = {"qbad": {row_name}}  # infeasible on the restored case only (issue 07: one required list, its id)
         h.values = {"qbad": 12.0, "inc-h": 11.0}  # it would win on quality; a nominee improves too
         record = h.run()
         row = row_of(record, sha)

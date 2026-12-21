@@ -33,6 +33,12 @@ SHA-256:
                                                            checker version, the published checker's verdict on
                                                            the feasible solution, the origin and `failed_by` (the
                                                            exact hashes with a recorded failure on it)
+    <registry>/<slug>/<key id>/regression-seal.json        the regression suite's SEAL (issue 07), stored apart from
+                                                           the index: count and digest of the required inputs, their
+                                                           witnesses and checker versions, one entry per canonical
+                                                           input; updated with every addition (never shrinks). A
+                                                           corrupt, truncated or removed index then HOLDS
+                                                           (regression_evidence) instead of reading as "0 required"
     <registry>/<slug>/<key id>/candidates.json             MUTABLE, under the key's lock: archived solvers
                                                            AWAITING QUALIFICATION and QUALIFIED ones (issue 03);
                                                            never eligible through import
@@ -71,6 +77,10 @@ CLI (starter/.venv/bin/python -m fora.registry ...):
     show SLUG [SHA]  [--data DIR]                 one record (default: the incumbent of the current key)
     history SLUG [--data DIR]                     the events of the current key
     regressions SLUG [--data DIR]                 the key's regression suite (origin, checker verdict, failed_by)
+    seal-regressions [SLUG ...] [--dry-run]       issue 07 migration (idempotent): write the missing seal of every
+                                                  populated regression index written before the seal existed
+                                                  (refused when a row's input or witness is gone or the history
+                                                  records a case the index lacks); --dry-run only reports
     import-ledger SRC [--runs DIR] [--data DIR] [--worktree NAME] [--awaiting]
                                                   import a per-worktree state/releases folder (migration): restores
                                                   the inputs of recorded failures as regression cases (verified by
@@ -115,6 +125,9 @@ PROVENANCE = "provenance.json"
 INVENTORY = "inventory.json"
 AWAITING, QUALIFIED = "awaiting", "qualified"
 KIT_FILE = "a5_private/coordinator-kit.json"  # a run's frozen kit (fora.coordinator KIT): failing cases resolve here
+REGRESSION_SEAL = "regression-seal.json"  # issue 07: the regression suite's independently stored count and digest
+DAMAGED = "cases.json.damaged-"  # a damaged regression index moved aside (never overwritten) before an addition
+SEAL_COMMAND = "python -m fora.registry seal-regressions"  # the issue-07 backfill of indexes written before the seal
 
 
 class Conflict(RuntimeError):
@@ -262,7 +275,7 @@ def view(settings, key: dict) -> dict:
     cands = _candidates(folder)
     return {"key_id": key_id(key), "generation": data["generation"], "incumbent": data["incumbent"],
             "eligible": sorted(data["eligible"]), "suspended": dict(data["suspended"]), "token": token(data),
-            "regression": len(_read_json(folder / "regression" / "cases.json", [])),
+            "regression": _regression_count(folder),
             "known": (folder / ELIGIBILITY).is_file(),
             "fallback": designated.get("sha256") if designated.get("active", True) else None,
             "awaiting": sorted(s for s, c in cands.items() if c.get("status") == AWAITING),
@@ -574,6 +587,244 @@ def _failed_hashes(folder: Path) -> set[str]:
     return {f.get("sha256") for row in _regression_rows(folder) for f in row.get("failed_by") or [] if f.get("sha256")}
 
 
+# Issue 07: the index (regression/cases.json) alone cannot tell "no regression case" from "the index is gone": every
+# reader used to default to an empty list. The SEAL (REGRESSION_SEAL, beside regression/) stores apart from it the
+# count and digest of the required inputs, their witnesses and checker versions; every addition updates it and it never
+# shrinks. regression_evidence() compares the two (and, for an index written before the seal, the additions the
+# history recorded) and says whether the suite is VERIFIED, verifiably EMPTY, or must HOLD.
+
+
+def _index_state(folder: Path) -> tuple[str, list | None, str | None]:
+    """("absent" | "corrupt" | "list", rows or None, why) of the key's regression index, never a default."""
+    path = folder / "regression" / "cases.json"
+    if not path.exists():
+        return "absent", None, None
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError) as error:
+        return "corrupt", None, f"{type(error).__name__}: {str(error)[:120]}"
+    if not isinstance(data, list) or not all(isinstance(r, dict) for r in data):
+        return "corrupt", None, f"not a list of rows ({type(data).__name__})"
+    return "list", data, None
+
+
+def _read_seal(folder: Path) -> tuple[dict | None, str | None]:
+    path = folder / REGRESSION_SEAL
+    if not path.exists():
+        return None, None
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError) as error:
+        return None, f"unreadable ({type(error).__name__})"
+    if not isinstance(data, dict) or not isinstance(data.get("entries"), list):
+        return None, "malformed"
+    return data, None
+
+
+def _seal_entry(folder: Path, row: dict) -> dict:
+    """What the seal holds for one row: its canonical input, the bytes of its input file and of its witness (sha256;
+    "missing" when a named witness is gone, content None when the input is) and its checker version."""
+    path = _located(folder, row.get("path"))
+    witness = (row.get("expected") or {}).get("witness")
+    found = _located(folder, witness) if witness else None
+    return {"canonical": _row_identity(folder, row), "name": row.get("name"),
+            "content": sha256(path.read_bytes()) if path else None,
+            "witness": None if not witness else (sha256(found.read_bytes()) if found else "missing"),
+            "checker": row.get("checker")}
+
+
+def _seal_digest(entries: list[dict]) -> str:
+    return _digest(sorted("|".join(str(e.get(k)) for k in ("canonical", "content", "witness", "checker"))
+                          for e in entries))
+
+
+def _write_seal(folder: Path, entries: list[dict], *, how: str, actor: str = "") -> dict:
+    entries = sorted(entries, key=lambda e: str(e.get("canonical")))
+    seal = {"version": 1, "count": len(entries), "digest": _seal_digest(entries), "entries": entries, "time": _now(),
+            "how": how, "actor": actor or None}
+    _write_json(folder / REGRESSION_SEAL, seal)
+    return seal
+
+
+def _recorded_additions(folder: Path) -> set[str]:
+    """Every regression case name the key's history records as added (an independent trace for unsealed indexes)."""
+    names: set[str] = set()
+    try:
+        lines = (folder / HISTORY).read_text().splitlines()
+    except OSError:
+        return names
+    for line in lines:
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict) and event.get("action") == "regression":
+            names |= {str(n) for n in event.get("witnesses") or []}
+    return names
+
+
+def _traces(folder: Path) -> list[str]:
+    """Signs that regression evidence once existed: recorded additions, stored inputs, a damaged index moved aside."""
+    out = [f"the history records {len(n)} added case(s) {sorted(n)[:6]}" for n in [_recorded_additions(folder)] if n]
+    store = folder / "regression"
+    if store.is_dir():
+        files = sorted(p.name for p in store.glob("reg-*.json") if not p.name.endswith(".witness.json"))
+        damaged = sorted(p.name for p in store.glob(DAMAGED + "*"))
+        out += [f"{len(files)} stored input file(s) {files[:6]}"] if files else []
+        out += [f"a damaged index was moved aside ({damaged[:3]})"] if damaged else []
+    return out
+
+
+def _regression_count(folder: Path) -> int:
+    """How many regression cases the key REQUIRES (never fewer than ever recorded): the larger of the seal's count, the
+    index's rows and the additions the history records. A corrupt or removed index never reads as 0 (issue 07)."""
+    seal, _ = _read_seal(folder)
+    _, rows, _ = _index_state(folder)
+    return max(int((seal or {}).get("count") or 0), len(rows or []), len(_recorded_additions(folder)))
+
+
+def _unsealed_policy(settings) -> str:
+    """fora.toml [registry] unsealed_regressions: "hold" (default) or "accept" an index written before the seal."""
+    sections = ((getattr(settings, "extra", None) or {}).get("sections") or {}) if settings is not None else {}
+    value = str((sections.get("registry") or {}).get("unsealed_regressions") or "hold").lower()
+    return value if value in ("hold", "accept") else "hold"
+
+
+def _evidence(folder: Path, *, unsealed: str = "hold") -> dict:
+    """The state of the key's required regression evidence (module comment above): {"state", "ok", "count" (cases
+    required), "index" (rows read, None when unreadable), "sealed", "digest", "problems", "unsealed" (index rows the
+    seal does not hold yet: they still run)}. States: "verified" and "empty" (ok); "needs-backfill" (an index written
+    before the seal; ok only with unsealed="accept"); "missing", "corrupt", "inconsistent" (never ok: HOLD)."""
+    seal, seal_error = _read_seal(folder)
+    kind, rows, why = _index_state(folder)
+    out = {"state": "verified", "ok": False, "count": _regression_count(folder),
+           "index": len(rows) if rows is not None else None, "sealed": seal is not None,
+           "digest": (seal or {}).get("digest"), "problems": [], "unsealed": []}
+    problems = out["problems"]
+    if seal_error:
+        problems.append(f"the regression seal {REGRESSION_SEAL} is {seal_error}: the required count cannot be established")
+        return out | {"state": "corrupt"}
+    if seal is None:
+        traces = _traces(folder)
+        if kind == "corrupt":
+            problems.append(f"the regression index is unreadable ({why})")
+            return out | {"state": "corrupt"}
+        if not rows:
+            if not traces:
+                return out | {"state": "empty", "ok": True}
+            problems.append(f"the regression index is {'missing' if kind == 'absent' else 'empty'} but "
+                            + "; ".join(traces))
+            return out | {"state": "missing" if kind == "absent" else "inconsistent"}
+        lost = sorted(_recorded_additions(folder) - {r.get("name") for r in rows})
+        damaged = [t for t in traces if "damaged" in t]
+        if lost or damaged:
+            problems.append(f"the regression index lacks case(s) the registry recorded: {lost[:8]}" if lost
+                            else damaged[0])
+            return out | {"state": "inconsistent"}
+        if unsealed != "accept":
+            problems.append(f"the regression index has {len(rows)} row(s) but no independent seal (written before "
+                            f"issue 07): backfill it with `{SEAL_COMMAND} --dry-run`, then without --dry-run")
+        return out | {"state": "needs-backfill", "ok": unsealed == "accept"}
+    entries = list(seal["entries"])
+    if _seal_digest(entries) != seal.get("digest") or int(seal.get("count", -1)) != len(entries):
+        problems.append(f"the regression seal {REGRESSION_SEAL} does not match its own count and digest")
+        return out | {"state": "corrupt"}
+    sealed = {str(e.get("canonical")): e for e in entries}
+    if kind == "corrupt":
+        problems.append(f"the regression index is unreadable ({why}): {len(sealed)} sealed case(s) cannot be read")
+        return out | {"state": "corrupt"}
+    if not rows and not sealed:
+        return out | {"state": "empty", "ok": True}
+    if kind == "absent":
+        problems.append(f"the regression index is missing: {len(sealed)} sealed case(s) cannot be read")
+        return out | {"state": "missing"}
+    found = {}
+    for row in rows:
+        entry = _seal_entry(folder, row)
+        found[str(entry["canonical"])] = entry
+    lost = [e.get("name") for c, e in sealed.items() if c not in found]
+    changed = [f"{e.get('name')} ({', '.join(k for k in ('content', 'witness', 'checker') if found[c][k] != e.get(k))})"
+               for c, e in sealed.items() if c in found and any(found[c][k] != e.get(k)
+                                                               for k in ("content", "witness", "checker"))]
+    out["unsealed"] = [e["name"] for c, e in found.items() if c not in sealed]
+    if lost:
+        problems.append(f"the regression index lacks {len(lost)} of {len(sealed)} sealed case(s): {lost[:8]}")
+    if changed:
+        problems.append(f"sealed regression evidence changed or is gone (input, witness or checker version): "
+                        f"{changed[:8]}")
+    if problems:
+        return out | {"state": "inconsistent"}
+    return out | {"ok": True}
+
+
+def regression_evidence(settings, key: dict) -> dict:
+    """Issue 07: whether the key's required regression evidence is complete (_evidence). Every qualification, C5 and
+    rollback holds unless "ok" (fora.required, release.recheck, _check_recheck)."""
+    return _evidence(home(settings, key), unsealed=_unsealed_policy(settings))
+
+
+def _reseal(folder: Path, seal: dict | None, before: str, names: list[str], actor: str) -> None:
+    """After an addition (under the key's lock): the seal keeps every entry it had and takes the touched rows' current
+    entries, so a damaged index can never shrink it. Without a seal, one is started only from a verifiably empty
+    store; an index written before the seal stays "needs-backfill" (seal_regressions)."""
+    _, rows, _ = _index_state(folder)
+    rows = rows or []
+    if seal is None:
+        if before == "empty":
+            _write_seal(folder, [_seal_entry(folder, r) for r in rows], how="add", actor=actor)
+        return
+    entries = {str(e.get("canonical")): e for e in seal.get("entries") or []}
+    for row in rows:
+        if row.get("name") in names:
+            entry = _seal_entry(folder, row)
+            entries[str(entry["canonical"])] = entry
+    _write_seal(folder, list(entries.values()), how="add", actor=actor)
+
+
+def seal_regressions(settings, slugs=None, *, dry_run: bool = False, actor: str = "migration") -> list[dict]:
+    """Issue 07 migration (idempotent): every regression index of the registry written before the seal existed
+    ("needs-backfill") gets its seal from its current rows, after checking that every row's input and witness is
+    readable and that the history records no case the index lacks; anything else is left alone and reported (a
+    sealed or empty store: nothing to do; a damaged one: refused, restore it first). `dry_run`: report only, write
+    nothing. Returns one row per key."""
+    root = location(settings)
+    out: list[dict] = []
+    names = list(slugs or []) or (sorted(p.name for p in root.iterdir() if p.is_dir() and not p.name.startswith("."))
+                                  if root.is_dir() else [])
+    for slug in names:
+        base = root / slug
+        folders = sorted(p for p in base.iterdir() if p.is_dir() and ((p / "key.json").is_file()
+                                                                       or (p / "regression").is_dir())) \
+            if base.is_dir() else []
+        for folder in folders:
+            def settle() -> dict:
+                found = _evidence(folder, unsealed="hold")
+                row = {"problem": slug, "key_id": folder.name, "state": found["state"], "index": found["index"],
+                       "count": found["count"]}
+                if found["state"] in ("verified", "empty"):
+                    return row | {"action": "nothing to do"}
+                if found["state"] != "needs-backfill":
+                    return row | {"action": "refused", "why": "; ".join(found["problems"])[:600]}
+                _, rows, _ = _index_state(folder)
+                entries = [_seal_entry(folder, r) for r in rows]
+                broken = [e["name"] for e in entries if e["content"] is None or e["witness"] == "missing"]
+                if broken:
+                    return row | {"action": "refused", "why": f"row(s) whose input or witness is gone: {broken[:8]}"}
+                if dry_run:
+                    return row | {"action": "would seal", "sealed": len(entries), "digest": _seal_digest(entries)}
+                seal = _write_seal(folder, entries, how="backfill", actor=actor)
+                _history(folder, "regression-seal", count=seal["count"], digest=seal["digest"], actor=actor,
+                         why="issue 07 backfill: the seal of an index written before it existed")
+                return row | {"action": "sealed", "sealed": seal["count"], "digest": seal["digest"]}
+
+            if dry_run:  # no lock file, no write
+                out.append(settle())
+            else:
+                with _flock(folder / ".lock"):
+                    out.append(settle())
+    return out
+
+
 def _add_regression(folder: Path, witnesses: list, *, failed_by: str | None = None, why: str = "",
                     actor: str = "", checker: str | None = None) -> dict:
     """Copy witness cases (fora.types.Case or dicts) into the key's regression suite, one row per CANONICAL input
@@ -638,15 +889,20 @@ def _add_regression(folder: Path, witnesses: list, *, failed_by: str | None = No
 
 
 def regression_suite(settings, key: dict) -> dict:
-    """The key's regression suite as {"cases": [fora.types.Case], "missing": [{"name", "why"}], "size": rows}:
-    every row whose input (and, when it names one, feasible solution) is readable becomes a Case (its limit, and in
-    `expected` the feasible solution, its objective and the checker version); the others are
-    listed in "missing" so a caller can HOLD instead of silently running fewer cases (issue 07)."""
+    """The key's regression suite as {"cases": [fora.types.Case], "missing": [{"name", "why"}], "size": rows,
+    "evidence": regression_evidence()}: every row whose input (and, when it names one, feasible solution) is readable
+    becomes a Case (its limit, and in `expected` the feasible solution, its objective and the checker version); the
+    others are listed in "missing" so a caller can HOLD instead of silently running fewer cases (issue 07). Evidence
+    that is not complete (a corrupt, truncated or removed index, an unsealed one, a sealed case gone) is listed in
+    "missing" too: never read as fewer required cases."""
     from fora.types import Case
 
     folder = home(settings, key)
     cases, missing = [], []
     rows = _regression_rows(folder)
+    evidence = regression_evidence(settings, key)
+    if not evidence["ok"]:
+        missing += [{"name": f"(regression evidence: {evidence['state']})", "why": why} for why in evidence["problems"]]
     for r in rows:
         path = _located(folder, r.get("path"))
         expected = dict(r.get("expected") or {}) or None
@@ -663,7 +919,7 @@ def regression_suite(settings, key: dict) -> dict:
             expected.setdefault("checker", r["checker"])  # the checker version its feasible solution was judged by
         cases.append(Case(name=r["name"], path=str(path), time_limit=int(r["time_limit"]), kind="regression",
                           expected=expected))
-    return {"cases": cases, "missing": missing, "size": len(rows)}
+    return {"cases": cases, "missing": missing, "size": len(rows), "evidence": evidence}
 
 
 def regression_cases(settings, key: dict) -> list:
@@ -696,8 +952,18 @@ def add_regressions(settings, key: dict, witnesses: list, *, failed_by: str | No
     folder = home(settings, key)
     with locked(settings, key):
         data = _eligibility(folder)
+        before = _evidence(folder)["state"]
+        seal, _ = _read_seal(folder)
+        kind, _, damage = _index_state(folder)
+        if kind == "corrupt":  # issue 07: never overwritten; kept aside for restoration, the seal still remembers
+            aside = folder / "regression" / f"{DAMAGED}{int(time.time() * 1000)}"
+            os.replace(folder / "regression" / "cases.json", aside)
+            _history(folder, "regression-damaged", why=f"unreadable regression index ({damage}) moved to {aside.name} "
+                     "before an addition", actor=actor)
         result = _add_regression(folder, list(witnesses or []), failed_by=failed_by, why=why, actor=actor,
                                  checker=key.get("checker"))
+        if result["added"] or result["present"] or result["noted"]:
+            _reseal(folder, seal, before, result["added"] + result["present"] + result["noted"], actor)
         if result["added"]:
             _save_eligibility(folder, data, key)
         if result["added"] or result["noted"]:
@@ -763,9 +1029,14 @@ def suspend(settings, key: dict, sha: str, *, why: str, witnesses: list | None =
     return view(settings, key)
 
 
-def _check_recheck(key: dict, folder: Path, sha: str, recheck: dict, what: str) -> None:
+def _check_recheck(key: dict, folder: Path, sha: str, recheck: dict, what: str, settings=None) -> None:
     """A recheck must show that these exact bytes passed the key's CURRENT regression suite: ok, the hash, the suite
-    size and, when the recheck names the cases it ran (`regression_cases`), every current case."""
+    size and, when the recheck names the cases it ran (`regression_cases`), every current case. Incomplete regression
+    evidence (issue 07: a corrupt, truncated, removed or unsealed index) refuses whatever the recheck says."""
+    evidence = _evidence(folder, unsealed=_unsealed_policy(settings))
+    if not evidence["ok"]:
+        raise Refused(f"{key['problem']}: {what} {sha[:12]} holds: the required regression evidence is "
+                      f"{evidence['state']}: " + "; ".join(evidence["problems"])[:500])
     rows = _regression_rows(folder)
     suite = len(rows)
     ran = recheck.get("regression_cases") if isinstance(recheck, dict) else None
@@ -790,7 +1061,7 @@ def rollback(settings, key: dict, sha: str, *, expected: str, recheck: dict, why
         _refuse_blocked(key, folder, data, sha, "return")
         if sha not in data["eligible"]:
             raise Refused(f"{key['problem']}: {sha[:12]} is not an eligible version")
-        _check_recheck(key, folder, sha, recheck, "a rollback to")
+        _check_recheck(key, folder, sha, recheck, "a rollback to", settings)
         previous = data["incumbent"]
         data["incumbent"] = sha
         _save_eligibility(folder, data, key)
@@ -971,7 +1242,7 @@ def qualify(settings, key: dict, sha: str, *, recheck: dict, why: str, actor: st
         _refuse_blocked(key, folder, data, sha, "be qualified")
         if record(settings, key, sha) is None:
             raise Refused(f"{key['problem']}: no record of {sha[:12]} under this key (incompatible specification?)")
-        _check_recheck(key, folder, sha, recheck, "qualifying")
+        _check_recheck(key, folder, sha, recheck, "qualifying", settings)
         entry |= {"status": QUALIFIED, "qualification": {
             "time": _now(), "why": why, "actor": actor, "regression": int(recheck.get("regression", 0)),
             "recheck": {k: recheck.get(k) for k in ("ok", "cases", "public", "regression", "time")}}}
@@ -1657,6 +1928,9 @@ def main(argv=None) -> None:
     p_hist.add_argument("slug")
     p_reg = sub.add_parser("regressions")
     p_reg.add_argument("slug")
+    p_seal = sub.add_parser("seal-regressions", help="issue 07 migration: seal regression indexes written before the seal")
+    p_seal.add_argument("slugs", nargs="*")
+    p_seal.add_argument("--dry-run", action="store_true", help="report what would be sealed; write nothing")
     p_imp = sub.add_parser("import-ledger")
     p_imp.add_argument("source", help="a state/releases folder (read only)")
     p_imp.add_argument("--runs", help="the runs/ folder of the same worktree (parent artifacts, repair defects, the "
@@ -1733,7 +2007,10 @@ def main(argv=None) -> None:
     elif args.command == "regressions":
         key = current_key(args.slug)
         suite = regression_suite(settings, key)
-        print(json.dumps({"rows": regression_rows(settings, key), "missing": suite["missing"]}, indent=2, default=str))
+        print(json.dumps({"rows": regression_rows(settings, key), "missing": suite["missing"],
+                          "evidence": suite["evidence"]}, indent=2, default=str))
+    elif args.command == "seal-regressions":
+        print(json.dumps(seal_regressions(settings, args.slugs, dry_run=args.dry_run, actor="cli"), indent=2))
     elif args.command == "import-ledger":
         source = Path(args.source).resolve()
         slugs = sorted(p.parent.name for p in source.glob("*/ledger.json"))
