@@ -21,9 +21,11 @@ solved, or scores below 1 - `tolerance`, is screened out without the full run. I
 paired screen score (below every program that reached the full run without failing), with the reason as an
 artifact. The seed's screen run is kept in <out>/evals/_screen_seed.json (rerun on demand if missing).
 
-Host sleep: rows the engine marks HOST_SLEPT, and rows the published checker could not judge (CHECKER_ERROR: not
-measurements, fora.types.RunResult.measured), are left out of every fitness denominator; an evaluation with such
-rows is recorded (so it ranks) but not reused from the cache (it is measured again when met again).
+Host sleep: rows the engine marks HOST_SLEPT are left out of every fitness denominator; an evaluation with such
+rows is recorded (so it ranks) but not reused from the cache (it is measured again when met again). A row the
+published checker could not judge (CHECKER_ERROR) is not a measurement for release decisions (it holds there, never
+suspends: fora.types.RunResult.measured), but in the SEARCH it still scores 0: a program whose output the checker
+cannot judge in time must never rank above one it can (no fitness gain from making the checker time out).
 """
 
 from __future__ import annotations
@@ -34,7 +36,7 @@ import time
 from pathlib import Path
 
 from fora import engine, evolve_store, safety
-from fora.types import Case, Report, score
+from fora.types import HOST_SLEPT, Case, Report, score
 
 SCREEN = {"enabled": True, "cases": 3, "share": 0.25, "min_s": 5, "tolerance": 0.02}
 SCREEN_SEED = "_screen_seed.json"
@@ -69,6 +71,11 @@ def _cases(job: dict) -> list[Case]:
     return [Case.from_dict(c) for c in job["cases"]]
 
 
+def _slept(r) -> bool:
+    """Left out of the search's fitness: only a run the host slept through. A checker error scores 0 here."""
+    return r.status == HOST_SLEPT
+
+
 def _failed(job: dict, message: str, key: str) -> tuple[dict, dict, dict]:
     metrics = {"combined_score": 0.0, "feasible": 0.0, "time_share": 1.0, "failures": float(len(job["cases"]))}
     return metrics, {key: message[:ARTIFACT_CHARS]}, {}
@@ -80,7 +87,7 @@ def run_cases(job: dict, source: str) -> tuple[Report, int]:
     cases = _cases(job)
     common = dict(slug=job["slug"], python=job["python"], checker=job.get("checker"))
     first = engine.evaluate(source, cases[:1], workers=1, **common)
-    if len(cases) > 1 and all(r.ok or not r.measured for r in first.results):
+    if len(cases) > 1 and all(r.ok or _slept(r) for r in first.results):
         rest = engine.evaluate(source, cases[1:], workers=int(job.get("workers", 2)), **common)
         return Report(first.results + rest.results), len(cases)
     return first, len(cases)
@@ -89,7 +96,7 @@ def run_cases(job: dict, source: str) -> tuple[Report, int]:
 def report_metrics(job: dict, report: Report, total: int) -> tuple[dict, dict, dict]:
     refs = job.get("references") or {}
     direction = job["direction"]
-    slept = sum(1 for r in report.results if not r.measured)
+    slept = sum(1 for r in report.results if _slept(r))
     total = max(1, total - slept)  # a run the host slept through is not a measurement
     run = len(report.results) - slept
     quality = report.quality(direction, refs) * run / total if run else 0.0
@@ -111,7 +118,7 @@ def report_metrics(job: dict, report: Report, total: int) -> tuple[dict, dict, d
     if run < total:
         lines.append(f"{total - run} more case(s) not run because the first case failed")
     if slept:
-        lines.append(f"{slept} case(s) not measured: the host slept through the run, or the checker could not judge it")
+        lines.append(f"{slept} case(s) not measured: the host slept through the run")
     artifacts = {"per_case": "\n".join(lines)[:ARTIFACT_CHARS]}
     if failed:
         artifacts["failures"] = "\n".join(f"{r.case}: {r.status}: {r.message}" for r in failed)[:ARTIFACT_CHARS]
@@ -198,8 +205,8 @@ def screen(job: dict, code: str, source: str) -> dict | None:
     scores, lost, lines = [], [], []
     for r in report.results:
         mine = seed.get(r.case) or {}
-        if not r.measured or not mine.get("measured", True):
-            lines.append(f"{r.case}: not measured (host slept, or a checker error)")
+        if _slept(r) or not mine.get("measured", True):
+            lines.append(f"{r.case}: not measured (host slept)")
             continue
         ref = mine.get("objective") if mine.get("status") == "ok" else None
         if not r.ok:

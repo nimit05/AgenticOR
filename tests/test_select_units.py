@@ -15,7 +15,7 @@ from pathlib import Path
 from unittest import mock
 
 from fora import config, engine, evolve_eval, plateau, release, run, selection
-from fora.types import ADV_VALIDATION, HOST_SLEPT, OK, PUBLIC, STRESS, TIMEOUT, VALIDATION, Case, Report, RunResult
+from fora.types import ADV_VALIDATION, CHECKER_ERROR, HOST_SLEPT, OK, PUBLIC, STRESS, TIMEOUT, VALIDATION, Case, Report, RunResult
 from tests.support import algo_python, toy_problem
 
 GREEDY = (
@@ -274,6 +274,15 @@ class EvolveScreenTests(unittest.TestCase):
         self.assertEqual(metrics["combined_score"], 1.0)
         self.assertEqual(metrics["host_slept"], 1.0)
         self.assertIn("not measured", artifacts["per_case"])
+
+    def test_a_checker_error_still_scores_zero_in_the_search(self):
+        # release decisions hold on a checker error (never a suspension); the search must not reward a program whose
+        # output the checker cannot judge: the row stays in the denominator and scores 0
+        job = {"references": {"a": 10.0, "b": 10.0}, "direction": "maximize"}
+        rep = Report([row("a", objective=10.0), row("b", CHECKER_ERROR)])
+        metrics, _, _ = evolve_eval.report_metrics(job, rep, 2)
+        self.assertAlmostEqual(metrics["combined_score"], 0.5)
+        self.assertNotIn("host_slept", metrics)
 
 
 class PlateauTests(unittest.TestCase):
