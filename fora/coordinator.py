@@ -91,7 +91,8 @@ from fora.agents import a5_checker as a5
 from fora.agents import a6_adversary as a6
 from fora.types import (ADV_VALIDATION, CHECKER_ERROR, CRASH, HOLD, INVALID_JSON, MEMORY, NO_OUTPUT, PASS, PUBLIC,
                         REGRESSION, REVISE, STRESS, TIMEOUT, TINY, TOO_LARGE, TRAIN, VALIDATION, Budget, BudgetExceeded,
-                        Candidate, Case, Context, Finding, Formulation, Kit, Method, Problem, Report, Review, digest)
+                        Candidate, Case, Context, Finding, Formulation, Kit, Method, Problem, Report, Review, digest,
+                        fully_checked)
 
 STATE = "state.json"
 KIT = "a5_private/coordinator-kit.json"  # the coordinator's copy of A5's kit (holds the private stress cases)
@@ -2990,6 +2991,10 @@ class _Run:
             except Exception as error:
                 self.event("A4", "certify failed", why=f"{type(error).__name__}: {str(error)[:300]}")
                 continue
+            for family, row in list(module.admission.items()):  # a cut left open (time) or unchecked: never reviewed
+                status = row.get("status", "open") if isinstance(row, dict) else None
+                if status is not None and status not in ("refuted", "incomplete") and not fully_checked(row):
+                    module.admission[family] = {**row, "status": "incomplete", "validator_status": status}
             statuses = {f: module.admission.get(f, {}).get("status", "open") for f in module.families}
             # Issue 15: a family the validator saw that the module did not declare (refuted or not), a refuted family
             # and an incompletely checked one each reject the module before any review.

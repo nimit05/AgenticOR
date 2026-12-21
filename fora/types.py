@@ -376,6 +376,37 @@ def _proved(row) -> bool:
             and proof.get("verdict") == "sound" and proof.get("covered") is True and not proof.get("gaps"))
 
 
+CUT_GAPS = ("open", "unchecked", "unmapped", "malformed")  # cut_validator.py: cuts without a definitive verdict
+
+
+def cut_check_gaps(counts) -> list[str]:
+    """Why one instance's validator counts for a family (cut_validator.py; a4_research.certify's `checks`) leave a
+    generated cut not fully checked: open (skipped for time or no certificate within its limit), unchecked, unmapped or
+    malformed cuts, or counts that are missing, unreadable or do not show every distinct cut certified and checked.
+    [] = fully checked. Fails closed."""
+    if not isinstance(counts, dict):
+        return ["no counts"]
+    numbers = {k: counts.get(k) for k in ("distinct", "checked", "certified", *CUT_GAPS)}
+    unreadable = [k for k, v in numbers.items() if not isinstance(v, int) or isinstance(v, bool) or v < 0]
+    if unreadable:
+        return [f"counts missing or unreadable: {', '.join(unreadable)}"]
+    gaps = [f"{numbers[k]} {k}" for k in CUT_GAPS if numbers[k]]
+    if not gaps and not numbers["certified"] == numbers["checked"] == numbers["distinct"]:
+        gaps.append(f"{numbers['checked']} of {numbers['distinct']} distinct cut(s) checked, {numbers['certified']} "
+                    "certified")
+    return gaps
+
+
+def fully_checked(row) -> bool:
+    """An admission row whose recorded checks left no generated cut without a definitive verdict (no `incomplete`
+    note; every instance's counts clean). Missing or unreadable checks fail closed."""
+    if not isinstance(row, dict) or row.get("incomplete"):
+        return False
+    checks = row.get("checks")
+    instances = checks.get("instances") if isinstance(checks, dict) else None
+    return isinstance(instances, dict) and not any(cut_check_gaps(c) for c in instances.values())
+
+
 @dataclass
 class Strengthening:
     code: str  # module defining separate(instance, point, round_index) -> list of cuts
@@ -390,10 +421,12 @@ class Strengthening:
         per-instance certificates are evidence about the cuts they saw, never an approval (issue 15). Also issue 15: a
         family in the admission record that the module did not declare (refuted or not) rejects the module, and a
         "proved" row counts only with its reviewed proof: accepted, A5's explicit verdict "sound", its assumptions
-        covered and no gaps (a PASS without that verdict is not a proof)."""
+        covered and no gaps (a PASS without that verdict is not a proof). A family whose recorded checks left a
+        generated cut open (skipped for time) or unchecked, or that has no readable checks, is not fully checked and is
+        never admitted, proof or not (cut_check_gaps)."""
         if not self.families or any(f not in self.families for f in self.admission):
             return False
-        return all(_proved(self.admission.get(f)) for f in self.families)
+        return all(_proved(self.admission.get(f)) and fully_checked(self.admission.get(f)) for f in self.families)
 
     def to_dict(self) -> dict:
         return asdict(self)

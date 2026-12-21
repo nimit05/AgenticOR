@@ -28,6 +28,10 @@ from tests.support import make_ctx, toy_problem
 
 BODY = "def solve(instance, time_limit_s):\n    return {'objective_value': 0.0, 'chosen': []}\n"
 REAL_FINAL_STRESS = a5.final_stress  # the harness mocks it; the real-engine test runs the real one
+# a4.certify's record of a family whose every generated cut was certified (fora.types.fully_checked)
+CHECKED = {"kind": "sample", "instances": {"tiny_instance": {
+    "status": "certified", "scope": "instance", "distinct": 2, "checked": 2, "certified": 2, "open": 0, "unchecked": 0,
+    "unmapped": 0, "malformed": 0}}}
 
 
 def tagged(tag: str) -> str:
@@ -218,7 +222,8 @@ class Harness:
 
     def certify(self, problem, baseline, module, cases, known, ctx):
         self.order.append(("certify", tuple(c.name for c in cases)))
-        return replace(module, admission={f: {"status": "certified", "instances": 2} for f in module.families})
+        return replace(module, admission={f: {"status": "certified", "instances": 2, "checks": CHECKED}
+                                          for f in module.families})
 
     def make(self, problem, ctx, *, role, purpose, kind, scales, out_dir, seed, repairs=2):
         self.order.append(("make", role, kind))
@@ -714,7 +719,7 @@ class ImproveTests(unittest.TestCase):
         h.modules = [Strengthening(code="# TAG:cuts\ndef separate(instance, point, round_index):\n    return []\n",
                                    families=["cover"], arguments={"cover": "a sketch"})]
         h.mock_certify.side_effect = lambda p, b, m, cases, known, ctx: replace(
-            m, admission={"cover": {"status": "open"}})
+            m, admission={"cover": {"status": "open", "checks": CHECKED}})
         h.reviews["V"] = [HOLD]
         h.outcome = self.better("m1b1+cuts")
         state = coordinator.improve_phase(h.problem, h.ctx)

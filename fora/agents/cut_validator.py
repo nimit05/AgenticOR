@@ -35,7 +35,10 @@ statuses, witnesses and timings to out.json:
 status "certified" = every distinct cut generated on this instance was certified (scope "instance": a certificate
 for this individual use, never a proof of the family); "open" with scope "sample" = only some were; "refuted" = a
 cut removes a feasible solution (refuted_cuts gives its 0-based index among the family's distinct cuts, in the
-order generated).
+order generated). Per distinct cut, one verdict: "checked" counts only the definitive ones (certified or refuted);
+"open" counts the cuts skipped because the deadline was near or left without a certificate by their time limit;
+"unchecked" those never certified (after the family was refuted, outside a sample, or without --certify). A family
+with an open or unchecked cut is not fully checked.
 """
 
 from __future__ import annotations
@@ -282,6 +285,16 @@ def refute(stats: dict, index: int, source: str, cut, model: Model, amount: floa
                                       "violation": amount})
 
 
+def tally(stats: dict) -> None:
+    """A family's per-cut verdicts as counts. Only a definitive verdict (certified, refuted) counts as checked: a cut
+    skipped because the deadline was near, or left without a certificate by its time limit, is "open"; one never
+    certified (the family was refuted first, outside a --max-certify sample, no --certify) is "unchecked"."""
+    verdicts = stats["_verdict"]
+    stats["checked"] = sum(1 for v in verdicts if v in ("certified", "refuted"))
+    stats["open"] = sum(1 for v in verdicts if v == "open")
+    stats["unchecked"] = sum(1 for v in verdicts if v == "unchecked")
+
+
 def validate(args, result: dict) -> None:
     start = time.time()
     deadline = start + args.time_limit
@@ -442,10 +455,9 @@ def validate(args, result: dict) -> None:
                 stats["notes"].append(note)
 
     for name, stats in families.items():
-        stats["checked"] = len(stats["_cuts"])
-        stats["unchecked"] = sum(1 for v in stats["_verdict"] if v == "unchecked")
-        every = (args.certify and stats["checked"] > 0 and stats["certified"] == stats["checked"]
-                 and not stats["unmapped"] and not stats["malformed"])
+        tally(stats)
+        every = (args.certify and stats["distinct"] > 0 and stats["certified"] == stats["distinct"]
+                 and not stats["open"] and not stats["unchecked"] and not stats["unmapped"] and not stats["malformed"])
         if stats["violated_known"] or stats["refuted"]:
             stats["status"] = "refuted"
         elif every:
@@ -458,6 +470,10 @@ def validate(args, result: dict) -> None:
                 stats["scope"] = "sample"
                 stats["notes"].append(f"{stats['certified']} of {stats['distinct']} distinct cut(s) certified: a sample "
                                       "check, not a certificate of this use and not a proof of the family")
+            if args.certify and (stats["open"] or stats["unchecked"]):
+                stats["notes"].append(f"not fully checked: {stats['checked']} of {stats['distinct']} distinct cut(s) "
+                                      f"checked, {stats['open']} open (no certificate within the time limit), "
+                                      f"{stats['unchecked']} unchecked")
         del stats["_cuts"], stats["_seen"], stats["_verdict"]
     result["ok"] = True
 
@@ -485,6 +501,8 @@ def main(argv=None) -> int:
         result["ok"] = False
         result["error"] = f"{type(error).__name__}: {error}\n" + traceback.format_exc()[-1500:]
         for stats in result.get("families", {}).values():
+            if "_verdict" in stats:
+                tally(stats)
             stats.pop("_cuts", None)
             stats.pop("_seen", None)
             stats.pop("_verdict", None)
