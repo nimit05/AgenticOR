@@ -309,7 +309,12 @@ def candidate_env(python: str, slug: str, limit: int, home: Path) -> dict:
 
 
 def check(python: str, checker: str, instance: str, solution: Path) -> tuple[str, str, float | None]:
-    """Run the published checker as the sandbox does. Returns (status, message, objective)."""
+    """Run the published checker as the sandbox does. Returns (status, message, objective). A non-zero exit rejects
+    the answer (INFEASIBLE, the sandbox's reading); a checker that gives no verdict (it timed out, was killed by a
+    signal, could not be started or is unavailable, or wrote no usable result) is CHECKER_ERROR: missing evidence,
+    never the solver's failure (fora.types.RunResult.measured)."""
+    if not Path(checker).is_file():
+        return CHECKER_ERROR, f"The published checker is unavailable ({checker}).", None
     with tempfile.TemporaryDirectory(prefix="fora-check-") as scratch:
         root = Path(scratch)
         (root / "in").mkdir()
@@ -324,6 +329,10 @@ def check(python: str, checker: str, instance: str, solution: Path) -> tuple[str
                                   env={"HOME": str(root), "LANG": "C.UTF-8", "PYTHONDONTWRITEBYTECODE": "1"})
         except subprocess.TimeoutExpired:
             return CHECKER_ERROR, f"The checker did not finish within {CHECKER_TIMEOUT_S} s.", None
+        except OSError as error:
+            return CHECKER_ERROR, f"The checker could not be started: {type(error).__name__}: {str(error)[:160]}", None
+        if done.returncode < 0:
+            return CHECKER_ERROR, f"The checker was killed by signal {-done.returncode}.", None
         if done.returncode != 0:
             last = _last_line(done.stdout + done.stderr)
             return INFEASIBLE, f"Checker exited with code {done.returncode}" + (f": {last[:200]}" if last else ""), None

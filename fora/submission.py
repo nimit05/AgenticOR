@@ -21,8 +21,10 @@ build
           checker or environment changed), flagged.
      Every non-incumbent entry is flagged LOUDLY in the manifest ("status", "flags", "unresolved",
      "fallback_entries", "warning") and on the console. The only refusals: changed bytes (staged bytes differ from
-     the recorded ones), a stale snapshot, tampered registry bytes (they do not hash to their record), and a problem
-     with no solver bytes recorded under any key (it never produced code).
+     the recorded ones), a stale snapshot, tampered registry bytes (they do not hash to their record), a problem
+     with no solver bytes recorded under any key (it never produced code), and required regression evidence that is
+     neither verified against its seal nor genuinely empty (registry.package_regression_digest "held": a removed,
+     truncated, corrupt or unsealed index, a lost seal; a snapshot taken before that binding is refused too).
   3. Stages them in a fresh directory beside DIR, in the starter layout: algorithms/<slug>/solve.py and
      frontieror.toml. Every staged file's full SHA-256 is checked against the recorded bytes.
   4. Rechecks the registry (no change since the snapshot) and the staged bytes; REGISTERS THE PACKAGE PENDING
@@ -42,7 +44,8 @@ verify
   manifest's hashes; exactly one row and one algorithms/<slug>/solve.py per requested problem, matching the snapshot
   and the registered entries in both directions; fallback_entries exactly the flagged non-incumbent rows; the
   registration completed and valid with this manifest; each problem's key, generation, incumbent, fallback
-  designation and required regression digest unchanged since the snapshot. A stale package is invalidated: rebuild.
+  designation and required regression digest unchanged since the snapshot, on evidence that is still verified or
+  empty. A stale package is invalidated: rebuild.
   Malformed data fails with its reason, never an exception.
 """
 
@@ -175,6 +178,15 @@ def provenance_of(settings, key: dict, sha: str) -> tuple[dict, list[str]]:
             flags.append(f"{sha[:12]} is NOT independently verified: its release approval is "
                          f"{prov.get('review_status') or 'of unrecorded independence (released before issue 23)'}")
     return out, flags
+
+
+def evidence_held(required: dict) -> str | None:
+    """Why a key's required regression evidence (registry.package_regression_digest) cannot carry a package: it is
+    "held" (anything but verified against its seal or genuinely empty); None when it can."""
+    if required.get("state") != "held":
+        return None
+    return (f"held ({required.get('evidence')}): " + "; ".join(required.get("problems") or [])[:400]
+            + "; a package needs verified or genuinely empty regression evidence")
 
 
 def coverage_of(settings, required_key: dict, key: dict, sha: str, c5: dict) -> dict:
@@ -352,6 +364,13 @@ def build(settings, slugs: list[str], out: Path, *, data_dir: Path, snapshot: di
         elif row.get("regression_digest") is None:  # issue 24: verification rechecks the required evidence by it
             reasons.append(f"{slug}: the snapshot records no required regression digest (taken before issue 24): "
                            "take a fresh snapshot")
+        elif row.get("regression_state") is None:  # its digest is of the form before the issue-07 seal binding
+            reasons.append(f"{slug}: the snapshot predates the binding of packages to the regression seal (no "
+                           "regression state): take a fresh snapshot")
+        else:
+            held = evidence_held(registry.package_regression_digest(settings, keys[slug]))
+            if held:
+                reasons.append(f"{slug}: the required regression evidence is {held}")
     reasons += [f"stale snapshot: {s}" for s in registry.stale(settings, {"problems": {
         s: r for s, r in (snap.get("problems") or {}).items() if s in slugs}})]
     rows = []
@@ -396,7 +415,7 @@ def build(settings, slugs: list[str], out: Path, *, data_dir: Path, snapshot: di
                     "snapshot": {"digest": snap.get("digest"), "time": snap.get("time"),
                                  "problems": {s: {k: snap["problems"][s].get(k) for k in (
                                      "key", "key_id", "generation", "incumbent", "fallback", "regression",
-                                     "regression_digest")} for s in slugs}},
+                                     "regression_digest", "regression_state", "regression_evidence")} for s in slugs}},
                     "problems": [{k: v for k, v in r.items() if k != "key"} | {"key_of_entry": registry.key_id(r["key"])}
                                  for r in rows],
                     "fallback_entries": flagged,
@@ -677,8 +696,15 @@ def _verify(settings, out: Path, path: Path, raw: bytes, data_dir: Path | None) 
                          f"to {(view['fallback'] or '-')[:12]}")
         if snap.get("regression_digest") is None:
             stale.append(f"{slug}: the snapshot records no required regression digest (built before issue 24)")
-        elif registry.package_regression_digest(settings, key)["digest"] != snap["regression_digest"]:
-            stale.append(f"{slug}: stale: the required regression evidence changed since the snapshot")
+        elif snap.get("regression_state") is None:
+            stale.append(f"{slug}: the snapshot predates the binding of packages to the regression seal (built before "
+                         "it): rebuild from a fresh snapshot")
+        else:
+            required = registry.package_regression_digest(settings, key)
+            held = evidence_held(required)
+            if held or required["digest"] != snap["regression_digest"]:
+                stale.append(f"{slug}: stale: the required regression evidence changed since the snapshot"
+                             + (f" and is {held}" if held else ""))
     problems += list(dict.fromkeys(stale))
     # a stale package is invalidated for good (rebuild from a fresh snapshot); only on the evidence of the manifest
     # that was registered with it, never of an edited one

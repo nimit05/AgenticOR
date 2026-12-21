@@ -272,6 +272,105 @@ class SnapshotFreshnessTests(unittest.TestCase):
         self.assertFalse(any("does not cover" in f for f in row["flags"]))
 
 
+class RegressionEvidenceStateTests(unittest.TestCase):
+    """Issue 24 bound to issue 07: a package is built and verified only on required regression evidence that is
+    VERIFIED against its seal or genuinely EMPTY. A removed, truncated or corrupt index, or a seal lost under an intact
+    index, refuses the build and fails verification of a package built before, with every solver hash unchanged; the
+    package's regression digest is the seal's."""
+
+    DAMAGE = {  # what is done to the sealed store of toyknap -> its issue-07 state
+        "index removed": (lambda index, seal: index.unlink(), "missing"),
+        "index truncated": (lambda index, seal: index.write_bytes(index.read_bytes()[:len(index.read_bytes()) // 2]),
+                            "corrupt"),
+        "index emptied": (lambda index, seal: index.write_text("[]"), "inconsistent"),
+        "index corrupt": (lambda index, seal: index.write_text('{"not": "a list of rows"}'), "corrupt"),
+        "seal removed": (lambda index, seal: seal.unlink(), "needs-backfill"),
+        "seal corrupt": (lambda index, seal: seal.write_text("{"), "corrupt"),
+    }
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="fora-pkg07-"))
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        self.settings = settings_at(self.root)
+        self.data = problem_data(self.root, ["toyknap", "toyknap2"])
+        self.problems = {s: registry._problem(self.data, s) for s in ("toyknap", "toyknap2")}
+        self.keys = {s: registry.key_of(p, self.settings) for s, p in self.problems.items()}
+        self.sha = {s: complete(self.settings, p, f"# {s}\nprint(1)\n", self.root) for s, p in self.problems.items()}
+        registry.add_regressions(self.settings, self.keys["toyknap"],
+                                 [regression_case(self.problems["toyknap"], self.root, "sealed")], why="test")
+        folder = registry.home(self.settings, self.keys["toyknap"])
+        self.index, self.seal = folder / "regression" / "cases.json", folder / registry.REGRESSION_SEAL
+
+    def build(self, name="pkg", slugs=("toyknap", "toyknap2"), **kw):
+        return submission.build(self.settings, list(slugs), self.root / name, data_dir=self.data, log=lambda m: None,
+                                **kw)
+
+    def state(self, slug="toyknap") -> str:
+        return registry.regression_evidence(self.settings, self.keys[slug])["state"]
+
+    def incumbents(self) -> dict:
+        return {s: registry.view(self.settings, k)["incumbent"] for s, k in self.keys.items()}
+
+    def test_an_intact_package_verifies_and_carries_the_seals_digest(self):
+        self.assertEqual((self.state(), self.state("toyknap2")), ("verified", "empty"))
+        manifest = self.build()
+        self.assertEqual(submission.verify(self.settings, self.root / "pkg"), {"ok": True, "problems": []})
+        snap = manifest["snapshot"]["problems"]
+        self.assertEqual(snap["toyknap"]["regression_digest"], json.loads(self.seal.read_text())["digest"])
+        self.assertEqual([snap[s]["regression_state"] for s in ("toyknap", "toyknap2")], ["ok", "empty"])
+        self.assertEqual({r["problem"]: r["coverage"]["required"] for r in manifest["problems"]},
+                         {"toyknap": 1, "toyknap2": 0})
+
+    def test_damaged_evidence_fails_verification_of_a_built_package_with_unchanged_solvers(self):
+        for what, (damage, state) in self.DAMAGE.items():
+            with self.subTest(damage=what):
+                self.setUp()
+                self.build()
+                self.assertTrue(submission.verify(self.settings, self.root / "pkg")["ok"])
+                damage(self.index, self.seal)
+                self.assertEqual(self.state(), state)
+                result = submission.verify(self.settings, self.root / "pkg")
+                self.assertFalse(result["ok"])
+                self.assertTrue(any(f"toyknap: stale: the required regression evidence changed since the snapshot "
+                                    f"and is held ({state})" in p for p in result["problems"]), result)
+                self.assertEqual(self.incumbents(), self.sha)  # the same solvers: only the evidence changed
+
+    def test_a_build_on_damaged_evidence_is_refused_and_a_truly_empty_store_still_verifies(self):
+        for what, (damage, state) in self.DAMAGE.items():
+            with self.subTest(damage=what):
+                self.setUp()
+                damage(self.index, self.seal)
+                with self.assertRaises(submission.Refused) as raised:
+                    self.build()
+                self.assertIn(f"toyknap: the required regression evidence is held ({state})", str(raised.exception))
+                self.assertFalse((self.root / "pkg").exists())
+                self.build("pkg-empty", slugs=["toyknap2"])  # no seal, no index, nothing ever added
+                self.assertEqual(submission.verify(self.settings, self.root / "pkg-empty"),
+                                 {"ok": True, "problems": []})
+
+    def test_a_snapshot_or_package_from_before_the_seal_binding_is_refused(self):
+        snap = submission.take_snapshot(self.settings, ["toyknap", "toyknap2"], self.data)
+        for row in snap["problems"].values():
+            row.pop("regression_state")
+        with self.assertRaises(submission.Refused) as raised:
+            self.build(snapshot=snap)
+        self.assertIn("predates", str(raised.exception))
+        # a package the earlier build registered (its snapshot rows carry no regression state)
+        self.build()
+        path = submission.manifest_path(self.root / "pkg")
+        manifest = json.loads(path.read_text())
+        for row in manifest["snapshot"]["problems"].values():
+            row.pop("regression_state")
+        text = json.dumps(manifest, indent=2)
+        path.write_text(text)
+        rows = registry.packages(self.settings)
+        next(r for r in rows if r["id"] == manifest["package_id"])["manifest_sha256"] = registry.sha256(text)
+        (registry.location(self.settings) / registry.PACKAGES).write_text(json.dumps(rows))
+        result = submission.verify(self.settings, self.root / "pkg")
+        self.assertFalse(result["ok"])
+        self.assertTrue(any("predates" in p for p in result["problems"]), result)
+
+
 # ------------------------------------------------------------------------------------------------- issue 17
 
 
