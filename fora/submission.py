@@ -155,6 +155,8 @@ def provenance_of(settings, key: dict, sha: str) -> tuple[dict, list[str]]:
            "original_run_mode": released.get("original_run_mode"),
            "qualification": {k: qual.get(k) for k in ("qualified", "source", "counts", "scores")} if qual else None,
            "reviews": reviews, "publication": (pub or {}).get("id")}
+    if "review_status" in prov:  # issue 23: only "independent" is an independently verified release
+        out["review_status"] = prov["review_status"]
     flags = []
     if not prov:
         flags.append(f"provenance unknown for {sha[:12]}: its record carries no generating commit, run mode, protocol "
@@ -169,6 +171,9 @@ def provenance_of(settings, key: dict, sha: str) -> tuple[dict, list[str]]:
             flags.append(f"qualification status of {sha[:12]} not recorded")
         elif qual.get("qualified") is False:
             flags.append(f"{sha[:12]} is NOT qualified: {str(qual.get('why') or qual.get('source'))[:200]}")
+        if prov.get("review_status") != "independent":  # issue 23: never presented as independently verified
+            flags.append(f"{sha[:12]} is NOT independently verified: its release approval is "
+                         f"{prov.get('review_status') or 'of unrecorded independence (released before issue 23)'}")
     return out, flags
 
 

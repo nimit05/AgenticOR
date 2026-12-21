@@ -67,6 +67,15 @@ datasets' difficulty knobs in `[data]`, the adversarial loop's bounds in `[data.
 A5 review with a different model than the authors (the design's cross-review), give `a5` a different first
 model from `a1`..`a4`; every review record notes whether author and reviewer used the same model.
 
+**Independent review (issue 23).** Production comparisons use `--paired`: there every release needs an approval
+by the other model family. The default single-track mode keeps one model order for every role, so its releases are
+NOT independently verified: every release approval carries `review_status` (`independent`, `same-family` or
+`unverified`: no answered reviewer model, no recorded author models, or not bound to the full SHA-256 and the parent)
+in its review binding, the C5 record in `state.json`, the registry record's provenance and every manifest (flagged
+"NOT independently verified"). `[release] independent_review = "label"` (default) publishes such a release labelled,
+never over an independently verified incumbent; `"require"` holds it (the guaranteed chain still designates a
+flagged fallback).
+
 **Feasibility first, a time budget from process start, and failure-driven repair** (CONTRACTS.md,
 docs/ARCHITECTURE.md): generated solvers must reach a feasible solution that honours every hard constraint family
 before improving, never answer with empty decisions on a feasible instance, and stop by

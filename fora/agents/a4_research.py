@@ -9,8 +9,10 @@ v* = max_{x in X} (a.x - b) <= 0 with an exact MIP over the solver's exported mo
 is a witness that refutes the family on that instance. A family enters the verified solver only if it was
 never refuted AND A5 accepted its general proof (C4, the proof's assumptions checked against this problem): the
 validator's checks on a few small instances, and even a certificate of every cut generated on one of them, cover
-those cuts only, never the cuts the family will generate on other instances (issue 15). Otherwise it is a research
-hypothesis and stays out. If the baseline has no useful relaxation (not MIP-based / no model
+those cuts only, never the cuts the family will generate on other instances (issue 15). A module is rejected outright
+when the validator sees a family it did not declare, refutes one, or could not check every cut generated; an admitted
+module is restricted (restrict) so that only its admitted families' cuts reach the model at run time. Otherwise it is a
+research hypothesis and stays out. If the baseline has no useful relaxation (not MIP-based / no model
 export), A4 is not applicable and the coordinator gives its budget to A3.
 
 Model replies:
@@ -386,7 +388,11 @@ def certify(problem: Problem, baseline: Candidate, module: Strengthening, cases:
       - "certificates": the instances on which every cut generated was certified, each a certificate for that
         individual use only.
     No sample, however clean, approves a family for the solver: a family that is not refuted stays "open" until the
-    coordinator's C4 review of A4's general proof (with its assumptions checked) makes it "proved"."""
+    coordinator's C4 review of A4's general proof (with its assumptions checked) makes it "proved".
+    All of the validator's output counts (issue 15): every family it reports, declared or not (an undeclared one gets
+    a row marked "undeclared" and rejects the module), a refutation reported by a run that then failed, and a family
+    whose cuts were not all checked (the run failed, a cut was never certified because the run sampled, or a cut was
+    unmapped or malformed) is "incomplete": no review can admit it."""
     folder = ctx.run_dir / "research" / "certify" / evolve_store.digest(module.code)
     items = []
     for case in sorted(cases, key=lambda c: (Path(c.path).stat().st_size, c.name)):
@@ -403,20 +409,27 @@ def certify(problem: Problem, baseline: Candidate, module: Strengthening, cases:
     admission: dict[str, dict] = {}
     for family in families:
         instances, checks, certificates, notes, witness, refuted_cuts = {}, {}, {}, [], None, []
+        incomplete = []  # issue 15: why some cut generated on a checked instance was never checked
         for result in outputs:
             case = result.get("case")
+            info = (result.get("families") or {}).get(family)
             if result.get("error"):
                 instances[case] = "error"
                 notes.append(f"{case}: validator error: {str(result['error'])[:300]}")
-                continue
-            info = (result.get("families") or {}).get(family)
+                incomplete.append(f"{case}: the validator failed")
+                if not (info and (info.get("refuted") or info.get("violated_known"))):
+                    continue
+                info = dict(info, status="refuted")  # a refutation found before the failure still counts
             if info is None:
                 instances[case] = "no cuts"
                 continue
-            status = info.get("status", "open")
+            status = "refuted" if info.get("refuted") or info.get("violated_known") else info.get("status", "open")
             instances[case] = status
-            checks[case] = {k: info.get(k) for k in ("status", "scope", "distinct", "checked", "dropped", "certified",
-                                                     "open", "unchecked")}
+            unchecked = [f"{info[k]} {k}" for k in ("unchecked", "unmapped", "malformed") if info.get(k)]
+            if status != "refuted" and unchecked:
+                incomplete.append(f"{case}: cut(s) never checked: {', '.join(unchecked)}")
+            checks[case] = {k: info.get(k) for k in ("status", "scope", "distinct", "checked", "certified",
+                                                     "open", "unchecked", "unmapped", "malformed")}
             if status == "certified":
                 certificates[case] = (f"every one of the {info.get('checked')} distinct cut(s) generated on this "
                                       "instance was certified (this use only)")
@@ -431,6 +444,8 @@ def certify(problem: Problem, baseline: Candidate, module: Strengthening, cases:
         statuses = [s for s in instances.values() if s not in ("no cuts",)]
         if "refuted" in statuses:
             status = "refuted"
+        elif incomplete:
+            status = "incomplete"  # issue 15: a cut generated on a checked instance was never checked
         else:
             status = "open"  # never approved by checks: a reviewed general proof is required (the coordinator's C4)
             if not statuses:
@@ -445,8 +460,11 @@ def certify(problem: Problem, baseline: Candidate, module: Strengthening, cases:
             row["refuted_cuts"] = refuted_cuts[:5]
         if witness:
             row["witness"] = witness
+        if incomplete:
+            row["incomplete"] = incomplete[:8]
         if family not in module.families:
-            notes.append("family not declared by the module")
+            row["undeclared"] = True  # issue 15: rejects the module (Strengthening.admitted, _Run.admit)
+            notes.append("family not declared by the module: the module is rejected")
         if notes:
             row["notes"] = notes[:8]
         admission[family] = row
@@ -454,3 +472,14 @@ def certify(problem: Problem, baseline: Candidate, module: Strengthening, cases:
     ctx.log("A4: validator checks " + ", ".join(f"{f}: {r['status']} ({len(r['certificates'])} instance certificate(s))"
                                               for f, r in admission.items()))
     return module
+
+
+FAMILIES_MARK = "# fora: the module's admitted families (issue 15): engine.compose drops every cut of another family"
+
+
+def restrict(code: str, families: list[str]) -> str:
+    """The admitted module's text: `code` followed by the framework's line naming the admitted families
+    (engine.ADMITTED_FAMILIES). engine.compose then wraps separate() so that only cuts tagged with one of them reach the
+    solver's model, also on instances the validator never saw (issue 15). Idempotent; the last line wins."""
+    block = f"\n\n{FAMILIES_MARK}\n{engine.ADMITTED_FAMILIES} = {tuple(str(f) for f in families)!r}\n"
+    return code if code.endswith(block) else code.rstrip() + block

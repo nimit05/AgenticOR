@@ -297,7 +297,7 @@ defect (name the case or the code line). A test pass alone is not your approval:
 Reply with one ```json block and nothing else:
 {"decision": "PASS" | "HOLD" | "REVISE",
  "sha256": "<the full 64-character SHA-256 of the package you approve, copied from above>",
- "parent": "<the package's parent, copied from above, or null>",
+ "parent": "<the package's parent, copied exactly from above>" | null (only when it is null above: say so explicitly),
  "findings": [{"observation": "<what you see>", "severity": "critical" | "major" | "minor"}],
  "untested": ["<an assumption the evidence did not test>"],
  "summary": "<two sentences>"}"""
@@ -2338,7 +2338,8 @@ def approve_release(problem: Problem, kit: Kit, candidate: Candidate, checks: Re
     """C5, second step: the independent approval of the exact bytes, requested only after the deterministic
     checks (review_release, `checks`) passed. One model call, role a5:release, answered by this context's A5 (in a
     track or a paired run: the model opposite the authors). The reply must name the full SHA-256 of these bytes
-    (and their parent when it names one): a missing, unparsable or other-bytes reply is HOLD, never PASS. The
+    and their parent (issue 23: exactly the package's parent, or an explicit "parent": null for a root package): a
+    missing, unparsable, other-bytes or other-parent reply is HOLD, never PASS. The
     model's REVISE is recorded but cannot block alone (the deterministic checks passed): HOLD. A5 records what the
     approval is bound to: hash, parent, author and author models, environment and replay evidence. Record:
     reviews/C5A-<n>.json."""
@@ -2382,6 +2383,8 @@ def approve_release(problem: Problem, kit: Kit, candidate: Candidate, checks: Re
         named = str(data.get("sha256") or "").strip().lower()
         if not re.fullmatch(r"[0-9a-f]{64}", named):
             raise ValueError('"sha256" must be the full 64-character SHA-256 of the package you approve')
+        if "parent" not in data:  # issue 23: the parent is always stated, a root package's as an explicit null
+            raise ValueError('"parent" must be given: the package\'s parent exactly as shown, or null when it is null')
         findings = []
         for item in data.get("findings") or []:
             if isinstance(item, dict) and str(item.get("observation") or "").strip():
@@ -2408,7 +2411,9 @@ def approve_release(problem: Problem, kit: Kit, candidate: Candidate, checks: Re
     problems = []
     if answer["sha256"] != sha256:
         problems.append(f"the approval names other bytes ({answer['sha256'][:12]}) than the package ({sha256[:12]})")
-    if parent and answer["parent"] and answer["parent"] != parent:
+    if parent and answer["parent"] is None:  # issue 23: an omitted parent never binds a package that has one
+        problems.append(f"the approval omits the package's parent ({parent})")
+    elif answer["parent"] != (parent or None):
         problems.append(f"the approval names another parent ({answer['parent']}) than the package's ({parent})")
     record["bound"] = not problems
     if problems:

@@ -178,13 +178,12 @@ def parse_sets(items: list[str] | None, toml_path: Path | None = None) -> dict:
 
 def _proof_of(review: Review, record: str) -> dict:
     """A C4 review of an A4 family's general proof: accepted only on PASS with the proof's assumptions checked (A5's
-    verdict "sound", "covered" true, no gaps, when the review carries its verdict)."""
+    structured verdict "sound", "covered" true, no gaps). Issue 15: a PASS without that verdict is not a proof."""
     verdict = (review.evidence or {}).get("verdict") if isinstance(review.evidence, dict) else None
     verdict = verdict if isinstance(verdict, dict) else {}
-    checked = not verdict or (verdict.get("verdict") == "sound" and verdict.get("covered") is True
-                              and not verdict.get("gaps"))
+    checked = verdict.get("verdict") == "sound" and verdict.get("covered") is True and not verdict.get("gaps")
     return {"kind": "general proof (reviewed)", "review": record, "decision": review.decision,
-            "accepted": review.decision == PASS and checked,
+            "accepted": review.decision == PASS and checked, "verdict": verdict.get("verdict"),
             "assumptions": list(verdict.get("assumptions") or []) or list(review.untested or []),
             "covered": verdict.get("covered") if verdict else None, "gaps": list(verdict.get("gaps") or [])}
 
@@ -227,6 +226,7 @@ class _Run:
         self.pin = self._load_pin()  # a paired run's pinned incumbent (fora.paired; {} otherwise)
         self.exact: dict[str, str] = {}  # candidate id -> its exact released bytes (a historical version's C5)
         self.pinned_token: str | None = None  # publish only against this registry token (the comparison's token)
+        self.compared_token: tuple | None = None  # (token, own-update record) of the last improve comparison
         self.lines: dict = {}  # a paired run's starting points (paired_parents)
         # Release verification (C5): other kits whose regression cases every release must also pass (the other track
         # of a paired run), the one required list of the current C5 attempt and its record, the authorship recovered
@@ -330,12 +330,19 @@ class _Run:
     def fallback(self, why: str) -> dict | None:
         """No eligible incumbent in the registry: propose the most recent eligible earlier version, rechecked
         against the current regression suite (registry witnesses and this run's known-feasible regression cases)
-        and the public cases; one that fails is suspended, the next is tried. None: unresolved."""
+        and the public cases; one that fails is suspended, the next is tried. None: unresolved.
+        Issue 08: the rollback writes against the token read with the empty incumbent before any replay, advanced only
+        by its own suspensions; any other change during a replay (a publication, a regression case, an eligible
+        solver) holds it (None; state "comparisons_required")."""
         settings, slug = self.ctx.settings, self.p.slug
         if not self.shared:  # inside a track the shared incumbent is never changed
             return None
-        if registry.view(settings, self.key)["incumbent"] is not None:
+        start = registry.view(settings, self.key)
+        if start["incumbent"] is not None:
             return None
+        # issue 08: the token seen with the empty incumbent, BEFORE any recheck replay, carried into the registry
+        # rollback; it advances only by this rollback's own suspension of a failing target (own_update_token)
+        token = start["token"]
         # the same required list as this run's C5 (issue 07): every kit's regression cases plus the registry's suite,
         # deduplicated by content; release.recheck runs exactly this list (never rebuilt by name)
         required, record = self.required_set()
@@ -356,11 +363,19 @@ class _Run:
                     from fora import failures
                     self.suspend_hash(sha, f"rollback recheck failed on {check['failed'][:10]}", witnesses=failures.witnesses(
                         check, [*self.p.public, *required]))
+                    token, own = own_update_token(settings, self.key, token, actor=self.actor, sha=sha)
+                    if token is None:  # another writer changed the registry during the replay: its decision stays
+                        self.comparison_required("rollback", own["before"], own, sha=sha, why=why)
+                        return None
                 continue
             try:
                 entry = releases.rollback(settings, slug, why=why, to=sha, actor="coordinator", problem=self.p,
-                                          recheck=check)
+                                          recheck=check, token=token)
             except (releases.NoTarget, releases.Conflict) as error:
+                moved = registry_changes(settings, self.key, token)
+                if moved["changed"]:  # a publication, a regression case or an eligible solver arrived during the
+                    self.comparison_required("rollback", token, moved, sha=sha, why=f"{why[:200]}: {error}")  # replay
+                    return None
                 self.event("registry", "fallback refused", why=str(error)[:300])
                 continue
             self.event("registry", "rolled back", why=f"{sha[:12]} ({entry['version']}) rechecked on {check['cases']} "
@@ -373,6 +388,23 @@ class _Run:
         self.event("registry", "no eligible earlier version", why=f"{reason}; the guaranteed chain (fallback) designates "
                    "the best available solver at the end of the phase")
         return None
+
+    def comparison_required(self, operation: str, before: str | None, moved: dict, *, sha: str | None = None,
+                            candidate: str | None = None, why: str = "") -> dict:
+        """Issue 08: a registry write of `operation` ("publication", "historical re-publication", "rollback") held
+        because another writer changed the registry after `before` (the token its comparison or replay saw, advanced
+        only by its own updates). The newer decision stays; the next comparison must run on fresh evidence. Recorded
+        in state "comparisons_required" (operation, hashes, tokens, the foreign events) and the run's events."""
+        entry = {"time": _now(), "operation": operation, "sha256": sha, "candidate": candidate, "before": before,
+                 "token": moved.get("token"), "own": list(moved.get("own") or []),
+                 "foreign": list(moved.get("foreign") or moved.get("events") or []) or ["the registry token moved"],
+                 "why": str(why)[:600]}
+        with self.lock:
+            self.st.setdefault("comparisons_required", []).append(entry)
+        self.event("registry", "new comparison required", why=f"{operation} of {str(sha or '')[:12]} held: "
+                   f"{'; '.join(entry['foreign'])[:300]}")
+        self.save()
+        return entry
 
     # ----------------------------------------------------------------- the guaranteed solver chain (decision 3)
 
@@ -1022,7 +1054,9 @@ class _Run:
         `bind`: more facts the decision is bound to (environment, replay evidence). In a paired run a PASS that is
         not an independent review (self.independence) becomes HOLD. C5's deterministic checks (checkpoint C5) are
         never an approval: the guard applies to the separate approval (C5A), whose reviewer is only the model that
-        answered the approval call, and which must name exactly the artifact's SHA-256 in every mode."""
+        answered the approval call, and which must name exactly the artifact's SHA-256 (and its parent, issue 23) in
+        every mode. Issue 23: every approval binding carries review_status (review_status()) in every run mode; a
+        non-independent approval PASS becomes HOLD in a paired run or with [release] independent_review = "require"."""
         folder = self.ctx.run_dir / "reviews"
         before = set(self._records(folder, checkpoint))
         started = time.time()
@@ -1074,27 +1108,39 @@ class _Run:
         binding |= dict(bind or {})
         if checkpoint == "C5":  # the deterministic checks only: never an approval, so no reviewer is expected here
             binding["deterministic"] = True
-        if approval and review.decision == PASS:
-            named = ((review.evidence or {}).get("approval") or {}).get("sha256") if isinstance(review.evidence, dict) \
-                else None
-            if named != binding.get("artifact_sha256"):  # the approval must name exactly these bytes
+        if approval:  # bound to exactly these bytes and (issue 23) their parent, whatever the decision
+            given = ((review.evidence or {}).get("approval") or {}) if isinstance(review.evidence, dict) else {}
+            named = given.get("sha256")
+            if (named != binding.get("artifact_sha256") or given.get("bound") is False
+                    or given.get("parent", binding.get("parent")) != binding.get("parent")):
+                binding["unbound"] = True
+            if binding.get("unbound") and review.decision == PASS:  # the approval must name exactly these bytes
                 review = replace(review, decision=HOLD, findings=[*review.findings, Finding(
-                    observation=f"The release approval names {str(named)[:12] or 'no bytes'}, not the package "
-                                f"{str(binding.get('artifact_sha256'))[:12]}: it does not approve this release.",
+                    observation=f"The release approval names {str(named)[:12] or 'no bytes'} (parent "
+                                f"{given.get('parent')}), not the package {str(binding.get('artifact_sha256'))[:12]} "
+                                f"(parent {binding.get('parent')}): it does not approve this release.",
                     owner="A5", severity="major", confirmed=True)])
                 binding |= {"decision": HOLD, "unbound": True}
         if binding["track"] and binding["same_model"] and review.decision == PASS and checkpoint != "C5":
             review = tracks.reject_same_model(review, binding)  # inside a track a same-model PASS cannot approve
             binding |= {"decision": review.decision, "same_model_rejected": True}
-        if self.paired_mode and checkpoint != "C5":
-            why = self.independence(binding)
-            binding |= {"independent": why is None, "experiment": (self.pin.get("experiment") or {}).get("id")}
+        if (self.paired_mode or approval) and checkpoint != "C5":
+            # Issue 23: a release approval is labelled in EVERY run mode from the identities that actually answered
+            # (review_status); a paired run, or [release] independent_review = "require", holds a non-independent one.
+            status, why = review_status(binding) if approval else (None, None)
+            why = why or (self.independence(binding) if self.paired_mode else None)
+            binding["independent"] = why is None
+            if self.paired_mode:
+                binding["experiment"] = (self.pin.get("experiment") or {}).get("id")
+            if approval:
+                binding["review_status"] = status if status != INDEPENDENT or why is None else UNVERIFIED
             if why:
                 binding["not_independent"] = why
-            if why and review.decision == PASS:  # missing independent review: the candidate holds
-                review = replace(review, decision=HOLD, findings=[*review.findings, Finding(
-                    observation=f"Not an independent review in a paired run: {why}.", owner="A5", severity="major",
-                    confirmed=True)])
+            if why and review.decision == PASS and (self.paired_mode or independent_required(self.ctx.settings)):
+                review = replace(review, decision=HOLD, findings=[*review.findings, Finding(  # the candidate holds
+                    observation=f"Not an independent review in a paired run: {why}." if self.paired_mode else
+                    f"Not an independent release approval ({binding['review_status']}): {why}; [release] "
+                    "independent_review = \"require\" holds it.", owner="A5", severity="major", confirmed=True)])
                 binding["decision"] = HOLD
         record.with_name(record.stem + ".binding.json").write_text(json.dumps(binding, indent=2))
         self.event(checkpoint, "review", decision=review.decision, subject=subject, record=name,
@@ -2925,7 +2971,9 @@ class _Run:
         """Check A4's modules (best first) with the fixed validator on small cases (every cut generated there is
         certified), then A5 reviews the general proof of every family that was not refuted (C4). Only a module whose
         every family is "proved" enters the comparison (issue 15): the validator's sample checks and per-instance
-        certificates are recorded as evidence apart from the proof and never approve a family on their own."""
+        certificates are recorded as evidence apart from the proof and never approve a family on their own. A module
+        with an undeclared, refuted or incompletely checked family is rejected without review; an admitted one is
+        restricted to its families (a4.restrict: engine.compose drops any other cut at run time)."""
         small = [self.p.public[0], *self.kit.tiny]
         small_known = {k: v for k, v in known.items() if k in {c.name for c in small}}
         for index, module in enumerate(modules):
@@ -2937,7 +2985,11 @@ class _Run:
                 self.event("A4", "certify failed", why=f"{type(error).__name__}: {str(error)[:300]}")
                 continue
             statuses = {f: module.admission.get(f, {}).get("status", "open") for f in module.families}
-            if "refuted" not in statuses.values():
+            # Issue 15: a family the validator saw that the module did not declare (refuted or not), a refuted family
+            # and an incompletely checked one each reject the module before any review.
+            undeclared = {f: f"undeclared, {row.get('status', 'open')}" for f, row in module.admission.items()
+                          if f not in module.families}
+            if not undeclared and not {"refuted", "incomplete"} & set(statuses.values()):
                 for family, status in statuses.items():
                     if status == "proved":
                         continue
@@ -2951,6 +3003,8 @@ class _Run:
                     module.admission[family] = {**row, "status": "proved" if proof["accepted"] else "open",
                                                 "proof": proof, "review": self.last_record}
             statuses = {f: module.admission.get(f, {}).get("status", "open") for f in module.families}
+            if module.admitted():  # issue 15: at run time only the admitted families' cuts reach the model
+                module = replace(module, code=a4.restrict(module.code, module.families))
             self.ctx.save(f"{folder}/module-{index + 1}.json", module.to_dict())
             if module.admitted():
                 self.event("A4", "admitted", why=f"module {index + 1}: {statuses}")
@@ -2958,10 +3012,10 @@ class _Run:
                     self.remember("mathematics", {"family": family, "argument": module.arguments.get(family, ""),
                                                   "status": statuses[family], "conjecture": False})
                 return module
-            hypothesis = {"module": f"{folder}/module-{index + 1}.json", "families": statuses,
+            hypothesis = {"module": f"{folder}/module-{index + 1}.json", "families": statuses | undeclared,
                           "why": "not every family certified or proved; kept outside the verified solver"}
             self.st["hypotheses"].append(hypothesis)
-            self.event("A4", "excluded", why=f"module {index + 1}: {statuses}")
+            self.event("A4", "excluded", why=f"module {index + 1}: {statuses | undeclared}")
             for family in module.families:
                 self.remember("mathematics", {"family": family, "argument": module.arguments.get(family, ""),
                                               "status": statuses[family], "conjecture": True,
@@ -2988,6 +3042,9 @@ class _Run:
         is not the anchor), every A3 candidate (H, H2, ...), C and HC challenge; skipped, screened-out and
         out-of-time variants keep their reason."""
         policy, direction = self.policy, self.p.direction
+        # issue 08: the registry token this comparison saw before it ran anything (shared runs), advanced only by its
+        # own suspension of the anchor; its winner is published against it (promote: pinned_token), never a later one
+        self.compared_token = (registry.view(self.ctx.settings, self.key)["token"], None) if self.shared else None
         anchor_name = "I" if incumbent.id != base.id else "B"
         variants: list[tuple[str, Candidate | None, str | None]] = [(anchor_name, incumbent, None)]
         if anchor_name == "I":
@@ -3088,6 +3145,9 @@ class _Run:
             self.suspend_hash(anchor_sha, f"confirmed feasibility failure in the comparison on "
                               f"{selection.alias(decision['incumbent_failures'], sealed)}", witnesses=failing,
                               candidate=contenders[anchor_name].id)
+            if self.compared_token is not None:  # its own suspension, recognised under the key's lock
+                self.compared_token = own_update_token(self.ctx.settings, self.key, self.compared_token[0],
+                                                       actor=self.actor, sha=anchor_sha)
         runs = decision["runs"]
         reports = {name: rep[0] for name, rep in runs.items()}
         self.reports, self.selection, self.module = reports, list(cases), module
@@ -3262,7 +3322,19 @@ class _Run:
         if self.full is not None and self.full - time.time() < self.reserve / 3:
             self.revert(previous, "no time left for the release check")
             return
-        record = self.release(grace=False)
+        compared, pinned = self.compared_token, self.pinned_token
+        if compared is not None and compared[0] is None:  # issue 08: another writer changed the registry during the
+            why = "the registry changed during the comparison: a new comparison is required on fresh evidence"
+            self.comparison_required("publication", compared[1]["before"], compared[1], sha=self.sha_of(winner),
+                                     candidate=winner.id, why=why)  # comparison, beside its own suspension: held
+            self.revert(previous, why)
+            return
+        if compared is not None:  # issue 08: C5 publishes only against the comparison's token
+            self.pinned_token = compared[0]
+        try:
+            record = self.release(grace=False)
+        finally:
+            self.pinned_token = pinned
         if not record["passed"]:
             self.revert(previous, f"C5 failed: {record['why']}")
 
@@ -3389,14 +3461,26 @@ class _Run:
         # Issue 01: the deterministic checks are not an approval. Only when they pass, the independent reviewer (this
         # context's A5: the model opposite the authors in a track or a paired run) is asked to approve THESE bytes,
         # bound to their hash, parent, authors, environment and replay evidence (its own record, C5A).
-        approval, approval_record = None, None
+        approval, approval_record, labelled = None, None, {}
         if review.decision == PASS and not gate and not hold:
             approval, approval_record = self.approve(cand, source, sha, review, folder=folder, final_id=(
                 (final[0].expected or {}).get("suite_id") if final else None), docker_info=docker_info,
                 checks_record=checks_record)
+            labelled = self.approval_label(approval_record)  # issue 23: its review status, in every run mode
             if approval.decision != PASS:
                 hold.append(f"the independent release approval is {approval.decision}: "
                             + "; ".join(f.observation[:200] for f in approval.findings[-2:]))
+            elif labelled["review_status"] != INDEPENDENT:  # [release] independent_review = "label": a labelled
+                # release, never in place of an independently verified incumbent (issue 23)
+                current = registry.view(ctx.settings, self.key)["incumbent"] if self.shared else None
+                status, why_not = labelled["review_status"], labelled.get("not_independent")
+                if current and current != sha and release_review_status(ctx.settings, self.key, current) == INDEPENDENT:
+                    hold.append(f"the release approval is {status}, not independent ({why_not}): it never replaces "
+                                f"the independently verified incumbent {current[:12]}; a paired run (--paired) is needed")
+                else:
+                    self.event("C5", "not independently verified", why=f"{cand.id}: the release approval is {status} "
+                               f"({why_not}); labelled so in state.json, the registry record and every manifest "
+                               "(production comparisons use --paired)")
         passed = review.decision == PASS and not gate and not hold
         outcome = "pass" if passed else ("block" if gate or review.decision == REVISE else "hold")
         # The decision is closed: the final suite retires (one decision), then its failures are disclosed.
@@ -3423,7 +3507,8 @@ class _Run:
             "selected_because": inc.get("why"), "models": {r: self._models(r) for r in ("a1", "a2", "a3", "a4", "a5")},
             "review": review.decision, "review_record": checks_record or self.last_record,
             "approval": {"decision": approval.decision if approval else None, "record": approval_record,
-                         "requested": approval is not None},
+                         "requested": approval is not None, "review_status": labelled.get("review_status"),
+                         "independent": labelled.get("independent")},  # issue 23
             "required_regressions": {k: required_record.get(k) for k in ("digest", "count", "problems", "cases")},
             "outcome": outcome, "hold": hold,
             "gate": gate, "public": {r.case: (r.objective if r.ok else r.status) for r in native.of(PUBLIC)},
@@ -3489,7 +3574,8 @@ class _Run:
         role a5:release, this context's A5: in a track or a paired run the model opposite the authors), bound to the
         full SHA-256, the parent, the authors (recovered when they worked elsewhere: self.author_models), the
         environment and the replay evidence (digests of the native and Docker reports, the final suite, the required
-        regression list, the checks' record). A missing, unbound or non-independent approval is HOLD."""
+        regression list, the checks' record). A missing or unbound approval is HOLD; a non-independent one is HOLD in a
+        paired run or with [release] independent_review = "require", else labelled by its review_status (issue 23)."""
         run = self.ctx.run_dir
         kit = self.kit or Kit(invariants=[], verifier="", tiny=[], stress=[])
         environment = {"key_id": registry.key_id(self.key), **{k: self.key.get(k) for k in ("spec", "checker", "env")}}
@@ -3507,6 +3593,19 @@ class _Run:
                 f"No independent release approval within budget: {error}", "A5", confirmed=False)])
             return review, None
         return review, self.last_record
+
+    def approval_label(self, record: str | None) -> dict:
+        """Issue 23: the review status of a release approval as its binding recorded it (review_status, independent,
+        not_independent); "unverified" when there is no binding."""
+        binding = {}
+        if record:
+            path = self.ctx.run_dir / str(record)
+            try:
+                binding = json.loads(path.with_name(path.stem + ".binding.json").read_text())
+            except (OSError, ValueError):
+                binding = {}
+        return {"review_status": binding.get("review_status") or UNVERIFIED,
+                "independent": binding.get("independent") is True, "not_independent": binding.get("not_independent")}
 
     # ----------------------------------------------------------------- first releases and provenance (issues 10, 17)
 
@@ -3594,7 +3693,12 @@ class _Run:
             except (OSError, ValueError):
                 continue
             out["reviews"].append({k: data.get(k) for k in ("record", "checkpoint", "decision", "author_models_used",
-                                                            "reviewer_models_used", "independent", "same_family")})
+                                                            "reviewer_models_used", "independent", "same_family",
+                                                            "review_status")})
+        # issue 23: the review status of this release's approval (the latest C5A bound to it); only "independent" is
+        # an independently verified release, whatever the run mode
+        approvals = [r for r in out["reviews"] if r.get("checkpoint") == a5.APPROVAL]
+        out["review_status"] = (approvals[-1].get("review_status") if approvals else None) or UNVERIFIED
         return out
 
     def first_release(self, cand: Candidate, source: str, sha: str) -> dict:
@@ -3716,6 +3820,11 @@ class _Run:
         Issue 08: with a comparison token (self.pinned_token: a paired run's winner, a historical winner), any registry
         change since that comparison (a new regression case, another eligible solver, another publication), even one
         that keeps the incumbent hash, holds the publication: a new comparison is required (the reason is recorded).
+        Every write goes against the token seen before its comparison (the pin's, the contest's, the qualification's),
+        advanced ONLY by the contest's own updates recognised under the key's lock (own_update_token): the token is
+        never reread. A foreign update during the contest, even beside its own suspension of the published version,
+        holds the new winner and a historical winner alike; a Conflict at the write holds too (no retry against the
+        newer state). Each hold keeps the newer decision and records "comparisons_required" (comparison_required).
         Issue 10: with no eligible incumbent the version is a FIRST release and must be qualified (first_release:
         the configured minimum of independent validation cases with verified references, every gate, its reviews and
         C5); otherwise it is recorded but not eligible, and the guaranteed chain designates a flagged fallback. A
@@ -3741,20 +3850,29 @@ class _Run:
         defects = [{"source": "repair", "failing": r.get("failing"), "owner": r.get("owner")}
                    for r in self.st.get("repairs") or [] if r.get("outcome") == "unresolved" and r.get("incumbent") == cand.id]
         prob = self.p if self.shared else None  # inside a track: the track's own ledger only
+
+        def held(before: str, moved: dict, what: str, *, sha: str = record["sha256"]) -> dict:
+            """Issue 08: another writer changed the registry since `before` (the token this publication's comparison
+            saw, advanced only by its own updates): the newer decision stays, nothing is written against it, the
+            frozen bytes and their evidence are kept (never eligible from here) and a new comparison is recorded as
+            required (state "comparisons_required")."""
+            why = (f"the registry changed since the comparison ({before} -> {moved.get('token')}: "
+                   f"{'; '.join(moved.get('foreign') or moved.get('events') or [])[:400] or 'eligibility changed'}): a "
+                   "new comparison is required on fresh evidence; the newer registry decision stays")
+            self.event("release", "publication held", why=why)
+            try:
+                registry.save_record(settings, self.key, source.encode(), info=info | {"why": why, "claim": None},
+                                     evidence=evidence, reviews=reviews, parent=parent, defects=defects)
+            except Exception as error:  # noqa: BLE001 - recorded in the run
+                self.event("registry", "record failed", why=f"{type(error).__name__}: {error}")
+            self.comparison_required(what, before, moved, sha=sha, candidate=cand.id, why=why)
+            return {"passed": True, "published": False, "version": None, "kept": None, "why_kept": why,
+                    "registry_changed": moved}
+
         if self.pinned_token and prob is not None:  # issue 08: the comparison's token must still hold
             moved = registry_changes(settings, self.key, self.pinned_token)
             if moved["changed"]:
-                why = (f"the registry changed since the comparison ({self.pinned_token} -> {moved['token']}: "
-                       f"{'; '.join(moved['events'])[:400] or 'eligibility changed'}): a new comparison is required on "
-                       "fresh evidence; the incumbent stays")
-                self.event("release", "publication held", why=why)
-                try:  # the frozen winner and its evidence are kept for the next comparison; never eligible from here
-                    registry.save_record(settings, self.key, source.encode(), info=info | {"why": why, "claim": None},
-                                         evidence=evidence, reviews=reviews, parent=parent, defects=defects)
-                except Exception as error:  # noqa: BLE001 - recorded in the run
-                    self.event("registry", "record failed", why=f"{type(error).__name__}: {error}")
-                return {"passed": True, "published": False, "version": None, "kept": None, "why_kept": why,
-                        "registry_changed": moved}
+                return held(self.pinned_token, moved, "publication")
         qual = None
         for _try in range(2):
             view = registry.view(settings, self.key)
@@ -3777,17 +3895,27 @@ class _Run:
                 else:
                     h2h = self.contest(published, cand, source, final, folder=folder, native=native)
                 evidence["head_to_head.json"] = h2h
-                if h2h.get("own_token") and token == h2h.get("token_before"):  # the contest's own registry updates
-                    token = h2h["own_token"]  # (a suspension, an archived candidate qualified or suspended): issue 03
-                if h2h.get("suspended"):  # our own suspension of the published version: the token moved by one step
-                    after = registry.view(settings, self.key)
-                    token = after["token"] if after["incumbent"] is None else token
+                conflict = None  # issue 08: the token advances ONLY by the contest's own updates, never by a reread
+                if h2h.get("own_record") is not None:  # the contest changed the registry itself (a suspension, an
+                    if h2h.get("own_token") and token == h2h.get("token_before"):  # archived candidate qualified or
+                        token = h2h["own_token"]  # suspended: issue 03), recognised under the key's lock
+                    else:  # another writer changed the registry during the contest: its newer decision stays
+                        conflict = h2h["own_record"] | {"token_before": h2h.get("token_before"), "publication": token}
+                if h2h.get("suspended"):
                     claim = "the published version was suspended in the head-to-head: no improvement claimed"
                 if not h2h["accept"]:
-                    if h2h.get("historical_winner"):  # an earlier eligible version won: re-published (rechecked) against
-                        now = registry.view(settings, self.key)["token"] if h2h.get("suspended") else token  # the token
-                        self.republish(h2h["historical_winner"], h2h["why"], now,  # the contest saw, before the keep-out
-                                       anchor=published["sha256"], decision=h2h.get("decision_record"))
+                    historical = h2h.get("historical_winner")
+                    if historical and conflict is not None:  # never re-published against a newer registry decision
+                        why = (f"the registry changed during the head-to-head ({conflict.get('before')} -> "
+                               f"{conflict.get('token')}: {'; '.join(conflict.get('foreign') or [])[:400]}): the "
+                               f"historical winner {historical['name']} is not re-published; a new comparison is "
+                               "required on fresh evidence")
+                        self.event("release", "historical version not re-published", why=why)
+                        self.comparison_required("historical re-publication", conflict.get("before") or token, conflict,
+                                                 sha=historical["sha256"], candidate=historical.get("candidate"), why=why)
+                    elif historical:  # an earlier eligible version won: re-published (rechecked) against the token the
+                        self.republish(historical, h2h["why"], token,  # contest saw (its own updates only), before the
+                                       anchor=published["sha256"], decision=h2h.get("decision_record"))  # keep-out
                     info["provenance"]["qualification"] = {"qualified": False, "source": "lost the head-to-head against "
                                                            f"{published['version']}", "why": str(h2h.get("why"))[:300]}
                     entry = releases.keep_out(settings, slug, source, info=info | {
@@ -3798,6 +3926,9 @@ class _Run:
                         self.fallback(f"the published version failed the head-to-head: {h2h['why'][:200]}")
                     return {"passed": True, "published": False, "version": entry["version"], "kept": published["version"],
                             "why_kept": h2h["why"], "head_to_head": {k: h2h.get(k) for k in ("against", "decision", "why")}}
+                if conflict is not None:  # won, but the registry moved during the contest: never published over it
+                    return held(conflict.get("before") or token, conflict, "publication") | {
+                        "head_to_head": {k: h2h.get(k) for k in ("against", "decision", "why")}}
             elif prob is not None:  # issue 10: the first eligible release of this key must be qualified
                 if qual is None:
                     qual = self.first_release(cand, source, record["sha256"])
@@ -3830,13 +3961,15 @@ class _Run:
                     reviews=reviews, problem=prob, token=token, parent=parent, defects=defects, claim=claim,
                     expected=published["version"] if published else None)
                 break
-            except releases.Conflict as error:  # another run published meanwhile: contest the new one
+            except releases.Conflict as error:  # another writer changed the registry since the comparison
                 self.event("release", "conflict", why=str(error))
-                if self.pinned_token:  # the comparison's token no longer holds: a new comparison is required
-                    moved = registry_changes(settings, self.key, self.pinned_token)
-                    return {"passed": True, "published": False, "version": None, "kept": None, "registry_changed": moved,
-                            "why_kept": f"the registry changed since the comparison: {error}; a new comparison is "
-                                        "required on fresh evidence"}
+                if prob is not None:  # issue 08: hold (never reread the token and retry); a new comparison is required
+                    moved = registry_changes(settings, self.key, token)
+                    if moved["changed"]:
+                        return held(token, moved, "publication")
+                    return {"passed": True, "published": False, "version": None, "kept": None,
+                            "why_kept": f"not published: {error}"[:600]}
+                # a track's own ledger (no registry): another version became current there; contest it
         else:
             return {"passed": True, "published": False, "version": None, "kept": None,
                     "why_kept": "the published version kept changing during the head-to-head"}
@@ -4099,10 +4232,11 @@ class _Run:
         settled = self.settle_archived(decision, cases, archived, sealed=sealed, label="release contest") \
             if archived else []
         qualified_now = {r["name"] for r in settled if r["outcome"] == "qualified"}
-        own_token = None
+        own_token = own_record = None
         if before is not None and (settled or decision["suspend"]):  # this contest's own registry updates only
-            own_token, _ = own_update_token(self.ctx.settings, self.key, before, actor=self.actor,
-                                            sha=published["sha256"], archived={h["sha256"] for h in archived.values()})
+            own_token, own_record = own_update_token(self.ctx.settings, self.key, before, actor=self.actor,
+                                                     sha=published["sha256"],
+                                                     archived={h["sha256"] for h in archived.values()})
         accept = decision["outcome"] in (selection.PROMOTE, selection.FIRST) and decision["winner"] == "new"
         winner = decision["winner"] if decision["outcome"] in (selection.PROMOTE, selection.FIRST) else None
         won_by = winner if winner in historical or winner in qualified_now else None
@@ -4124,7 +4258,8 @@ class _Run:
                          "historical": [{"name": n, "sha256": h["sha256"], "version": h.get("version"),
                                          **summary(profiles.get(n) or {})} for n, h in historical.items()],
                          "historical_winner": historical[won_by] if won_by else None,
-                         "archived": settled + left_out, "token_before": before, "own_token": own_token}
+                         "archived": settled + left_out, "token_before": before, "own_token": own_token,
+                         "own_record": own_record}
         if won_by:
             result["why"] = f"an earlier eligible version {won_by} won: {decision['why']}"
         elif winner in archived:
@@ -4316,6 +4451,47 @@ def role_models(run_dir: Path, role: str, *, since: float) -> list[str]:
         if model not in found:
             found.append(model)
     return found
+
+
+# Issue 23: the review status of a release approval (binding, state.json release record, registry provenance and every
+# manifest). Only "independent" is an independently verified release; the others are labelled, never presented as one.
+INDEPENDENT, SAME_FAMILY, UNVERIFIED = "independent", "same-family", "unverified"
+
+
+def review_status(binding: dict) -> tuple[str, str | None]:
+    """(review_status, why it is not an independent approval) of a release approval's binding, in every run mode and
+    from what actually happened, never from the configuration: "unverified" when no reviewer model answered the
+    approval call, the models that wrote the bytes are not recorded, or the approval is not bound to the full SHA-256
+    and the parent of these bytes; "same-family" when the reviewer shares a model family with the authors (a
+    self-review, also through an alias or a fallback); else "independent"."""
+    reviewer = [str(m) for m in binding.get("reviewer_models_used") or [] if m]
+    authors = [str(m) for m in binding.get("author_models_used") or [] if m]
+    if not reviewer:
+        return UNVERIFIED, "no reviewer model answered the approval call: the independent review is missing"
+    if not authors:
+        return UNVERIFIED, ("no author identity: the models that wrote these bytes are not recorded, so the reviewer's "
+                            "independence cannot be established")
+    shared = {config.family(m) for m in reviewer} & {config.family(m) for m in authors}
+    if shared:
+        return SAME_FAMILY, (f"self-review: the reviewer ({reviewer}) shares the model family {sorted(shared)} of the "
+                             f"authors ({authors})")
+    if binding.get("unbound") or not re.fullmatch(r"[0-9a-f]{64}", str(binding.get("artifact_sha256") or "")):
+        return UNVERIFIED, "the approval is not bound to the full SHA-256 and the parent of these bytes"
+    return INDEPENDENT, None
+
+
+def independent_required(settings) -> bool:
+    """Whether a release must be independently verified to proceed: always in a paired run; elsewhere when
+    `[release] independent_review` is "require" (default "label": a non-independent release proceeds, labelled)."""
+    if (getattr(settings, "run", None) or {}).get("paired"):
+        return True
+    return str(selection.section(settings, "release").get("independent_review", "label")).lower() != "label"
+
+
+def release_review_status(settings, key: dict, sha: str | None) -> str | None:
+    """The review_status recorded with a registry record's provenance (None: not recorded, e.g. released earlier)."""
+    info = ((registry.record(settings, key, sha) or {}).get("info") or {}) if sha else {}
+    return (info.get("provenance") or {}).get("review_status")
 
 
 def recorded_authors(settings, key: dict, sha: str) -> dict:
@@ -4524,6 +4700,14 @@ def historical_release(problem: Problem, settings, folder: Path, entry: dict, *,
         why_hold = (f"the authorship of {entry['sha256'][:12]} cannot be established from its registry record (no review "
                     "binding names the models that wrote it, no readable call record of its run): no independent "
                     "reviewer can be chosen, so its release holds")
+        log(f"historical C5: {why_hold}")
+        return {"passed": False, "outcome": "hold", "why": why_hold, "hold": [why_hold], "gate": [],
+                "sha256": entry["sha256"], "authorship": found}
+    families = {config.family(m) for m in found["models"]}
+    if independent_required(settings) and all(config.family(m) in families for m in settings.models("a5")):
+        why_hold = (f"issue 23: no A5 model of this context {settings.models('a5')} is of another family than the "
+                    f"authors {found['models']} of {entry['sha256'][:12]}, and an independent release approval is "
+                    "required (a paired run, or [release] independent_review = \"require\"): it holds before C5")
         log(f"historical C5: {why_hold}")
         return {"passed": False, "outcome": "hold", "why": why_hold, "hold": [why_hold], "gate": [],
                 "sha256": entry["sha256"], "authorship": found}

@@ -49,12 +49,16 @@ def tag_of(source: str) -> str:
 
 
 PACKAGE_SHA = re.compile(r'"sha256": "([0-9a-f]{64})"')
+PACKAGE_PARENT = re.compile(r'"parent": (null|"(?:[^"\\]|\\.)*")')
 
 
 def approval(messages, *, decision: str = "PASS", sha: str | None = None) -> str:
-    """The release reviewer's reply to a5.approve_release: it copies the package's full SHA-256 from the prompt."""
+    """The release reviewer's reply to a5.approve_release: it copies the package's full SHA-256 and its parent (issue
+    23: exactly, or an explicit null for a root package) from the prompt."""
     named = sha or PACKAGE_SHA.search(messages[-1]["content"]).group(1)
-    return as_json({"decision": decision, "sha256": named, "parent": None, "findings": [],
+    shown = messages[-1]["content"].split("# The package under release", 1)[-1]
+    parent = json.loads(PACKAGE_PARENT.search(shown).group(1))
+    return as_json({"decision": decision, "sha256": named, "parent": parent, "findings": [],
                     "untested": ["larger private instances"], "summary": "the evidence supports this release"})
 
 

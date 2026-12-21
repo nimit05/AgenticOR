@@ -167,6 +167,15 @@ An **A4 strengthening module** defines only `separate(instance, point, round_ind
 helpers), with its evolvable logic inside EVOLVE-BLOCKs, and is appended after the solver by
 `engine.compose(solver, strengthening)`.
 
+**Family tags (issue 15).** Every cut's `family` must be one of the families the module declared. The fixed validator
+reports every family it sees; a module whose cuts on the checked instances carry an undeclared family, or whose
+family is refuted or not completely checked, is rejected before C4, and only a family with A5's reviewed proof
+(verdict "sound", assumptions covered, no gaps) is admitted. At run time the admitted module is restricted to its
+admitted families: at admission the framework appends `_FORA_ADMITTED_FAMILIES = ("<family>", ...)` to the module
+(`a4_research.restrict`; A4 never writes it), and `engine.compose` then appends a fixed guard (`engine.FAMILY_GUARD`)
+that wraps `separate`: a cut that is not a 4-tuple/list with a `str` family among the admitted ones is dropped before
+the solver sees it. Solvers keep calling `separate(instance, point, r)` unchanged.
+
 ## Feasibility failures and repair (improvements 6 and 14)
 
 - **Failure classes** (`fora.feasibility.classify`): `empty` (empty or near-empty decisions, fewer than 5% of
@@ -249,6 +258,7 @@ failure keeps the eligible incumbent.
 | `contenders(settings, key, exclude=, awaiting=False)` | the historical versions a comparison adds (above); `awaiting=True` (reserve sizing only, `paired.declare_budget`) also counts archived candidates awaiting qualification, each once; a paired run admits only the batch its budget plan's rotation fits (issue 13, `deferred.json`) |
 | `import_candidate`, `qualify(settings, key, sha, recheck=)`, `awaiting` | archived solvers awaiting qualification; `qualify` needs `release.recheck` of the exact bytes against the current suite and moves the generation; publish and add_eligible refuse an awaiting candidate |
 | `release.recheck(..., extra=, required=, keep=)` | runs the public cases and `required` (a `fora.required.build` result) exactly, else a list built from `extra` and the registry by content; returns `regression_cases` (the registry rows it covered), `required` (count, digest, inputs_digest), `inputs` (the input digests it ran) and `held` (nothing ran: incomplete evidence); `rollback` and `qualify` require every current case among them and complete evidence. `keep=` keeps the outputs and logs (the run folder) and `details` carries `fora.failures.detail` of every failed or unmeasured case (issue 21). `failures.witnesses(check, cases)` turns its failed cases into suspension witnesses (each with its `failure` note) |
+| `release.rollback(settings, slug, problem=, recheck=, token=)` | issue 08: with `problem`, `token` is required: the registry token read BEFORE the recheck replay (advanced only by the caller's own changes); it is never read after the replay, so a concurrent publication, eligible solver or regression case makes the rollback fail (`NoTarget`) and the newer decision stays; no token: `Conflict` |
 | `authorship(settings, key, sha)` | `{"models", "families", "sources", "status"}` recorded at import; `status` `unknown` means a release review must hold |
 | `publish(..., publication=)`, `publication(settings, key, sha)`, `publications(settings, key, sha)` | issue 17: every publication appends its own record `<record>/publications/<id>/` (`publication`: `{"info", "evidence", "reviews", "parent", "defects"}` of THIS publication; `release.publish` passes them); `publication()` is the one that authorized the bytes (named by their eligibility entry, else their latest `publish` event; `restored_by` after a rollback), never a later attempt (`status` `recorded`, written when known bytes are recorded again); the original record never changes |
 | `package_regression_digest(settings, key)` | issue 24: `{"count", "digest", "state", "cases"}` of the required regression evidence a package relies on (canonical input, input and feasible-solution bytes, checker version per case); snapshots carry it, `stale()` and `submission.verify` compare it |

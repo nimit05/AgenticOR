@@ -159,15 +159,18 @@ class RegistryTests(unittest.TestCase):
         release.publish(self.settings, p.slug, good, info={"why": "v1"}, problem=p)
         release.publish(self.settings, p.slug, bad, info={"why": "v2"}, problem=p)
         registry.suspend(self.settings, self.key, release.sha256(bad), why="post-release check failed")
+        token = registry.view(self.settings, self.key)["token"]  # read before the recheck replay (issue 08)
         check = release.recheck(self.settings, p.slug, p, algo_python(), good, workers=2)
         self.assertTrue(check["ok"], check)
-        entry = release.rollback(self.settings, p.slug, why="post-release check failed", problem=p, recheck=check)
+        entry = release.rollback(self.settings, p.slug, why="post-release check failed", problem=p, recheck=check,
+                                 token=token)
         self.assertEqual(entry["version"], "v1")
         self.assertEqual(registry.view(self.settings, self.key)["incumbent"], release.sha256(good))
         self.assertEqual(release.current(self.settings, p.slug, problem=p)["version"], "v1")
         with self.assertRaises(release.NoTarget):  # the suspended v2 can never be rolled forward again
             release.rollback(self.settings, p.slug, why="forward", to="v2", problem=p,
-                             recheck=release.recheck(self.settings, p.slug, p, algo_python(), bad))
+                             recheck=release.recheck(self.settings, p.slug, p, algo_python(), bad),
+                             token=registry.view(self.settings, self.key)["token"])
 
     def test_a_local_ledger_meets_an_empty_registry_on_first_touch(self):
         release.publish(self.settings, "toyknap", "print('local')\n", info={"why": "old run"})  # ledger only

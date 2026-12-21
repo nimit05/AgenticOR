@@ -113,7 +113,11 @@ class NinthCutAdmission(SearchCase, unittest.TestCase):
         self.assertEqual(row["checks"]["instances"]["tiny_instance"]["certified"], 8)
         self.assertIsNone(row["proof"])
         self.assertFalse(module.admitted())
-        proved = replace(module, admission={"pack": row | {"status": "proved"}})
+        self.assertFalse(replace(module, admission={"pack": row | {"status": "proved"}}).admitted())  # no proof: issue 15
+        sound = Review("C4", PASS, "family pack", evidence={"verdict": {"verdict": "sound", "covered": True,
+                                                                         "assumptions": ["0/1 variables"], "gaps": []}})
+        proof = coordinator._proof_of(sound, "reviews/C4-1.json")
+        proved = replace(module, admission={"pack": row | {"status": "proved", "proof": proof}})
         self.assertTrue(proved.admitted())
 
 
