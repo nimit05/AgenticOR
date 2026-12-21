@@ -11,6 +11,13 @@ review binding can see an alias or a server-side fallback (fora.tracks.binding_m
 Fallback: each model of a role's list is retried with backoff, then the next is tried. A 429 starts a
 per-process cool-down from its Retry-After (a cooling model goes last in later calls; a wait over
 RATE_LIMIT_WAIT_S moves to the next model at once). claude-* requests carry an explicit output cap.
+
+Rate limits are waited out, not failed: a rate-limited or temporarily unauthenticated endpoint (429, 529, or a 503
+whose body says rate limit, auth unavailable or overloaded, as the proxy answers while its logins cool down) moves
+to the role's next model when one is not cooling down, else the call waits (RATE_LIMIT_PAUSES_S, growing) for up to
+RATE_LIMIT_PATIENCE_S in all before the failure counts as an ordinary attempt; never past the caller's deadline.
+A 408 (the proxy's stream timeout) is transient like a 5xx. (21 December 2026: the paired run lost whole stages
+to proxy cool-downs of minutes, because three attempts 5 and 10 s apart all fell inside one.)
 """
 
 from __future__ import annotations
@@ -82,6 +89,9 @@ def _post(model: str, messages: list[dict], reasoning: str | None, timeout: floa
 MIN_CALL_S = 30.0  # the shortest request timeout worth sending when a deadline is near
 CLAUDE_MAX_TOKENS = 32_000  # output cap sent with claude-* requests (FORA_CLAUDE_MAX_TOKENS overrides)
 RATE_LIMIT_WAIT_S = 90.0  # the longest pause before retrying a model that answered 429
+RATE_LIMIT_PATIENCE_S = 900.0  # how long one call waits out a rate limit / unavailable auth in all
+RATE_LIMIT_PAUSES_S = (15.0, 30.0, 60.0, 120.0)  # pauses between those waits (the last one repeats)
+TRANSIENT_CODES = (408, 429, 500, 502, 503, 504, 529)
 _cooldown: dict[str, float] = {}  # model -> time until which it asked us to wait (429 Retry-After), this process
 
 
@@ -92,6 +102,17 @@ def _retry_after(error: Exception) -> float | None:
     except (AttributeError, TypeError, ValueError):
         return None
     return max(0.0, value)
+
+
+def _rate_limited(error: Exception, detail: str) -> bool:
+    """A rate limit or a temporarily unavailable login: worth waiting out (not a defect of the request)."""
+    if not isinstance(error, urllib.error.HTTPError):
+        return False
+    if error.code in (429, 529):
+        return True
+    text = detail.lower()
+    return error.code == 503 and any(k in text for k in ("rate_limit", "rate limit", "auth_unavailable",
+                                                         "overloaded", "cooldown"))
 
 
 def _order(models: list[str]) -> list[str]:
@@ -109,7 +130,8 @@ def chat(role: str, messages: list[dict], *, models: list[str], record: Path | N
     errors = []
     order = _order(list(models))
     for position, model in enumerate(order):
-        for attempt in range(retries + 1):
+        attempt, waited, limited = 0, 0.0, 0
+        while attempt <= retries:
             start = time.time()
             if deadline is not None and start >= deadline:
                 raise LLMError(f"{role}: deadline reached before a model answered" +
@@ -140,19 +162,30 @@ def chat(role: str, messages: list[dict], *, models: list[str], record: Path | N
                 row |= {"error": detail, "seconds": round(time.time() - start, 2)}
                 if record:
                     _append(record, row)
-                transient = not isinstance(error, urllib.error.HTTPError) or error.code in (429, 500, 502, 503, 504)
+                transient = not isinstance(error, urllib.error.HTTPError) or error.code in TRANSIENT_CODES
                 if not transient:
                     break
                 pause = min(60, 5 * 2**attempt)
-                if isinstance(error, urllib.error.HTTPError) and error.code == 429:  # rate-limited
-                    wait = _retry_after(error)
-                    _cooldown[model] = time.time() + (wait if wait is not None else pause)
+                if _rate_limited(error, detail):  # a rate limit or a cooling login: wait it out, do not fail
+                    wait = _retry_after(error) if error.code == 429 else None
+                    _cooldown[model] = time.time() + (wait if wait is not None else RATE_LIMIT_PAUSES_S[0])
                     later = [m for m in order[position + 1:] if _cooldown.get(m, 0.0) <= time.time()]
-                    if later and wait is not None and wait > RATE_LIMIT_WAIT_S:
-                        break  # a long limit: fall back to the next model of the role now
+                    if later:
+                        break  # another model of the role is not cooling down: ask it now
+                    if waited < RATE_LIMIT_PATIENCE_S:
+                        pause = max(wait, 5.0) if wait is not None else \
+                            RATE_LIMIT_PAUSES_S[min(limited, len(RATE_LIMIT_PAUSES_S) - 1)]  # a hint wins
+                        pause = min(pause, RATE_LIMIT_PATIENCE_S - waited)
+                        if deadline is not None:
+                            pause = min(pause, max(0.0, deadline - time.time()))
+                        limited += 1
+                        waited += pause
+                        time.sleep(pause)
+                        continue  # waiting out a limit does not use up an attempt
                     pause = min(RATE_LIMIT_WAIT_S, max(pause, wait or 0.0))
                 if deadline is not None:
                     pause = min(pause, max(0.0, deadline - time.time()))
+                attempt += 1
                 time.sleep(pause)
                 continue
             _cooldown.pop(model, None)
