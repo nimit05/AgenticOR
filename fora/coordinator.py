@@ -890,6 +890,10 @@ class _Run:
         return f"{folder}/candidate.json"
 
     def entry(self, cand: Candidate, **extra) -> dict:
+        # issue 17: the phase that first recorded a candidate generated it; its code revision is kept with it
+        phase = self.st.get("phase")
+        self.st.setdefault("born", {}).setdefault(cand.id, {"phase": phase, "time": _now(),
+                                                            "code": dict((self.st.get("code") or {}).get(phase) or {})})
         return {"id": cand.id, "origin": cand.origin, "method": cand.method, "parent": cand.parent,
                 "strengthening": bool(cand.strengthening), "path": self.store(cand), "time": _now()} | extra
 
@@ -3468,9 +3472,13 @@ class _Run:
             return "tracks"
         return "single"
 
-    def generated_in(self) -> tuple[str, dict]:
-        """(run key, code revision) of the run that generated the incumbent: this run, or the track named by the
-        incumbent entry when this is a step without development of its own (a paired finalize, the cross step)."""
+    def generated_in(self, cand: Candidate | None = None) -> tuple[str, dict]:
+        """(run key, code revision with its "phase") of the run and PHASE that generated `cand` (default: the
+        incumbent): this run, or the track named by the incumbent entry when this is a step without development of its
+        own (a paired finalize, the cross step). Issue 17: the phase is the one that first recorded the candidate
+        (state "born", written by entry()), so a solver made after a revision change between the baseline and a later
+        phase carries that phase's revision, never the baseline's. A state written before "born" is read by time: the
+        latest phase that began before the candidate's earliest entry; failing that, the first phase recorded."""
         inc = self.st.get("incumbent") or {}
         run, state = self.ctx.run_dir, self.st
         if inc.get("track"):
@@ -3478,20 +3486,33 @@ class _Run:
             if (sibling / STATE).is_file():
                 run, state = sibling, load_state(sibling)
         code = state.get("code") or {}
-        first = next((code[p] for p in ("baseline", "improve", "rescue") if code.get(p)), None) or \
-            next(iter(code.values()), None) or {}
+        cid = cand.id if cand is not None else inc.get("id")
+        born = ((state.get("born") or {}).get(cid) or {}) if cid else {}
+        phase = born.get("phase")
+        if born.get("code"):  # the revision captured with the candidate when it was first recorded
+            code = dict(code) | {phase: born["code"]}
+        if phase not in code and cid:
+            entries = [*(state.get("candidates") or []), *(state.get("verified") or []), state.get("baseline"),
+                       state.get("incumbent")]
+            seen = [float(e["time"]) for e in entries if isinstance(e, dict) and e.get("id") == cid
+                    and isinstance(e.get("time"), (int, float))]
+            began = [(float(c.get("time") or 0.0), p) for p, c in code.items()
+                     if isinstance(c, dict) and seen and float(c.get("time") or 0.0) <= min(seen)]
+            phase = max(began)[1] if began else None
+        if phase not in code:
+            phase = next((p for p in ("baseline", "improve", "rescue") if code.get(p)), None) or next(iter(code), None)
         try:
             key = str(run.resolve().relative_to(Path(self.ctx.settings.runs_dir).resolve()))
         except (ValueError, OSError):
             key = run.name
-        return key, dict(first)
+        return key, dict(code.get(phase) or {}) | {"phase": phase}
 
     def provenance(self, cand: Candidate) -> dict:
         """The version's provenance for the registry record and every manifest that carries it (issue 17): the
         generating commit and run (never inferred from a branch name), the run mode, the comparison-protocol digest,
         the review identities bound to it in this run, and (set by publish) its qualification. Bytes generated in
         another run (a historical version) keep their original provenance under "original"."""
-        run_key, code = self.generated_in()
+        run_key, code = self.generated_in(cand)
         now = code_revision(self.ctx.settings.root)
         frozen = None  # a paired run judges by the protocol frozen at launch (fora.paired protocol.json, issue 14)
         pin = (self.ctx.settings.run or {}).get("paired")
@@ -3502,6 +3523,7 @@ class _Run:
                 frozen = None
         out = {"generating_commit": code.get("commit"), "generating_dirty": code.get("dirty"),
                "generating_code_digest": code.get("code_digest"), "generating_run": run_key,
+               "generating_phase": code.get("phase"),
                "run_mode": self.run_mode(), "release_commit": now.get("commit"), "release_run": self.run_key,
                "protocol_digest": frozen or protocol_digest(self.ctx.settings),
                "protocol_source": "frozen at launch (protocol.json)" if frozen else "the resolved settings",
@@ -3511,6 +3533,7 @@ class _Run:
             out |= {"original": original, "generating_commit": original.get("generating_commit"),
                     "generating_dirty": original.get("generating_dirty"),
                     "generating_code_digest": original.get("generating_code_digest"),
+                    "generating_phase": original.get("generating_phase"),
                     "generating_run": original.get("generating_run") or self.origin.get("run"),
                     "original_run_mode": original.get("run_mode"), "historical": True}
         for entry in self.st.get("history") or []:

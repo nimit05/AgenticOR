@@ -222,6 +222,9 @@ fallback tier only. `selection.head_to_head` returns outcome `fallback` (with it
 `unresolved` whenever a contender ran; `state.json` `status` is never `unresolved`. `fora.submission.build` gives
 every requested problem an entry (incumbent, else designation, else `fallback.rank_records`) and flags every
 non-incumbent entry; it refuses only changed, stale or tampered bytes and a problem with no recorded bytes at all.
+`fora.submission.verify` (issues 22 and 24) passes only a package with exactly one row and one staged solver per
+requested problem, matching its registered entries and its snapshot, whose registry state (key, generation,
+incumbent, fallback designation, required regression digest) has not moved since; malformed data fails, never raises.
 
 Amendment section 1: the release contest and a paired run's common comparison add every ELIGIBLE historical version
 of the registry and every QUALIFIED archived candidate, each exactly once (`registry.contenders(settings, key,
@@ -245,6 +248,9 @@ failure keeps the eligible incumbent.
 | `import_candidate`, `qualify(settings, key, sha, recheck=)`, `awaiting` | archived solvers awaiting qualification; `qualify` needs `release.recheck` of the exact bytes against the current suite and moves the generation; publish and add_eligible refuse an awaiting candidate |
 | `release.recheck` | also returns `regression_cases` (the names it ran); `rollback` and `qualify` require every current case among them; `keep=` keeps the outputs and logs (the run folder) and `details` carries `fora.failures.detail` of every failed or unmeasured case. `failures.witnesses(check, cases)` turns its failed cases into suspension witnesses (each with its `failure` note) |
 | `authorship(settings, key, sha)` | `{"models", "families", "sources", "status"}` recorded at import; `status` `unknown` means a release review must hold |
+| `publish(..., publication=)`, `publication(settings, key, sha)`, `publications(settings, key, sha)` | issue 17: every publication appends its own record `<record>/publications/<id>/` (`publication`: `{"info", "evidence", "reviews", "parent", "defects"}` of THIS publication; `release.publish` passes them); `publication()` is the one that authorized the bytes (named by their eligibility entry, else their latest `publish` event; `restored_by` after a rollback), never a later attempt (`status` `recorded`, written when known bytes are recorded again); the original record never changes |
+| `package_regression_digest(settings, key)` | issue 24: `{"count", "digest", "state", "cases"}` of the required regression evidence a package relies on (canonical input, input and feasible-solution bytes, checker version per case); snapshots carry it, `stale()` and `submission.verify` compare it |
+| `register_package(..., status="pending")`, `package_ready(settings, id, check=, manifest_sha256=)`, `invalidate_package` | issue 24: a package is registered pending before the builder's last freshness check and completed under the packages lock only when `check()` is empty and no invalidation marked it |
 | regression `Case.expected` | `feasible`, `witness` (the feasible solution's path), `witness_objective`, `checker` (the version that judged it); `Case.time_limit` the limit |
 
 ## Data separation (design section 7; amendment P0·3, dataset hygiene)
