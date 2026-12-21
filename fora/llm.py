@@ -18,6 +18,13 @@ to the role's next model when one is not cooling down, else the call waits (RATE
 RATE_LIMIT_PATIENCE_S in all before the failure counts as an ordinary attempt; never past the caller's deadline.
 A 408 (the proxy's stream timeout) is transient like a 5xx. (21 December 2026: the paired run lost whole stages
 to proxy cool-downs of minutes, because three attempts 5 and 10 s apart all fell inside one.)
+
+Output cap: claude-opus-5-5 always thinks, its thinking counts against max_tokens and is not returned, so a hard
+request can spend the whole cap thinking and answer nothing. A claude-* reply that stops at the cap
+(finish_reason "length") with no text, or with text when the caller needs the whole reply (`whole`, A2's code),
+is asked again at once with twice the cap (up to CLAUDE_MAX_TOKENS_CEILING, the model's limit), and the request
+timeout grows with the cap; never past the caller's deadline. This does not use up an attempt. (22 December 2026:
+A2's builds on Bodur and Cordeau answered nothing after 5 minutes at 32000 tokens, nine times in a row.)
 """
 
 from __future__ import annotations
@@ -43,6 +50,10 @@ _lock = threading.Lock()
 
 class LLMError(RuntimeError):
     """Every model of the role failed."""
+
+
+class _CutAtCap(LLMError):
+    """A reply stopped at the output cap without the answer the caller needs: ask again with a higher cap."""
 
 
 def set_responder(fn: Callable[[str, list[dict], str], str] | None) -> None:
@@ -88,6 +99,8 @@ def _post(model: str, messages: list[dict], reasoning: str | None, timeout: floa
 
 MIN_CALL_S = 30.0  # the shortest request timeout worth sending when a deadline is near
 CLAUDE_MAX_TOKENS = 32_000  # output cap sent with claude-* requests (FORA_CLAUDE_MAX_TOKENS overrides)
+CLAUDE_MAX_TOKENS_CEILING = 128_000  # the highest cap a reply cut at the cap is asked again with (the model's limit)
+SECONDS_PER_OUTPUT_TOKEN = 0.012  # a request's timeout covers this much per token of its cap (about 83 tokens/s)
 RATE_LIMIT_WAIT_S = 90.0  # the longest pause before retrying a model that answered 429
 RATE_LIMIT_PATIENCE_S = 900.0  # how long one call waits out a rate limit / unavailable auth in all
 RATE_LIMIT_PAUSES_S = (15.0, 30.0, 60.0, 120.0)  # pauses between those waits (the last one repeats)
@@ -121,31 +134,50 @@ def _order(models: list[str]) -> list[str]:
     return sorted(models, key=lambda m: _cooldown.get(m, 0.0) > now)
 
 
+def _claude_cap(model: str, kw: dict) -> int | None:
+    """The output cap a claude-* request is sent with when the caller sets none (None: not ours to raise)."""
+    if not model.startswith("claude") or kw.get("max_tokens") is not None:
+        return None
+    return int(os.environ.get("FORA_CLAUDE_MAX_TOKENS", CLAUDE_MAX_TOKENS))
+
+
 def chat(role: str, messages: list[dict], *, models: list[str], record: Path | None = None,
          reasoning: str | None = None, timeout: float = 900, retries: int = 2, deadline: float | None = None,
-         **kw) -> tuple[str, str]:
+         whole: bool = False, **kw) -> tuple[str, str]:
     """Ask the first model that answers. Returns (reply, model). Raises LLMError if all fail.
     `deadline` (epoch seconds): no attempt starts after it and each request's timeout ends at it (at least
-    MIN_CALL_S), so a slow or hung endpoint cannot hold the caller past its budget."""
+    MIN_CALL_S), so a slow or hung endpoint cannot hold the caller past its budget.
+    `whole`: a reply cut at the output cap is not an answer (code): a claude-* model is asked again with a higher
+    cap (see the module notes); an empty reply cut at the cap is asked again so for every caller."""
     errors = []
     order = _order(list(models))
     for position, model in enumerate(order):
         attempt, waited, limited = 0, 0.0, 0
+        cap = _claude_cap(model, kw)
         while attempt <= retries:
             start = time.time()
             if deadline is not None and start >= deadline:
                 raise LLMError(f"{role}: deadline reached before a model answered" +
                                (": " + " | ".join(errors[-4:]) if errors else ""))
-            limit = timeout if deadline is None else min(timeout, max(MIN_CALL_S, deadline - start))
+            wanted = timeout if cap is None else max(timeout, cap * SECONDS_PER_OUTPUT_TOKEN)
+            limit = wanted if deadline is None else min(wanted, max(MIN_CALL_S, deadline - start))
             row = {"time": start, "role": role, "model": model, "messages": messages}
+            if cap is not None:
+                row["max_tokens"] = cap
             try:
                 if _responder is not None:  # a test responder may return (text, usage) to fake the answered id
                     text, usage = _responder(role, messages, model), {}
                     if isinstance(text, tuple):
                         text, usage = text[0], dict(text[1] or {})
                 else:
-                    text, usage = _post(model, messages, reasoning, limit, **kw)
-                if not isinstance(text, str) or not text.strip():
+                    text, usage = _post(model, messages, reasoning, limit,
+                                        **(kw if cap is None else kw | {"max_tokens": cap}))
+                empty = not isinstance(text, str) or not text.strip()
+                if (empty or whole) and cap is not None and usage.get("finish_reason") == "length" \
+                        and cap < CLAUDE_MAX_TOKENS_CEILING:
+                    raise _CutAtCap(f"{'empty reply' if empty else 'reply cut'} at the {cap}-token output cap "
+                                    f"({usage.get('completion_tokens', '?')} tokens)")
+                if empty:
                     raise LLMError("empty reply")
                 if len(text.encode()) > MAX_REPLY_BYTES:
                     raise LLMError("reply too large")
@@ -162,6 +194,9 @@ def chat(role: str, messages: list[dict], *, models: list[str], record: Path | N
                 row |= {"error": detail, "seconds": round(time.time() - start, 2)}
                 if record:
                     _append(record, row)
+                if isinstance(error, _CutAtCap):  # a different request, not a retry of the same one
+                    cap = min(CLAUDE_MAX_TOKENS_CEILING, 2 * cap)
+                    continue
                 transient = not isinstance(error, urllib.error.HTTPError) or error.code in TRANSIENT_CODES
                 if not transient:
                     break

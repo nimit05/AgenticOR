@@ -500,6 +500,8 @@ class Context:
         self.budget.charge(role)
         base = role.split(":")[0]
         kw.setdefault("deadline", self.budget.deadline)  # a slow endpoint cannot hold the problem past its budget
+        if base == "a2":
+            kw.setdefault("whole", True)  # A2's reply is a program: one cut at the output cap is asked again
         try:
             reply, _model = llm.chat(
                 role, messages, models=self.settings.models(base), record=self.record,
