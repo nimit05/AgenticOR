@@ -301,7 +301,8 @@ KIT_REGRESSIONS = 4  # estimate at launch of the tracks' own required regression
 REDUCTION_RULE = (
     "declared at launch (budget.json): when the time left cannot hold the common comparison and C5, the shortlist is "
     "reduced BEFORE any validation case runs: the nominee with the smallest development gain leaves first (ties: the "
-    "smaller development runtime margin), down to one nominee; then the historical versions, the longest-eligible "
+    "smaller development runtime margin), down to one nominee; then the archived candidates awaiting qualification, "
+    "the most recently imported first, then the qualified and eligible historical versions, the longest-eligible "
     "first; the control never; when the control and one challenger still do not fit, the comparison is held (its "
     "suites stay unopened for the next comparison). The guaranteed fallback chain is separate: with no eligible "
     "incumbent its own [fallback] reserve_minutes is kept out of the comparison's time")
@@ -623,7 +624,7 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
                     "pin": {k: pin.get(k) for k in ("sha256", "version", "editable", "loader", "qualified", "token",
                                                     "why", "suspended")},
                     "tracks": {}, "shortlist": [], "held": [], "duplicates": [], "control": None, "reductions": [],
-                    "evidence": {}, "decision": None, "protocol": protocol}
+                    "evidence": {}, "decision": None, "protocol": protocol, "archived": []}
 
     def save() -> None:
         (folder / RECORD).write_text(json.dumps(record, indent=2, default=str))
@@ -733,6 +734,21 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
                             "run": meta.get("run"), "eligible_since": (info or {}).get("since"),
                             "why": (info or {}).get("why"), "public_seconds": max(timed) if timed else None}
         record["historical"].append({k: v for k, v in historical[name].items() if k != "text"})
+    # Issue 03: archived candidates AWAITING qualification join the same comparison once each, under the same gates,
+    # limits and attempt rules; this comparison qualifies (or suspends) them. Importing never made one eligible.
+    archived: set[str] = set()
+    blocked_authors: dict[str, list[str]] = {}
+    for entry in coordinator.archived_versions(base, key, taken, prefix="arch/"):
+        if entry.get("excluded"):
+            record["archived"].append({k: entry.get(k) for k in ("name", "sha256", "label", "excluded")})
+            continue
+        taken.add(entry["sha256"])
+        historical[entry["name"]] = entry | {"public_seconds": None}
+        archived.add(entry["name"])
+        if not (entry.get("authors") or {}).get("models"):
+            blocked_authors[entry["name"]] = [coordinator.UNKNOWN_AUTHORS]
+        record["historical"].append({k: v for k, v in entry.items() if k not in ("text", "authors")}
+                                    | {"authors": (entry.get("authors") or {}).get("models") or []})
     save()
 
     # 3. The contenders' texts and measured development times (the time check follows in 3b, once the cases are known;
@@ -829,7 +845,8 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
         else:
             break
         rule = (f"the lowest development evidence (gain {development(dropped)[0]})" if dropped in candidates
-                else "the longest-eligible historical version")
+                else "the most recently imported archived candidate (it stays awaiting qualification)"
+                if dropped in archived else "the longest-eligible historical version")
         record["reductions"].append({"dropped": dropped, "why": f"{need(contenders):.0f} s needed, {left():.0f} s "
                                      f"left: {rule} leaves before validation opens"})
         contenders.remove(dropped)
@@ -861,6 +878,7 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
         decision = selection.head_to_head(contenders, cases, measure, incumbent=CONTROL if control else None,
                                           direction=problem.direction, policy=policy, sealed=sealed,
                                           seeded={n: selection.takes_seed(texts[n]) for n in contenders},
+                                          extra_blockers={n: b for n, b in blocked_authors.items() if n in contenders},
                                           label="paired")
     else:
         decision = {"outcome": selection.UNRESOLVED, "winner": None, "ranking": [], "rows": {}, "why": "no contender",
@@ -870,6 +888,12 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
         run.suspend_hash(pin["sha256"], "confirmed feasibility failure in the paired run's common comparison on "
                          f"{selection.alias(decision['incumbent_failures'], sealed)}", witnesses=failing,
                          candidate=pin.get("candidate_id"))
+    # Issue 03: each archived candidate measured here is qualified (every gate passed, authorship established),
+    # suspended (a confirmed feasibility failure) or recorded with its reason, whether or not it wins.
+    settled = run.settle_archived(decision, cases, {n: historical[n] for n in archived}, sealed=sealed,
+                                  label="paired run's common comparison")
+    record["archived"] += settled
+    qualified_now = {r["name"] for r in settled if r["outcome"] == "qualified"}
     shas = {n: releases.sha256(texts[n]) for n in contenders}
     decision_record = run.record_decision(
         decision, kind="paired", contenders=shas, incumbent=CONTROL if control else None, cases=cases,
@@ -904,9 +928,16 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
         winner = None
     release_record = None
     token = pin["token"]
+    if winner is not None and winner in archived and winner not in qualified_now:
+        why = next((r["why"] for r in settled if r["name"] == winner), "not qualified")
+        record["decision"] = {"released": None, "outcome": "hold", "winner": winner,
+                              "why": f"the archived candidate {winner} ranked first but was not qualified ({why}): it "
+                                     "cannot be published; the incumbent stays"}
+        winner = None
     if winner is not None:
         token, record["token"] = coordinator.own_update_token(base, key, pin["token"], actor=run.actor,
-                                                              sha=pin.get("sha256") or "")
+                                                              sha=pin.get("sha256") or "",
+                                                              archived={historical[n]["sha256"] for n in archived})
         if token is None:
             record["decision"] = {"released": None, "outcome": "hold", "winner": winner,
                                   "why": f"the registry changed since the comparison's pin ({pin['token']} -> "

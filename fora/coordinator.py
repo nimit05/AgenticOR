@@ -3691,6 +3691,8 @@ class _Run:
                 else:
                     h2h = self.contest(published, cand, source, final, folder=folder, native=native)
                 evidence["head_to_head.json"] = h2h
+                if h2h.get("own_token") and token == h2h.get("token_before"):  # the contest's own registry updates
+                    token = h2h["own_token"]  # (a suspension, an archived candidate qualified or suspended): issue 03
                 if h2h.get("suspended"):  # our own suspension of the published version: the token moved by one step
                     after = registry.view(settings, self.key)
                     token = after["token"] if after["incumbent"] is None else token
@@ -3805,6 +3807,99 @@ class _Run:
                         "status": (info or {}).get("status", "eligible")})
         return out
 
+    def archived_versions(self, exclude: set[str], *, prefix: str = "arch-") -> list[dict]:
+        """The archived candidates awaiting qualification this comparison measures (module archived_versions)."""
+        return archived_versions(self.ctx.settings, self.key, exclude, prefix=prefix) if self.shared else []
+
+    def settle_archived(self, decision: dict, cases: list[Case], archived: dict[str, dict], *,
+                        sealed: set[str] = frozenset(), label: str = "comparison") -> list[dict]:
+        """Issue 03: what a comparison establishes about each archived candidate it was given, whatever won.
+          - a confirmed feasibility failure (in any attempt, issue 05) on a case feasible independently of it (public,
+            a witnessed or known-feasible case, a restored regression): SUSPENDED, the failing cases as witnesses
+            (they join the regression suite with failed_by = its hash);
+          - another hard-gate failure (runtime margin, an empty answer, inconsistency) or an incomplete measurement of
+            the public cases and the registry's whole regression suite: recorded, not qualified;
+          - every gate passed and every public and registry regression case measured: QUALIFIED (registry.qualify,
+            the comparison's own run of these exact bytes as the recheck) when its authorship is established; with
+            unknown authorship it was measured only and stays awaiting (never eligible).
+        Never eligible, never the incumbent: only a win, C5 and publication do that. Returns one row per candidate
+        (also state.json "archived")."""
+        settings, key = self.ctx.settings, self.key
+        observed = decision.get("observed") or decision.get("runs") or {}
+        matched = decision.get("runs") or {}
+        meta = {c.name: c for c in cases}
+        strict = selection.required_feasible(cases, strict=True)
+        public = [c.name for c in cases if c.kind == PUBLIC]
+        suite = registry.regression_suite(settings, key)
+        contents: dict[str, list[str]] = {}
+        for c in cases:
+            hashed = suites.hashes(c.path) if c.path else None
+            if hashed:
+                contents.setdefault(hashed[0], []).append(c.name)
+        rows = []
+        for name, entry in archived.items():
+            sha = entry["sha256"]
+            row = {"name": name, "sha256": sha, "label": entry.get("label"),
+                   "authorship": "known" if (entry.get("authors") or {}).get("models") else "unknown",
+                   "authors": (entry.get("authors") or {}).get("models") or []}
+            if name not in observed:
+                rows.append(row | {"outcome": "not measured", "why": f"did not run in the {label} (held, or dropped by "
+                                   "the declared time rule): still awaiting qualification"})
+                continue
+            reps = observed[name]
+            failing = sorted(set(selection.feasibility_failures(reps, cases, known_feasible=strict,
+                                                                direction=self.p.direction))
+                             | {r.case for rep in reps for r in rep.results
+                                if selection.measured(r) and not r.ok and r.case in strict})
+            if failing:
+                shown = selection.alias(failing, set(sealed))
+                why = f"archived candidate failed required feasible case(s) {shown} in the {label}"
+                self.suspend_hash(sha, why, witnesses=[meta[c] for c in failing if c in meta],
+                                  candidate=entry.get("candidate"))
+                rows.append(row | {"outcome": "suspended", "why": why, "failed": shown})
+                continue
+            gates = [b for b in (decision.get("blockers") or {}).get(name) or [] if b != UNKNOWN_AUTHORS]
+            if gates:
+                rows.append(row | {"outcome": "not qualified", "why": "hard gates: " + "; ".join(gates)[:600]})
+                continue
+            ok_cases = {r.case for rep in (matched.get(name) or [])[:1] for r in rep.results
+                        if selection.measured(r) and r.ok}
+            unmeasured = [c for c in public if c not in ok_cases]
+            missing = [m["name"] for m in suite["missing"]]
+            ran = []
+            for c in suite["cases"]:
+                hashed = suites.hashes(c.path)
+                if hashed and any(n in ok_cases for n in contents.get(hashed[0], [])):
+                    ran.append(c.name)
+                else:
+                    unmeasured.append(f"registry regression {c.name}")
+            if unmeasured or missing:
+                rows.append(row | {"outcome": "not qualified", "why": "incomplete evidence: not measured "
+                                   f"{unmeasured[:10]}" + (f"; registry regression input missing {missing[:10]}"
+                                                           if missing else "")})
+                continue
+            if row["authorship"] != "known":
+                rows.append(row | {"outcome": "measured only", "why": UNKNOWN_AUTHORS})
+                continue
+            recheck = {"ok": True, "sha256": sha, "regression": suite["size"], "regression_cases": ran,
+                       "public": len(public), "cases": len(cases), "time": _now(),
+                       "source": f"{label} of {self.run_key}: every hard gate passed on the public cases, the required "
+                                 "regressions and the sealed gates, the same limits and attempts as every contender"}
+            try:
+                registry.qualify(settings, key, sha, recheck=recheck, why=f"passed every gate of the {label} "
+                                 f"({self.run_key})", actor=self.actor)
+            except (registry.Refused, registry.Conflict) as error:
+                rows.append(row | {"outcome": "not qualified", "why": f"the registry refused: {error}"[:600]})
+                continue
+            rows.append(row | {"outcome": "qualified", "why": f"passed every hard gate of the {label}; authors "
+                               f"{row['authors']}"})
+        for row in rows:
+            self.event("registry", f"archived candidate {row['outcome']}", why=f"{row['sha256'][:12]}: {row['why']}"[:400])
+        with self.lock:
+            self.st.setdefault("archived", []).extend(dict(r, time=_now(), comparison=label) for r in rows)
+        self.save()
+        return rows
+
     def republish(self, entry: dict, why: str, token: str | None, *, anchor: str | None,
                   decision: dict | None = None) -> dict:
         """An earlier eligible version won a comparison: a winner like any other (amendment section 5). Its exact
@@ -3833,8 +3928,12 @@ class _Run:
         no-incumbent rule then applies)."""
         policy, direction, run = self.policy, self.p.direction, self.ctx.run_dir
         kit = self.kit or Kit(invariants=[], verifier="", tiny=[], stress=[])
+        before = registry.view(self.ctx.settings, self.key)["token"] if self.shared else None
         validation = self.validation_cases(purpose="the release contest")
-        cases = self.labelled([*self.p.public, *kit.tiny, *kit.regression, *validation,
+        # the ONE required regression list (this run's kit and the registry's suite, deduplicated by content): the
+        # same hard gates for every contender, and what qualifies an archived candidate (issue 03)
+        required = list(self.required_set()[0]) if self.shared else list(kit.regression)
+        cases = self.labelled([*self.p.public, *kit.tiny, *required, *validation,
                                *(kit.stress if policy.sealed else [])])
         sealed = {c.name for c in (*kit.stress, *validation)}
         plan = selection.plan(cases, policy)
@@ -3875,7 +3974,21 @@ class _Run:
             except BudgetExceeded as error:
                 self.event("release", "historical versions left out", why=f"{sorted(historical)}: {error}")
                 historical = {}
-        for name, entry in historical.items():
+        # issue 03: archived candidates awaiting qualification are measured once, under the same gates, and settled
+        archived = {h["name"]: h for h in self.archived_versions(
+            {published["sha256"], releases.sha256(source)} | {h["sha256"] for h in historical.values()})}
+        left_out = [{k: h.get(k) for k in ("name", "sha256", "label", "excluded")} for h in archived.values()
+                    if h.get("excluded")]
+        archived = {n: h for n, h in archived.items() if not h.get("excluded")}
+        if archived:
+            try:
+                self.need("release head-to-head with the archived candidates",
+                          (2 + len(historical) + len(archived)) * (expect(cases) + repeats * expect(plan["repeat"])))
+            except BudgetExceeded as error:
+                left_out += [{"name": n, "sha256": h["sha256"], "excluded": f"no time: {error}"} for n, h in archived.items()]
+                archived = {}
+        blocked = {n: [UNKNOWN_AUTHORS] for n, h in archived.items() if not (h.get("authors") or {}).get("models")}
+        for name, entry in {**historical, **archived}.items():
             texts[name] = entry["text"]
             ids[name] = entry.get("candidate") or entry["sha256"][:12]
 
@@ -3886,18 +3999,27 @@ class _Run:
             return report
 
         suspended = registry.view(self.ctx.settings, self.key)["suspended"]
-        decision = selection.head_to_head(["published", "new", *historical], cases, measure, incumbent="published",
-                                          direction=direction, policy=policy, sealed=sealed,
+        decision = selection.head_to_head(["published", "new", *historical, *archived], cases, measure,
+                                          incumbent="published", direction=direction, policy=policy, sealed=sealed,
                                           seeded={n: selection.takes_seed(t) for n, t in texts.items()},
-                                          rounds=repeats, label="contest")
+                                          extra_blockers=blocked, rounds=repeats, label="contest")
         if decision["suspend"] and published["sha256"] not in suspended:
             failing = [c for c in cases if c.name in decision["incumbent_failures"]]
             self.suspend_hash(published["sha256"], f"confirmed feasibility failure in a release head-to-head on "
                               f"{selection.alias(decision['incumbent_failures'], sealed)}", witnesses=failing,
                               candidate=published.get("candidate"))
+        settled = self.settle_archived(decision, cases, archived, sealed=sealed, label="release contest") \
+            if archived else []
+        qualified_now = {r["name"] for r in settled if r["outcome"] == "qualified"}
+        own_token = None
+        if before is not None and (settled or decision["suspend"]):  # this contest's own registry updates only
+            own_token, _ = own_update_token(self.ctx.settings, self.key, before, actor=self.actor,
+                                            sha=published["sha256"], archived={h["sha256"] for h in archived.values()})
         accept = decision["outcome"] in (selection.PROMOTE, selection.FIRST) and decision["winner"] == "new"
-        won_by = decision["winner"] if decision["outcome"] in (selection.PROMOTE, selection.FIRST) \
-            and decision["winner"] in historical else None
+        winner = decision["winner"] if decision["outcome"] in (selection.PROMOTE, selection.FIRST) else None
+        won_by = winner if winner in historical or winner in qualified_now else None
+        measured = {**historical, **archived}
+        historical = {**historical, **{n: archived[n] for n in qualified_now}}
         verdict = (decision.get("rows") or {}).get("new") or {}
         profiles = decision["profiles"]
         summary = lambda prof: {k: prof.get(k) for k in ("Q", "V", "A", "mean", "worst", "margin", "noise", "failures",
@@ -3913,15 +4035,21 @@ class _Run:
                          "published": summary(profiles.get("published") or {}),
                          "historical": [{"name": n, "sha256": h["sha256"], "version": h.get("version"),
                                          **summary(profiles.get(n) or {})} for n, h in historical.items()],
-                         "historical_winner": historical[won_by] if won_by else None}
+                         "historical_winner": historical[won_by] if won_by else None,
+                         "archived": settled + left_out, "token_before": before, "own_token": own_token}
         if won_by:
             result["why"] = f"an earlier eligible version {won_by} won: {decision['why']}"
+        elif winner in archived:
+            result["why"] = (f"the archived candidate {winner} ranked first but was not qualified "
+                             f"({next((r['why'] for r in settled if r['name'] == winner), 'not settled')}): nothing is "
+                             "published from it; the published version stays")
         result["decision_record"] = self.record_decision(
             decision, kind="release", contenders={"published": published["sha256"], "new": releases.sha256(source),
-                                                  **{n: h["sha256"] for n, h in historical.items()}},
+                                                  **{n: h["sha256"] for n, h in measured.items()}},
             incumbent="published", cases=cases,
             extra={"run": f"{self.p.slug}/{self.ctx.run_dir.name}", "against": published["version"],
-                   "historical": [h["sha256"] for h in historical.values()]})
+                   "historical": [h["sha256"] for h in historical.values()],
+                   "archived": [h["sha256"] for h in archived.values()]})
         comparison_reports = self.reports  # the suites retire now; failures on them are disclosed after the decision
         self.reports = {n: rep[0] for n, rep in decision["runs"].items()}
         try:
@@ -4174,15 +4302,19 @@ def registry_changes(settings, key: dict, token: str) -> dict:
     return {"changed": view["token"] != token, "token": view["token"], "events": [_event_text(e) for e in events]}
 
 
-def own_update_token(settings, key: dict, token: str, *, actor: str, sha: str) -> tuple[str | None, dict]:
+def own_update_token(settings, key: dict, token: str, *, actor: str, sha: str,
+                     archived: set[str] | frozenset = frozenset()) -> tuple[str | None, dict]:
     """The token a comparison publishes against after ITS OWN suspension of its incumbent `sha` (issue 08). Read under
     the key's lock: every eligibility change since `token` must be that very update (a suspension of `sha`, or its
-    witnesses joining the regression suite) by `actor`; the token after it is then the comparison's token. Any other
-    change (another eligible solver, a new regression case, a publication): (None, why) - a new comparison is
-    required, because the comparison no longer describes the registry."""
+    witnesses joining the regression suite) by `actor`, or the comparison's own settlement of the `archived`
+    candidates it measured (their qualification, or their suspension and witnesses; issue 03); the token after them
+    is then the comparison's token. Any other change (another eligible solver, a new regression case, a publication):
+    (None, why) - a new comparison is required, because the comparison no longer describes the registry."""
     view, events = _changes_since(settings, key, token)
-    foreign = [e for e in events if not (e.get("action") in ("suspend", "regression") and e.get("sha") == sha
-                                         and e.get("actor") == actor)]
+    mine = {sha} | set(archived)
+    foreign = [e for e in events if not (e.get("actor") == actor and (
+        (e.get("action") in ("suspend", "regression") and e.get("sha") in mine)
+        or (e.get("action") == "qualified" and e.get("sha") in set(archived))))]
     record = {"before": token, "token": view["token"], "own": [_event_text(e) for e in events if e not in foreign],
               "foreign": [_event_text(e) for e in foreign]}
     return (None, record) if foreign else (view["token"], record)
@@ -4277,6 +4409,59 @@ def a4_applicable_safe(candidate: Candidate) -> bool:
         return False
 
 
+UNKNOWN_AUTHORS = ("unknown authorship: the bytes' authors cannot be established, so no independent review is "
+                   "possible: measured only, never qualified, never eligible, never a winner (issue 03)")
+
+
+def archived_versions(settings, key: dict, exclude: set[str], *, prefix: str = "arch-") -> list[dict]:
+    """Issue 03: the archived candidates that a comparison measures and may QUALIFY: those awaiting qualification and
+    those qualified against an older regression suite (registry.awaiting; registry.contenders lists the current
+    qualified ones), never the incumbent, an eligible or suspended hash, one already in `exclude`, each once. Entries
+    carry the exact bytes ("text"), the recovered authorship ("authors": recorded_authors) and "awaiting": True; a
+    candidate that cannot be measured or can never qualify (unreadable bytes, a recorded failure on the current
+    regression suite) is returned with "excluded" and its reason. Importing never made any of them eligible."""
+    view = registry.view(settings, key)
+    listed = {sha for sha, _ in registry.contenders(settings, key)}
+    taken = set(exclude) | listed | set(view["eligible"]) | set(view["suspended"]) | {view["incumbent"]}
+    out = []
+    for sha, entry in registry.awaiting(settings, key):
+        if sha in taken:
+            continue
+        taken.add(sha)
+        meta = (registry.record(settings, key, sha) or {}).get("info") or {}
+        row = {"name": f"{prefix}{sha[:12]}", "sha256": sha, "awaiting": True, "status": entry.get("status"),
+               "label": entry.get("label"), "since": entry.get("since"), "candidate": meta.get("candidate"),
+               "origin": meta.get("origin") or "archive", "version": meta.get("label") or f"archived {sha[:12]}",
+               "run": meta.get("run"), "why": entry.get("why")}
+        failed = registry.failures(settings, key, sha)
+        if failed:
+            out.append(row | {"excluded": f"recorded failure(s) on the current regression suite "
+                                          f"{[f['name'] for f in failed]}: it can never qualify"})
+            continue
+        try:
+            row["text"] = registry.solver_bytes(settings, key, sha).decode()
+        except (OSError, UnicodeDecodeError, registry.Refused) as error:
+            out.append(row | {"excluded": f"its bytes cannot be read: {type(error).__name__}: {error}"})
+            continue
+        row["authors"] = recorded_authors(settings, key, sha)
+        out.append(row)
+    return out
+
+
+def recovered_body(text: str) -> str | None:
+    """The solver body of composed bytes without editable source (an archived submission): the fixed framework text
+    (engine.DEFAULT_HOOKS before it, one of engine.LOADERS after it) removed mechanically, accepted only when composing
+    it again reproduces the exact bytes. Nothing of the solver is edited; C5 still runs and publishes the exact bytes
+    (run.exact). None when the bytes are not a known composition."""
+    loader = engine.loader_of(text or "")
+    if loader is None or not text.startswith(engine.DEFAULT_HOOKS):
+        return None
+    body = text[len(engine.DEFAULT_HOOKS):len(text) - len(engine.LOADERS[loader])].rstrip()
+    if not body or engine.has_loader(body) or engine.compose(body, None, loader=loader) != text:
+        return None
+    return body
+
+
 def historical_release(problem: Problem, settings, folder: Path, entry: dict, *, kit: Kit, formulation: Path | None,
                        python: str, log, workers: int, deadline: float | None, token: str | None, anchor: str | None,
                        why: str, extra_regression: list[Case] = (), a5_calls: int = 6,
@@ -4322,9 +4507,9 @@ def historical_release(problem: Problem, settings, folder: Path, entry: dict, *,
             cand = Candidate.from_dict(json.loads(parent.read_text()))
         except (OSError, ValueError, TypeError):
             cand = None
-    if cand is None:  # no editable source: the exact bytes stand for themselves
-        cand = Candidate(solver=text, origin=entry.get("origin") or "historical", method="historical version",
-                         parent=sha[:12])
+    if cand is None:  # no editable source: the solver body recovered mechanically, else the bytes stand for themselves
+        cand = Candidate(solver=recovered_body(text) or text, origin=entry.get("origin") or "historical",
+                         method="historical version", parent=sha[:12])
     run.exact[cand.id] = text  # C5 runs and publishes these exact bytes, never a recomposition
     state["incumbent"] = run.entry(cand, verified=True, released=False, checkpoint="historical", why=why,
                                    historical=sha)
