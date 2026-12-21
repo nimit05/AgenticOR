@@ -7,7 +7,8 @@ slug) and every inventory row with disposition "excluded" (it never got a candid
     suspended   the registry suspended it (why, the witnesses, its recorded failures)
     published   a comparison win and C5 published it (it is eligible now: no longer only an archive)
     qualified   registry.qualify admitted it to comparisons (time, why, the recheck)
-    compared    a comparison measured it: a decision in a run's state.json lists its hash among the contenders, or the
+    compared    a comparison measured it: a decision in a run's state.json lists its hash among the contenders it
+                measured (_measured: a decision that held before running anything measured none), or the
                 comparison settled it "measured only" / "not qualified" (coordinator._Run.settle_archived)
     excluded    a recorded failure on the current regression suite, unreadable stored bytes, the exclusion of a paired
                 run (coordinator.archived_versions), or the inventory's exclusion reason
@@ -86,6 +87,17 @@ def read_deferred(data) -> dict[str, dict]:
 # ---------------------------------------------------------------------------------------------- run evidence
 
 
+def _measured(decision: dict) -> list[str]:
+    """The hashes a recorded decision MEASURED: its "measured" list (paired runs), else the contenders it scored
+    ("scores" is empty when it held before running anything), else (older records) every contender it lists."""
+    if isinstance(decision.get("measured"), list):
+        return [str(s) for s in decision["measured"]]
+    listed = [str(s) for s in decision.get("contenders") or []]
+    if isinstance(decision.get("scores"), dict):
+        return [s for s in listed if s in decision["scores"]]
+    return listed
+
+
 def _roots(evidence) -> list[Path]:
     out: list[Path] = []
     for raw in evidence or ():
@@ -125,7 +137,7 @@ def _index(roots: list[Path], slug: str) -> dict:
                         continue
                     row = {"id": d.get("id"), "kind": d.get("kind"), "outcome": d.get("outcome"),
                            "time": d.get("time"), "run": d.get("run") or label}
-                    for sha in d.get("contenders") or []:
+                    for sha in _measured(d):
                         decided.add(sha)
                         if (sha, row["id"], row["run"]) not in seen_decisions:
                             seen_decisions.add((sha, row["id"], row["run"]))

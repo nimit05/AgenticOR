@@ -311,7 +311,9 @@ runs/<slug>/<run id>/        a paired run (fora.paired): protocol.json (version 
 <registry>/<slug>/<key id>/deferred.json   issue 13: the historical rotation (written under the key's lock, never an
                              eligibility change): {"version": 1, "problem", "key_id", "serial", "updated", "deferred":
                              [{"sha256", "reason", "run": "<slug>/<run id>", "time", "since", "serial", "first_serial"}],
-                             "compared": {"<sha256>": {"run", "time", "serial"}}}; deferred hashes are taken first next run
+                             "compared": {"<sha256>": {"run", "time", "serial"}}}; deferred hashes are taken first next run;
+                             only a hash the comparison actually measured is stamped "compared" (a comparison that
+                             held before measuring it defers it with the reason)
 algorithms/<slug>/solve.py   the released solver (composed source)
 state/memory/*.jsonl         shared research memory; state/memory_private/ (A5); state/usage.jsonl (tokens)
 state/literature/            literature HTTP cache, pacing files, reusable dossiers
