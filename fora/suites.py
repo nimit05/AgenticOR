@@ -14,7 +14,10 @@ hashes, roles, generator versions and construction families, suites and their ex
 and track. Evaluator-only, like the store; it holds no input, no file path and, for sealed roles (stress,
 validation, adversarial validation, final), no case name either: raw sealed inputs stay in each run's a5_private/.
 Every overlap check (freeze, available, honest) consults it, so a case used for training in one worktree can never
-enter scored validation in another, renamed, key-reordered or with permuted lists. A generator that made TRAINING
+enter scored validation in another, renamed, key-reordered or with permuted lists. Records that cannot be read
+(corrupt, unreadable, unlocatable) are exposure UNKNOWN, never empty (Unreadable): never overwritten (a copy is
+quarantined beside them), never written until repaired or reset (Exposure.reset), and no scored case is certified
+unseen meanwhile; unscored writes go to the local store only and are reconciled later. A generator that made TRAINING
 cases (its version, the sha256 prefix of its source) cannot make scored cases anywhere: a fresh seed alone does not
 establish independence, so its cases are related training variants and stay development tests.
 `python -m fora.suites share <state/suites> --worktree NAME` copies an existing worktree's store into it.
@@ -104,6 +107,12 @@ class EmptySuite(ValueError):
 
 class Bound(RuntimeError):
     """A final suite was opened for another candidate: C5 verifies the single frozen winner only."""
+
+
+class Unreadable(RuntimeError):
+    """The shared exposure records exist (or are configured) but cannot be read: exposure is UNKNOWN, never empty.
+    They are never overwritten (a copy is quarantined beside a corrupt file) and writes are refused until they are
+    repaired or explicitly reset (Exposure.reset)."""
 
 
 # ------------------------------------------------------------------------------------- canonical hashes
@@ -354,17 +363,20 @@ class Exposure:
     families they served; suites with their kind, generator, case hashes, status and exposure history. No input,
     no file path, and no case name of a sealed role (SEALED_ROLES)."""
 
-    def __init__(self, folder: str | Path, problem: str, spec: str, worktree: str):
+    def __init__(self, folder: str | Path, problem: str, spec: str, worktree: str, error: str | None = None):
         self.folder = Path(folder)
         self.problem = problem
         self.spec = spec
         self.worktree = worktree
         self.path = self.folder / "exposure.json"
+        self.error = error  # why the records could not even be located (Exposure.of): exposure is UNKNOWN
 
     @staticmethod
     def of(settings, slug: str, problem=None) -> "Exposure | None":
         """The shared records of the problem's current specification (fora.registry.spec_digest) beside the shared
-        registry; None when the specification is unknown (no problem object and no problem data)."""
+        registry; None when the specification is unknown (no problem object and no problem data): no shared records
+        are configured. Records that cannot be located (an error keying them) are not absent: the Exposure returned
+        carries the error, and every read raises Unreadable (exposure UNKNOWN)."""
         try:
             from fora import registry
 
@@ -375,24 +387,89 @@ class Exposure:
             spec = registry.spec_digest(problem)
             folder = registry.location(settings) / slug / "exposure" / spec[:16]
             return Exposure(folder, slug, spec, str(Path(settings.root).resolve()))
-        except Exception:  # noqa: BLE001 - shared records are an extra check, never a reason to stop a run
-            return None
+        except Exception as error:  # noqa: BLE001 - never a reason to stop a run, but never "no records" either
+            return Exposure("", slug, "", str(getattr(settings, "root", "")), error=(
+                f"the shared exposure records of {slug} could not be located ({type(error).__name__}: "
+                f"{str(error)[:200]})"))
 
     def _empty(self) -> dict:
         return {"version": 1, "problem": self.problem, "spec": self.spec, "cases": {}, "loose": {}, "generators": {},
                 "suites": {}}
 
-    def _read(self) -> dict:
+    def _quarantine(self, raw: bytes) -> Path | None:
+        """A copy of unreadable records beside them, exposure.json.corrupt-<sha256 prefix> (once per content)."""
+        target = self.folder / f"exposure.json.corrupt-{hashlib.sha256(raw).hexdigest()[:12]}"
         try:
-            data = json.loads(self.path.read_text())
-        except (OSError, ValueError):
+            if not target.is_file():
+                tmp = target.with_name(f"{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+                tmp.write_bytes(raw)
+                os.replace(tmp, target)
+            return target
+        except OSError:
+            return None
+
+    def _read(self) -> dict:
+        """The records; an empty record only when there are none yet (no file). Raises Unreadable when they cannot
+        be located, read or parsed: exposure is then UNKNOWN (never empty), and a corrupt file is kept as it is with a
+        quarantined copy beside it."""
+        if self.error:
+            raise Unreadable(self.error)
+        try:
+            raw = self.path.read_bytes()
+        except FileNotFoundError:
             return self._empty()
+        except OSError as error:
+            raise Unreadable(f"the shared exposure records {self.path} are unreadable ({type(error).__name__}: "
+                             f"{error})") from error
+        try:
+            data = json.loads(raw)
+            if not isinstance(data, dict) or not all(isinstance(data.get(k, {}), dict)
+                                                     for k in ("cases", "loose", "generators", "suites")):
+                raise ValueError("not an exposure record")
+        except ValueError as error:
+            kept = self._quarantine(raw)
+            raise Unreadable(f"the shared exposure records {self.path} are corrupt ({type(error).__name__}: "
+                             f"{str(error)[:120]}); kept unchanged"
+                             + (f", a copy quarantined at {kept}" if kept else "")
+                             + "; repair them or reset them explicitly (Exposure.reset)") from error
         for key, value in self._empty().items():
             data.setdefault(key, value)
         return data
 
+    def reset(self, *, why: str) -> dict:
+        """Start new, empty records in place of UNREADABLE ones (an explicit operator decision: the earlier exposure is
+        then forgotten). The unreadable file stays as a quarantined copy, named in the new record's "reset". Raises
+        ValueError when the records are readable (there is nothing to reset)."""
+        if self.error:
+            raise Unreadable(self.error)
+        self.folder.mkdir(parents=True, exist_ok=True)
+        with open(self.folder / "exposure.lock", "a+") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            try:
+                try:
+                    self._read()
+                    raise ValueError(f"the shared exposure records {self.path} are readable: nothing to reset")
+                except Unreadable:
+                    pass
+                raw = self.path.read_bytes() if self.path.is_file() else b""
+                kept = self._quarantine(raw)
+                if kept is None:
+                    raise Unreadable(f"no quarantined copy of {self.path} could be written: not reset")
+                data = self._empty() | {"reset": {"time": round(time.time(), 3), "why": str(why)[:300],
+                                                  "worktree": self.worktree, "quarantined": str(kept)}}
+                tmp = self.path.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
+                tmp.write_text(json.dumps(data, indent=1, default=str))
+                os.replace(tmp, self.path)
+                return data
+            finally:
+                fcntl.flock(handle, fcntl.LOCK_UN)
+
     @contextlib.contextmanager
     def locked(self, write: bool):
+        """The records under their lock (written back when `write`). Raises Unreadable before anything is written
+        when they cannot be read: unreadable records are never replaced."""
+        if self.error:
+            raise Unreadable(self.error)
         self.folder.mkdir(parents=True, exist_ok=True)
         with open(self.folder / "exposure.lock", "a+") as handle:
             fcntl.flock(handle, fcntl.LOCK_EX if write else fcntl.LOCK_SH)
@@ -438,6 +515,12 @@ def _note_case(data: dict, digest: tuple[str, str], *, role_: str, name: str | N
             lineage["fingerprint"] = fingerprint
         if shared:
             _add(lineage, "worktrees", worktree)
+
+
+def _unknown_why(unknown: str) -> str:
+    """Why a scored case cannot be certified unseen while the shared exposure records are unreadable."""
+    return (f"exposure unknown: {unknown}; whether its input or generator served training in another worktree cannot "
+            "be established, so it is not certified as an independent scored case")
 
 
 def _lookup(data: dict | None, digest: tuple[str, str]) -> tuple[str | None, dict | None]:
@@ -568,25 +651,35 @@ class Store:
 
     @contextlib.contextmanager
     def _shared_locked(self, write: bool):
+        """(the shared records under their lock, why exposure is UNKNOWN): (None, None) when the store has none;
+        (None, why) when they cannot be read (Unreadable): nothing is written to them then."""
         if self.shared is None:
-            yield None
+            yield None, None
             return
-        with self.shared.locked(write) as data:
-            yield data
+        with contextlib.ExitStack() as stack:
+            try:
+                data, why = stack.enter_context(self.shared.locked(write)), None
+            except Unreadable as error:
+                data, why = None, str(error)
+            yield data, why
 
     @contextlib.contextmanager
     def _locked(self, write: bool):
         """The store's data under its lock, with the shared records under theirs as data["_shared"] (None when the
-        store has none). Locks are always taken in this order (store, then shared), so two stores never deadlock."""
+        store has none or they are unreadable; then data["_unknown"] says why: exposure is UNKNOWN). Locks are always
+        taken in this order (store, then shared), so two stores never deadlock."""
         self.folder.mkdir(parents=True, exist_ok=True)
         with self._thread, open(self.folder / "store.lock", "a+") as handle:
             fcntl.flock(handle, fcntl.LOCK_EX if write else fcntl.LOCK_SH)
             try:
                 data = self._read()
-                with self._shared_locked(write) as shared:
+                with self._shared_locked(write) as (shared, unknown):
                     data["_shared"] = shared
+                    if unknown:
+                        data["_unknown"] = unknown
                     yield data
                     data.pop("_shared", None)
+                    data.pop("_unknown", None)
                 if write:
                     tmp = self.path.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
                     tmp.write_text(json.dumps(data, indent=1, default=str))
@@ -595,7 +688,8 @@ class Store:
                 fcntl.flock(handle, fcntl.LOCK_UN)
 
     def snapshot(self) -> dict:
-        """The store's data; data["_shared"] holds the shared exposure records (or None)."""
+        """The store's data; data["_shared"] holds the shared exposure records (or None), data["_unknown"] why they
+        are unreadable (exposure UNKNOWN), when they are."""
         with self._locked(write=False) as data:
             return json.loads(json.dumps(data))
 
@@ -667,12 +761,14 @@ class Store:
 
     def overlaps(self, cases: list[Case]) -> dict[str, str]:
         """name -> why, for the cases whose input the store (or the shared records) already knows (any role, run,
-        track, suite or worktree)."""
+        track, suite or worktree), or every other case while the shared records are unreadable (exposure unknown)."""
         found = {}
         data = self.snapshot()
         for case in cases:
             digest = hashes(case.path)
             why = "unreadable instance" if digest is None else self._seen(data, digest)
+            if not why and data.get("_unknown"):
+                why = _unknown_why(data["_unknown"])
             if why:
                 found[case.name] = why
         return found
@@ -721,10 +817,14 @@ class Store:
         fingerprint = _suite_fingerprint(generator)  # issue 09: a cosmetic change of a training generator is related
         with self._locked(write=True) as data:
             related = _lineage(data, version, fingerprint) if kind in SCORED_KINDS else None
+            unknown = data.get("_unknown") if kind in SCORED_KINDS else None  # unreadable shared records: fail closed
             kept, inside, names = [], set(), set()
             for case, digest, target in candidates:
                 if related:  # the training distribution itself: a development test, never a scored one
                     dropped[case.name] = related
+                    continue
+                if unknown:
+                    dropped[case.name] = _unknown_why(unknown)
                     continue
                 if digest[0] in inside or digest[1] in inside or case.name in names:
                     dropped[case.name] = "duplicate of another case of this suite"
@@ -745,6 +845,8 @@ class Store:
                       "sufficient": len(kept) >= minimum, "dropped": dropped,
                       "generator": dict(generator or {}) | ({"fingerprint": fingerprint} if fingerprint else {}),
                       "cases": [], "exposures": [], "retired": None, "bound": None, "disclosed": [], "defects": {}}
+            if unknown:
+                record["exposure_unknown"] = unknown
             out = []
             for case, digest, target in kept:
                 extra = dict(info.get(case.name) or {})
@@ -789,13 +891,18 @@ class Store:
         unbound, unexposed), as (record, cases). A suite whose input the store or the shared records have since
         seen under an unscored role (e.g. a training case registered after the freeze, here or in another worktree),
         or whose generator has since made training cases, is rejected before anyone runs it; None then means: draw a
-        fresh suite. This worktree's missing shared writes are reconciled first (issue 09)."""
+        fresh suite. This worktree's missing shared writes are reconciled first (issue 09). While the shared records
+        are unreadable (exposure unknown) no scored suite is handed out (nor rejected: it may serve once they are
+        repaired), and the reason is noted on the suites held back."""
         self.reconcile()
         with self._locked(write=True) as data:
             rows = sorted((s for s in data["suites"].values() if s["kind"] == kind and s["run"] == run
                            and s.get("track") == track and s["status"] == "frozen"), key=lambda s: -s["created"])
             for record in rows:
                 if record.get("bound") or self.used(record):
+                    continue
+                if kind in SCORED_KINDS and data.get("_unknown"):
+                    record["held"] = {"time": round(time.time(), 3), "why": _unknown_why(data["_unknown"])[:600]}
                     continue
                 clash = []
                 related = (_lineage(data, (record.get("generator") or {}).get("version"),
@@ -812,6 +919,7 @@ class Store:
                                           "why": "overlap found before any contender ran it: " + "; ".join(clash)[:600]}
                     self._share_suite(data, record["id"], status="rejected")
                     continue
+                record.pop("held", None)
                 return json.loads(json.dumps(record)), [self.case_of(row) for row in record["cases"]]
         return None
 
@@ -941,7 +1049,9 @@ def honest(cases: list[Case], store: Store | None) -> tuple[list[Case], dict[str
     when it is a member of a frozen, unretired suite of exactly that kind (its expected["suite_id"], matched by
     name and input hash), carries a numeric witness_objective, its input was never registered under an unscored
     role (public, tiny, train, regression, stress) in this worktree or any other (the shared exposure records), and
-    its generator never made training cases. Everything else of a scored kind is dropped, with the reason. Unscored kinds pass unchanged: nothing here can turn a training or regression case into a scored one."""
+    its generator never made training cases; while the shared records are unreadable (exposure unknown) none stays.
+    Everything else of a scored kind is dropped, with the reason. Unscored kinds pass unchanged: nothing here can
+    turn a training or regression case into a scored one."""
     kept, dropped = [], {}
     if store is not None:
         store.reconcile()  # issue 09: this worktree's missing shared writes go first
@@ -956,6 +1066,8 @@ def honest(cases: list[Case], store: Store | None) -> tuple[list[Case], dict[str
         why = None
         if data is None:
             why = "no suite store to check the label against"
+        elif data.get("_unknown"):
+            why = _unknown_why(data["_unknown"])
         elif witness_objective(case) is None:
             why = "no checker-verified witness objective"
         elif record is None:
@@ -999,6 +1111,12 @@ def share(settings, folder: str | Path, *, worktree: str, problems: dict, runs_d
         exposure = Exposure.of(settings, slug, problem) if problem is not None else None
         if exposure is None:
             report[slug] = "skipped: no problem data (no specification to key the records by)"
+            log(f"{slug}: {report[slug]}")
+            continue
+        try:
+            exposure.snapshot()
+        except Unreadable as error:  # never written over: repaired or reset first
+            report[slug] = f"skipped: {error}"
             log(f"{slug}: {report[slug]}")
             continue
         local = json.loads(path.read_text())
@@ -1289,12 +1407,18 @@ def import_history(settings, roots, *, problems: dict, worktree_label=None, dry_
     written = {"history": 0, "generators": 0}
     for slug, items in pending.items():
         exposure = Exposure.of(settings, slug, problems[slug])
+        try:
+            current_records = exposure._read() if exposure is not None else None
+        except Unreadable as error:  # never written over: repaired or reset first
+            exposure, why = None, f"skipped: {error}"
+        else:
+            why = "skipped: no specification"
         if exposure is None:
             for item in items:
-                item["entry"]["status"] = "skipped: no specification"
+                item["entry"]["status"] = why
                 item["stats"]["skipped"] += 1
             continue
-        plan = _apply_history(exposure._read(), items)  # on a copy: nothing is locked or written
+        plan = _apply_history(current_records, items)  # on a copy: nothing is locked or written
         if plan["changed"] and not dry_run:
             with exposure.locked(write=True) as data:
                 plan = _apply_history(data, items)
@@ -1340,6 +1464,10 @@ def main(argv=None) -> None:
     p_hist.add_argument("--dry-run", action="store_true", help="compute the full report and write nothing")
     p_hist.add_argument("--report", help="write the full report (every row) to this JSON file")
     p_hist.add_argument("--worktree", action="append", help="label of each ROOT, in order (default: its resolved path)")
+    p_reset = sub.add_parser("reset-exposure", help="start new shared exposure records in place of UNREADABLE ones "
+                             "(the unreadable file stays as a quarantined copy; refused when they are readable)")
+    p_reset.add_argument("slug")
+    p_reset.add_argument("--why", required=True, help="the operator's reason (recorded in the new records)")
     args = parser.parse_args(argv)
     settings = config.load()
     data_dir = Path(args.data).resolve() if args.data else settings.data_dir
@@ -1356,6 +1484,14 @@ def main(argv=None) -> None:
                                 worktree_label=args.worktree, dry_run=args.dry_run)
         if args.report:
             Path(args.report).write_text(json.dumps(report, indent=1, default=str))
+    elif args.command == "reset-exposure":
+        problem = registry._problem(data_dir, args.slug)
+        if problem is None:
+            raise SystemExit(f"{args.slug}: no problem data (no specification to key the records by)")
+        try:
+            print(json.dumps(Exposure.of(settings, args.slug, problem).reset(why=args.why)["reset"], indent=2))
+        except (ValueError, Unreadable) as error:
+            raise SystemExit(f"{args.slug}: {error}") from error
 
 
 if __name__ == "__main__":

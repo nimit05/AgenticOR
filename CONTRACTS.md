@@ -286,7 +286,9 @@ decision; only then are its feasibility failures disclosed as `regression` cases
 fresh suite. The suite store (`state/suites/<slug>/`) rejects any input seen before under another name, key order
 or list order, in any role, run or track, and through the specification's shared exposure records
 (`<registry>/<slug>/exposure/<spec id>/`, `fora.suites.Exposure`) in any other worktree; a generator that made
-training cases never makes scored cases (a fresh seed alone does not establish independence). **No size cap**: a generated case is valid at any size (the size level
+training cases never makes scored cases (a fresh seed alone does not establish independence). Shared records that
+cannot be read are exposure UNKNOWN, never empty: the file is kept (a quarantined copy beside it) and never written
+until repaired or reset (`Exposure.reset`), and no scored case is certified unseen meanwhile (the comparison holds). **No size cap**: a generated case is valid at any size (the size level
 has no upper bound; a level above 1 asks for more than the generator's SIZE_MAX, which only calibrates the axis).
 The checker-cost rule is a test-validity rule only: a case whose witness the published checker cannot judge within
 its own limits (120 s, 4 GB; `[data] checker_share = 1.0`) cannot serve as a measurement and is dropped, never

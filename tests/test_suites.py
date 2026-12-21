@@ -324,6 +324,25 @@ class CoordinatorTests(unittest.TestCase):
         self.assertTrue({"a6-labelled-validation", "adv-train-z", "train-more-0"} <= {c["name"] for c in train})
         self.assertEqual({c["kind"] for c in train}, {TRAIN})
 
+    def test_a_corrupt_shared_exposure_file_holds_the_comparison_and_is_kept(self):
+        """Review P1: unreadable shared exposure records make exposure UNKNOWN: no scored suite is certified, the
+        comparison holds for insufficient evidence with the reason recorded, and the file is never overwritten."""
+        h = Harness(self)
+        exposure = suites.Store.of(h.ctx.settings, "toyknap", h.problem).shared
+        exposure.folder.mkdir(parents=True, exist_ok=True)
+        exposure.path.write_text('{"cases": {')  # a torn write
+        state = coordinator.baseline_phase(h.problem, h.ctx)
+        log = state["suites"]["log"]
+        self.assertFalse([e for e in log if e["status"] == "frozen"])
+        self.assertTrue(log and all("exposure unknown" in e["why"] for e in log if e["status"] == "rejected"), log)
+        h.evolved = [self.cand(h, "H1")]
+        coordinator.improve_phase(h.problem, h.ctx)
+        comparison = self.comparison(h)
+        self.assertEqual(comparison["outcome"], "hold")
+        self.assertIn("insufficient independent cases", comparison["why"])
+        self.assertFalse([c for c in comparison["cases"] if c["kind"] in suites.SCORED_KINDS])
+        self.assertEqual(exposure.path.read_text(), '{"cases": {')
+
     def test_c5_with_an_empty_final_suite_holds_and_never_goes_back_to_a2(self):
         h = Harness(self)
         h.mock_final_stress.side_effect = lambda problem, kit, ctx, *, attempt: []

@@ -13,6 +13,7 @@ import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from fora import registry, suites
 from fora.types import TRAIN, VALIDATION, Case, digest
@@ -383,6 +384,94 @@ class ReconcileTests(Fixture):
         offline.register([Case("train-k0", str(seen), 5, TRAIN)], run="toyknap/rc")
         self.assertIsNone(online.available(VALIDATION, run="toyknap/rc"))
         self.assertIsNotNone(suites._lookup(self.shared(), suites.hashes(seen))[1])
+
+
+class CorruptExposureTests(Fixture):
+    """Review P1 (21 December): a corrupt shared exposure file made every earlier training case look unseen, and the
+    next write replaced it with an empty record. Exposure is UNKNOWN instead: the file is kept (a copy quarantined
+    beside it), writes are refused, and no scored suite is certified independent until it is repaired or reset."""
+
+    def training(self) -> tuple[dict, Path]:
+        """Worktree A registers a training case in the shared records."""
+        a = settings_at(self.root / "wt-a")
+        a.extra["sections"]["registry"] = {"path": str(self.root / "registry")}
+        seen = knap(46, [2, 3], [4, 4])
+        path = put(Path(a.root) / "runs" / "toyknap" / "ra" / "cases" / "train" / "train-k0.json", seen)
+        suites.Store.of(a, "toyknap", self.problem).register([Case("train-k0", str(path), 5, TRAIN)], run="toyknap/ra")
+        self.assertIn("train", suites._lookup(self.shared(), suites.hashes(path))[1]["roles"])
+        return seen, path
+
+    def test_a_corrupt_exposure_file_never_lets_a_training_case_into_scored_validation(self):
+        seen, train_path = self.training()
+        early = self.store_b.freeze(VALIDATION, self.fresh("early"), run="toyknap/rb", minimum=3,
+                                    generator=self.generator("other", GEN_OTHER))  # frozen while intact
+        intact = self.exposure.path.read_bytes()
+        corrupt = intact[:len(intact) // 2]  # a torn write
+        self.exposure.path.write_bytes(corrupt)
+        copy = self.scored("val-copy", text=json.dumps(seen, sort_keys=True, indent=1))  # the training input, renamed
+        with self.assertRaises(suites.EmptySuite) as raised:  # freeze: no case is certified unseen
+            self.store_b.freeze(VALIDATION, [copy, *self.fresh("ok")], run="toyknap/rb", minimum=3,
+                                generator=self.generator("other", GEN_OTHER))
+        self.assertIn("exposure unknown", str(raised.exception))
+        rejected = self.store_b.suites(run="toyknap/rb")[-1]
+        self.assertEqual(rejected["status"], "rejected")
+        self.assertIn("exposure unknown", rejected["dropped"]["val-copy"])
+        self.assertIn("corrupt", rejected["exposure_unknown"])
+        # the corrupt file is kept as it was (never replaced by an empty record), a copy is quarantined beside it
+        self.assertEqual(self.exposure.path.read_bytes(), corrupt)
+        kept = sorted(self.exposure.folder.glob("exposure.json.corrupt-*"))
+        self.assertEqual([p.read_bytes() for p in kept], [corrupt])
+        with self.assertRaises(suites.Unreadable):  # every write is refused until repaired or reset
+            with self.exposure.locked(write=True):
+                pass
+        # available: the suite frozen earlier is not handed out (nor rejected for good); the label check drops it
+        self.assertIsNone(self.store_b.available(VALIDATION, run="toyknap/rb"))
+        self.assertEqual(self.store_b.suite(early["suite"]["id"])["status"], "frozen")
+        kept_cases, dropped = suites.honest(early["cases"], self.store_b)
+        self.assertEqual(kept_cases, [])
+        self.assertTrue(all("exposure unknown" in why for why in dropped.values()), dropped)
+        # development-only uses go on: training lands in the local store, the corrupt file stays untouched
+        more = put(Path(self.b.root) / "runs" / "toyknap" / "rb" / "cases" / "train" / "train-b0.json",
+                   knap(47, [5], [5]))
+        self.assertEqual(self.store_b.register([Case("train-b0", str(more), 5, TRAIN)], run="toyknap/rb"), 1)
+        self.assertEqual(self.exposure.path.read_bytes(), corrupt)
+        self.assertEqual(sorted(self.exposure.folder.glob("exposure.json.corrupt-*")), kept)
+        # repaired: the records work as before (the earlier training case is seen, the local training row reconciled)
+        self.exposure.path.write_bytes(intact)
+        found = self.store_b.available(VALIDATION, run="toyknap/rb")
+        self.assertEqual(found[0]["id"], early["suite"]["id"])
+        self.assertEqual(len(suites.honest(early["cases"], self.store_b)[0]), 3)
+        self.assertIn("train", suites._lookup(self.shared(), suites.hashes(more))[1]["roles"])
+        copy = self.scored("val-copy-2", text=json.dumps(seen, sort_keys=True, indent=1))
+        frozen = self.store_b.freeze(VALIDATION, [copy, *self.fresh("fine")], run="toyknap/rb", minimum=3,
+                                     generator=self.generator("other", GEN_OTHER))
+        self.assertIn("another worktree", frozen["dropped"]["val-copy-2"])
+        self.assertEqual(len(frozen["cases"]), 3)
+
+    def test_unlocatable_records_are_unknown_not_absent(self):
+        self.assertIsNone(suites.Exposure.of(self.b, "nosuch", None))  # no specification: no shared records at all
+        with mock.patch.object(registry, "spec_digest", side_effect=OSError("registry unreachable")):
+            broken = suites.Exposure.of(self.b, "toyknap", self.problem)
+        self.assertIsNotNone(broken)
+        store = suites.Store(Path(self.b.state_dir) / "suites" / "toyknap", "toyknap", shared=broken)
+        with self.assertRaises(suites.EmptySuite) as raised:
+            store.freeze(VALIDATION, self.fresh("x"), run="toyknap/rb", minimum=3,
+                         generator=self.generator("other", GEN_OTHER))
+        self.assertIn("registry unreachable", str(raised.exception))
+
+    def test_an_explicit_reset_keeps_the_corrupt_copy(self):
+        self.training()
+        with self.assertRaises(ValueError):  # readable records are never reset
+            self.exposure.reset(why="nothing to reset")
+        self.exposure.path.write_text("{\"cases\": ")
+        fresh = self.exposure.reset(why="operator: restored nothing, start over")
+        self.assertEqual(fresh["cases"], {})
+        self.assertIn("operator", fresh["reset"]["why"])
+        self.assertEqual(Path(fresh["reset"]["quarantined"]).read_text(), "{\"cases\": ")
+        self.assertEqual(len(self.store_b.freeze(VALIDATION, self.fresh("new"), run="toyknap/rb", minimum=3,
+                                                 generator=self.generator("other", GEN_OTHER))["cases"]), 3)
+        with self.assertRaises(ValueError):  # readable records are never reset
+            self.exposure.reset(why="again")
 
 
 if __name__ == "__main__":
