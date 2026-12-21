@@ -20,6 +20,12 @@ SHA-256:
                                                            solver body and A4 module, formulation), review records
                                                            and bindings, C5 / Docker / comparison evidence
         attachments/<time>-<what>.json                     later evidence about the same bytes (new files only)
+        publications/<id>/                                 issue 17: one folder per PUBLICATION of these bytes
+                                                           (status published: publication.json with the full info
+                                                           and provenance, its own evidence/, reviews/, parent/;
+                                                           named by the eligibility entry and the history event)
+                                                           and per later attempt that published nothing (status
+                                                           recorded); the original record is never rewritten
     <registry>/<slug>/<key id>/eligibility.json            MUTABLE, under the key's lock: generation, incumbent,
                                                            eligible hashes, suspended hashes (with reasons)
     <registry>/<slug>/<key id>/fallback.json               MUTABLE, under the key's lock: the FALLBACK designation
@@ -40,8 +46,10 @@ SHA-256:
                                                            was found in (retrospective; never read by a ranker)
     <registry>/<slug>/exposure/<spec id>/exposure.json     evaluator-only exposure records of the problem
                                                            specification, shared by every worktree (fora.suites)
-    <registry>/packages.json                               staged submission packages (fora.submission) and
-                                                           their validity
+    <registry>/packages.json                               staged submission packages (fora.submission): id,
+                                                           entries, snapshot digest, status pending -> ready
+                                                           (issue 24: registered before the last freshness check),
+                                                           the registered manifest's hash, and their validity
     <registry>/inventory.json                              every archived hash seen by an import and its
                                                            disposition (imported awaiting, duplicate, excluded)
 
@@ -422,6 +430,9 @@ def save_record(settings, key: dict, data: bytes, *, info: dict, evidence: dict 
             if not same:  # a repeated migration of the same version adds nothing
                 attach(settings, key, sha, "record", {"info": info, "evidence": sorted(evidence or {}),
                                                        "defects": defects or []}, _locked=True)
+                # issue 17: the new evidence itself, in full, as its own record (never merged into the original)
+                _publication(settings, key, sha, status=RECORDED, kind="record", info=info, evidence=evidence,
+                             reviews=reviews, parent=parent, defects=defects)
             return existing
         tmp = folder.with_name(f".{sha}.{os.getpid()}.tmp")
         shutil.rmtree(tmp, ignore_errors=True)
@@ -449,6 +460,73 @@ def save_record(settings, key: dict, data: bytes, *, info: dict, evidence: dict 
             _write_json(home(settings, key) / "key.json", key | {"key_id": key_id(key)})
         _history(home(settings, key), "record", sha=sha, origin=info.get("origin"), run=info.get("run"),
                  candidate=info.get("candidate"))
+    return entry
+
+
+PUBLICATIONS = "publications"  # <record>/publications/<id>/: one folder per publication or later attempt (issue 17)
+PUBLISHED, RECORDED = "published", "recorded"
+
+
+def _publication(settings, key: dict, sha: str, *, status: str, kind: str, info: dict | None,
+                 evidence: dict | None = None, reviews: list | None = None, parent: dict | None = None,
+                 defects: list | None = None, extra: dict | None = None) -> dict | None:
+    """Append ONE uniquely identified publication record of recorded bytes (issue 17): <record>/publications/<id>/
+    with publication.json (id, status, kind, time, the full info with its provenance: approval, replay, comparison,
+    protocol, qualification) and its own copies of the evidence, reviews and parent artifacts, frozen like the record.
+    status PUBLISHED: written by publish() under the key's lock and named by the eligibility entry and the history
+    event of that publication; RECORDED: a later attempt on the same bytes (save_record of a known hash) that
+    authorized nothing. The original record and bytes are never touched. None when the bytes have no record."""
+    folder = record_dir(settings, key, sha)
+    if not folder.is_dir():
+        return None
+    pid = f"{int(time.time() * 1000)}-{os.getpid()}-{os.urandom(4).hex()}"
+    target = folder / PUBLICATIONS / pid
+    tmp = target.with_name(f".{pid}.tmp")
+    tmp.mkdir(parents=True)
+    copied = []
+    for path in reviews or []:
+        path = Path(path)
+        for item in (path, path.with_name(path.stem + ".binding.json")):
+            if item.is_file() and item.name not in copied:
+                (tmp / "reviews").mkdir(exist_ok=True)
+                shutil.copyfile(item, tmp / "reviews" / item.name)
+                copied.append(item.name)
+    entry = {"id": pid, "sha256": sha, "key_id": key_id(key), "time": _now(), "status": status, "kind": kind,
+             "info": json.loads(json.dumps(info or {}, default=str)),
+             "evidence": _copy_into(tmp / "evidence", evidence or {}), "parent": _copy_into(tmp / "parent", parent or {}),
+             "reviews": copied, "defects": json.loads(json.dumps(list(defects or []), default=str))} | dict(extra or {})
+    _write_json(tmp / "publication.json", entry)
+    _freeze(tmp)
+    os.replace(tmp, target)
+    return entry
+
+
+def publications(settings, key: dict, sha: str) -> list[dict]:
+    """Every publication record of the bytes (published and later attempts), oldest first (issue 17)."""
+    folder = record_dir(settings, key, sha) / PUBLICATIONS
+    rows = [_read_json(p / "publication.json", None) for p in folder.iterdir()
+            if p.is_dir() and not p.name.startswith(".")] if folder.is_dir() else []
+    return sorted((r for r in rows if isinstance(r, dict) and r.get("id")),
+                  key=lambda r: (float(r.get("time") or 0.0), str(r.get("id"))))
+
+
+def publication(settings, key: dict, sha: str) -> dict | None:
+    """The publication that AUTHORIZED these bytes (issue 17): the one their eligibility entry names, else the one
+    named by their latest "publish" event, else None (published before publication records were kept, or never
+    published). A later attempt that published nothing never replaces it. The entry gains "restored_by" when the
+    latest event that made the bytes the incumbent was a rollback (its recheck is an attachment of the record)."""
+    folder = home(settings, key)
+    pid = ((_eligibility(folder)["eligible"].get(sha) or {}).get("publication"))
+    events = [e for e in history(settings, key) if e.get("sha") == sha and e.get("action") in ("publish", "rollback")]
+    if not pid:
+        pid = next((e.get("publication") for e in reversed(events) if e.get("action") == "publish"
+                    and e.get("publication")), None)
+    entry = _read_json(record_dir(settings, key, sha) / PUBLICATIONS / str(pid) / "publication.json", None) if pid \
+        else None
+    if not isinstance(entry, dict) or entry.get("status") != PUBLISHED:
+        return None
+    if events and events[-1].get("action") == "rollback":
+        entry["restored_by"] = {k: events[-1].get(k) for k in ("time", "why", "actor", "recheck", "generation")}
     return entry
 
 
@@ -484,10 +562,15 @@ def _refuse_blocked(key: dict, folder: Path, data: dict, sha: str, what: str) ->
 
 
 def publish(settings, key: dict, sha: str, *, expected: str, why: str, actor: str = "coordinator",
-            claim: str | None = None) -> dict:
+            claim: str | None = None, publication: dict | None = None) -> dict:
     """Make a recorded hash the incumbent, atomically: `expected` is the token the comparison saw (view()
     ["token"]); any change since then raises Conflict. A suspended or unrecorded hash, one with a recorded failure
-    on the regression suite, or an archived candidate still AWAITING qualification is Refused."""
+    on the regression suite, or an archived candidate still AWAITING qualification is Refused.
+
+    Issue 17: every publication appends its own publication record (`publication`: {"info", "evidence", "reviews",
+    "parent", "defects", "kind"}, the full approval, replay, comparison, protocol and qualification evidence of THIS
+    publication; without it the record names the event only), named by the eligibility entry and the history event,
+    so identical bytes published again never show the evidence of an earlier publication."""
     folder = home(settings, key)
     with locked(settings, key):
         data = _eligibility(folder)
@@ -502,14 +585,21 @@ def publish(settings, key: dict, sha: str, *, expected: str, why: str, actor: st
             raise Refused(f"{key['problem']}: {sha[:12]} is an archived candidate awaiting qualification: it is "
                           "never published through import; qualify it and let a comparison and C5 decide")
         previous = data["incumbent"]
-        data["eligible"][sha] = {"since": data["eligible"].get(sha, {}).get("since", _now()), "why": why}
+        given = dict(publication or {})
+        pub = _publication(settings, key, sha, status=PUBLISHED, kind=str(given.get("kind") or "publish"),
+                           info=given.get("info"), evidence=given.get("evidence"), reviews=given.get("reviews"),
+                           parent=given.get("parent"), defects=given.get("defects"),
+                           extra={"why": why, "actor": actor, "claim": claim, "token": expected, "replaces": previous,
+                                  "generation": int(data.get("generation", 0)) + 1})
+        data["eligible"][sha] = {"since": data["eligible"].get(sha, {}).get("since", _now()), "why": why,
+                                 "publication": (pub or {}).get("id")}
         data["incumbent"] = sha
         _save_eligibility(folder, data, key)
         if sha in cands:
             cands[sha] |= {"status": "published", "published": {"time": _now(), "why": why}}
             _write_json(folder / CANDIDATES, cands)
         _history(folder, "publish", sha=sha, replaces=previous, why=why, actor=actor, claim=claim,
-                 generation=data["generation"])
+                 generation=data["generation"], publication=(pub or {}).get("id"))
         _supersede_fallback(folder, f"{sha[:12]} published")
     return view(settings, key)
 
@@ -1027,22 +1117,55 @@ def keys(settings, slug: str) -> list[dict]:
 # ---------------------------------------------------------------------------------------------- snapshots
 
 
+def package_regression_digest(settings, key: dict) -> dict:
+    """Issue 24: what a staged package relies on in the key's REQUIRED regression evidence, from the regression store
+    itself: per row its canonical input id, the bytes of its input and of its feasible solution, and the checker
+    version that judged it (`failed_by` is left out: a failure recorded against other bytes changes nothing a package
+    carries; a package's own solver is rechecked apart). {"count", "digest", "state" ("ok" | "empty" | "unreadable"),
+    "cases": [{"name", "canonical", "input", "witness", "checker"}]}; an unreadable file is "missing", an unreadable
+    index its own state, so either changes the digest. (Issue 07 keeps its own stored count and digest of the same
+    store for C5; the two describe the same evidence and can be unified.)"""
+    folder = home(settings, key)
+    index = folder / "regression" / "cases.json"
+    rows = _read_json(index, None) if index.is_file() else []
+    if not isinstance(rows, list):
+        return {"count": None, "digest": sha256(f"unreadable index {index}"), "state": "unreadable", "cases": []}
+    cases = []
+    for row in rows:
+        if not isinstance(row, dict):
+            cases.append({"name": None, "canonical": None, "input": "malformed row", "witness": None, "checker": None})
+            continue
+        path = _located(folder, row.get("path"))
+        witness = (row.get("expected") or {}).get("witness") if isinstance(row.get("expected"), dict) else None
+        found = _located(folder, witness) if witness else None
+        cases.append({"name": row.get("name"), "canonical": _row_identity(folder, row),
+                      "input": sha256(path.read_bytes()) if path else "missing",
+                      "witness": (sha256(found.read_bytes()) if found else "missing") if witness else None,
+                      "checker": row.get("checker")})
+    digest = _digest(sorted([c["canonical"], c["input"], c["witness"], c["checker"]] for c in cases))
+    return {"count": len(cases), "digest": digest, "state": "ok" if cases else "empty", "cases": cases}
+
+
 def snapshot(settings, problems: dict[str, dict]) -> dict:
     """The eligibility of the requested problems at one moment ({slug: key}); its digest changes whenever any of
     them changes (publication, suspension, rollback, new eligible version, new regression evidence, a
-    qualification: each moves the generation)."""
+    qualification: each moves the generation) and whenever the content of the required regression evidence changes
+    (package_regression_digest, issue 24: a rewritten input moves no generation)."""
     rows = {}
     for slug, key in sorted(problems.items()):
         v = view(settings, key)
         rows[slug] = {"key": key, "key_id": v["key_id"], "generation": v["generation"], "incumbent": v["incumbent"],
                       "token": v["token"], "suspended": sorted(v["suspended"]), "fallback": v["fallback"],
-                      "regression": v["regression"]}
+                      "regression": v["regression"],
+                      "regression_digest": package_regression_digest(settings, key)["digest"]}
     return {"registry": str(location(settings)), "time": _now(), "problems": rows,
-            "digest": _digest({s: [r["key_id"], r["generation"], r["incumbent"], r["fallback"]] for s, r in rows.items()})}
+            "digest": _digest({s: [r["key_id"], r["generation"], r["incumbent"], r["fallback"], r["regression_digest"]]
+                               for s, r in rows.items()})}
 
 
 def stale(settings, snap: dict) -> list[str]:
-    """Problems whose eligibility changed since `snap` was taken (empty: the snapshot is current)."""
+    """Problems whose eligibility or required regression evidence changed since `snap` was taken (empty: the
+    snapshot is current)."""
     out = []
     for slug, row in (snap.get("problems") or {}).items():
         v = view(settings, row["key"])
@@ -1051,15 +1174,55 @@ def stale(settings, snap: dict) -> list[str]:
             out.append(f"{slug}: generation {row['generation']} -> {v['generation']}, incumbent "
                        f"{(row['incumbent'] or '-')[:12]} -> {(v['incumbent'] or '-')[:12]}, fallback "
                        f"{(row.get('fallback') or '-')[:12]} -> {(v['fallback'] or '-')[:12]}")
+        elif row.get("regression_digest") is not None \
+                and package_regression_digest(settings, row["key"])["digest"] != row["regression_digest"]:
+            out.append(f"{slug}: the required regression evidence changed (its content digest moved)")
     return out
 
 
-def register_package(settings, manifest: Path, entries: dict[str, str], digest: str) -> None:
+PACKAGE_PENDING, PACKAGE_READY = "pending", "ready"
+
+
+def register_package(settings, manifest: Path, entries: dict[str, str], digest: str, *,
+                     status: str = PACKAGE_READY) -> str:
+    """Register a staged package (issue 24: the builder registers it PENDING before its last freshness check, so an
+    invalidation that lands meanwhile marks it; package_ready then completes it). Returns the package id."""
+    pid = f"pkg-{int(time.time() * 1000)}-{os.getpid()}-{os.urandom(4).hex()}"
     with _flock(location(settings) / ".packages.lock"):
         path = location(settings) / PACKAGES
         rows = _read_json(path, [])
-        rows.append({"manifest": str(manifest), "entries": entries, "snapshot": digest, "time": _now(), "valid": True})
+        rows.append({"id": pid, "manifest": str(manifest), "entries": entries, "snapshot": digest, "time": _now(),
+                     "valid": True, "status": status})
         _write_json(path, rows)
+    return pid
+
+
+def package_ready(settings, package_id: str, *, check=None, manifest_sha256: str | None = None) -> dict:
+    """Issue 24: complete a PENDING package, atomically under the packages lock: refused (the row comes back with
+    valid False) when an invalidation marked it after registration, or when `check()` (the freshness check against
+    the snapshot) names a reason, which invalidates it here. A writer that changes the registry after this point either
+    invalidates the ready row (new regression evidence, a suspension) or is caught by verification's recheck."""
+    with _flock(location(settings) / ".packages.lock"):
+        path = location(settings) / PACKAGES
+        rows = _read_json(path, [])
+        row = next((r for r in rows if r.get("id") == package_id), None)
+        if row is None:
+            return {"id": package_id, "valid": False, "invalidated": {"why": "the package is not registered"}}
+        if row.get("valid"):
+            reasons = list(check() if check else [])
+            if reasons:
+                row["valid"] = False
+                row["invalidated"] = {"time": _now(), "package": package_id,
+                                      "why": "stale before it was ready: " + "; ".join(reasons)}
+            else:
+                row |= {"status": PACKAGE_READY, "ready": _now(), "manifest_sha256": manifest_sha256}
+            _write_json(path, rows)
+        return dict(row)
+
+
+def invalidate_package(settings, package_id: str, why: str) -> list[str]:
+    """Mark one staged package invalid (issue 24: verification found it stale). Returns the manifests touched."""
+    return _invalidate(settings, None, {"package": package_id}, why, package_id=package_id)
 
 
 def packages(settings) -> list[dict]:
@@ -1078,7 +1241,7 @@ def invalidate_problem_packages(settings, slug: str, why: str) -> list[str]:
     return _invalidate(settings, lambda entries: slug in entries, {"problem": slug}, why)
 
 
-def _invalidate(settings, hit, what: dict, why: str) -> list[str]:
+def _invalidate(settings, hit, what: dict, why: str, *, package_id: str | None = None) -> list[str]:
     path = location(settings) / PACKAGES
     if not path.is_file():
         return []
@@ -1086,9 +1249,10 @@ def _invalidate(settings, hit, what: dict, why: str) -> list[str]:
     with _flock(location(settings) / ".packages.lock"):
         rows = _read_json(path, [])
         for row in rows:
-            if row.get("valid") and hit(row.get("entries") or {}):
+            if row.get("valid") and (row.get("id") == package_id if package_id else hit(row.get("entries") or {})):
                 row["valid"] = False
-                row["invalidated"] = {"time": _now(), **what, "why": why}
+                # the package id travels into the marker beside the manifest: it names the package it is about
+                row["invalidated"] = {"time": _now(), **what, "why": why, "package": row.get("id")}
                 touched.append(row["manifest"])
                 marker = Path(row["manifest"]).with_name(Path(row["manifest"]).stem + ".INVALIDATED.json")
                 try:

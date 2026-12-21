@@ -285,9 +285,11 @@ def publish(settings, slug: str, text: str, *, info: dict, evidence: dict | None
             reg, key = _registry(), _key(settings, problem)
             reg.save_record(settings, key, data, info=dict(info), evidence=dict(evidence or {}),
                             reviews=list(reviews or []), parent=parent, defects=defects)
-            try:
+            try:  # issue 17: this publication's own record, with ITS evidence (never an earlier one of the same bytes)
                 reg.publish(settings, key, sha256(data), expected=token if token is not None else
-                            reg.view(settings, key)["token"], why=str(info.get("why") or "published"), claim=claim)
+                            reg.view(settings, key)["token"], why=str(info.get("why") or "published"), claim=claim,
+                            publication={"info": dict(info), "evidence": dict(evidence or {}),
+                                         "reviews": list(reviews or []), "parent": parent, "defects": defects})
             except reg.Conflict as error:
                 raise Conflict(str(error)) from error
             except reg.Refused as error:

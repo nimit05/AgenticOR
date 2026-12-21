@@ -1,0 +1,386 @@
+"""Issues 22, 24 and 17 of the issue register: package verification covers every requested problem (22), a package is
+never valid against a registry that moved under it (24), and every publication of the same bytes is its own record
+(17). Offline: no model, no Docker (mocked or recorded evidence), no upload.
+
+    starter/.venv/bin/python -B -m unittest tests.test_package_integrity -v
+"""
+
+import json
+import shutil
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from fora import coordinator, registry, release, submission
+from fora.types import OK, Candidate, Case
+from tests.support import FIXTURES
+from tests.test_coord_flow import Harness, tagged
+from tests.test_registry_submission import complete, settings_at
+
+SLUGS = [f"pk{i}" for i in range(1, 9)]
+
+
+def problem_data(root: Path, slugs: list[str]) -> Path:
+    """A data folder with the toy fixture under each slug."""
+    data = root / "data-pk"
+    for slug in slugs:
+        shutil.copytree(FIXTURES / "problems" / "toyknap", data / "problems" / slug)
+        meta = json.loads((data / "problems" / slug / "problem.json").read_text())
+        (data / "problems" / slug / "problem.json").write_text(json.dumps(meta | {"slug": slug}))
+    return data
+
+
+def regression_case(problem, root: Path, tag: str) -> Case:
+    """A regression witness with content of its own (a distinct canonical input per tag)."""
+    data = json.loads(Path(problem.public[-1].path).read_text())
+    data["capacity"] += 1 + sum(map(ord, tag))
+    path = root / "witnesses" / f"{tag}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data))
+    return Case(f"case-{tag}", str(path), 5, "regression")
+
+
+# ------------------------------------------------------------------------------------------------- issue 22
+
+
+class ManifestCoverageTests(unittest.TestCase):
+    """Issue 22: one unique row and one algorithms/<slug>/solve.py per requested problem; every malformed or partial
+    manifest fails verification, even with every staged file unchanged."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="fora-pkg22-"))
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        self.settings = settings_at(self.root)
+        self.data = problem_data(self.root, SLUGS)
+        problems = {s: registry._problem(self.data, s) for s in SLUGS}
+        for slug in SLUGS[:5]:  # five eligible incumbents
+            complete(self.settings, problems[slug], f"# {slug}\nprint(1)\n", self.root)
+        for slug in SLUGS[5:]:  # three designated fallbacks (nothing eligible)
+            key = registry.key_of(problems[slug], self.settings)
+            sha = registry.save_record(self.settings, key, f"# {slug} construction\n".encode(),
+                                       info={"origin": "A2 (construction)"},
+                                       evidence={"release.json": {"public": {"tiny_instance": 9.0}}})["sha256"]
+            registry.set_fallback(self.settings, key, sha, tier="fallback", why="the best available solver",
+                                  unresolved=["no Docker replay of its public cases"])
+        self.out = self.root / "pkg"
+        self.manifest = submission.build(self.settings, SLUGS, self.out, data_dir=self.data, log=lambda m: None)
+
+    def test_an_intact_package_of_five_incumbents_and_three_flagged_fallbacks_passes(self):
+        statuses = [r["status"] for r in self.manifest["problems"]]
+        self.assertEqual((statuses.count("incumbent"), statuses.count("fallback")), (5, 3))
+        self.assertEqual(sorted(self.manifest["fallback_entries"]), SLUGS[5:])
+        self.assertEqual(submission.verify(self.settings, self.out), {"ok": True, "problems": []})
+
+    def test_every_partial_or_malformed_manifest_fails_with_unchanged_files(self):
+        path = submission.manifest_path(self.out)
+        original = path.read_text()
+        files = submission._files(self.out)
+        first, fallback = SLUGS[0], SLUGS[5]
+
+        def drop(m, slug):
+            m["problems"] = [r for r in m["problems"] if r["problem"] != slug]
+
+        def row(m, slug):
+            return next(r for r in m["problems"] if r["problem"] == slug)
+
+        variants = {
+            "remove all rows": (lambda m: m.update(problems=[]), f"{first}: no manifest row"),
+            "drop an incumbent row": (lambda m: drop(m, first), f"{first}: no manifest row"),
+            "drop a fallback row": (lambda m: drop(m, fallback), f"{fallback}: no manifest row"),
+            "duplicate a row": (lambda m: m["problems"].append(dict(row(m, first))), f"{first}: 2 manifest rows"),
+            "substitute a slug": (lambda m: row(m, first).update(problem="pk9"), "pk9: a manifest row for a problem"),
+            "swap two slugs": (lambda m: (row(m, SLUGS[1]).update(problem="tmp"), row(m, first).update(problem=SLUGS[1]),
+                                          row(m, "tmp").update(problem=first)), "is not the registered solver"),
+            "add an unlisted fallback": (lambda m: m["fallback_entries"].append("pk9"),
+                                         "pk9: listed in fallback_entries"),
+            "add a fallback row": (lambda m: (m["problems"].append(dict(row(m, fallback), problem="pk9")),
+                                              m["fallback_entries"].append("pk9")), "pk9: a manifest row for a problem"),
+            "leave a fallback out of the list": (lambda m: m["fallback_entries"].remove(fallback),
+                                                 f"{fallback}: a fallback entry that is not flagged"),
+            "relabel a fallback as incumbent": (lambda m: (row(m, fallback).update(status="incumbent"),
+                                                           m["fallback_entries"].remove(fallback)),
+                                                f"{fallback}: staged as incumbent"),
+            "an unknown status": (lambda m: row(m, first).update(status="eligible"), "is not one of"),
+            "a missing status": (lambda m: row(m, first).pop("status"), "is not one of"),
+            "a short hash": (lambda m: row(m, first).update(sha256=row(m, first)["sha256"][:12]), "full SHA-256"),
+            "rows not a list": (lambda m: m.update(problems={"x": 1}), "malformed manifest"),
+            "a row not an object": (lambda m: m["problems"].__setitem__(0, first), "malformed manifest"),
+            "a row without a slug": (lambda m: m["problems"][0].pop("problem"), "malformed manifest"),
+            "files not a mapping": (lambda m: m.update(files=[]), "malformed manifest"),
+            "fallback list not a list": (lambda m: m.update(fallback_entries=first), "malformed manifest"),
+            "snapshot problems removed": (lambda m: m["snapshot"].update(problems={}), "not in the package's snapshot"),
+            "snapshot missing": (lambda m: m.pop("snapshot"), "malformed manifest"),
+        }
+        for name, (change, expected) in variants.items():
+            with self.subTest(name):
+                tampered = json.loads(original)
+                change(tampered)
+                path.write_text(json.dumps(tampered))
+                result = submission.verify(self.settings, self.out)  # never raises
+                self.assertFalse(result["ok"], name)
+                self.assertTrue(any(expected in p for p in result["problems"]), (name, result["problems"]))
+                self.assertEqual(submission._files(self.out), files)  # the staged files never changed
+        path.write_text(original)
+        self.assertEqual(submission.verify(self.settings, self.out), {"ok": True, "problems": []})
+
+    def test_a_missing_or_extra_solver_file_fails(self):
+        target = self.out / "algorithms" / SLUGS[0] / "solve.py"
+        data = target.read_bytes()
+        target.unlink()
+        problems = submission.verify(self.settings, self.out)["problems"]
+        self.assertTrue(any(f"{SLUGS[0]}: no staged algorithms/{SLUGS[0]}/solve.py" in p for p in problems), problems)
+        target.write_bytes(data)
+        extra = self.out / "algorithms" / "pk9" / "solve.py"
+        extra.parent.mkdir(parents=True)
+        extra.write_text("print(9)\n")
+        problems = submission.verify(self.settings, self.out)["problems"]
+        self.assertTrue(any("pk9: a staged solver for a problem" in p for p in problems), problems)
+        shutil.rmtree(extra.parent)
+        self.assertTrue(submission.verify(self.settings, self.out)["ok"])
+
+
+# ------------------------------------------------------------------------------------------------- issue 24
+
+
+class SnapshotFreshnessTests(unittest.TestCase):
+    """Issue 24: a regression registered while a package is staged, registered or waiting for verification leaves no
+    valid stale copy, even when every solver hash stayed the same; a rechecked, rebuilt package passes."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="fora-pkg24-"))
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        self.settings = settings_at(self.root)
+        self.data = problem_data(self.root, ["toyknap", "toyknap2"])
+        self.problems = {s: registry._problem(self.data, s) for s in ("toyknap", "toyknap2")}
+        self.keys = {s: registry.key_of(p, self.settings) for s, p in self.problems.items()}
+        self.sha = {s: complete(self.settings, p, f"# {s}\nprint(1)\n", self.root) for s, p in self.problems.items()}
+
+    def build(self, name="pkg", **kw):
+        return submission.build(self.settings, ["toyknap", "toyknap2"], self.root / name, data_dir=self.data,
+                                log=lambda m: None, **kw)
+
+    def regression(self, slug: str, tag: str) -> dict:
+        return registry.add_regressions(self.settings, self.keys[slug],
+                                        [regression_case(self.problems[slug], self.root, tag)], why=f"test {tag}")
+
+    def copy(self, name: str) -> Path:
+        """A copy of the package and its manifest elsewhere (the same files, the same manifest)."""
+        target = self.root / name
+        shutil.copytree(self.root / "pkg", target)
+        shutil.copyfile(submission.manifest_path(self.root / "pkg"), submission.manifest_path(target))
+        return target
+
+    def assert_rebuilt_package_passes(self):
+        snap = submission.take_snapshot(self.settings, ["toyknap", "toyknap2"], self.data)
+        manifest = self.build("pkg-rebuilt", snapshot=snap)
+        self.assertEqual({r["sha256"] for r in manifest["problems"]}, set(self.sha.values()))  # the same solvers
+        self.assertEqual(submission.verify(self.settings, self.root / "pkg-rebuilt"), {"ok": True, "problems": []})
+
+    def test_a_regression_registered_just_before_registration_refuses_the_build(self):
+        register = registry.register_package
+
+        def late(*args, **kw):
+            self.regression("toyknap", "before-registration")
+            return register(*args, **kw)
+
+        with mock.patch.object(registry, "register_package", side_effect=late):
+            with self.assertRaises(submission.Refused) as raised:
+                self.build()
+        self.assertIn("toyknap", str(raised.exception))
+        self.assertFalse((self.root / "pkg").exists())
+        self.assertFalse(submission.manifest_path(self.root / "pkg").exists())
+        self.assert_rebuilt_package_passes()
+
+    def test_a_regression_registered_just_after_registration_refuses_the_build(self):
+        register = registry.register_package
+
+        def early(*args, **kw):
+            out = register(*args, **kw)
+            self.regression("toyknap", "after-registration")
+            return out
+
+        with mock.patch.object(registry, "register_package", side_effect=early):
+            with self.assertRaises(submission.Refused) as raised:
+                self.build()
+        self.assertIn("rebuild", str(raised.exception))
+        self.assertFalse((self.root / "pkg").exists())
+        self.assertFalse(submission.manifest_path(self.root / "pkg").exists())
+        self.assertFalse(any(r.get("valid") and r.get("status") != "ready" for r in registry.packages(self.settings)))
+        self.assert_rebuilt_package_passes()
+
+    def test_a_regression_registered_before_verification_rejects_every_stale_copy(self):
+        self.build()
+        self.assertTrue(submission.verify(self.settings, self.root / "pkg")["ok"])
+        copy = self.copy("pkg-copy")
+        self.assertTrue(submission.verify(self.settings, copy)["ok"])  # the same registered package
+        self.regression("toyknap", "before-verification")
+        for package in (self.root / "pkg", copy):
+            result = submission.verify(self.settings, package)
+            self.assertFalse(result["ok"], package)
+            self.assertTrue(any("toyknap" in p for p in result["problems"]), result)
+        self.assertEqual(registry.view(self.settings, self.keys["toyknap"])["incumbent"], self.sha["toyknap"])
+        self.assert_rebuilt_package_passes()
+
+    def test_a_lost_invalidation_still_leaves_no_valid_stale_copy(self):
+        """A writer that dies between its registry change and the package invalidation (or never invalidates): the
+        recheck at verification compares generation and required regression evidence with the snapshot."""
+        self.build()
+        copy = self.copy("pkg-copy")
+        with mock.patch.object(registry, "invalidate_problem_packages", return_value=[]):
+            self.regression("toyknap", "lost-invalidation")
+        for package in (self.root / "pkg", copy):
+            result = submission.verify(self.settings, package)
+            self.assertFalse(result["ok"], package)
+            self.assertTrue(any("toyknap: stale" in p for p in result["problems"]), result)
+        # verification invalidated the stale package in the registry (rebuild from a fresh snapshot)
+        self.assertFalse(any(r.get("valid") for r in registry.packages(self.settings)))
+        self.assert_rebuilt_package_passes()
+
+    def test_changed_required_regression_evidence_is_stale_without_a_generation_change(self):
+        self.regression("toyknap", "kept")
+        self.build()
+        self.assertTrue(submission.verify(self.settings, self.root / "pkg")["ok"])
+        row = registry.regression_rows(self.settings, self.keys["toyknap"])[0]
+        stored = Path(row["path"])
+        data = json.loads(stored.read_text())
+        data["capacity"] += 7  # the required input itself changed; no registry transition, no generation change
+        stored.write_text(json.dumps(data))
+        generation = registry.view(self.settings, self.keys["toyknap"])["generation"]
+        result = submission.verify(self.settings, self.root / "pkg")
+        self.assertFalse(result["ok"])
+        self.assertTrue(any("required regression evidence changed" in p for p in result["problems"]), result)
+        self.assertEqual(registry.view(self.settings, self.keys["toyknap"])["generation"], generation)
+
+    def test_eligible_releases_link_evidence_covering_the_current_required_cases(self):
+        added = self.regression("toyknap", "after-release")["added"]
+        manifest = self.build()
+        rows = {r["problem"]: r for r in manifest["problems"]}
+        coverage = rows["toyknap"]["coverage"]
+        self.assertEqual((coverage["required"], coverage["missing"]), (1, added))
+        self.assertTrue(any("does not cover" in f for f in rows["toyknap"]["flags"]))
+        self.assertEqual(rows["toyknap2"]["coverage"], {"required": 0, "missing": [], "covered_by": [],
+                                                        "digest": rows["toyknap2"]["coverage"]["digest"]})
+        # a passing recheck of these exact bytes against the current suite covers the new case
+        key = self.keys["toyknap"]
+        registry.attach(self.settings, key, self.sha["toyknap"], "rollback-recheck",
+                        {"ok": True, "sha256": self.sha["toyknap"], "regression": 1, "regression_cases": added})
+        manifest = self.build("pkg-2")
+        row = {r["problem"]: r for r in manifest["problems"]}["toyknap"]
+        self.assertEqual(row["coverage"]["missing"], [])
+        self.assertTrue(row["coverage"]["covered_by"])
+        self.assertFalse(any("does not cover" in f for f in row["flags"]))
+
+
+# ------------------------------------------------------------------------------------------------- issue 17
+
+
+class PublicationRecordTests(unittest.TestCase):
+    """Issue 17: identical bytes keep their original record; every publication is a separate record with its full
+    evidence, and the manifest names the publication that authorized the bytes next to their original generation."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="fora-pkg17-"))
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        self.settings = settings_at(self.root)
+        self.problem = registry._problem(FIXTURES, "toyknap")
+        self.key = registry.key_of(self.problem, self.settings)
+
+    def release_info(self, sha: str, protocol: str, run: str, *, review: str = "PASS", docker: str = "pass"):
+        c5 = {"sha256": sha, "review": review, "passed": review == "PASS", "gate": [] if review == "PASS" else ["x"],
+              "docker": {"status": docker}, "approval": {"decision": review},
+              "required_regressions": {"digest": f"required-{protocol}", "count": 0, "cases": []}}
+        approval = self.root / run / "reviews" / "C5A-1.json"
+        approval.parent.mkdir(parents=True, exist_ok=True)
+        approval.write_text(json.dumps({"checkpoint": "C5A", "decision": review, "subject": "c-old"}))
+        approval.with_name("C5A-1.binding.json").write_text(json.dumps({
+            "checkpoint": "C5A", "decision": review, "artifact_sha256": sha, "author_models_used": ["opus-x"],
+            "reviewer_models_used": ["gpt-y"], "independent": True, "same_family": False}))
+        info = {"candidate": "c-old", "origin": "archive", "run": run, "why": f"won under {protocol}",
+                "provenance": {"generating_commit": None, "generating_run": "old/run", "run_mode": "paired",
+                               "protocol_digest": protocol, "protocol_source": "frozen at launch (protocol.json)",
+                               "release_commit": "c" * 40, "release_run": run, "historical": True,
+                               "qualification": {"qualified": review == "PASS", "source": f"paired decision {protocol}"},
+                               "reviews": []}}
+        return info, {"release.json": c5, "docker.json": {"status": docker}}, [approval]
+
+    def publish(self, text: str, sha: str, protocol: str, run: str, *, token=None, **kw):
+        info, evidence, reviews = self.release_info(sha, protocol, run, **kw)
+        return release.publish(self.settings, "toyknap", text, info=info, evidence=evidence, reviews=reviews,
+                               problem=self.problem,
+                               token=token if token is not None else registry.view(self.settings, self.key)["token"])
+
+    def test_a_republished_archive_shows_its_original_generation_and_latest_successful_release(self):
+        old = "# archived solver\nprint(1)\n"
+        authorship = registry._authorship(["claude-opus-4"], ["submission 2: its author call records"])
+        sha = registry.import_candidate(self.settings, self.key, old.encode(), provenance={
+            "source": "submission 2 archive", "label": "submission 2", "run": "old/run", "candidate": "c-old",
+            "authorship": authorship})["sha256"]
+        original = registry.record(self.settings, self.key, sha)
+        registry.qualify(self.settings, self.key, sha, why="rechecked",
+                         recheck={"ok": True, "sha256": sha, "regression": 0, "regression_cases": []})
+        self.publish(old, sha, "protocol-1", "toyknap/r-p1")  # its first publication under the old protocol
+        complete(self.settings, self.problem, "# newer\nprint(2)\n", self.root)  # replaced by other bytes
+        self.publish(old, sha, "protocol-2", "toyknap/r-p2")  # requalified and republished under a new protocol
+        latest = registry.publication(self.settings, self.key, sha)
+        with self.assertRaises(release.Conflict):  # a later failed attempt on the same bytes (a stale comparison)
+            self.publish(old, sha, "protocol-3", "toyknap/r-p3", token="0:-", review="REVISE", docker="fail")
+        self.assertEqual(registry.view(self.settings, self.key)["incumbent"], sha)
+        # the original record and bytes are untouched
+        self.assertEqual(registry.record(self.settings, self.key, sha), original)
+        # every publication is its own uniquely identified record with its full evidence, as is the failed attempt
+        records = registry.publications(self.settings, self.key, sha)
+        published = [p for p in records if p["status"] == "published"]
+        self.assertEqual([p["info"]["provenance"]["protocol_digest"] for p in published], ["protocol-1", "protocol-2"])
+        self.assertEqual(len({p["id"] for p in records}), len(records))
+        self.assertEqual(latest["id"], published[-1]["id"])
+        attempts = [p for p in records if p["status"] != "published"]
+        self.assertTrue(any(p["info"]["provenance"]["protocol_digest"] == "protocol-3" for p in attempts))
+        for entry in records:
+            folder = registry.record_dir(self.settings, self.key, sha) / registry.PUBLICATIONS / entry["id"]
+            self.assertIn("release.json", entry["evidence"])
+            self.assertEqual(json.loads((folder / "evidence" / "release.json").read_text())["sha256"], sha)
+        # the package: the publication that authorized these bytes, beside their original generation
+        out = self.root / "pkg"
+        manifest = submission.build(self.settings, ["toyknap"], out, data_dir=FIXTURES, log=lambda m: None)
+        row = manifest["problems"][0]
+        self.assertEqual((row["sha256"], row["status"]), (sha, "incumbent"))
+        self.assertEqual(row["publication"]["id"], latest["id"])
+        self.assertEqual((row["provenance"]["protocol_digest"], row["provenance"]["release_run"]),
+                         ("protocol-2", "toyknap/r-p2"))
+        self.assertEqual(row["provenance"]["publication"], latest["id"])
+        self.assertEqual((row["gates"]["c5_review"], row["gates"]["docker"], row["gates"]["docker_evidence"],
+                          row["gates"]["required_regressions"]), ("PASS", "pass", "pass", "required-protocol-2"))
+        self.assertTrue(any(r["checkpoint"] == "C5A" and r["decision"] == "PASS" for r in row["provenance"]["reviews"]))
+        self.assertEqual((row["generation"]["run"], row["generation"]["source"], row["generation"]["authorship"]),
+                         ("old/run", "submission 2 archive", authorship))
+        self.assertEqual(row["provenance"]["generating_run"], "old/run")
+        self.assertEqual(submission.verify(self.settings, out), {"ok": True, "problems": []})
+
+    def test_a_solver_generated_after_a_revision_change_keeps_its_own_phase_revision(self):
+        h = Harness(self)
+        settings = h.ctx.settings
+        with mock.patch.object(coordinator, "code_revision", return_value={"commit": "a" * 40, "dirty": False}):
+            state = coordinator.baseline_phase(h.problem, h.ctx)
+        key = registry.key_of(h.problem, settings)
+        base = registry.view(settings, key)["incumbent"]
+        h.evolved = [Candidate(solver=tagged("H1"), origin="A3", method="m1", parent=state["incumbent"]["id"])]
+        h.outcome = lambda tag, case: (OK, 12.0) if tag.startswith("H1") else (OK, 10.0)
+        with mock.patch.object(coordinator, "code_revision", return_value={"commit": "b" * 40, "dirty": False}):
+            state = coordinator.improve_phase(h.problem, h.ctx)
+        self.assertEqual(state["incumbent"]["origin"], "A3")
+        sha = registry.view(settings, key)["incumbent"]
+        self.assertNotEqual(sha, base)
+        prov = registry.record(settings, key, sha)["info"]["provenance"]
+        self.assertEqual((prov["generating_commit"], prov["generating_phase"]), ("b" * 40, "improve"))
+        first = registry.record(settings, key, base)["info"]["provenance"]
+        self.assertEqual((first["generating_commit"], first["generating_phase"]), ("a" * 40, "baseline"))
+        manifest = submission.build(settings, ["toyknap"], h.tmp / "pkg", data_dir=FIXTURES, log=lambda m: None)
+        row = manifest["problems"][0]
+        self.assertEqual((row["sha256"], row["provenance"]["generating_commit"], row["provenance"]["generating_phase"]),
+                         (sha, "b" * 40, "improve"))
+        self.assertTrue(submission.verify(settings, h.tmp / "pkg")["ok"])
+
+
+if __name__ == "__main__":
+    unittest.main()

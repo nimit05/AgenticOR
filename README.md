@@ -153,12 +153,16 @@ starter/.venv/bin/python -m fora.suites share state/suites --worktree NAME --run
 starter/.venv/bin/python -m fora.submission snapshot hoffman1993 wang2019_lmts --out snap.json
 starter/.venv/bin/python -m fora.submission build hoffman1993 wang2019_lmts --snapshot snap.json --out submissions/<name>
 starter/.venv/bin/python -m fora.submission verify submissions/<name>            # recheck before you upload yourself
+                                                                                 # (coverage, freshness; issues 22, 24)
 ```
 
 Every requested problem gets an entry: the eligible incumbent, else the registry's fallback designation, else the
 best recorded solver by the fallback criteria; every non-incumbent entry is flagged (`!!!` on the console;
 `status`, `flags`, `unresolved` and `fallback_entries` in the manifest). The builder refuses only changed, stale or
-tampered bytes (and a problem that never produced code). The release contest and a paired run's common comparison
+tampered bytes (and a problem that never produced code). `verify` fails a package whose manifest misses, repeats or
+adds a problem, or whose registry state moved since its snapshot (a new regression case, a publication, a changed
+designation), even with unchanged solver files: rebuild it from a fresh snapshot. Each row names the publication
+that authorized its bytes beside their original generation (issue 17). The release contest and a paired run's common comparison
 also bring every eligible historical version of the registry (and every qualified archived candidate,
 `registry.contenders`) into the same comparison; one that wins goes through C5 on its exact bytes (natively and in
 Docker) and is re-published. Archived solvers (earlier submissions, other worktrees' ledgers) are imported as
