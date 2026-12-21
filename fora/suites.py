@@ -19,6 +19,16 @@ cases (its version, the sha256 prefix of its source) cannot make scored cases an
 establish independence, so its cases are related training variants and stay development tests.
 `python -m fora.suites share <state/suites> --worktree NAME` copies an existing worktree's store into it.
 
+Training history (issue 09, register of 21 December 2026). A generator row also carries a normalized FINGERPRINT
+(generator_fingerprint: docstrings, comments, whitespace and consistent renames do not change it), so a cosmetic
+change of a training generator is still a related training variant. Store.reconcile() pushes the store's rows that
+never reached the shared records (written while they were unavailable); honest() and available() call it before
+anything is scored. `python -m fora.suites import-history ROOT [ROOT ...] [--dry-run] [--report FILE]` imports the
+TRAINING rows of archived evolution and research jobs (restarts included) and run records (state.json) of worktree
+folders, read only: hashes, run, worktree, generator version, fingerprint and family, the original specification and
+the lineage (unresolved: the run's own training generators are recorded instead), and an idempotent history entry per
+(worktree, source file, case name). Sealed rows are counted only; duplicates share one record; re-import adds nothing.
+
 Dataset roles (amendment section 3; the comparison's weights are fora/selection.py's):
 
 | Role (Case.kind)                     | Made by                                     | Use                                | Score |
@@ -58,8 +68,10 @@ Rules
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import fcntl
+import functools
 import hashlib
 import json
 import math
@@ -185,6 +197,148 @@ def generator_version(case: Case) -> str | None:
     return None
 
 
+@functools.lru_cache(maxsize=256)
+def generator_fingerprint(source: str) -> str | None:
+    """The normalized fingerprint of a generator's source (issue 09): sha256 of its syntax tree with docstrings (and
+    other bare string statements) dropped and every identifier the module itself defines (assigned names, function and
+    class names, arguments, import aliases, attributes it assigns such as self.x) replaced by a placeholder numbered in
+    order of first appearance, per function for its arguments and local names; a keyword naming such an identifier is
+    anonymous. Names it does not define (builtins, imported modules and their attributes) are kept. Whitespace,
+    comments, docstrings and consistent renames give the same fingerprint; a changed constant or construction gives
+    another. The tree is serialized here (empty fields omitted), not with ast.dump, whose output differs between
+    Python versions. None when the source does not parse."""
+    try:
+        tree = ast.parse(source)
+    except Exception:  # noqa: BLE001 - SyntaxError, ValueError (null bytes), RecursionError: no fingerprint
+        return None
+    nodes = list(ast.walk(tree))
+    for node in nodes:  # docstrings and bare strings document; they construct nothing
+        for field in ("body", "orelse", "finalbody"):
+            block = getattr(node, field, None)
+            if isinstance(block, list) and block:
+                kept = [s for s in block if not (isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant)
+                                                 and isinstance(s.value.value, str))]
+                if len(kept) != len(block):
+                    setattr(node, field, kept or ([ast.Pass()] if field == "body" else []))
+    defined: set[str] = set()
+    for node in nodes:
+        if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
+            defined.add(node.id)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            defined.add(node.name)
+        elif isinstance(node, ast.arg):
+            defined.add(node.arg)
+        elif isinstance(node, ast.alias) and node.asname:
+            defined.add(node.asname)
+        elif isinstance(node, ast.Attribute) and not isinstance(node.ctx, ast.Load):
+            defined.add(node.attr)
+        elif isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and node.name:
+            defined.add(node.name)
+        elif isinstance(node, ast.MatchMapping) and node.rest:
+            defined.add(node.rest)
+    scopes: dict = {}  # function or lambda -> its local names (arguments, names bound in its body)
+    for node in nodes:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            local = {a.arg for a in ast.walk(node.args) if isinstance(a, ast.arg)}
+            declared: set[str] = set()
+            todo = list(node.body) if isinstance(node.body, list) else [node.body]
+            while todo:
+                sub = todo.pop()
+                if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    local.add(sub.name)  # a nested definition: its own scope
+                    continue
+                if isinstance(sub, ast.Lambda):
+                    continue
+                if isinstance(sub, ast.Name) and not isinstance(sub.ctx, ast.Load):
+                    local.add(sub.id)
+                elif isinstance(sub, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and sub.name:
+                    local.add(sub.name)
+                elif isinstance(sub, ast.alias) and sub.asname:
+                    local.add(sub.asname)
+                elif isinstance(sub, (ast.Global, ast.Nonlocal)):
+                    declared.update(sub.names)
+                todo.extend(ast.iter_child_nodes(sub))
+            scopes[node] = local - declared
+    order: dict[str, str] = {}
+
+    def placeholder(name: str, chain: tuple = ()) -> str:
+        if name not in defined:
+            return name
+        for depth in range(len(chain) - 1, -1, -1):
+            local, mapping = chain[depth]
+            if name in local:
+                return mapping.setdefault(name, f"#{depth}.{len(mapping)}")
+        return order.setdefault(name, f"#{len(order)}")
+
+    stack: list = [(tree, ())]
+    while stack:  # pre-order, fields in order: the same placeholders for the same structure
+        node, chain = stack.pop()
+        inner = chain + ((scopes[node], {}),) if node in scopes else chain
+        if isinstance(node, ast.Name):
+            node.id = placeholder(node.id, chain)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            node.name = placeholder(node.name, chain)
+        elif isinstance(node, ast.arg):
+            node.arg = placeholder(node.arg, chain)
+        elif isinstance(node, ast.alias) and node.asname:
+            node.asname = placeholder(node.asname, chain)
+        elif isinstance(node, ast.Attribute):
+            node.attr = placeholder(node.attr)
+        elif isinstance(node, ast.keyword) and node.arg in defined:
+            node.arg = "#keyword"
+        elif isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and node.name:
+            node.name = placeholder(node.name, chain)
+        elif isinstance(node, ast.MatchMapping) and node.rest:
+            node.rest = placeholder(node.rest, chain)
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            node.names = [placeholder(n, chain) for n in node.names]
+        stack.extend((child, inner) for child in reversed(list(ast.iter_child_nodes(node))))
+    sha = hashlib.sha256()
+    stack = [tree]
+    while stack:  # iterative: a deeply nested expression cannot exhaust the recursion limit
+        item = stack.pop()
+        if isinstance(item, str):
+            sha.update(item.encode())
+        elif isinstance(item, ast.AST):
+            parts: list = [f"({type(item).__name__}"]
+            for field in item._fields:
+                value = getattr(item, field, None)
+                if (value is None or (isinstance(value, list) and not value) or field == "type_comment"
+                        or (field == "kind" and isinstance(item, ast.Constant))):
+                    continue
+                parts += [f" {field}=", value if isinstance(value, (ast.AST, list)) else (value,)]
+            stack.extend(reversed([*parts, ")"]))
+        elif isinstance(item, list):
+            stack.extend(reversed(["[", *(x for v in item for x in (v if isinstance(v, ast.AST) else (v,), ",")),
+                                   "]"]))
+        else:  # a leaf (identifier or constant): its type too, so 1, 1.0 and True differ
+            sha.update(f"<{type(item[0]).__name__}:{item[0]!r}>".encode())
+    return sha.hexdigest()
+
+
+def _generator_file(case: Case) -> Path | None:
+    """The generator.py beside a generated dataset (the case's folder or its parent), found as generator_version
+    finds it."""
+    folder = Path(case.path).parent
+    for place in (folder, folder.parent):
+        if (place / "generator.py").is_file():
+            return place / "generator.py"
+    return None
+
+
+def _source_fingerprint(path, version: str | None) -> str | None:
+    """generator_fingerprint of a generator file; None when it is unreadable or no longer holds `version`."""
+    if not path:
+        return None
+    try:
+        text = Path(path).read_text()
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+    if version and digest(text) != version:
+        return None
+    return generator_fingerprint(text)
+
+
 def _add(row: dict, field: str, value) -> None:
     if value is not None and value not in row.setdefault(field, []):
         row[field].append(value)
@@ -259,9 +413,9 @@ class Exposure:
 
 def _note_case(data: dict, digest: tuple[str, str], *, role_: str, name: str | None, run: str | None,
                track: str | None, suite: str | None = None, generator: str | None = None,
-               worktree: str | None = None, shared: bool = False) -> None:
+               worktree: str | None = None, shared: bool = False, fingerprint: str | None = None) -> None:
     """Record one sighting of an input (a store's or the shared records' data). Shared rows never name a sealed
-    case."""
+    case. `fingerprint` (generator_fingerprint of the generator's source) is kept on the generator's row."""
     exact, loose = digest
     row = data["cases"].setdefault(exact, {"loose": loose, "roles": [], "names": [], "runs": [], "tracks": [],
                                            "suites": [], "first": round(time.time(), 3)})
@@ -280,6 +434,8 @@ def _note_case(data: dict, digest: tuple[str, str], *, role_: str, name: str | N
         lineage = data.setdefault("generators", {}).setdefault(generator, {"roles": [], "runs": []})
         _add(lineage, "roles", role_)
         _add(lineage, "runs", run)
+        if fingerprint and not lineage.get("fingerprint"):
+            lineage["fingerprint"] = fingerprint
         if shared:
             _add(lineage, "worktrees", worktree)
 
@@ -305,9 +461,10 @@ def _all_roles(data: dict, exact: str, loose: str) -> set[str]:
     return roles
 
 
-def _lineage(data: dict, version: str | None) -> str | None:
-    """Why a generator version cannot make scored cases: it made TRAINING cases (here or in another worktree)."""
-    if not version:
+def _lineage(data: dict, version: str | None, fingerprint: str | None = None) -> str | None:
+    """Why a generator version cannot make scored cases: it made TRAINING cases (here or in another worktree), or a
+    generator with the same normalized source (`fingerprint`, generator_fingerprint: a cosmetic change) did (issue 09)."""
+    if not version and not fingerprint:
         return None
     for source, where in ((data, "this worktree"), (data.get("_shared"), "the shared records")):
         row = ((source or {}).get("generators") or {}).get(version) or {}
@@ -318,7 +475,63 @@ def _lineage(data: dict, version: str | None) -> str | None:
             return (f"related training variant: generator {version} also made {'/'.join(used)} cases ({where}"
                     + (f", worktree {trees}" if trees else "") + (f", run {runs}" if runs else "")
                     + "); a fresh seed alone does not establish independence")
+    for source, where in ((data, "this worktree"), (data.get("_shared"), "the shared records")) if fingerprint else ():
+        for other, row in sorted(((source or {}).get("generators") or {}).items()):
+            if other == version or row.get("fingerprint") != fingerprint:
+                continue
+            used = sorted(set(row.get("roles") or []) & set(TRAINING_ROLES))
+            if used:
+                runs = ", ".join(r for r in (row.get("runs") or [])[:2] if r)
+                trees = ", ".join(Path(w).name for w in (row.get("worktrees") or [])[:2] if w)
+                return (f"related training variant: generator {version or '?'} is a cosmetic change of generator "
+                        f"{other} (the same normalized source), which made {'/'.join(used)} cases ({where}"
+                        + (f", worktree {trees}" if trees else "") + (f", run {runs}" if runs else "")
+                        + "); a cosmetic change or a fresh seed alone does not establish independence")
     return None
+
+
+def _suite_fingerprint(generator: dict | None) -> str | None:
+    """The fingerprint of a suite's generator: recorded at freeze, else computed from its source file (issue 09)."""
+    generator = generator or {}
+    return generator.get("fingerprint") or _source_fingerprint(generator.get("path"), generator.get("version"))
+
+
+def _push_rows(local: dict, shared: dict, worktree: str | None) -> int:
+    """Copy a store's case and generator rows into shared records where they are missing or incomplete
+    (Store.reconcile): roles, runs, tracks, suites, generators, fingerprints and the worktree; names only for inputs
+    that never held a sealed role. Returns the number of rows changed."""
+    changed = 0
+    for exact, row in (local.get("cases") or {}).items():
+        target = shared["cases"].get(exact)
+        before = json.dumps(target, sort_keys=True)
+        if target is None:
+            target = shared["cases"][exact] = {"loose": row.get("loose"), "roles": [], "names": [], "runs": [],
+                                               "tracks": [], "suites": [], "first": row.get("first")}
+        for field in ("roles", "runs", "tracks", "suites", "generators"):
+            for value in row.get(field) or []:
+                _add(target, field, value)
+        roles = set(row.get("roles") or []) | set(target.get("roles") or [])
+        if roles and not roles & set(SEALED_ROLES):
+            for value in row.get("names") or []:
+                _add(target, "names", value)
+        _add(target, "worktrees", worktree)
+        alias = bool(row.get("loose")) and row["loose"] not in shared["loose"]
+        if alias:
+            shared["loose"][row["loose"]] = exact
+        changed += int(alias or json.dumps(target, sort_keys=True) != before)
+    for version, row in (local.get("generators") or {}).items():
+        target = shared["generators"].get(version)
+        before = json.dumps(target, sort_keys=True)
+        if target is None:
+            target = shared["generators"][version] = {"roles": [], "runs": []}
+        for field in ("roles", "runs", "families"):
+            for value in row.get(field) or []:
+                _add(target, field, value)
+        if row.get("fingerprint") and not target.get("fingerprint"):
+            target["fingerprint"] = row["fingerprint"]
+        _add(target, "worktrees", worktree)
+        changed += int(json.dumps(target, sort_keys=True) != before)
+    return changed
 
 
 # ----------------------------------------------------------------------------------------------- store
@@ -389,27 +602,48 @@ class Store:
     # -------------------------------------------------------------- registration and overlap
 
     def _note(self, data: dict, digest: tuple[str, str], *, role_: str, name: str, run: str, track: str | None,
-              suite: str | None = None, generator: str | None = None) -> None:
-        _note_case(data, digest, role_=role_, name=name, run=run, track=track, suite=suite, generator=generator)
+              suite: str | None = None, generator: str | None = None, fingerprint: str | None = None) -> None:
+        _note_case(data, digest, role_=role_, name=name, run=run, track=track, suite=suite, generator=generator,
+                   fingerprint=fingerprint)
         if data.get("_shared") is not None:
             _note_case(data["_shared"], digest, role_=role_, name=name, run=run, track=track, suite=suite,
-                       generator=generator, worktree=self.worktree, shared=True)
+                       generator=generator, worktree=self.worktree, shared=True, fingerprint=fingerprint)
 
     def register(self, cases: list[Case], *, run: str, track: str | None = None, role_: str | None = None,
                  generator: str | None = None) -> int:
         """Record the inputs of an unscored dataset (public, tiny, train, regression, stress) for the overlap
         checks, here and in the shared exposure records, with the version of the generator that made each case
-        (`generator`, else generator_version()). Idempotent. Returns how many cases were readable."""
+        (`generator`, else generator_version()) and its normalized fingerprint (generator_fingerprint of the
+        generator.py beside the dataset, when it holds that version; issue 09). Idempotent. Returns how many cases
+        were readable."""
         rows = [(c, hashes(c.path)) for c in cases]
         rows = [(c, h) for c, h in rows if h]
         if not rows:
             return 0
         versions = {c.name: generator or generator_version(c) for c, _ in rows}
+        prints = {c.name: _source_fingerprint(_generator_file(c), versions.get(c.name)) if versions.get(c.name)
+                  else None for c, _ in rows}
         with self._locked(write=True) as data:
             for case, digest in rows:
                 self._note(data, digest, role_=role_ or role(case), name=case.name, run=run, track=track,
-                           generator=versions.get(case.name))
+                           generator=versions.get(case.name), fingerprint=prints.get(case.name))
         return len(rows)
+
+    def reconcile(self) -> int:
+        """Push every local case and generator row that is missing from, or incomplete in, the shared exposure
+        records (issue 09), so that a training write made while they were unavailable (a store opened without them)
+        is there before anything is compared or scored (honest, available). Returns the number of rows pushed; 0
+        without shared records. Never raises: the shared records are an extra check."""
+        if self.shared is None:
+            return 0
+        try:
+            local = self.snapshot()
+            if not _push_rows(local, local.pop("_shared", None) or self.shared._empty(), self.worktree):
+                return 0  # nothing missing: the shared records are not rewritten
+            with self.shared.locked(write=True) as shared:
+                return _push_rows(local, shared, self.worktree)
+        except Exception:  # noqa: BLE001 - never a reason to stop a comparison
+            return 0
 
     @staticmethod
     def _row(data: dict, digest: tuple[str, str]) -> tuple[str | None, dict | None]:
@@ -484,8 +718,9 @@ class Store:
             candidates.append((case, digest, target))
         minimum = MINIMUM[kind] if minimum is None else int(minimum)
         version = (generator or {}).get("version")
+        fingerprint = _suite_fingerprint(generator)  # issue 09: a cosmetic change of a training generator is related
         with self._locked(write=True) as data:
-            related = _lineage(data, version) if kind in SCORED_KINDS else None
+            related = _lineage(data, version, fingerprint) if kind in SCORED_KINDS else None
             kept, inside, names = [], set(), set()
             for case, digest, target in candidates:
                 if related:  # the training distribution itself: a development test, never a scored one
@@ -507,7 +742,8 @@ class Store:
             record = {"id": suite_id, "kind": kind, "problem": self.problem, "run": run, "track": track,
                       "purpose": purpose, "created": now, "frozen": now if kept else None,
                       "status": "frozen" if kept else "rejected", "minimum": minimum,
-                      "sufficient": len(kept) >= minimum, "generator": dict(generator or {}), "dropped": dropped,
+                      "sufficient": len(kept) >= minimum, "dropped": dropped,
+                      "generator": dict(generator or {}) | ({"fingerprint": fingerprint} if fingerprint else {}),
                       "cases": [], "exposures": [], "retired": None, "bound": None, "disclosed": [], "defects": {}}
             out = []
             for case, digest, target in kept:
@@ -523,10 +759,11 @@ class Store:
                     "witness_objective": target, "expected": expected,
                     **{k: extra[k] for k in CASE_FIELDS if k in extra}})
                 self._note(data, digest, role_=kind, name=case.name, run=run, track=track, suite=suite_id,
-                           generator=version)
+                           generator=version, fingerprint=fingerprint)
             data["suites"][suite_id] = record
             self._share_suite(data, suite_id, kind=kind, run=run, track=track, created=now, status=record["status"],
-                              generator={k: (generator or {}).get(k) for k in ("role", "family", "version")},
+                              generator={k: (generator or {}).get(k) for k in ("role", "family", "version")}
+                              | {"fingerprint": fingerprint},
                               cases=[d[0] for _, d, _ in kept])
         if not out:
             raise EmptySuite(f"{kind} suite {suite_id} rejected: no case survived"
@@ -552,7 +789,8 @@ class Store:
         unbound, unexposed), as (record, cases). A suite whose input the store or the shared records have since
         seen under an unscored role (e.g. a training case registered after the freeze, here or in another worktree),
         or whose generator has since made training cases, is rejected before anyone runs it; None then means: draw a
-        fresh suite."""
+        fresh suite. This worktree's missing shared writes are reconciled first (issue 09)."""
+        self.reconcile()
         with self._locked(write=True) as data:
             rows = sorted((s for s in data["suites"].values() if s["kind"] == kind and s["run"] == run
                            and s.get("track") == track and s["status"] == "frozen"), key=lambda s: -s["created"])
@@ -560,7 +798,8 @@ class Store:
                 if record.get("bound") or self.used(record):
                     continue
                 clash = []
-                related = _lineage(data, (record.get("generator") or {}).get("version")) if kind in SCORED_KINDS else None
+                related = (_lineage(data, (record.get("generator") or {}).get("version"),
+                                    _suite_fingerprint(record.get("generator"))) if kind in SCORED_KINDS else None)
                 if related:
                     clash.append(related)
                 for row in record["cases"]:
@@ -704,6 +943,8 @@ def honest(cases: list[Case], store: Store | None) -> tuple[list[Case], dict[str
     role (public, tiny, train, regression, stress) in this worktree or any other (the shared exposure records), and
     its generator never made training cases. Everything else of a scored kind is dropped, with the reason. Unscored kinds pass unchanged: nothing here can turn a training or regression case into a scored one."""
     kept, dropped = [], {}
+    if store is not None:
+        store.reconcile()  # issue 09: this worktree's missing shared writes go first
     data = store.snapshot() if store is not None else None
     for case in cases:
         if case.kind not in SCORED_KINDS:
@@ -727,7 +968,8 @@ def honest(cases: list[Case], store: Store | None) -> tuple[list[Case], dict[str
             why = f"its input or name differs from the one frozen in {sid}"
         else:
             unscored = sorted(_all_roles(data, digest[0], digest[1]) & set(UNSCORED_ROLES))
-            related = _lineage(data, (record.get("generator") or {}).get("version"))
+            related = _lineage(data, (record.get("generator") or {}).get("version"),
+                               _suite_fingerprint(record.get("generator")))
             if unscored:
                 why = f"its input is also a {'/'.join(unscored)} case"
             elif related:
@@ -788,11 +1030,16 @@ def share(settings, folder: str | Path, *, worktree: str, problems: dict, runs_d
                                 _add(lineage, "runs", run)
                                 _add(lineage, "worktrees", worktree)
                                 _add(target, "generators", version)
+                                found = generator_fingerprint(code.read_text())  # issue 09
+                                if found and not lineage.get("fingerprint"):
+                                    lineage["fingerprint"] = found
             for version, row in (local.get("generators") or {}).items():
                 lineage = shared["generators"].setdefault(version, {"roles": [], "runs": []})
                 for field in ("roles", "runs"):
                     for value in row.get(field) or []:
                         _add(lineage, field, value)
+                if row.get("fingerprint") and not lineage.get("fingerprint"):
+                    lineage["fingerprint"] = row["fingerprint"]
                 _add(lineage, "worktrees", worktree)
             for sid, record in (local.get("suites") or {}).items():
                 gen = {k: (record.get("generator") or {}).get(k) for k in ("role", "family", "version")}
@@ -816,6 +1063,265 @@ def share(settings, folder: str | Path, *, worktree: str, problems: dict, runs_d
     return report
 
 
+# ----------------------------------------------------------------------- importing training history (issue 09)
+
+HISTORY_MARKS = ("evolution", "research")  # a job.json below one of these belongs to the run folder above it
+
+
+def _history_files(root: Path) -> list[tuple[Path, Path]]:
+    """(file, run folder) of every archived search job (a job.json below evolution/ or research/ of a run, restarts
+    included) and every run record (state.json) under root/runs, sorted; sealed a5_private folders are not entered."""
+    runs = root / "runs"
+    found = []
+    for folder, subdirs, files in os.walk(runs):
+        subdirs[:] = sorted(d for d in subdirs if d != "a5_private")
+        here = Path(folder)
+        if "state.json" in files:
+            found.append((here / "state.json", here))
+        if "job.json" in files:
+            parts = (here / "job.json").relative_to(runs).parts
+            marks = [i for i, part in enumerate(parts[:-1]) if part in HISTORY_MARKS]
+            if marks and marks[0] > 0:
+                found.append((here / "job.json", runs.joinpath(*parts[:marks[0]])))
+    return sorted(found, key=lambda f: f[0].relative_to(runs).as_posix())
+
+
+def _history_rows(root: Path) -> list[dict]:
+    """Every case row of a worktree's archived jobs ("cases": [...]) and run records ("cases": {list: [...]})."""
+    out = []
+    for path, run_dir in _history_files(root):
+        source = path.relative_to(root).as_posix()
+        try:
+            data = json.loads(path.read_text())
+        except (OSError, ValueError) as error:
+            out.append({"source": source, "error": f"unreadable record ({type(error).__name__})"})
+            continue
+        data = data if isinstance(data, dict) else {}
+        cases = data.get("cases")
+        if path.name == "state.json":
+            listed = ([(key, c) for key, rows in sorted(cases.items()) if isinstance(rows, list) for c in rows]
+                      if isinstance(cases, dict) else [])
+        else:
+            listed = [(None, c) for c in cases] if isinstance(cases, list) else []
+        run = run_dir.relative_to(root / "runs").as_posix()
+        slug = str(data.get("slug") or run.split("/")[0])
+        out.append({"source": source, "run": run, "slug": slug, "rows": []})
+        for key, case in listed:
+            if isinstance(case, dict):
+                out[-1]["rows"].append({"name": str(case.get("name") or ""), "kind": str(case.get("kind") or key or ""),
+                                        "list": key, "path": str(case.get("path") or ""), "run_dir": run_dir})
+    return out
+
+
+def _reroot(root: Path, recorded: str, run_dir: Path) -> Path:
+    """A recorded case path re-rooted under `root` (its part from runs/ on) when that file exists there (the records
+    hold absolute paths into the original worktree), else under the record's own run folder (a run moved after it
+    was recorded: the part after the run folder's name), else the recorded path itself (read only)."""
+    path = Path(recorded)
+    parts = path.parts
+    for i, part in enumerate(parts):
+        if part == "runs" and i + 1 < len(parts) and root.joinpath(*parts[i:]).is_file():
+            return root.joinpath(*parts[i:])
+    for i in range(len(parts) - 2, -1, -1):
+        if parts[i] == run_dir.name and run_dir.joinpath(*parts[i + 1:]).is_file():
+            return run_dir.joinpath(*parts[i + 1:])
+    return path
+
+
+def _dataset_generator(folder: Path, cache: dict) -> dict | None:
+    """{version, fingerprint, family} of the generator.py of a dataset folder (family: generator.json "family" or
+    "role", else the folder's name); None when the folder has none."""
+    if folder not in cache:
+        cache[folder] = None
+        try:
+            text = (folder / "generator.py").read_text()
+        except (OSError, UnicodeDecodeError):
+            return None
+        try:
+            meta = json.loads((folder / "generator.json").read_text())
+        except (OSError, ValueError):
+            meta = {}
+        family = (meta.get("family") or meta.get("role")) if isinstance(meta, dict) else None
+        cache[folder] = {"version": digest(text), "fingerprint": generator_fingerprint(text),
+                         "family": str(family or folder.name)}
+    return cache[folder]
+
+
+def _apply_history(data: dict, items: list[dict]) -> dict:
+    """Record imported training rows of one problem in shared records `data` (in order); sets each row's record and
+    status. Idempotent: a recorded row changes nothing. Returns {"changed", "history", "generators"}."""
+    history = data.setdefault("history", {})
+    counts = {"changed": False, "history": 0, "generators": 0}
+    first: dict[str, str] = {}
+    now = round(time.time(), 3)
+    for item in items:
+        entry = item["entry"]
+        exact, loose = entry["exact"], entry["loose"]
+        key = exact if exact in data["cases"] else data["loose"].get(loose)
+        duplicate = first.get(key) if key else None
+        record = data["cases"].get(key) if key else None
+        before = json.dumps(record, sort_keys=True)
+        if record is None:
+            key = exact
+            record = data["cases"][exact] = {"loose": loose, "roles": [], "names": [], "runs": [], "tracks": [],
+                                             "suites": [], "first": now}
+        alias = loose not in data["loose"]
+        data["loose"].setdefault(loose, key)
+        _add(record, "roles", "train")
+        _add(record, "runs", item["run"])
+        _add(record, "worktrees", item["worktree"])
+        if not set(record["roles"]) & set(SEALED_ROLES):
+            _add(record, "names", entry["name"])
+        made = [item["generator"]] if item["generator"] else []
+        for gen in made:
+            _add(record, "generators", gen["version"])
+        for gen in made + item["possible"]:  # unresolved lineage: the run's training generators, conservatively
+            lineage = data["generators"].get(gen["version"])
+            was = json.dumps(lineage, sort_keys=True)
+            if lineage is None:
+                lineage = data["generators"][gen["version"]] = {"roles": [], "runs": []}
+            _add(lineage, "roles", "train")
+            _add(lineage, "runs", item["run"])
+            _add(lineage, "worktrees", item["worktree"])
+            _add(lineage, "families", gen["family"])
+            if gen["fingerprint"] and not lineage.get("fingerprint"):
+                lineage["fingerprint"] = gen["fingerprint"]
+            counts["generators"] += int(json.dumps(lineage, sort_keys=True) != was)
+        name = "|".join((item["worktree"], entry["source"], entry["name"]))
+        if name not in history:
+            history[name] = {"worktree": item["worktree"], "source": entry["source"], "name": entry["name"],
+                             "exact": exact, "loose": loose, "record": key, "run": item["run"], "role": "train",
+                             "spec": item["spec"], "spec_changed": item["spec_changed"], "generator": item["generator"],
+                             "lineage": item["lineage"], "possible": item["possible"], "imported": now}
+            if item.get("why"):
+                history[name]["why"] = item["why"]
+            counts["history"] += 1
+        extended = alias or json.dumps(record, sort_keys=True) != before
+        counts["changed"] = counts["changed"] or extended
+        entry["record"] = key
+        entry["status"] = (f"duplicate content of {duplicate}" if duplicate
+                           else "added" if extended else "already recorded")
+        first.setdefault(key, item["label"])
+    counts["changed"] = bool(counts["changed"] or counts["history"] or counts["generators"])
+    return counts
+
+
+def import_history(settings, roots, *, problems: dict, worktree_label=None, dry_run: bool = False,
+                   log=print) -> dict:
+    """Import the TRAINING roles of archived evolution and research jobs (restarts included) and surviving run records
+    (state.json "cases") of worktree folders into the shared exposure records of each problem's CURRENT specification
+    (issue 09). The roots are only read. Per training row: canonical and loose input hashes, role train, run
+    "<slug>/<run>", worktree (`worktree_label`: one label, or one per root; default the root's resolved path),
+    generator version, fingerprint and family, and a history entry keyed by (worktree, source file, case name) with
+    the original specification (fora.registry.spec_digest of ROOT/data/problems/<slug>, flagged when it differs; else
+    "unknown") and the lineage: "resolved" when a generator.py sits in the case folder or its parent, else
+    "unresolved" (with the reason) and the run's own training generators (cases/train*/, cases/adversarial*/) are
+    recorded as possible lineage with the train role. Sealed rows (validation, adversarial validation, stress, final)
+    are counted and never named or imported. No input and no case file path enters the records. Recorded absolute
+    paths are re-rooted under ROOT (their part from runs/ on) when that file exists, else read where recorded.
+    Duplicate content shares one record; re-importing adds nothing; `dry_run` computes the full report and writes
+    nothing. Returns {"dry_run", "roots", "files": [per file totals], "rows": [per row], "totals"}."""
+    from fora import registry
+
+    roots = [Path(r).resolve() for r in roots]
+    labels = ([str(r) for r in roots] if worktree_label is None
+              else [str(worktree_label)] if isinstance(worktree_label, str) else [str(x) for x in worktree_label])
+    if len(labels) != len(roots):
+        raise ValueError(f"{len(labels)} worktree label(s) for {len(roots)} root(s): give one per root")
+    current = {slug: registry.spec_digest(p) for slug, p in problems.items() if p is not None}
+    files, rows, pending, specs, cache = [], [], {}, {}, {}
+    for root, label in zip(roots, labels):
+        for record in _history_rows(root):
+            stats = {"worktree": label, "source": record["source"], "slug": record.get("slug"), "run": record.get("run"),
+                     "rows": 0, "training": 0, "records": set(), "added": 0, "already": 0, "duplicates": 0,
+                     "unresolved": 0, "unreadable": 0, "sealed_skipped": 0, "not_training": 0, "skipped": 0}
+            files.append(stats)
+            if "error" in record:
+                stats["error"] = record["error"]
+                continue
+            slug = record["slug"]
+            for case in record["rows"]:
+                stats["rows"] += 1
+                if case["kind"] in SEALED_ROLES or (case["list"] or "") in SEALED_ROLES:
+                    stats["sealed_skipped"] += 1  # evaluator-only: never named, never imported
+                    continue
+                entry = {"worktree": label, "source": record["source"], "name": case["name"], "kind": case["kind"],
+                         "exact": None, "loose": None, "record": None, "status": None}
+                rows.append(entry)
+                if case["kind"] != TRAIN:
+                    entry["status"] = "not a training row"
+                    stats["not_training"] += 1
+                    continue
+                stats["training"] += 1
+                if slug not in current:
+                    entry["status"] = stats["why_skipped"] = "skipped: no problem data (no specification to key by)"
+                    stats["skipped"] += 1
+                    continue
+                path = _reroot(root, case["path"], case["run_dir"]) if case["path"] else None
+                found = hashes(path) if path else None
+                if found is None:
+                    entry["status"] = "unreadable"
+                    stats["unreadable"] += 1
+                    continue
+                entry["exact"], entry["loose"] = found
+                if (root, slug) not in specs:
+                    try:
+                        old = registry._problem(root / "data", slug)
+                        specs[(root, slug)] = registry.spec_digest(old) if old is not None else "unknown"
+                    except Exception:  # noqa: BLE001 - an unreadable old specification is "unknown"
+                        specs[(root, slug)] = "unknown"
+                spec = specs[(root, slug)]
+                made = (_dataset_generator(path.parent, cache) or _dataset_generator(path.parent.parent, cache))
+                item = {"entry": entry, "stats": stats, "slug": slug, "worktree": label, "run": record["run"],
+                        "label": f"{Path(label).name}:{record['source']}#{case['name']}", "spec": spec,
+                        "spec_changed": None if spec == "unknown" else spec != current[slug], "generator": made,
+                        "lineage": "resolved" if made else "unresolved", "possible": []}
+                if not made:
+                    stats["unresolved"] += 1
+                    item["why"] = (f"no generator.py in the case's dataset folder ({path.parent.name}) or its parent "
+                                   f"({path.parent.parent.name}); the run's training generators are recorded instead")
+                    cases_dir = case["run_dir"] / "cases"
+                    folders = sorted(p for p in [*cases_dir.glob("train*"), *cases_dir.glob("adversarial*")]
+                                     if p.is_dir())
+                    item["possible"] = [g for g in (_dataset_generator(f, cache) for f in folders) if g]
+                entry["lineage"] = item["lineage"]
+                pending.setdefault(slug, []).append(item)
+    written = {"history": 0, "generators": 0}
+    for slug, items in pending.items():
+        exposure = Exposure.of(settings, slug, problems[slug])
+        if exposure is None:
+            for item in items:
+                item["entry"]["status"] = "skipped: no specification"
+                item["stats"]["skipped"] += 1
+            continue
+        plan = _apply_history(exposure._read(), items)  # on a copy: nothing is locked or written
+        if plan["changed"] and not dry_run:
+            with exposure.locked(write=True) as data:
+                plan = _apply_history(data, items)
+        for field in written:
+            written[field] += plan[field]
+        for item in items:
+            stats, status = item["stats"], item["entry"]["status"]
+            stats["records"].add((slug, item["entry"]["record"]))
+            stats["added" if status == "added" else "already" if status == "already recorded" else "duplicates"] += 1
+    distinct = set().union(*(f["records"] for f in files)) if files else set()
+    counted = ("rows", "training", "added", "already", "duplicates", "unresolved", "unreadable", "sealed_skipped",
+               "not_training", "skipped")
+    totals = {"files": len(files), **{k: sum(f[k] for f in files) for k in counted}, "distinct": len(distinct),
+              "history_added": written["history"], "generators_added": written["generators"]}
+    for stats in files:
+        stats["distinct"] = len(stats.pop("records"))
+        if stats["training"]:
+            log(f"{Path(stats['worktree']).name}:{stats['source']}: {stats['training']} training row(s) -> "
+                f"{stats['distinct']} record(s), {stats['added']} added, {stats['duplicates']} duplicate(s), "
+                f"{stats['unresolved']} unresolved lineage, {stats['unreadable']} unreadable"
+                + (f", {stats['skipped']} skipped" if stats["skipped"] else "")
+                + (f", {stats['sealed_skipped']} sealed skipped" if stats["sealed_skipped"] else ""))
+    log(("dry run (nothing written): " if dry_run else "") + json.dumps(totals))
+    return {"dry_run": dry_run, "roots": [{"root": str(r), "worktree": w} for r, w in zip(roots, labels)],
+            "files": [f for f in files if f["rows"] or f.get("error")], "rows": rows, "totals": totals}
+
+
 def main(argv=None) -> None:
     import argparse
 
@@ -828,6 +1334,12 @@ def main(argv=None) -> None:
     p_share.add_argument("folder", help="a state/suites folder (read only)")
     p_share.add_argument("--worktree", required=True, help="a label for the source worktree")
     p_share.add_argument("--runs", help="the same worktree's runs/ folder (training generator lineage)")
+    p_hist = sub.add_parser("import-history", help="import the training roles of archived jobs, restarts and run "
+                            "records of worktree folders (read only) into the shared exposure records (issue 09)")
+    p_hist.add_argument("roots", nargs="+", metavar="ROOT", help="a worktree folder holding runs/ (read only)")
+    p_hist.add_argument("--dry-run", action="store_true", help="compute the full report and write nothing")
+    p_hist.add_argument("--report", help="write the full report (every row) to this JSON file")
+    p_hist.add_argument("--worktree", action="append", help="label of each ROOT, in order (default: its resolved path)")
     args = parser.parse_args(argv)
     settings = config.load()
     data_dir = Path(args.data).resolve() if args.data else settings.data_dir
@@ -837,6 +1349,13 @@ def main(argv=None) -> None:
         print(json.dumps(share(settings, folder, worktree=args.worktree,
                                problems={s: p for s, p in problems.items() if p is not None},
                                runs_dir=Path(args.runs).resolve() if args.runs else None), indent=2))
+    elif args.command == "import-history":
+        slugs = {p.parent.name for p in [*data_dir.glob("problems/*/problem.json"), *data_dir.glob("*/problem.json")]}
+        problems = {s: registry._problem(data_dir, s) for s in sorted(slugs)}
+        report = import_history(settings, args.roots, problems={s: p for s, p in problems.items() if p is not None},
+                                worktree_label=args.worktree, dry_run=args.dry_run)
+        if args.report:
+            Path(args.report).write_text(json.dumps(report, indent=1, default=str))
 
 
 if __name__ == "__main__":
