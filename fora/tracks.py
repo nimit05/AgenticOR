@@ -606,6 +606,9 @@ def cross(problem, run_dir: Path, *, python: str, sets: list[str] | None = None,
                + (f"; versus published {published['version']}: {(row.get('versus_published') or {}).get('why')}"
                   if published else ""))
         rrun = coordinator._Run(problem, rctx, state)
+        # issue 23: the approval is bound to the models that actually wrote the finalist (its track's author calls)
+        roles = [r for a in ("A1", "A2", "A3", "A4", "A6") for r in author_roles(a)]
+        rrun.author_models = models_used(track_dir, roles) or None
         state["incumbent"] = rrun.entry(cand, verified=True, released=False, checkpoint=CHECKPOINT, why=why, track=n)
         coordinator.save_state(folder, state)
         if published is not None and decision["outcome"] == selection.PROMOTE:  # won against the incumbent above

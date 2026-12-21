@@ -1005,7 +1005,9 @@ class _Run:
         `bind`: more facts the decision is bound to (environment, replay evidence). In a paired run a PASS that is
         not an independent review (self.independence) becomes HOLD. C5's deterministic checks (checkpoint C5) are
         never an approval: the guard applies to the separate approval (C5A), whose reviewer is only the model that
-        answered the approval call, and which must name exactly the artifact's SHA-256 in every mode."""
+        answered the approval call, and which must name exactly the artifact's SHA-256 (and its parent, issue 23) in
+        every mode. Issue 23: every approval binding carries review_status (review_status()) in every run mode; a
+        non-independent approval PASS becomes HOLD in a paired run or with [release] independent_review = "require"."""
         folder = self.ctx.run_dir / "reviews"
         before = set(self._records(folder, checkpoint))
         started = time.time()
@@ -1057,27 +1059,39 @@ class _Run:
         binding |= dict(bind or {})
         if checkpoint == "C5":  # the deterministic checks only: never an approval, so no reviewer is expected here
             binding["deterministic"] = True
-        if approval and review.decision == PASS:
-            named = ((review.evidence or {}).get("approval") or {}).get("sha256") if isinstance(review.evidence, dict) \
-                else None
-            if named != binding.get("artifact_sha256"):  # the approval must name exactly these bytes
+        if approval:  # bound to exactly these bytes and (issue 23) their parent, whatever the decision
+            given = ((review.evidence or {}).get("approval") or {}) if isinstance(review.evidence, dict) else {}
+            named = given.get("sha256")
+            if (named != binding.get("artifact_sha256") or given.get("bound") is False
+                    or given.get("parent", binding.get("parent")) != binding.get("parent")):
+                binding["unbound"] = True
+            if binding.get("unbound") and review.decision == PASS:  # the approval must name exactly these bytes
                 review = replace(review, decision=HOLD, findings=[*review.findings, Finding(
-                    observation=f"The release approval names {str(named)[:12] or 'no bytes'}, not the package "
-                                f"{str(binding.get('artifact_sha256'))[:12]}: it does not approve this release.",
+                    observation=f"The release approval names {str(named)[:12] or 'no bytes'} (parent "
+                                f"{given.get('parent')}), not the package {str(binding.get('artifact_sha256'))[:12]} "
+                                f"(parent {binding.get('parent')}): it does not approve this release.",
                     owner="A5", severity="major", confirmed=True)])
                 binding |= {"decision": HOLD, "unbound": True}
         if binding["track"] and binding["same_model"] and review.decision == PASS and checkpoint != "C5":
             review = tracks.reject_same_model(review, binding)  # inside a track a same-model PASS cannot approve
             binding |= {"decision": review.decision, "same_model_rejected": True}
-        if self.paired_mode and checkpoint != "C5":
-            why = self.independence(binding)
-            binding |= {"independent": why is None, "experiment": (self.pin.get("experiment") or {}).get("id")}
+        if (self.paired_mode or approval) and checkpoint != "C5":
+            # Issue 23: a release approval is labelled in EVERY run mode from the identities that actually answered
+            # (review_status); a paired run, or [release] independent_review = "require", holds a non-independent one.
+            status, why = review_status(binding) if approval else (None, None)
+            why = why or (self.independence(binding) if self.paired_mode else None)
+            binding["independent"] = why is None
+            if self.paired_mode:
+                binding["experiment"] = (self.pin.get("experiment") or {}).get("id")
+            if approval:
+                binding["review_status"] = status if status != INDEPENDENT or why is None else UNVERIFIED
             if why:
                 binding["not_independent"] = why
-            if why and review.decision == PASS:  # missing independent review: the candidate holds
-                review = replace(review, decision=HOLD, findings=[*review.findings, Finding(
-                    observation=f"Not an independent review in a paired run: {why}.", owner="A5", severity="major",
-                    confirmed=True)])
+            if why and review.decision == PASS and (self.paired_mode or independent_required(self.ctx.settings)):
+                review = replace(review, decision=HOLD, findings=[*review.findings, Finding(  # the candidate holds
+                    observation=f"Not an independent review in a paired run: {why}." if self.paired_mode else
+                    f"Not an independent release approval ({binding['review_status']}): {why}; [release] "
+                    "independent_review = \"require\" holds it.", owner="A5", severity="major", confirmed=True)])
                 binding["decision"] = HOLD
         record.with_name(record.stem + ".binding.json").write_text(json.dumps(binding, indent=2))
         self.event(checkpoint, "review", decision=review.decision, subject=subject, record=name,
@@ -3380,14 +3394,26 @@ class _Run:
         # Issue 01: the deterministic checks are not an approval. Only when they pass, the independent reviewer (this
         # context's A5: the model opposite the authors in a track or a paired run) is asked to approve THESE bytes,
         # bound to their hash, parent, authors, environment and replay evidence (its own record, C5A).
-        approval, approval_record = None, None
+        approval, approval_record, labelled = None, None, {}
         if review.decision == PASS and not gate and not hold:
             approval, approval_record = self.approve(cand, source, sha, review, folder=folder, final_id=(
                 (final[0].expected or {}).get("suite_id") if final else None), docker_info=docker_info,
                 checks_record=checks_record)
+            labelled = self.approval_label(approval_record)  # issue 23: its review status, in every run mode
             if approval.decision != PASS:
                 hold.append(f"the independent release approval is {approval.decision}: "
                             + "; ".join(f.observation[:200] for f in approval.findings[-2:]))
+            elif labelled["review_status"] != INDEPENDENT:  # [release] independent_review = "label": a labelled
+                # release, never in place of an independently verified incumbent (issue 23)
+                current = registry.view(ctx.settings, self.key)["incumbent"] if self.shared else None
+                status, why_not = labelled["review_status"], labelled.get("not_independent")
+                if current and current != sha and release_review_status(ctx.settings, self.key, current) == INDEPENDENT:
+                    hold.append(f"the release approval is {status}, not independent ({why_not}): it never replaces "
+                                f"the independently verified incumbent {current[:12]}; a paired run (--paired) is needed")
+                else:
+                    self.event("C5", "not independently verified", why=f"{cand.id}: the release approval is {status} "
+                               f"({why_not}); labelled so in state.json, the registry record and every manifest "
+                               "(production comparisons use --paired)")
         passed = review.decision == PASS and not gate and not hold
         outcome = "pass" if passed else ("block" if gate or review.decision == REVISE else "hold")
         # The decision is closed: the final suite retires (one decision), then its failures are disclosed.
@@ -3414,7 +3440,8 @@ class _Run:
             "selected_because": inc.get("why"), "models": {r: self._models(r) for r in ("a1", "a2", "a3", "a4", "a5")},
             "review": review.decision, "review_record": checks_record or self.last_record,
             "approval": {"decision": approval.decision if approval else None, "record": approval_record,
-                         "requested": approval is not None},
+                         "requested": approval is not None, "review_status": labelled.get("review_status"),
+                         "independent": labelled.get("independent")},  # issue 23
             "required_regressions": {k: required_record.get(k) for k in ("digest", "count", "problems", "cases")},
             "outcome": outcome, "hold": hold,
             "gate": gate, "public": {r.case: (r.objective if r.ok else r.status) for r in native.of(PUBLIC)},
@@ -3480,7 +3507,8 @@ class _Run:
         role a5:release, this context's A5: in a track or a paired run the model opposite the authors), bound to the
         full SHA-256, the parent, the authors (recovered when they worked elsewhere: self.author_models), the
         environment and the replay evidence (digests of the native and Docker reports, the final suite, the required
-        regression list, the checks' record). A missing, unbound or non-independent approval is HOLD."""
+        regression list, the checks' record). A missing or unbound approval is HOLD; a non-independent one is HOLD in a
+        paired run or with [release] independent_review = "require", else labelled by its review_status (issue 23)."""
         run = self.ctx.run_dir
         kit = self.kit or Kit(invariants=[], verifier="", tiny=[], stress=[])
         environment = {"key_id": registry.key_id(self.key), **{k: self.key.get(k) for k in ("spec", "checker", "env")}}
@@ -3498,6 +3526,19 @@ class _Run:
                 f"No independent release approval within budget: {error}", "A5", confirmed=False)])
             return review, None
         return review, self.last_record
+
+    def approval_label(self, record: str | None) -> dict:
+        """Issue 23: the review status of a release approval as its binding recorded it (review_status, independent,
+        not_independent); "unverified" when there is no binding."""
+        binding = {}
+        if record:
+            path = self.ctx.run_dir / str(record)
+            try:
+                binding = json.loads(path.with_name(path.stem + ".binding.json").read_text())
+            except (OSError, ValueError):
+                binding = {}
+        return {"review_status": binding.get("review_status") or UNVERIFIED,
+                "independent": binding.get("independent") is True, "not_independent": binding.get("not_independent")}
 
     # ----------------------------------------------------------------- first releases and provenance (issues 10, 17)
 
@@ -3566,7 +3607,12 @@ class _Run:
             except (OSError, ValueError):
                 continue
             out["reviews"].append({k: data.get(k) for k in ("record", "checkpoint", "decision", "author_models_used",
-                                                            "reviewer_models_used", "independent", "same_family")})
+                                                            "reviewer_models_used", "independent", "same_family",
+                                                            "review_status")})
+        # issue 23: the review status of this release's approval (the latest C5A bound to it); only "independent" is
+        # an independently verified release, whatever the run mode
+        approvals = [r for r in out["reviews"] if r.get("checkpoint") == a5.APPROVAL]
+        out["review_status"] = (approvals[-1].get("review_status") if approvals else None) or UNVERIFIED
         return out
 
     def first_release(self, cand: Candidate, source: str, sha: str) -> dict:
@@ -4319,6 +4365,47 @@ def role_models(run_dir: Path, role: str, *, since: float) -> list[str]:
     return found
 
 
+# Issue 23: the review status of a release approval (binding, state.json release record, registry provenance and every
+# manifest). Only "independent" is an independently verified release; the others are labelled, never presented as one.
+INDEPENDENT, SAME_FAMILY, UNVERIFIED = "independent", "same-family", "unverified"
+
+
+def review_status(binding: dict) -> tuple[str, str | None]:
+    """(review_status, why it is not an independent approval) of a release approval's binding, in every run mode and
+    from what actually happened, never from the configuration: "unverified" when no reviewer model answered the
+    approval call, the models that wrote the bytes are not recorded, or the approval is not bound to the full SHA-256
+    and the parent of these bytes; "same-family" when the reviewer shares a model family with the authors (a
+    self-review, also through an alias or a fallback); else "independent"."""
+    reviewer = [str(m) for m in binding.get("reviewer_models_used") or [] if m]
+    authors = [str(m) for m in binding.get("author_models_used") or [] if m]
+    if not reviewer:
+        return UNVERIFIED, "no reviewer model answered the approval call: the independent review is missing"
+    if not authors:
+        return UNVERIFIED, ("no author identity: the models that wrote these bytes are not recorded, so the reviewer's "
+                            "independence cannot be established")
+    shared = {config.family(m) for m in reviewer} & {config.family(m) for m in authors}
+    if shared:
+        return SAME_FAMILY, (f"self-review: the reviewer ({reviewer}) shares the model family {sorted(shared)} of the "
+                             f"authors ({authors})")
+    if binding.get("unbound") or not re.fullmatch(r"[0-9a-f]{64}", str(binding.get("artifact_sha256") or "")):
+        return UNVERIFIED, "the approval is not bound to the full SHA-256 and the parent of these bytes"
+    return INDEPENDENT, None
+
+
+def independent_required(settings) -> bool:
+    """Whether a release must be independently verified to proceed: always in a paired run; elsewhere when
+    `[release] independent_review` is "require" (default "label": a non-independent release proceeds, labelled)."""
+    if (getattr(settings, "run", None) or {}).get("paired"):
+        return True
+    return str(selection.section(settings, "release").get("independent_review", "label")).lower() != "label"
+
+
+def release_review_status(settings, key: dict, sha: str | None) -> str | None:
+    """The review_status recorded with a registry record's provenance (None: not recorded, e.g. released earlier)."""
+    info = ((registry.record(settings, key, sha) or {}).get("info") or {}) if sha else {}
+    return (info.get("provenance") or {}).get("review_status")
+
+
 def recorded_authors(settings, key: dict, sha: str) -> dict:
     """Who wrote these exact bytes, recovered from the registry's record of them: the models that actually answered
     the author roles, as stated by every review binding kept with the record (author_models_used of a binding bound to
@@ -4573,6 +4660,14 @@ def historical_release(problem: Problem, settings, folder: Path, entry: dict, *,
         why_hold = (f"the authorship of {entry['sha256'][:12]} cannot be established from its registry record (no review "
                     "binding names the models that wrote it, no readable call record of its run): no independent "
                     "reviewer can be chosen, so its release holds")
+        log(f"historical C5: {why_hold}")
+        return {"passed": False, "outcome": "hold", "why": why_hold, "hold": [why_hold], "gate": [],
+                "sha256": entry["sha256"], "authorship": found}
+    families = {config.family(m) for m in found["models"]}
+    if independent_required(settings) and all(config.family(m) in families for m in settings.models("a5")):
+        why_hold = (f"issue 23: no A5 model of this context {settings.models('a5')} is of another family than the "
+                    f"authors {found['models']} of {entry['sha256'][:12]}, and an independent release approval is "
+                    "required (a paired run, or [release] independent_review = \"require\"): it holds before C5")
         log(f"historical C5: {why_hold}")
         return {"passed": False, "outcome": "hold", "why": why_hold, "hold": [why_hold], "gate": [],
                 "sha256": entry["sha256"], "authorship": found}

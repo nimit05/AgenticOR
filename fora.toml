@@ -105,6 +105,14 @@ harder = [
 # Release ledger (fora/release.py, state/releases/<slug>/). post_check after publishing the submitted file:
 # "public" (bytes + replay of the public cases; a failure rolls back), "bytes" (hash only) or "off".
 post_check = "public"
+# Issue 23: a release approval is labelled in every run mode (review_status in its binding, state.json, the registry
+# record's provenance and every manifest): "independent" (an answered reviewer of the other model family than the
+# recorded authors, bound to the full SHA-256 and the parent), "same-family" or "unverified" (an identity missing, or not
+# bound). A paired run (--paired, production comparisons) always requires "independent". Elsewhere:
+#   "label" (default): single-model development stays available; a non-independent release is published labelled,
+#                      never presented as independently verified, and never replaces an independently verified incumbent
+#   "require":         it holds like in a paired run (the guaranteed chain still designates a flagged fallback)
+independent_review = "label"
 
 [data]
 # Generated datasets (architecture section 7; amendment P0·3, dataset hygiene). Each entry is one case's difficulty
