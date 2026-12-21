@@ -436,7 +436,7 @@ class PairedAcceptanceTests(unittest.TestCase):
         self.assertIsNotNone(accounting["tracks_unused_s"])
 
     def test_time_short_reduces_the_shortlist_by_development_evidence_before_validation(self):
-        h = Paired(self, sets=["paired.compute_minutes=60", "paired.final_minutes=1"])
+        h = Paired(self, sets=["paired.compute_minutes=60", "paired.final_minutes=1", "paired.dev_min_minutes=30"])
         h.seed_incumbent("inc")
         h.values = {"inc-h": 10.5, "opus-author-m1-h": 12.0, "gpt-author-m1-h": 11.0}
 

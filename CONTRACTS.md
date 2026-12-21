@@ -212,7 +212,7 @@ failure keeps the eligible incumbent.
 | `regression_rows(settings, key)` | the stored rows: `name`, `path`, `time_limit`, `expected`, `canonical` (one row per canonical input), `aliases`, `checker`, `verified` (the published checker's verdict on the feasible solution), `origin`, `failed_by` [{`sha256`, `case`, `why`, `time`}] |
 | `failures(settings, key, sha)` | the recorded failures of exact bytes on the current suite; non-empty means never eligible |
 | `add_regressions(settings, key, cases, failed_by=, why=)` / `suspend(..., witnesses=)` | add cases deduplicated by canonical input and record `failed_by`; new cases move the generation and invalidate every staged package carrying the problem |
-| `contenders(settings, key, exclude=, awaiting=False)` | the historical versions a comparison adds (above); `awaiting=True` (reserve sizing only, `paired.declare_budget`) also counts archived candidates awaiting qualification, each once |
+| `contenders(settings, key, exclude=, awaiting=False)` | the historical versions a comparison adds (above); `awaiting=True` (reserve sizing only, `paired.declare_budget`) also counts archived candidates awaiting qualification, each once; a paired run admits only the batch its budget plan's rotation fits (issue 13, `deferred.json`) |
 | `import_candidate`, `qualify(settings, key, sha, recheck=)`, `awaiting` | archived solvers awaiting qualification; `qualify` needs `release.recheck` of the exact bytes against the current suite and moves the generation; publish and add_eligible refuse an awaiting candidate |
 | `release.recheck` | also returns `regression_cases` (the names it ran); `rollback` and `qualify` require every current case among them |
 | `authorship(settings, key, sha)` | `{"models", "families", "sources", "status"}` recorded at import; `status` `unknown` means a release review must hold |
@@ -256,7 +256,12 @@ runs/<slug>/<run id>/        state.json, calls.jsonl, literature/ (dossier), a1/
                              release/ (solve.py, docker.json, release.json)
 runs/<slug>/<run id>/        a paired run (fora.paired): protocol.json, pin.json, budget.json (read-only), pinned/ (the incumbent's
                              exact bytes, candidate and formulation), <track>/ (one coordinator run per track; reviews/AUDIT-<n>
-                             is the audit of A5's tests), final/ (paired.json, the common comparison, C5 of the one winner)
+                             is the audit of A5's tests), final/ (paired.json, the common comparison, C5 of the one winner;
+                             under a budget hold, issue 13: the hold record, state.json budget_hold and the guaranteed chain)
+<registry>/<slug>/<key id>/deferred.json   issue 13: the historical rotation (written under the key's lock, never an
+                             eligibility change): {"version": 1, "problem", "key_id", "serial", "updated", "deferred":
+                             [{"sha256", "reason", "run": "<slug>/<run id>", "time", "since", "serial", "first_serial"}],
+                             "compared": {"<sha256>": {"run", "time", "serial"}}}; deferred hashes are taken first next run
 algorithms/<slug>/solve.py   the released solver (composed source)
 state/memory/*.jsonl         shared research memory; state/memory_private/ (A5); state/usage.jsonl (tokens)
 state/literature/            literature HTTP cache, pacing files, reusable dossiers
