@@ -210,12 +210,18 @@ class GeneralizationReport(unittest.TestCase):
         self.assertIn("not an input", report["portal"])
 
     def test_a_gain_spread_over_families_survives_the_removal_of_the_largest(self):
+        # issue 16 rechecks the minimum counts after the removal: on FAMILY_CASES (three ordinary cases, two of them
+        # in template k0) the reduced suite has one ordinary case, so it is insufficient evidence, never a gain; the
+        # spread gain on a suite that keeps the minimums is ReportAgreesWithDecision's third test
         table = {"incumbent": {}, "challenger": {"val-k0-11": 103.0, "val-k0-12": 102.0, "val-k1-13": 102.0,
                                                  "hard-k0-21": 102.0, "hard-k1-22": 102.0}}
         mine = compare(table, cases=FAMILY_CASES)["report"]["challengers"]["challenger"]
         self.assertEqual(mine["largest_family"]["family"], "ordinary/template k0")
-        self.assertTrue(mine["without_largest_family"]["accept"], mine["without_largest_family"]["why"])
-        self.assertFalse(mine["depends_on_largest_family"])
+        without = mine["without_largest_family"]
+        self.assertTrue(mine["accepted"])
+        self.assertFalse(without["accept"])
+        self.assertEqual(without["evidence"], "insufficient")
+        self.assertIn("insufficient independent cases: 1 ordinary", without["why"])
 
     def test_repeat_variability_is_reported_per_group_and_per_repeated_case(self):
         table = {"incumbent": {}, "challenger": {"val-k1-13": [100.0, 104.0], "hard-k0-21": [100.0, 90.0]}}
@@ -253,6 +259,125 @@ class GeneralizationReport(unittest.TestCase):
         self.assertEqual(selection.case_family(witnessed("x", family="tree depth 9")), "ordinary/tree depth 9")
         self.assertEqual(selection.case_family(witnessed("x", ADV_VALIDATION, suite_id="adv-7")), "adversarial/suite adv-7")
         self.assertEqual(selection.case_family(witnessed("o-tiny-a")), "ordinary")
+
+
+def _accepting(value, path="report") -> list[str]:
+    """Every place in a report that claims an acceptance (a key "accept" or "accepted" set to True)."""
+    found = []
+    if isinstance(value, dict):
+        for k, v in value.items():
+            if k in ("accept", "accepted") and v is True:
+                found.append(f"{path}.{k}")
+            found += _accepting(v, f"{path}.{k}")
+    elif isinstance(value, list):
+        for i, v in enumerate(value):
+            found += _accepting(v, f"{path}[{i}]")
+    return found
+
+
+# A suite that keeps both minimums (3 ordinary, 2 adversarial) after its largest family is removed: five ordinary cases
+# (template k0 twice, k1, k2, k3) and three adversarial ones, plus weight-0 public, training and regression cases.
+WIDE_CASES = [Case("public-1", "", 10, PUBLIC), Case("train-1", "", 10, TRAIN),
+              Case("regression-1", "", 10, REGRESSION, expected={"feasible": True}),
+              witnessed("val-k0-1"), witnessed("val-k0-2"), witnessed("val-k1-3"), witnessed("val-k2-4"),
+              witnessed("val-k3-5", difficulty=5.0), witnessed("hard-k0-6", ADV_VALIDATION, difficulty=5.0),
+              witnessed("hard-k1-7", ADV_VALIDATION), witnessed("hard-k2-8", ADV_VALIDATION)]
+
+
+class ReportAgreesWithDecision(unittest.TestCase):
+    """Issue 16. Before: the report judged each challenger with the bare quality rule, so a comparison held for an
+    incomplete measurement still reported accepted=True, and removing the largest family judged whatever was left, even
+    zero ordinary cases. After: the report's acceptance is the full decision's (evidence completeness, eligibility,
+    blockers), the reduced suite is decided again with its minimum counts and references rechecked, insufficient
+    evidence is said so, and score differences stay descriptive."""
+
+    def test_the_held_amendment_fixture_reports_a_hold_everywhere(self):
+        # tests/test_select_amendment.py's suite: v1 110, v2 never measured (host slept through every retry), a1 110
+        table = {"incumbent": {}, "challenger": {"v1": 110.0, "v2": HOST_SLEPT, "a1": 110.0}}
+        decision = compare(table)
+        self.assertEqual(decision["outcome"], selection.HOLD, decision["why"])
+        report = decision["report"]
+        self.assertEqual(report["decision"]["outcome"], selection.HOLD)
+        self.assertEqual(report["decision"]["evidence"], "incomplete")
+        mine = report["challengers"]["challenger"]
+        self.assertFalse(mine["accepted"])
+        self.assertTrue(mine["verdict"].startswith("hold"), mine["verdict"])
+        without = mine["without_largest_family"]
+        self.assertFalse(without["accept"])
+        self.assertEqual(without["outcome"], selection.HOLD)
+        self.assertFalse(mine["depends_on_largest_family"])
+        self.assertEqual(_accepting(report), [])
+        self.assertGreater(mine["gain_Q"], 0)  # the descriptive score difference is still shown, apart from the decision
+
+    def test_a_reduced_suite_below_either_minimum_reports_insufficient_evidence(self):
+        # ordinary: the largest family ("ordinary", all three cases) removed leaves zero ordinary cases
+        table = {"incumbent": {}, "challenger": {"v1": 103.0, "v2": 103.0, "v3": 103.0, "a1": 110.0}}
+        decision = compare(table)
+        self.assertEqual(decision["outcome"], selection.PROMOTE, decision["why"])
+        mine = decision["report"]["challengers"]["challenger"]
+        self.assertTrue(mine["accepted"])
+        self.assertEqual(mine["largest_family"]["family"], "ordinary")
+        without = mine["without_largest_family"]
+        self.assertEqual(without["cases"], {"ordinary": 0, "adversarial": 2})
+        self.assertFalse(without["accept"], without)
+        self.assertEqual((without["evidence"], without["outcome"]), ("insufficient", selection.HOLD))
+        self.assertIn("insufficient independent cases: 0 ordinary", without["why"])
+        self.assertTrue(mine["depends_on_largest_family"])
+        # adversarial: the largest family (adversarial template k5, two of three cases) removed leaves one
+        cases = [Case("public-1", "", 10, PUBLIC), witnessed("val-k0-1"), witnessed("val-k1-2"), witnessed("val-k2-3"),
+                 witnessed("val-k3-4"), witnessed("hard-k5-1", ADV_VALIDATION), witnessed("hard-k5-2", ADV_VALIDATION),
+                 witnessed("hard-k6-3", ADV_VALIDATION)]
+        table = {"incumbent": {}, "challenger": {"val-k0-1": 101.0, "val-k1-2": 101.0, "val-k2-3": 101.0,
+                                                 "val-k3-4": 101.0, "hard-k5-1": 120.0, "hard-k5-2": 120.0}}
+        decision = compare(table, cases=cases, policy=selection.Policy(worst_drop=0.5))
+        self.assertEqual(decision["outcome"], selection.PROMOTE, decision["why"])
+        mine = decision["report"]["challengers"]["challenger"]
+        self.assertEqual(mine["largest_family"]["family"], "adversarial/template k5")
+        without = mine["without_largest_family"]
+        self.assertEqual(without["cases"], {"ordinary": 4, "adversarial": 1})
+        self.assertFalse(without["accept"], without)
+        self.assertEqual(without["evidence"], "insufficient")
+        self.assertIn("insufficient independent cases: 1 adversarial", without["why"])
+        # a full suite below a minimum holds before anything runs, and its report says so
+        decision = compare({"incumbent": {}, "challenger": {"v1": 110.0}}, cases=[c for c in CASES if c.name != "a2"])
+        self.assertEqual(decision["outcome"], selection.HOLD)
+        self.assertEqual((decision["report"]["decision"]["outcome"], decision["report"]["decision"]["evidence"]),
+                         (selection.HOLD, "insufficient"))
+        self.assertEqual(_accepting(decision["report"]), [])
+
+    def test_a_complete_spread_gain_still_reports_a_gain_without_the_largest_family(self):
+        # gains over every family; public, training and regression cases (weight 0) gain far more and change nothing
+        table = {"incumbent": {}, "challenger": {"val-k0-1": 103.0, "val-k0-2": 103.0, "val-k1-3": 102.0,
+                                                 "val-k2-4": 102.0, "val-k3-5": 102.0, "hard-k0-6": 102.0,
+                                                 "hard-k1-7": 102.0, "hard-k2-8": 102.0, "public-1": 150.0,
+                                                 "train-1": 150.0, "regression-1": 150.0}}
+        decision = compare(table, cases=WIDE_CASES)
+        self.assertEqual(decision["outcome"], selection.PROMOTE, decision["why"])
+        report = decision["report"]
+        self.assertEqual((report["decision"]["outcome"], report["decision"]["evidence"]), (selection.PROMOTE, "complete"))
+        mine = report["challengers"]["challenger"]
+        self.assertTrue(mine["accepted"])
+        self.assertEqual(mine["verdict"], "accepted")
+        self.assertEqual(mine["largest_family"]["family"], "ordinary/template k0")
+        self.assertTrue(all(f.startswith(("ordinary/", "adversarial/")) for f in mine["contributions"]))
+        without = mine["without_largest_family"]
+        self.assertEqual(without["cases"], {"ordinary": 3, "adversarial": 3})
+        self.assertTrue(without["accept"], without)
+        self.assertEqual((without["evidence"], without["outcome"]), ("complete", selection.PROMOTE))
+        self.assertGreater(without["gain"]["Q"], without["required"]["Q"])
+        self.assertFalse(mine["depends_on_largest_family"])
+
+    def test_a_blocked_or_kept_challenger_is_never_reported_accepted(self):
+        # a crash on a witnessed case blocks the challenger whatever its scores; the reduced suite keeps the block
+        table = {"incumbent": {}, "challenger": {"val-k0-1": 120.0, "val-k0-2": 120.0, "val-k1-3": 120.0,
+                                                 "val-k2-4": 120.0, "val-k3-5": CRASH}}
+        decision = compare(table, cases=WIDE_CASES, policy=selection.Policy(worst_drop=1.0))
+        self.assertEqual(decision["outcome"], selection.KEEP, decision["why"])
+        mine = decision["report"]["challengers"]["challenger"]
+        self.assertFalse(mine["accepted"])
+        self.assertEqual(mine["verdict"], "not accepted")
+        self.assertIn("blocked", mine["why"])
+        self.assertEqual(_accepting(decision["report"]), [])
 
 
 class ComparisonJsonReport(SelectFlowBase):

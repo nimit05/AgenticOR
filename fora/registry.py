@@ -50,6 +50,8 @@ SHA-256:
                                                            never eligible through import
     <registry>/<slug>/<key id>/provenance.json             MUTABLE: every archive, submission and ledger a hash
                                                            was found in (retrospective; never read by a ranker)
+    <registry>/<slug>/<key id>/dispositions.json           MUTABLE, under the key's lock: one disposition per
+                                                           archived hash (fora.dispositions; issue 03)
     <registry>/<slug>/exposure/<spec id>/exposure.json     evaluator-only exposure records of the problem
                                                            specification, shared by every worktree (fora.suites)
     <registry>/packages.json                               staged submission packages (fora.submission): id,
@@ -100,6 +102,9 @@ CLI (starter/.venv/bin/python -m fora.registry ...):
     import-file SLUG FILE --label TEXT [--exclude WHY] [--data DIR]
                                                   one archived solver file (or record its exclusion)
     inventory [--report FILE]                     every archived hash and its disposition
+    dispositions [SLUG ...] [--evidence ROOT ...] [--inventory FILE] [--record] [--dry-run] [--report FILE]
+                                                  one disposition per archived hash (fora.dispositions, issue 03);
+                                                  --record writes dispositions.json (migration; --dry-run: plan only)
     replay SLUG SHA [SHA ...] [--suspend] [--data DIR]
                                                   run recorded bytes on the regression suite natively with the
                                                   published checker; record failures against the hash (--suspend
@@ -1263,9 +1268,11 @@ def authorship(settings, key: dict, sha: str) -> dict:
     (issue 01) asks the model family opposite these authors and holds when they are unknown."""
     entry = record(settings, key, sha) or {}
     found = (entry.get("info") or {}).get("authorship")
-    if not found:
-        files = sorted((record_dir(settings, key, sha) / "attachments").glob("*-authorship.json"))
-        found = _read_json(files[-1], None) if files else None
+    if not isinstance(found, dict) or found.get("status") != "known":  # issue 03: a later attachment can establish
+        files = sorted((record_dir(settings, key, sha) / "attachments").glob("*-authorship.json"))  # what the import
+        later = [a for a in (_read_json(f, None) for f in reversed(files))   # could not (an "unknown" never hides it)
+                 if isinstance(a, dict) and a.get("status") == "known"]
+        found = later[0] if later else found or (_read_json(files[-1], None) if files else None)
     return found if isinstance(found, dict) else _authorship([], [])
 
 
@@ -2140,6 +2147,14 @@ def main(argv=None) -> None:
     p_file.add_argument("--exclude", help="record the file's exclusion with this reason instead of importing it")
     p_inv = sub.add_parser("inventory")
     p_inv.add_argument("--report", help="also write the rows to this JSON file")
+    p_dis = sub.add_parser("dispositions")
+    p_dis.add_argument("slugs", nargs="*")
+    p_dis.add_argument("--evidence", action="extend", nargs="+", help="worktree roots to read run records and ledgers "
+                                                                      "from (read only; default: this worktree)")
+    p_dis.add_argument("--inventory", help="an inventory report file (JSON rows) besides the registry's inventory")
+    p_dis.add_argument("--record", action="store_true", help="write <key>/dispositions.json and recovered authorship")
+    p_dis.add_argument("--dry-run", action="store_true", help="print what --record would write and attach; write nothing")
+    p_dis.add_argument("--report", help="also write the rows to this JSON file")
     p_rep = sub.add_parser("replay")
     p_rep.add_argument("slug")
     p_rep.add_argument("shas", nargs="+", help="recorded hashes (prefixes)")
@@ -2227,6 +2242,10 @@ def main(argv=None) -> None:
                   f"{r.get('source')}" + (f" ({r['reason']})" if r.get("reason") else ""))
         if args.report:
             Path(args.report).write_text(json.dumps(rows, indent=2, default=str))
+    elif args.command == "dispositions":
+        from fora import dispositions
+
+        dispositions.cli(settings, args, data_dir=data_dir)
     elif args.command == "replay":
         problem = current_problem(args.slug)
         key = key_of(problem, settings)
