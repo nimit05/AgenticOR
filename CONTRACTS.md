@@ -215,6 +215,7 @@ failure keeps the eligible incumbent.
 | `contenders(settings, key, exclude=, awaiting=False)` | the historical versions a comparison adds (above); `awaiting=True` (reserve sizing only, `paired.declare_budget`) also counts archived candidates awaiting qualification, each once |
 | `import_candidate`, `qualify(settings, key, sha, recheck=)`, `awaiting` | archived solvers awaiting qualification; `qualify` needs `release.recheck` of the exact bytes against the current suite and moves the generation; publish and add_eligible refuse an awaiting candidate |
 | `release.recheck` | also returns `regression_cases` (the names it ran); `rollback` and `qualify` require every current case among them |
+| `release.rollback(settings, slug, problem=, recheck=, token=)` | issue 08: with `problem`, `token` is required: the registry token read BEFORE the recheck replay (advanced only by the caller's own changes); it is never read after the replay, so a concurrent publication, eligible solver or regression case makes the rollback fail (`NoTarget`) and the newer decision stays; no token: `Conflict` |
 | `authorship(settings, key, sha)` | `{"models", "families", "sources", "status"}` recorded at import; `status` `unknown` means a release review must hold |
 | regression `Case.expected` | `feasible`, `witness` (the feasible solution's path), `witness_objective`, `checker` (the version that judged it); `Case.time_limit` the limit |
 

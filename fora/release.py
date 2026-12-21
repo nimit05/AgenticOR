@@ -340,7 +340,12 @@ def rollback(settings, slug: str, *, why: str, to: str | None = None, actor: str
     With `problem`: the registry decides first. `to` may name a local version or a full SHA-256 (a version only
     the registry holds is copied into the local ledger); the target must be eligible there (a suspended hash
     never returns) and `recheck` must show these exact bytes passing the registry's CURRENT regression suite
-    (fora.registry.rollback); otherwise NoTarget."""
+    (fora.registry.rollback); otherwise NoTarget. `token` is REQUIRED with `problem` (issue 08): the registry token
+    read before the recheck replay (advanced only by the caller's own changes); it is never read here, after the
+    replay, so a version published, an eligible solver or a regression case added meanwhile is never replaced or
+    skipped (NoTarget; the newer decision stays). No token: Conflict."""
+    if problem is not None and token is None:
+        raise Conflict(f"{slug}: a registry rollback needs the registry token read before its recheck (issue 08)")
     with locked(settings, slug):
         ledger = load(settings, slug)
         if expected is not None and ledger["current"] != expected:
@@ -353,8 +358,7 @@ def rollback(settings, slug: str, *, why: str, to: str | None = None, actor: str
             if sha is None:
                 raise NoTarget(f"{slug}: no eligible version to roll back to")
             try:
-                reg.rollback(settings, key, sha, expected=token if token is not None else reg.view(settings, key)["token"],
-                             recheck=recheck or {}, why=why, actor=actor)
+                reg.rollback(settings, key, sha, expected=token, recheck=recheck or {}, why=why, actor=actor)
             except (reg.Refused, reg.Conflict) as error:
                 raise NoTarget(f"{slug}: {error}") from error
             if local is None:  # held only by the registry (published by another worktree): copy it here
@@ -624,10 +628,12 @@ def main(argv=None) -> None:
                     raise NoTarget(f"{args.slug}: no earlier version to roll back to")
                 text = source(settings, args.slug, local["version"]) if local else \
                     _registry().solver_bytes(settings, _key(settings, prob), target).decode()
+                token = _registry().view(settings, _key(settings, prob))["token"]  # before the replay (issue 08)
                 check = recheck(settings, args.slug, prob, python_of(), text,
                                 workers=int(settings.run.get("workers", 2)))
                 print(json.dumps({"recheck": check}, indent=2, default=str))
-                entry = rollback(settings, args.slug, why=args.why, to=target, actor="cli", problem=prob, recheck=check)
+                entry = rollback(settings, args.slug, why=args.why, to=target, actor="cli", problem=prob, recheck=check,
+                                 token=token)
         except (NoTarget, Conflict) as error:
             raise SystemExit(str(error))
         print(f"{args.slug}: current is now {entry['version']} ({entry['sha256'][:12]}) -> {pointer(settings, args.slug)}")
@@ -653,9 +659,13 @@ def main(argv=None) -> None:
                 try:
                     if target is None:
                         raise NoTarget(f"{args.slug}: no earlier version")
+                    seen = reg.view(settings, key)  # after our own suspension, before the replay (issue 08)
+                    if seen["incumbent"] is not None:
+                        raise NoTarget(f"{args.slug}: {seen['incumbent'][:12]} was published meanwhile; it stays")
                     back = recheck(settings, args.slug, prob, python_of(), source(settings, args.slug, target),
                                    workers=int(settings.run.get("workers", 2)))
-                    entry = rollback(settings, args.slug, why=why, to=target, actor="verify", problem=prob, recheck=back)
+                    entry = rollback(settings, args.slug, why=why, to=target, actor="verify", problem=prob, recheck=back,
+                                     token=seen["token"])
                     print(f"{args.slug}: rolled back to {entry['version']}")
                 except NoTarget as error:
                     print(f"{args.slug}: suspended {failed['sha256'][:12]}; no eligible earlier version ({error}): run "

@@ -375,6 +375,10 @@ def cross(problem, run_dir: Path, *, python: str, sets: list[str] | None = None,
     sealed = {c.name for c in shared}
     common = dict(slug=problem.slug, python=python, checker=problem.checker, workers=workers)
     published = releases.current(base, problem.slug, problem=problem)
+    key = registry.key_of(problem, base)
+    # issue 08: the registry token this comparison saw before any contender ran, advanced only by its own suspension
+    # of the published version; the winner's C5 publishes against it (pinned_token), never against a later one
+    cross_token, cross_moved = registry.view(base, key)["token"], None
     texts: dict[str, str] = {}
     for n, (cand, _, _) in finalists.items():
         run.store(cand)
@@ -411,6 +415,8 @@ def cross(problem, run_dir: Path, *, python: str, sets: list[str] | None = None,
         run.suspend_hash(published["sha256"], "confirmed feasibility failure in the cross-track head-to-head on "
                          f"{selection.alias(decision['incumbent_failures'], sealed)}", witnesses=failing,
                          candidate=published.get("candidate"))
+        cross_token, cross_moved = coordinator.own_update_token(base, key, cross_token, actor=run.actor,
+                                                                sha=published["sha256"])
     runs = decision["runs"]
     reports = {n: rep[0] for n, rep in runs.items()}
     run.selection = list(cases)
@@ -564,6 +570,12 @@ def cross(problem, run_dir: Path, *, python: str, sets: list[str] | None = None,
     winner = ordered[0] if ordered and decision["outcome"] in (selection.PROMOTE, selection.FIRST) else None
     if winner is not None and winner["track"] == twin:
         winner = None  # the published version is already the incumbent
+    if winner is not None and cross_token is None:  # issue 08: another writer changed the registry during the
+        record["registry_changed"] = cross_moved  # comparison, beside its own suspension: never published over it
+        run.comparison_required("publication", cross_moved["before"], cross_moved, sha=shas[winner["track"]],
+                                candidate=finalists[winner["track"]][0].id,
+                                why="the registry changed during the cross-track comparison")
+        winner = None
     for row in [winner] if winner else []:
         n = row["track"]
         cand, track_dir, inc = finalists[n]
@@ -601,11 +613,13 @@ def cross(problem, run_dir: Path, *, python: str, sets: list[str] | None = None,
             rrun.comparison = {"winner": cand.id}
             rrun.decision = {"outcome": selection.PROMOTE}
             rrun.winner_why = why
+        rrun.pinned_token = cross_token  # issue 08: the comparison's token, carried through C5
         result = {k: v for k, v in rrun.release(grace=True).items() if not k.endswith("_obj")}
         attempts.append({"track": n, "candidate": cand.id, "passed": result.get("passed"),
                          "published": result.get("published"), "version": result.get("version"),
                          "why": result.get("why_kept") or result.get("why"),
-                         "review_record": result.get("review_record"), "docker": (result.get("docker") or {}).get("status")})
+                         "review_record": result.get("review_record"), "docker": (result.get("docker") or {}).get("status"),
+                         "registry_changed": result.get("registry_changed")})
         if result.get("passed") and result.get("published"):
             released = {"track": n, "candidate": cand.id, "origin": cand.origin, "method": cand.method,
                         "sha256": result.get("sha256"), "version": result.get("version"),
@@ -614,7 +628,12 @@ def cross(problem, run_dir: Path, *, python: str, sets: list[str] | None = None,
     if released:
         record["decision"] = released
     else:
-        if attempts:
+        moved = record.get("registry_changed") or next((a["registry_changed"] for a in attempts
+                                                        if a.get("registry_changed")), None)
+        if moved:  # issue 08: held (before or after C5) because another writer changed the registry meanwhile
+            why = (f"the registry changed since the comparison ({'; '.join(moved.get('foreign') or moved.get('events') or [])[:300]}"
+                   "): a new comparison is required on fresh evidence; the newer registry decision stays")
+        elif attempts:
             why = (f"the frozen winner {attempts[0]['track']} failed the final release check: "
                    f"{str(attempts[0]['why'])[:300]}" + (f"; the published version {published['version']} stays"
                                                         if published is not None and not decision["suspend"] else ""))
