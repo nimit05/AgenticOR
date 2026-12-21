@@ -21,8 +21,9 @@ solved, or scores below 1 - `tolerance`, is screened out without the full run. I
 paired screen score (below every program that reached the full run without failing), with the reason as an
 artifact. The seed's screen run is kept in <out>/evals/_screen_seed.json (rerun on demand if missing).
 
-Host sleep: rows the engine marks HOST_SLEPT are left out of every fitness denominator; an evaluation with
-such rows is recorded (so it ranks) but not reused from the cache (it is measured again when met again).
+Host sleep: rows the engine marks HOST_SLEPT, and rows the published checker could not judge (CHECKER_ERROR: not
+measurements, fora.types.RunResult.measured), are left out of every fitness denominator; an evaluation with such
+rows is recorded (so it ranks) but not reused from the cache (it is measured again when met again).
 """
 
 from __future__ import annotations
@@ -110,7 +111,7 @@ def report_metrics(job: dict, report: Report, total: int) -> tuple[dict, dict, d
     if run < total:
         lines.append(f"{total - run} more case(s) not run because the first case failed")
     if slept:
-        lines.append(f"{slept} case(s) not measured: the host slept through the run")
+        lines.append(f"{slept} case(s) not measured: the host slept through the run, or the checker could not judge it")
     artifacts = {"per_case": "\n".join(lines)[:ARTIFACT_CHARS]}
     if failed:
         artifacts["failures"] = "\n".join(f"{r.case}: {r.status}: {r.message}" for r in failed)[:ARTIFACT_CHARS]
@@ -198,7 +199,7 @@ def screen(job: dict, code: str, source: str) -> dict | None:
     for r in report.results:
         mine = seed.get(r.case) or {}
         if not r.measured or not mine.get("measured", True):
-            lines.append(f"{r.case}: not measured (host slept)")
+            lines.append(f"{r.case}: not measured (host slept, or a checker error)")
             continue
         ref = mine.get("objective") if mine.get("status") == "ok" else None
         if not r.ok:

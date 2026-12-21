@@ -434,7 +434,8 @@ def verify(settings, slug: str, *, repair: bool = False) -> dict:
 
 def post_check(settings, slug: str, problem, python: str, *, mode: str = "public", workers: int = 2) -> dict:
     """The post-release check of the submitted file itself: its bytes match the ledger, and (mode "public")
-    it solves every public case with the published checker. Rows the host slept through make the check
+    it solves every public case with the published checker. Rows that are not measurements (the host slept through
+    them, or the published checker could not judge the answer: fora.types.RunResult.measured) make the check
     inconclusive, never failed. Recorded on the version's ledger entry."""
     from fora import engine  # local import: the CLI's list/show need no engine
 
@@ -504,8 +505,11 @@ def recheck(settings, slug: str, problem, python: str, text: str, *, extra=(), w
     regression list (issue 07; fora.required): `required` = (cases, record) as built for the comparison or C5, run
     exactly as given; without it, built here from `extra` (cases known to be feasible) and the registry's CURRENT
     regression suite, deduplicated by canonical CONTENT (a case is never dropped because another input has its name).
-    Any feasibility failure or missing measurement fails it; required evidence that is unavailable (a corrupt,
-    truncated, removed or unsealed registry index, a missing input or witness) HOLDS it before anything runs ("held").
+    Any feasibility failure or missing measurement fails it ("ok" False); only a measured failure of the SOLVER is
+    listed in "failed" (what a caller may suspend on): a row the host slept through, or whose answer the published
+    checker could not judge (timed out, crashed, unavailable: CHECKER_ERROR), is "unmeasured". Required evidence that is
+    unavailable (a corrupt, truncated, removed or unsealed registry index, a missing input or witness) HOLDS it before
+    anything runs ("held").
     The result is what fora.registry.rollback requires; "inputs" lists the canonical input digests it executed.
     `keep`: where the outputs and logs are kept (the run folder); "details" holds the captured failure detail of every
     failed or unmeasured case (issue 21; fora.failures: termination, output path, SHA-256 and size, the checker's
@@ -548,8 +552,9 @@ def replay(settings, slug: str, problem, python: str, text: str, cases, *, worke
            keep: Path | None = None) -> dict:
     """Run exact bytes on `cases` natively with the published checker (the evidence behind a recorded failure, e.g.
     a registry regression suite). Feasibility failures are judged as recheck() judges them (public cases and cases
-    with a checker-accepted feasible solution; fora.selection.feasibility_failures); a row the host slept through is
-    unmeasured, never a failure. Returns {"sha256", "ok", "failed", "unmeasured", "rows", "cases", "time"}."""
+    with a checker-accepted feasible solution; fora.selection.feasibility_failures); a row the host slept through, or
+    whose answer the published checker could not judge (CHECKER_ERROR), is unmeasured, never a failure. Returns
+    {"sha256", "ok", "failed", "unmeasured", "rows", "cases", "time"}."""
     from fora import engine, failures, selection
 
     cases = list(cases)

@@ -129,7 +129,7 @@ def detail(row, case=None, *, checker_version: str | None = None, canonical: str
     outcome = checker_outcome(row)
     return {
         "case": _get(row, "case"), "kind": _get(case, "kind") if case is not None else _get(row, "kind"),
-        "status": status, "measured": status != HOST_SLEPT,
+        "status": status, "measured": status not in (HOST_SLEPT, CHECKER_ERROR),  # = RunResult.measured
         "input": inp,
         "solver": {"outcome": solver_outcome(row), "exit_code": code, "signal": sig,
                    "timed_out": status == TIMEOUT, "elapsed_s": _get(row, "seconds"), "limit_s": _get(row, "limit"),

@@ -3989,7 +3989,8 @@ class _Run:
         out["post_check"] = {k: check.get(k) for k in ("ok", "inconclusive", "problems", "public")}
         if check["ok"] or check["inconclusive"]:
             if check["inconclusive"]:
-                self.event("release", "post-release check inconclusive", why="the host slept through a public run")
+                self.event("release", "post-release check inconclusive", why="a public run was not measured (the host "
+                           "slept through it, or the published checker could not judge it)")
             return out
         problem = "post-release check failed: " + "; ".join(check["problems"])[:500]
         # A confirmed failure of the published bytes: suspended for good, then the most recent eligible earlier

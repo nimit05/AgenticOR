@@ -115,8 +115,11 @@ class RunResult:
 
     @property
     def measured(self) -> bool:
-        """False when the host slept through every attempt: the row is evidence of nothing."""
-        return self.status != HOST_SLEPT
+        """False when the host slept through every attempt, or when the published checker could not judge the answer
+        (CHECKER_ERROR: it timed out, crashed or was unavailable): the row is evidence of nothing about the solver
+        (held or retried, never a failure). The one classification every consumer reads (fora.selection.measured,
+        fora.release recheck/replay/post_check, fora.failures, fora.fallback)."""
+        return self.status not in (HOST_SLEPT, CHECKER_ERROR)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -156,7 +159,7 @@ class Report:
 
     def quality(self, direction: str, references: dict[str, float], *kinds: str) -> float:
         """Mean official score against fixed references; a failure scores 0. A feasible case without a
-        reference scores 1. Rows the host slept through are not measurements and are left out."""
+        reference scores 1. Rows that are not measurements (host sleep, a checker error) are left out."""
         rows = [r for r in self.of(*kinds) if r.measured]
         if not rows:
             return 0.0
@@ -168,7 +171,7 @@ class Report:
         return total / len(rows)
 
     def time_share(self, *kinds: str) -> float:
-        """Mean min(t/T, 1); a failure counts 1 (white paper eq. 4). Rows the host slept through are left out."""
+        """Mean min(t/T, 1); a failure counts 1 (white paper eq. 4). Rows that are not measurements are left out."""
         rows = [r for r in self.of(*kinds) if r.measured]
         return sum(min(r.seconds / r.limit, 1.0) if r.ok else 1.0 for r in rows) / len(rows) if rows else 1.0
 

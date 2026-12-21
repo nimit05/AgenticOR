@@ -206,7 +206,10 @@ the solver sees it. Solvers keep calling `separate(instance, point, r)` unchange
   the run folder when `keep` is given: `<keep>/<case>.json` and `.log`), and `first_feasible_s` (solver-reported).
   `failures.detail(row, case)` is the record (`solver.outcome` exited/crash/timeout/memory/host_slept,
   `output` path/bytes/sha256/over_limit against 16 MiB, `checker.outcome` feasible/infeasible/error/not_run with the
-  message, its first line and the checker version). Pin qualification (`pinned/qualification/`), `release.recheck`
+  message, its first line and the checker version). A checker `error` (the published checker timed out, was killed,
+  is unavailable or wrote no usable result) is missing evidence: `RunResult.measured` is False, so every recheck,
+  replay and post-release check lists the case as unmeasured (hold or retry), never as failed, and nothing suspends a
+  hash on it; a non-zero checker exit stays a rejection. Pin qualification (`pinned/qualification/`), `release.recheck`
   and `release.replay` (`keep=`; `details` per failed or unmeasured case), C1/C2, the repair loop and every
   comparison (`coordinator.evaluate`, `solutions/<candidate>/<label>/` and the saved report) keep it. A2's repair
   and construction prompts (`a2_prompts.report_text`) and A1's revision prompt (`a1_prompts.failure_evidence`, from
