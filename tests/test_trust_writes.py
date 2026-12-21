@@ -293,7 +293,7 @@ class RollbackWrites(unittest.TestCase):
     def recheck(self, during=None, failing: set[str] = frozenset()):
         settings, key = self.settings, self.key
 
-        def fake(settings_, slug, problem, python, text, *, extra=(), workers=2):
+        def fake(settings_, slug, problem, python, text, *, extra=(), workers=2, **_):  # required=, keep= (07, 21)
             sha = releases.sha256(text)
             suite = registry.regression_suite(settings, key)
             out = {"ok": sha not in failing, "sha256": sha, "regression": suite["size"],
