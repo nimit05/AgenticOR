@@ -453,7 +453,9 @@ DEV_MIN_MINUTES = 60.0  # [paired] dev_min_minutes: the tracks' window the plan 
 DEFERRED = "deferred.json"  # <registry>/<slug>/<key id>/deferred.json: historical hashes left out, carried forward
 ROTATION = ("the registry's historical versions (eligible, qualified and archived ones awaiting qualification, each once) "
             "are taken least recently compared first: never compared before compared, the longest-deferred first among "
-            "those never compared, ties by SHA-256 (deferred.json in the key's registry folder keeps the comparison and "
+            "those never compared, ties in the registry's own listing order (registry.contenders: the most recently "
+            "eligible first, then qualified, then awaiting archived ones, the earliest first; deferred.json in the key's "
+            "registry folder keeps the comparison and "
             "deferral serials); the first ones that fit join this run's comparison, the rest are deferred, recorded and "
             "taken first by the next run")
 
@@ -472,16 +474,21 @@ def deferred_record(settings, key: dict) -> dict:
 
 def rotation_order(record: dict, hashes: list[str]) -> list[str]:
     """`hashes` in rotation order (ROTATION): least recently compared first; among those never compared, the
-    longest-deferred first; ties by SHA-256. Deterministic for a given record."""
+    longest-deferred first; ties in the order given (the registry's listing, registry.contenders), then by SHA-256.
+    Deterministic for a given registry and record."""
     compared = record.get("compared") or {}
     waiting = {e.get("sha256"): e for e in record.get("deferred") or [] if isinstance(e, dict)}
+
+    listed = list(dict.fromkeys(hashes))
+    place = {sha: k for k, sha in enumerate(listed)}
 
     def order(sha: str) -> tuple:
         done = compared.get(sha) or {}
         since = waiting.get(sha) or {}
-        return (int(done.get("serial") or 0), int(since.get("first_serial") or since.get("serial") or 10 ** 12), sha)
+        return (int(done.get("serial") or 0), int(since.get("first_serial") or since.get("serial") or 10 ** 12),
+                place[sha], sha)
 
-    return sorted(dict.fromkeys(hashes), key=order)
+    return sorted(listed, key=order)
 
 
 def note_rotation(settings, key: dict, *, run: str, compared=(), deferred: dict | None = None,
