@@ -4489,8 +4489,17 @@ def independent_required(settings) -> bool:
 
 
 def release_review_status(settings, key: dict, sha: str | None) -> str | None:
-    """The review_status recorded with a registry record's provenance (None: not recorded, e.g. released earlier)."""
-    info = ((registry.record(settings, key, sha) or {}).get("info") or {}) if sha else {}
+    """The review_status of the release that AUTHORIZED these bytes (issue 23 with issue 17): the provenance of the
+    publication record the registry names for them (registry.publication: identical bytes republished under a later
+    approval carry that approval's status there), else the record's own provenance (released before publication
+    records were kept). None: not recorded, e.g. released before issue 23."""
+    if not sha:
+        return None
+    pub = registry.publication(settings, key, sha) or {}
+    released = (pub.get("info") or {}).get("provenance") or {}
+    if "review_status" in released:
+        return released["review_status"]
+    info = (registry.record(settings, key, sha) or {}).get("info") or {}
     return (info.get("provenance") or {}).get("review_status")
 
 
