@@ -233,10 +233,13 @@ the failing cases; (4) last resort: the best candidate anyway, tier `last-resort
 fallback tier only. `selection.head_to_head` returns outcome `fallback` (with its `fallback` ranking) instead of
 `unresolved` whenever a contender ran; `state.json` `status` is never `unresolved`. `fora.submission.build` gives
 every requested problem an entry (incumbent, else designation, else `fallback.rank_records`) and flags every
-non-incumbent entry; it refuses only changed, stale or tampered bytes and a problem with no recorded bytes at all.
+non-incumbent entry; it refuses only changed, stale or tampered bytes, a problem with no recorded bytes at all, and
+required regression evidence that is neither verified against its seal nor genuinely empty.
 `fora.submission.verify` (issues 22 and 24) passes only a package with exactly one row and one staged solver per
 requested problem, matching its registered entries and its snapshot, whose registry state (key, generation,
-incumbent, fallback designation, required regression digest) has not moved since; malformed data fails, never raises.
+incumbent, fallback designation, required regression digest) has not moved since and whose required regression
+evidence is still verified or empty (a removed, truncated or corrupt index, or a lost seal, fails it); malformed data
+fails, never raises.
 
 Amendment section 1: the release contest and a paired run's common comparison add every ELIGIBLE historical version
 of the registry and every QUALIFIED archived candidate, each exactly once (`registry.contenders(settings, key,
@@ -264,7 +267,7 @@ failure keeps the eligible incumbent.
 | `release.rollback(settings, slug, problem=, recheck=, token=)` | issue 08: with `problem`, `token` is required: the registry token read BEFORE the recheck replay (advanced only by the caller's own changes); it is never read after the replay, so a concurrent publication, eligible solver or regression case makes the rollback fail (`NoTarget`) and the newer decision stays; no token: `Conflict` |
 | `authorship(settings, key, sha)` | `{"models", "families", "sources", "status"}` recorded at import; `status` `unknown` means a release review must hold |
 | `publish(..., publication=)`, `publication(settings, key, sha)`, `publications(settings, key, sha)` | issue 17: every publication appends its own record `<record>/publications/<id>/` (`publication`: `{"info", "evidence", "reviews", "parent", "defects"}` of THIS publication; `release.publish` passes them); `publication()` is the one that authorized the bytes (named by their eligibility entry, else their latest `publish` event; `restored_by` after a rollback), never a later attempt (`status` `recorded`, written when known bytes are recorded again); the original record never changes |
-| `package_regression_digest(settings, key)` | issue 24: `{"count", "digest", "state", "cases"}` of the required regression evidence a package relies on (canonical input, input and feasible-solution bytes, checker version per case); snapshots carry it, `stale()` and `submission.verify` compare it |
+| `package_regression_digest(settings, key)` | issue 24: `{"count", "digest", "state", "evidence", "seal", "problems", "cases"}` of the required regression evidence a package relies on (canonical input, input and feasible-solution bytes, checker version per case); the digest is the issue-07 seal's formula over the index rows (with every row sealed it equals `regression-seal.json`'s digest); `state` is `held` (no count, no cases) unless the evidence is `verified` or genuinely `empty`, and a held key refuses a build and fails `submission.verify`; snapshots carry the digest and `regression_state`/`regression_evidence` (a snapshot without them predates the seal binding: refused), `stale()` and `submission.verify` compare it |
 | `register_package(..., status="pending")`, `package_ready(settings, id, check=, manifest_sha256=)`, `invalidate_package` | issue 24: a package is registered pending before the builder's last freshness check and completed under the packages lock only when `check()` is empty and no invalidation marked it |
 | regression `Case.expected` | `feasible`, `witness` (the feasible solution's path), `witness_objective`, `checker` (the version that judged it); `Case.time_limit` the limit |
 

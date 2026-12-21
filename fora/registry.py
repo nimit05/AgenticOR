@@ -141,6 +141,7 @@ KIT_FILE = "a5_private/coordinator-kit.json"  # a run's frozen kit (fora.coordin
 REGRESSION_SEAL = "regression-seal.json"  # issue 07: the regression suite's independently stored count and digest
 DAMAGED = "cases.json.damaged-"  # a damaged regression index moved aside (never overwritten) before an addition
 SEAL_COMMAND = "python -m fora.registry seal-regressions"  # the issue-07 backfill of indexes written before the seal
+PACKAGE_EVIDENCE = ("verified", "empty")  # the only issue-07 states a package is built or verified on (issue 24)
 
 
 class Conflict(RuntimeError):
@@ -1420,46 +1421,53 @@ def keys(settings, slug: str) -> list[dict]:
 
 
 def package_regression_digest(settings, key: dict) -> dict:
-    """Issue 24: what a staged package relies on in the key's REQUIRED regression evidence, from the regression store
-    itself: per row its canonical input id, the bytes of its input and of its feasible solution, and the checker
-    version that judged it (`failed_by` is left out: a failure recorded against other bytes changes nothing a package
-    carries; a package's own solver is rechecked apart). {"count", "digest", "state" ("ok" | "empty" | "unreadable"),
-    "cases": [{"name", "canonical", "input", "witness", "checker"}]}; an unreadable file is "missing", an unreadable
-    index its own state, so either changes the digest. (Issue 07 keeps its own stored count and digest of the same
-    store for C5; the two describe the same evidence and can be unified.)"""
+    """Issue 24, bound to the issue-07 seal: what a staged package relies on in the key's REQUIRED regression evidence.
+    The evidence must be "verified" against its seal or genuinely "empty" (_evidence; an index written before the seal
+    is held whatever [registry] unsealed_regressions says). Anything else (a removed, truncated or corrupt index, a
+    lost or damaged seal, a sealed case gone or changed, a required input or feasible solution that cannot be read) is
+    "held": no count, no cases, and no package is built or verified on it (fora.submission). Otherwise one entry per
+    index row, as the seal holds it: its canonical input id, the bytes of its input and of its feasible solution, and
+    the checker version that judged it (`failed_by` is left out: a failure recorded against other bytes changes nothing
+    a package carries; a package's own solver is rechecked apart); the digest is the SEAL'S formula over them, so with
+    every row sealed it IS the seal's digest. {"count", "digest", "state" ("ok" | "empty" | "held"), "evidence" (the
+    issue-07 state), "seal" (the seal's digest), "problems", "cases": [{"name", "canonical", "input", "witness",
+    "checker"}]}."""
     folder = home(settings, key)
-    index = folder / "regression" / "cases.json"
-    rows = _read_json(index, None) if index.is_file() else []
-    if not isinstance(rows, list):
-        return {"count": None, "digest": sha256(f"unreadable index {index}"), "state": "unreadable", "cases": []}
-    cases = []
-    for row in rows:
-        if not isinstance(row, dict):
-            cases.append({"name": None, "canonical": None, "input": "malformed row", "witness": None, "checker": None})
-            continue
-        path = _located(folder, row.get("path"))
-        witness = (row.get("expected") or {}).get("witness") if isinstance(row.get("expected"), dict) else None
-        found = _located(folder, witness) if witness else None
-        cases.append({"name": row.get("name"), "canonical": _row_identity(folder, row),
-                      "input": sha256(path.read_bytes()) if path else "missing",
-                      "witness": (sha256(found.read_bytes()) if found else "missing") if witness else None,
-                      "checker": row.get("checker")})
-    digest = _digest(sorted([c["canonical"], c["input"], c["witness"], c["checker"]] for c in cases))
-    return {"count": len(cases), "digest": digest, "state": "ok" if cases else "empty", "cases": cases}
+    evidence = _evidence(folder, unsealed="hold")
+    out = {"evidence": evidence["state"], "seal": evidence["digest"], "problems": list(evidence["problems"])}
+    if evidence["state"] in PACKAGE_EVIDENCE:
+        _, rows, _ = _index_state(folder)
+        entries = [_seal_entry(folder, row) for row in rows or []]
+        digest = _seal_digest(entries)
+        broken = [e["name"] for e in entries if e["content"] is None or e["witness"] == "missing"]
+        if broken:
+            out["problems"].append(f"required regression row(s) whose input or feasible solution cannot be read: "
+                                   f"{broken[:8]}")
+        elif evidence["sealed"] and not evidence["unsealed"] and digest != evidence["digest"]:
+            out["problems"].append(f"the regression index and its seal {REGRESSION_SEAL} describe different evidence "
+                                   f"(digest {digest[:12]}, sealed {str(evidence['digest'])[:12]})")
+        else:
+            cases = [{"name": e["name"], "canonical": e["canonical"], "input": e["content"], "witness": e["witness"],
+                      "checker": e["checker"]} for e in entries]
+            return out | {"count": len(cases), "digest": digest, "state": "ok" if cases else "empty", "cases": cases}
+    return out | {"count": None, "digest": _digest(["held", out["evidence"], out["problems"]]), "state": "held",
+                  "cases": []}
 
 
 def snapshot(settings, problems: dict[str, dict]) -> dict:
     """The eligibility of the requested problems at one moment ({slug: key}); its digest changes whenever any of
     them changes (publication, suspension, rollback, new eligible version, new regression evidence, a
     qualification: each moves the generation) and whenever the content of the required regression evidence changes
-    (package_regression_digest, issue 24: a rewritten input moves no generation)."""
+    (package_regression_digest, issue 24: a rewritten input moves no generation). "regression_state" ("ok", "empty" or
+    "held") and "regression_evidence" (the issue-07 state) say whether that evidence can carry a package at all."""
     rows = {}
     for slug, key in sorted(problems.items()):
         v = view(settings, key)
+        required = package_regression_digest(settings, key)
         rows[slug] = {"key": key, "key_id": v["key_id"], "generation": v["generation"], "incumbent": v["incumbent"],
                       "token": v["token"], "suspended": sorted(v["suspended"]), "fallback": v["fallback"],
-                      "regression": v["regression"],
-                      "regression_digest": package_regression_digest(settings, key)["digest"]}
+                      "regression": v["regression"], "regression_digest": required["digest"],
+                      "regression_state": required["state"], "regression_evidence": required["evidence"]}
     return {"registry": str(location(settings)), "time": _now(), "problems": rows,
             "digest": _digest({s: [r["key_id"], r["generation"], r["incumbent"], r["fallback"], r["regression_digest"]]
                                for s, r in rows.items()})}
@@ -1476,9 +1484,12 @@ def stale(settings, snap: dict) -> list[str]:
             out.append(f"{slug}: generation {row['generation']} -> {v['generation']}, incumbent "
                        f"{(row['incumbent'] or '-')[:12]} -> {(v['incumbent'] or '-')[:12]}, fallback "
                        f"{(row.get('fallback') or '-')[:12]} -> {(v['fallback'] or '-')[:12]}")
-        elif row.get("regression_digest") is not None \
-                and package_regression_digest(settings, row["key"])["digest"] != row["regression_digest"]:
-            out.append(f"{slug}: the required regression evidence changed (its content digest moved)")
+        elif row.get("regression_digest") is not None:
+            now = package_regression_digest(settings, row["key"])
+            if now["digest"] != row["regression_digest"]:
+                out.append(f"{slug}: the required regression evidence changed (its content digest moved)"
+                           + (f"; it is now held ({now['evidence']}): " + "; ".join(now["problems"])[:300]
+                              if now["state"] == "held" else ""))
     return out
 
 
