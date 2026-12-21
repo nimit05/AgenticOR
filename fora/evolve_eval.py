@@ -30,13 +30,14 @@ cannot judge in time must never rank above one it can (no fitness gain from maki
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import tempfile
 import time
 from pathlib import Path
 
 from fora import engine, evolve_store, safety
-from fora.types import HOST_SLEPT, Case, Report, score
+from fora.types import CHECKER_ERROR, HOST_SLEPT, INFEASIBLE, Case, Report, score
 
 SCREEN = {"enabled": True, "cases": 3, "share": 0.25, "min_s": 5, "tolerance": 0.02}
 SCREEN_SEED = "_screen_seed.json"
@@ -94,6 +95,9 @@ def run_cases(job: dict, source: str) -> tuple[Report, int]:
 
 
 def report_metrics(job: dict, report: Report, total: int) -> tuple[dict, dict, dict]:
+    # a checker error is a failure IN THE SEARCH (score 0, full time share): Report leaves it out as unmeasured
+    report = Report([dataclasses.replace(r, status=INFEASIBLE) if r.status == CHECKER_ERROR else r
+                     for r in report.results])
     refs = job.get("references") or {}
     direction = job["direction"]
     slept = sum(1 for r in report.results if _slept(r))
