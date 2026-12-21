@@ -343,7 +343,9 @@ class PairedRequiredListTests(unittest.TestCase):
         self.assertIn("old", runs)
         for tag, executed in runs.items():
             self.assertEqual(executed, self.expected, tag)  # each input exactly once, for every contender
-        recheck = [cases for tag, cases, keep, _ in h.calls if tag == "old" and not keep]
+        # the rollback's recheck keeps its outputs under rollback/<sha12> (issue 21); older code kept none
+        recheck = [cases for tag, cases, keep, _ in h.calls
+                   if tag == "old" and (not keep or "/rollback/" in str(keep))]
         self.assertEqual(len(recheck), 1)
         self.assertEqual(regressions_run(recheck[0]), self.expected)  # the rollback's recheck: the same inputs
         required = record["evidence"]["required_regressions"]
