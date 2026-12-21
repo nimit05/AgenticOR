@@ -230,7 +230,7 @@ failure keeps the eligible incumbent.
 | `validation` | A5's ordinary generator (role `a5:validation`, "sample, then construct"), frozen in the suite store | coordinator and A5 only (the comparison), never the searches or an author | 70% |
 | `adversarial_validation` | A5's adversarial generator (role `a5:adversarial`, "several planted solutions and decoys"), frozen in the suite store | coordinator and A5 only | 30% |
 | `stress` | A5's private generator: the C2 set, and a fresh final suite per C5 (suite kind `final`) | A5 and the coordinator's gates only; never prompts, never shared memory | 0% |
-| `regression` | disclosed failures (after their decision), A5's reproduced witnesses, A6 feasibility defeats (`block-<name>`) | everyone | 0% |
+| `regression` | disclosed failures (after their decision), A5's reproduced witnesses, A6 feasibility defeats (`block-<name>`), the shared registry's regression suite of the key (merged into every development kit before C1, issue 18) | everyone | 0% |
 
 The coordinator records every A6 case as `train`, whatever label it carries. Every `validation`,
 `adversarial_validation` and final case carries `expected["witness_objective"]` (a witness the published checker

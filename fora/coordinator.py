@@ -866,6 +866,49 @@ class _Run:
         self.save()
         self.register([*self.p.public, *kit.tiny, *kit.stress, *kit.regression])
 
+    def merge_regressions(self) -> dict:
+        """Issue 18: the verified, disclosed regression cases of the current specification (the shared registry's suite
+        of this key: every row whose input and witness are readable) join the development kit at preparation and at
+        every resume, before C1. C1, C2, the incumbent check and the repair loop then run them, and a failure goes to
+        its owner through the C1/C2 routing (A1 a formulation defect, A2 an implementation defect), fresh starts with
+        no incumbent included. Local cases stay first and unchanged; inputs are deduplicated by canonical content with
+        the one required list (fora.required), so a resume adds nothing twice; an input already public or tiny is not
+        repeated. set_kit registers the new ones in the suite store as regression cases: they can never be drawn as
+        validation or final cases (Store.freeze, available and honest reject inputs seen under an unscored role).
+        Sealed cases are never touched (stress, validation and final suites stay as they are; no sealed name is
+        shown). Unavailable registry evidence is recorded: C5, qualification and rollbacks hold on it."""
+        if self.kit is None:
+            return {}
+        kit = self.kit
+        try:
+            reserved = {c.name for c in (*self.p.public, *kit.tiny, *kit.stress)}
+            cases, record = required_regressions(self.p, self.ctx.settings, [("kit", kit)], reserved=reserved)
+            seen = {h[0] for h in (suites.hashes(c.path) for c in (*self.p.public, *kit.tiny)) if h}
+            registry_only = set(required_list.from_registry_only(record))
+            contents = {e["id"]: e["content"] for e in record["cases"]}
+            fresh = []
+            for case in cases:
+                if case.name not in registry_only or contents.get(case.name) in seen:
+                    continue
+                source = next(s for e in record["cases"] if e["id"] == case.name for s in e["sources"])
+                expected = dict(case.expected or {}) | {"disclosed": {"by": "registry", "key_id": registry.key_id(self.key),
+                                                                      "name": source.split(":", 1)[1]}}
+                fresh.append(replace(case, kind=REGRESSION, expected=expected))
+        except Exception as error:  # noqa: BLE001 - recorded; C5 builds the required list again and holds on it
+            self.event("registry", "regressions not merged", why=f"{type(error).__name__}: {error}"[:400])
+            return {}
+        if fresh:
+            self.set_kit(replace(kit, regression=[*kit.regression, *fresh]))
+        row = {"time": _now(), "key_id": registry.key_id(self.key), "merged": [c.name for c in fresh],
+               "registry": record.get("registry"), "required": len(cases), "problems": record["problems"][:10]}
+        with self.lock:
+            self.st.setdefault("registry_regressions", []).append(row)
+        self.event("registry", "regressions merged into the kit",
+                   why=f"{len(fresh)} new registry regression case(s) {row['merged'][:8]}; the kit holds "
+                       f"{len(self.kit.regression)} regression case(s)"
+                       + (f"; evidence incomplete: {'; '.join(record['problems'])[:300]}" if record["problems"] else ""))
+        return row
+
     def _load_formulation(self) -> Formulation | None:
         path = self.ctx.run_dir / FORMULATION
         return Formulation.from_dict(json.loads(path.read_text())) if path.is_file() else None
@@ -1234,6 +1277,8 @@ class _Run:
         early = self.gate_size() > 0 and not (self.st.get("cases") or {}).get(TRAIN)
         wanted = [k for k in suites.SCORED_KINDS if not (self.st.get("suites") or {}).get("draws", {}).get(k)]
         drawn: dict[str, tuple[list[Case], dict]] = {}
+        if self.kit is not None:
+            self.merge_regressions()  # issue 18: a resumed run's kit takes the registry's regressions before C1
         if self.reviewed is None or self.kit is None or early or wanted:
             with ThreadPoolExecutor(max_workers=3 + len(wanted)) as pool:
                 f1 = pool.submit(self._retry, "A1 formulate", a1.formulate, self.p, ctx) if self.reviewed is None else None
@@ -1259,6 +1304,7 @@ class _Run:
             if kit is not self.kit:
                 self.set_kit(kit)
                 self.event("A5", "kit", why=f"{len(kit.tiny)} tiny, {len(kit.stress)} stress, {len(kit.invariants)} invariants")
+                self.merge_regressions()  # issue 18: before any suite is frozen and before C1
             if built is not None:
                 self.record_datasets(self.a6_cases(built), {})
                 self.choose_gate(built["train"])
@@ -1544,6 +1590,7 @@ class _Run:
                 return self.st
             if self.kit is None:
                 self.kit = Kit(invariants=[], verifier="", tiny=[], stress=[], notes="no kit recorded")
+            self.merge_regressions()  # issue 18: a new process per phase resumes with the registry's regressions
             self.dev_deadline()
             try:
                 if self.paired_mode:

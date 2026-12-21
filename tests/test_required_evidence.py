@@ -1,4 +1,4 @@
-"""Required regression evidence (issue 07 of the FrontierOR issue register), offline: temporary registries,
+"""Required regression evidence (issues 07 and 18 of the FrontierOR issue register), offline: temporary registries,
 the coordinator harness (tests.test_coord_flow.Harness) and the paired fixture (tests.test_paired.Paired) with a fake
 engine and fake models, Docker faked where its evidence matters.
 
@@ -10,6 +10,9 @@ engine and fake models, Docker faked where its evidence matters.
     (`python -m fora.registry seal-regressions [--dry-run]`). One required list keyed by canonical content runs in a
     recheck (a same-name case is never dropped), in the paired comparison, in C5 natively and in Docker, and in the
     paired run's automatic rollback: the same input digests on every path.
+18  The registry's regressions of the specification join each development kit at preparation and at resume, before
+    C1, deduplicated by content, local cases kept; a failure on one is routed to A2 (an implementation defect) or A1
+    (a formulation defect), repaired and replayed; a resume adds nothing twice; none is ever a scored or sealed case.
 """
 
 import contextlib
@@ -368,6 +371,117 @@ class PairedRequiredListTests(unittest.TestCase):
         required = record["evidence"]["required_regressions"]
         self.assertEqual(sorted(e["content"] for e in required["cases"]), self.expected)
         self.assertEqual(record["release"]["required_regressions"]["digest"], required["digest"])
+
+
+# ------------------------------------------------------------------------------------------------- issue 18
+
+
+class DevelopmentKitTests(unittest.TestCase):
+    """Issue 18: the restored registry regressions reach every author track's development kit before C1."""
+
+    PROBLEMS = {"cordeau-like": 2, "hoffman-like": 3, "wang-like": 2}
+
+    def test_each_track_sees_its_problems_registry_cases_before_c1(self):
+        h = Recorder(self)
+        problems = {slug: replace(toy_problem(), slug=slug) for slug in self.PROBLEMS}
+        names = {slug: restored(h.base, p, h.tmp / "restored", self.PROBLEMS[slug], shift=10 * k)
+                 for k, (slug, p) in enumerate(problems.items())}
+        by_content = {slug: contents(registry.regression_cases(h.base, registry.key_of(p, h.base)))
+                      for slug, p in problems.items()}
+        for slug, problem in problems.items():
+            h.prepared(problem)
+            for track in NAMES:  # empty local kits (A5 kept no regression case)
+                state = coordinator.baseline_phase(problem, h.ctx(track))
+                _, c1, _ = h.first(track, "C1-1")
+                self.assertEqual(sorted(c.name for c in c1 if c.kind == REGRESSION), sorted(names[slug]), (slug, track))
+                self.assertEqual(regressions_run(c1), by_content[slug])  # this problem's inputs, no other's
+                kit = Kit.from_dict(json.loads((h.run_dir / track / coordinator.KIT).read_text()))
+                self.assertEqual(sorted(c.name for c in kit.regression), sorted(names[slug]))
+                self.assertEqual(state["registry_regressions"][0]["merged"], sorted(names[slug], key=names[slug].index))
+
+    def test_an_injected_failure_is_repaired_by_a2_and_replayed_on_a_fresh_start(self):
+        h = Recorder(self)
+        problem = replace(toy_problem(), slug="cordeau-like")
+        first, second = restored(h.base, problem, h.tmp / "restored", 2)
+        h.prepared(problem)  # a first run: no incumbent, the fresh start only
+        self.assertIsNone(h.pin["sha256"])
+        h.fail_exact = {"opus-author-m1": {first}}  # A2's first build fails a restored case; its repair does not
+        state = coordinator.baseline_phase(problem, h.ctx("opus-author"))
+        tag, c1, report = h.first("opus-author", "C1-1")
+        self.assertEqual(tag, "opus-author-m1")
+        self.assertEqual([r.status for r in report.results if r.case == first], ["infeasible"])
+        # the repair request: A2 receives the failing restored case as a confirmed finding with its witness
+        self.assertEqual(len(h.repairs), 1)
+        failed, review, shown = h.repairs[0]
+        finding = next(f for f in review.findings if first in f.observation)
+        self.assertEqual((finding.owner, finding.confirmed), ("A2", True))
+        self.assertEqual(finding.witness, next(c.path for c in c1 if c.name == first))
+        self.assertIn(first, {r.case for r in shown.results if not r.ok})
+        # the replay: the repaired candidate reruns C1 with both restored cases and passes them
+        tag2, c1b, replayed = h.first("opus-author", "C1-2")
+        self.assertEqual(tag2, "opus-author-m1r")
+        self.assertEqual({r.case: r.status for r in replayed.results if r.case in (first, second)},
+                         {first: OK, second: OK})
+        # the new candidate (a new hash) is the frozen baseline; the failing one is not
+        frozen = state["baseline"]
+        self.assertNotEqual(frozen["id"], failed.id)
+        solver = json.loads((h.run_dir / "opus-author" / frozen["path"]).read_text())["solver"]
+        new_sha = releases.sha256(engine.compose(solver))
+        self.assertNotEqual(new_sha, releases.sha256(engine.compose(failed.solver)))
+        self.assertTrue(any(e["event"] == "blocked" and first in e["why"] for e in state["history"]))
+
+    def test_a_formulation_failure_on_a_restored_case_goes_to_a1(self):
+        h = Harness(self, overrides={"data": {"gate": 0}})
+        name = restored(h.ctx.settings, h.problem, h.tmp / "restored", 1)[0]
+        h.reviews["C1"] = [Review("C1", REVISE, "subject", findings=[Finding(
+            observation=f"{name} [regression]: the model drops the capacity row (R1)", owner="A1", requirement="R1")],
+            feedback={"A1": "restore the capacity constraint"})]
+        state = coordinator.baseline_phase(h.problem, h.ctx)
+        c1 = h.evaluations[0][1]
+        self.assertIn(name, [c.name for c in c1 if c.kind == REGRESSION])  # the restored case ran at C1
+        self.assertIn(("revise", 1), h.order)  # routed to A1 first (the model), then A2 builds from it
+        self.assertEqual(state["formulation"]["version"], 2)
+        self.assertEqual(state["status"], "released")
+
+    def test_resume_adds_no_duplicates_and_discloses_no_sealed_test(self):
+        h = Recorder(self)
+        problem = replace(toy_problem(), slug="wang-like")
+        names = restored(h.base, problem, h.tmp / "restored", 2)
+        rows = registry.regression_cases(h.base, registry.key_of(problem, h.base))
+        local = witnessed(h.tmp / "kit", "local-a", instance(problem, 77))
+        duplicate = witnessed(h.tmp / "kit", "dup-local", dict(reversed(list(json.loads(Path(rows[0].path)
+                                                                                         .read_text()).items()))))
+        h.track_regression = {"opus-author": [local, duplicate]}
+        h.prepared(problem)
+        state = coordinator.baseline_phase(problem, h.ctx("opus-author"))
+        kit_file = h.run_dir / "opus-author" / coordinator.KIT
+        kit = Kit.from_dict(json.loads(kit_file.read_text()))
+        self.assertEqual([c.name for c in kit.regression], ["local-a", "dup-local", names[1]])  # local first, by content
+        self.assertEqual(state["registry_regressions"][-1]["merged"], [names[1]])
+        # resume: a new process for the next phase adds nothing twice
+        state = coordinator.improve_phase(problem, h.ctx("opus-author"))
+        again = Kit.from_dict(json.loads(kit_file.read_text()))
+        self.assertEqual([c.name for c in again.regression][:3], ["local-a", "dup-local", names[1]])
+        regression = [c for c in again.regression if (c.expected or {}).get("disclosed")]
+        self.assertEqual([c.name for c in regression], [names[1]])
+        self.assertEqual(Counter(contents(again.regression)).most_common(1)[0][1], 1)  # no input twice
+        self.assertEqual(state["registry_regressions"][-1]["merged"], [])
+        # no sealed case: stress unchanged, no suite name or sealed input in the kit, no registry input in any suite
+        self.assertEqual([c.name for c in again.stress], [c.name for c in h.kit.stress])
+        store = suites.Store.of(h.base, problem.slug, problem)
+        frozen = store.snapshot()["suites"].values()
+        sealed_names = {row["name"] for s in frozen for row in s["cases"]} | {c.name for c in again.stress}
+        self.assertFalse(sealed_names & {c.name for c in again.regression})
+        registry_inputs = set(contents(rows))
+        self.assertFalse(registry_inputs & {row["exact"] for s in frozen for row in s["cases"]})
+        self.assertTrue(all(not s.get("disclosed") for s in frozen))
+        # a registry input can never be drawn as a scored case
+        drawn = Case("val-regression", rows[1].path, 5, VALIDATION, expected={"feasible": True, "witness_objective": 1.0})
+        with self.assertRaises(suites.EmptySuite):
+            store.freeze(VALIDATION, [drawn], run=f"{problem.slug}/R1/opus-author", track="opus-author", minimum=1)
+        kept, dropped = suites.honest([replace(drawn, expected=dict(drawn.expected, suite_id="v-x"))], store)
+        self.assertEqual(kept, [])
+        self.assertIn("val-regression", dropped)
 
 
 if __name__ == "__main__":
