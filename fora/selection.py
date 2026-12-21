@@ -749,16 +749,76 @@ def _reduced(prof: dict, keep: set[str], policy: Policy) -> dict:
                    "worst": round(min(values), 6) if values else 0.0}
 
 
+def _reduced_plan(plan_: dict, keep: set[str], policy: Policy) -> dict:
+    """The plan restricted to the scored cases in `keep`, its minimum counts and references rechecked exactly as
+    plan() checks them (issue 16): below either minimum, or a kept case without a finite reference, it holds."""
+    refs = plan_.get("references") or {}
+    groups = plan_.get("groups") or {}
+    scored = [n for n in plan_.get("scored") or [] if n in keep]
+    unreferenced = sorted(n for n in scored if not (isinstance(refs.get(n), (int, float)) and not isinstance(
+        refs.get(n), bool) and math.isfinite(float(refs[n]))))
+    scored = [n for n in scored if n not in unreferenced]
+    counts = {g: sum(1 for n in scored if groups.get(n) == g) for g in (ORDINARY, ADVERSARIAL)}
+    hold = []
+    for g, needed in ((ORDINARY, policy.min_ordinary), (ADVERSARIAL, policy.min_adversarial)):
+        if counts[g] < needed:
+            hold.append(f"insufficient independent cases: {counts[g]} {g} validation case(s) with a verified "
+                        f"reference, {needed} required")
+    if not scored and not hold:
+        hold.append("no scored validation case")
+    if unreferenced:
+        hold.append(f"{len(unreferenced)} kept case(s) without a verified reference")
+    return plan_ | {"scored": scored, "counts": counts, "hold": "; ".join(hold) or None,
+                    "references": {n: refs[n] for n in scored}, "groups": {n: groups.get(n) for n in scored}}
+
+
+def _evidence(plan_: dict, incomplete) -> str:
+    """How complete a decision's evidence is: "insufficient" (below a minimum count or without references: the plan
+    holds), "incomplete" (a measurement still missing after the retries) or "complete"."""
+    return "insufficient" if plan_.get("hold") else "incomplete" if incomplete else "complete"
+
+
+def _verdict(decision: dict, name: str) -> tuple[bool, str, str]:
+    """(accepted, verdict, why) of one challenger under a FULL decision (issue 16): accepted only when the decision
+    itself did not hold and its row qualifies (eligibility, every blocker and the acceptance rule)."""
+    row = (decision.get("rows") or {}).get(name) or {}
+    if decision.get("outcome") == HOLD:
+        evidence = decision.get("evidence") or "insufficient"
+        return False, ("hold: insufficient evidence" if evidence == "insufficient" else
+                       "hold: incomplete measurement" if evidence == "incomplete" else "hold"), str(decision.get("why") or "")
+    accepted = bool(row.get("accept"))
+    return accepted, "accepted" if accepted else "not accepted", str(row.get("why") or decision.get("why") or "")
+
+
 def generalization(profiles: dict[str, dict], cases: list[Case], plan_: dict, policy: Policy, *,
                    incumbent: str | None, blockers: dict[str, list[str]] | None = None,
-                   sealed: set[str] = frozenset()) -> dict:
+                   sealed: set[str] = frozenset(), decision: dict | None = None, incomplete: list | None = None,
+                   suspended: str | None = None, incumbent_failures: list[str] | None = None) -> dict:
     """The comparison report of issue 16, for every comparison: per-group scores of every contender; per
     challenger the contribution of each case family to its gain (against the eligible incumbent, else against the
-    fixed references: score 1), the largest contributing family, and the result with that family removed (the
-    same acceptance rule on the remaining cases); repeat variability (noise per group and the score range of each
-    repeated case). A report only: the decision itself is unchanged (the 70/30 weights, the minimum case counts
-    and the zero weight of public, training and regression cases stay the protections). Portal scores are never an
-    input; they stay retrospective."""
+    fixed references: score 1), the largest contributing family, and the result with that family removed; repeat
+    variability (noise per group and the score range of each repeated case). Portal scores are never an input; they
+    stay retrospective.
+
+    The report agrees with the decision (issue 16). "decision" holds the full decision's outcome and how complete its
+    evidence is ("complete", "insufficient": below a minimum count, "incomplete": a measurement missing after the
+    retries). A challenger's "accepted" and "verdict" come from that full decision (evidence completeness,
+    eligibility, every blocker), never from the bare quality rule: a held comparison reports a hold everywhere. The
+    result without the largest family is a decision of its own on the remaining cases: the minimum counts (3
+    ordinary, 2 adversarial by default) and references are rechecked, the blockers and incomplete measurements of the
+    full comparison still apply, and a reduced suite below a minimum reports "insufficient" evidence, never a gain.
+    Score differences ("gain_Q", "contributions", "gain") are descriptive only; promotion is decided by
+    fora.selection.decide alone (the 70/30 weights, the minimum case counts and the zero weight of public,
+    training, regression and disclosed cases stay the protections). `incumbent` is the eligible anchor (None
+    without one); `suspended` names an incumbent removed by its confirmed failures `incumbent_failures` (it never
+    ranks)."""
+    blockers = dict(blockers or {})
+    holder = incumbent or suspended  # the name decide() skips (an anchor, or a suspended incumbent)
+    failed = (list(incumbent_failures or []) or ["a required feasible case"]) if suspended and not incumbent else None
+    if decision is None:
+        decision = decide(profiles, blockers, incumbent=holder, plan_=plan_, policy=policy, incomplete=incomplete,
+                          incumbent_failures=failed, sealed=set(sealed))
+    decision = decision | {"evidence": _evidence(plan_, incomplete)}
     meta = {c.name: c for c in cases}
     family = {n: case_family(meta[n]) for n in plan_.get("scored") or [] if n in meta}
     counts: dict[str, int] = {}
@@ -766,7 +826,10 @@ def generalization(profiles: dict[str, dict], cases: list[Case], plan_: dict, po
         counts[f] = counts.get(f, 0) + 1
     out: dict = {"families": counts, "groups": {}, "repeat_variability": {}, "challengers": {},
                  "baseline": "incumbent" if incumbent in profiles else "fixed references (score 1)",
-                 "portal": "not an input (retrospective reporting only)"}
+                 "portal": "not an input (retrospective reporting only)",
+                 "decision": {"outcome": decision.get("outcome"), "evidence": decision["evidence"],
+                              "why": str(decision.get("why") or "")[:600]},
+                 "promotion": "decided by the full decision alone; gains and contributions are descriptive"}
     labels: dict[str, str] = {}
     seen: dict[str, int] = {}
     for n in plan_.get("scored") or []:  # sealed names never leave: such a case is named by its family and a number
@@ -784,9 +847,18 @@ def generalization(profiles: dict[str, dict], cases: list[Case], plan_: dict, po
                                          "scores": e.get("scores")}
                       for n, e in prof["per_case"].items() if n in repeated and "score" in e}}
     anchor = profiles.get(incumbent) if incumbent in profiles else None
+    hidden = sorted(set(sealed), key=len, reverse=True)
+
+    def shown(text: str) -> str:  # sealed names never leave, whatever text a rule wrote
+        for n in hidden:
+            text = text.replace(n, "a sealed case")
+        return text[:600]
+
+    out["decision"]["why"] = shown(out["decision"]["why"])
     for name, prof in profiles.items():
-        if name == incumbent:
+        if name in (incumbent, holder):
             continue
+        accepted, verdict_, why = _verdict(decision, name)
         applied = prof.get("weights_applied") or {}
         sizes = {g: sum(1 for e in prof["per_case"].values() if e["group"] == g and "score" in e)
                  for g in (ORDINARY, ADVERSARIAL)}
@@ -800,7 +872,8 @@ def generalization(profiles: dict[str, dict], cases: list[Case], plan_: dict, po
             f = family.get(n, e["group"])
             contribution[f] = contribution.get(f, 0.0) + applied.get(e["group"], 0.0) / sizes[e["group"]] * (e["score"] - base)
         gain = round(prof["Q"] - anchor["Q"], 6) if anchor is not None else round(prof["Q"] - 1.0, 6)
-        entry = {"gain_Q": gain, "contributions": {f: round(v, 6) for f, v in sorted(contribution.items())}}
+        entry = {"gain_Q": gain, "contributions": {f: round(v, 6) for f, v in sorted(contribution.items())},
+                 "accepted": accepted, "verdict": verdict_, "why": shown(why)}
         positive = {f: v for f, v in contribution.items() if v > 0}
         if contribution:  # the family that carries most of the gain; without a positive one, the largest effect
             largest = (max(positive, key=lambda f: (positive[f], f)) if positive
@@ -813,16 +886,23 @@ def generalization(profiles: dict[str, dict], cases: list[Case], plan_: dict, po
             without = {"V": mine.get("V"), "A": mine.get("A"), "Q": mine.get("Q"),
                        "cases": {g: sum(1 for e in mine["per_case"].values() if e["group"] == g and "score" in e)
                                  for g in (ORDINARY, ADVERSARIAL)}}
-            if anchor is not None:
+            # the reduced suite decided again (issue 16): minimum counts and references rechecked, the full
+            # comparison's blockers and incomplete measurements still apply, the same incumbent rule
+            reduced_plan = _reduced_plan(plan_, keep, policy)
+            pair = {name: mine} | ({holder: _reduced(profiles[holder], keep, policy)} if holder in profiles else {})
+            again = decide(pair, {name: list(blockers.get(name) or [])}, incumbent=holder, plan_=reduced_plan,
+                           policy=policy, incomplete=incomplete, incumbent_failures=failed if holder != incumbent
+                           else None, sealed=set(sealed)) | {"evidence": _evidence(reduced_plan, incomplete)}
+            kept_accept, _, kept_why = _verdict(again, name)
+            if anchor is not None:  # descriptive only: the score difference on the remaining cases
                 theirs = _reduced(anchor, keep, policy)
-                verdict = judge(mine | {"blockers": list((blockers or {}).get(name) or [])}, theirs, policy, sealed)
-                full = judge(prof | {"blockers": list((blockers or {}).get(name) or [])}, anchor, policy, sealed)
-                without |= {"gain": verdict["gain"], "required": verdict["required"], "accept": verdict["accept"],
-                            "why": verdict["why"]}
-                entry["accepted"] = full["accept"]
-                entry["depends_on_largest_family"] = bool(full["accept"] and not verdict["accept"])
+                described = judge(mine | {"blockers": list(blockers.get(name) or [])}, theirs, policy, sealed)
+                without |= {"gain": described["gain"], "required": described["required"]}
             else:
                 without |= {"gain_Q": round(mine["Q"] - 1.0, 6)}
+            without |= {"accept": kept_accept, "outcome": again.get("outcome"), "evidence": again["evidence"],
+                        "why": shown(kept_why)}
+            entry["depends_on_largest_family"] = bool(accepted and not kept_accept)
             entry["without_largest_family"] = without
         out["challengers"][name] = entry
     return out
@@ -839,7 +919,9 @@ def head_to_head(names: list[str], cases: list[Case], run: Callable, *, incumben
     base = {"plan": plan_, "runs": {}, "observed": {}, "profiles": {}, "blockers": {}, "measurement": {},
             "incumbent_failures": [], "report": None}
     if plan_["hold"]:
-        return decide({}, {}, incumbent=incumbent, plan_=plan_, policy=policy) | base
+        held = decide({}, {}, incumbent=incumbent, plan_=plan_, policy=policy)
+        return held | base | {"report": generalization({}, cases, plan_, policy, incumbent=None, decision=held,
+                                                       sealed=set(sealed))}  # issue 16: insufficient, said so
     rounds = policy.repeats if rounds is None else rounds
     measurement = measure(list(names), cases, plan_["repeat"], run, rounds=rounds if plan_["repeat"] else 0,
                        retries=policy.retries, seeded=seeded, label=label)
@@ -878,7 +960,10 @@ def head_to_head(names: list[str], cases: list[Case], run: Callable, *, incumben
         if a["cause"] == INFRASTRUCTURE:
             infra[a["detail"]] = infra.get(a["detail"], 0) + 1
     report = generalization(profiles, cases, plan_, policy, incumbent=incumbent if incumbent in profiles and not failures
-                            else None, blockers=blockers, sealed=set(sealed))
+                            else None, blockers=blockers, sealed=set(sealed), decision=decision,
+                            incomplete=measurement["incomplete"],  # issue 16: the report agrees with the decision
+                            suspended=incumbent if incumbent in profiles and failures else None,
+                            incumbent_failures=failures)
     return decision | {"plan": plan_, "runs": runs, "observed": observed, "profiles": profiles, "blockers": blockers,
                        "incumbent_failures": failures, "report": report,
                        "measurement": {k: measurement[k] for k in ("order", "retried", "incomplete")}
