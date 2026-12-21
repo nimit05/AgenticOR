@@ -38,6 +38,7 @@ from fora.types import (CHECKER_ERROR, CRASH, HOST_SLEPT, INFEASIBLE, INVALID_JS
                         TIMEOUT, TOO_LARGE, Case, Report, RunResult)
 
 MEMORY_MB = 4096
+MEMORY_POLL_S = 1.0  # how often a capped run's resident memory is sampled (the sandbox's 4 GB is enforced live)
 MAX_SOLUTION_BYTES = 16 * 1024 * 1024  # the competition's 16 MiB answer limit (16,777,216 bytes; the official toolkit's
 #   frontieror.constants.MAX_SOLUTION_BYTES): a larger solution file is a measured failure (TOO_LARGE), never checked
 PROGRESS_MARK = "FORA_PROGRESS"  # optional solver progress line: "FORA_PROGRESS feasible <seconds> [<objective>]"
@@ -210,6 +211,21 @@ def _limits() -> None:  # runs in the child before exec: the sandbox's memory an
         pass
 
 
+def _group_rss_mb(pgid: int) -> float | None:
+    """Resident memory of every process in the group, MB (None when ps cannot tell). RLIMIT_AS is not enforced on
+    macOS, so a capped run is sampled instead: the official sandbox kills a container past 4 GB."""
+    try:
+        out = subprocess.run(["ps", "-ax", "-o", "pgid=,rss="], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    total, group = 0, str(pgid)
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0] == group and parts[1].isdigit():
+            total += int(parts[1])  # KiB on macOS and Linux
+    return total / 1024
+
+
 def _peak_mb(rusage) -> float:
     # ru_maxrss is bytes on macOS, KiB on Linux
     return rusage.ru_maxrss / (1024 * 1024) if sys.platform == "darwin" else rusage.ru_maxrss / 1024
@@ -263,10 +279,15 @@ def _wall() -> float:  # the wall clock, separate so tests can simulate a suspen
     return time.time()
 
 
-def run_process(command: list[str], *, cwd: Path, env: dict, limit: float, log: Path) -> dict:
+def run_process(command: list[str], *, cwd: Path, env: dict, limit: float, log: Path,
+                memory_mb: float | None = None) -> dict:
     """Run until exit or `limit` seconds (then kill the process group). Returns code, signal, seconds
-    (monotonic), timed_out, peak_mb and slept (wall-clock minus monotonic seconds: > 0 when the host was
-    suspended during the run)."""
+    (monotonic), timed_out, peak_mb, slept (wall-clock minus monotonic seconds: > 0 when the host was
+    suspended during the run) and memory_killed.
+    `memory_mb`: the group's resident memory is sampled every MEMORY_POLL_S and the group is killed past it
+    (peak_mb then reports the sampled peak). Solver runs and framework helpers pass MEMORY_MB: on macOS nothing
+    else stops a program that grows past the sandbox's 4 GB, and one such run can exhaust the host
+    (22 December 2026: both paired runs were killed when the machine ran out of memory)."""
     with log.open("wb") as out:
         start, wall = time.monotonic(), _wall()
         process = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=out,
@@ -282,10 +303,30 @@ def run_process(command: list[str], *, cwd: Path, env: dict, limit: float, log: 
 
         timer = threading.Timer(limit, kill)
         timer.start()
+        ended, over, sampled = threading.Event(), threading.Event(), [0.0]
+
+        def watch():
+            while not ended.wait(MEMORY_POLL_S):
+                mb = _group_rss_mb(process.pid)
+                if mb is None:
+                    continue
+                sampled[0] = max(sampled[0], mb)
+                if mb > memory_mb:
+                    over.set()
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError):
+                        pass
+                    return
+
+        watcher = threading.Thread(target=watch, daemon=True) if memory_mb else None
+        if watcher:
+            watcher.start()
         try:
             _, status, rusage = os.wait4(process.pid, 0)
         finally:
             timer.cancel()
+            ended.set()
             process.returncode = 0  # reaped by wait4; keep Popen from waiting again
         seconds = time.monotonic() - start
         slept = max(0.0, (_wall() - wall) - seconds)
@@ -294,8 +335,11 @@ def run_process(command: list[str], *, cwd: Path, env: dict, limit: float, log: 
         except (ProcessLookupError, PermissionError):
             pass
     code = os.waitstatus_to_exitcode(status)
+    if watcher:
+        watcher.join(timeout=10)
     return {"code": code if code >= 0 else None, "signal": -code if code < 0 else None, "seconds": seconds,
-            "timed_out": timed_out.is_set() or seconds >= limit, "peak_mb": _peak_mb(rusage), "slept": slept}
+            "timed_out": (timed_out.is_set() or seconds >= limit) and not over.is_set(),
+            "peak_mb": max(_peak_mb(rusage), sampled[0]), "slept": slept, "memory_killed": over.is_set()}
 
 
 def candidate_env(python: str, slug: str, limit: int, home: Path) -> dict:
@@ -384,7 +428,7 @@ def _attempt(program: Path, case: Case, *, slug: str, python: str, checker: str 
         command = [python, "solve.py", "--problem", slug, "--instance", str(Path(case.path).resolve()),
                    "--output", str(output), "--time-limit", str(case.time_limit)]
         run = run_process(command, cwd=algorithm, env=candidate_env(python, slug, case.time_limit, home),
-                          limit=case.time_limit, log=log)
+                          limit=case.time_limit, log=log, memory_mb=MEMORY_MB)
         tail = _tail(log)
         kept = None
         if keep is not None:
@@ -452,5 +496,6 @@ def run_helper(python: str, script: Path, args: list[str], *, timeout: float, cw
         root = Path(scratch)
         log = root / "log.txt"
         env = candidate_env(python, "helper", int(timeout), root)
-        run = run_process([python, str(script), *map(str, args)], cwd=cwd or root, env=env, limit=timeout, log=log)
+        run = run_process([python, str(script), *map(str, args)], cwd=cwd or root, env=env, limit=timeout, log=log,
+                          memory_mb=MEMORY_MB)
         return run | {"output": _tail(log)}
