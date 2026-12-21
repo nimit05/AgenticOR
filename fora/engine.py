@@ -73,6 +73,28 @@ DEFAULT_HOOKS = '''def separate(instance, point, round_index):
 
 '''
 
+# Issue 15: an admitted A4 module ends with the framework's line `_FORA_ADMITTED_FAMILIES = (<family>, ...)`
+# (fora.agents.a4_research.restrict, at admission). compose() then appends FAMILY_GUARD after the module: separate()
+# returns only the cuts tagged with one of those families, so a cut of any other family never reaches the solver's
+# model, also on instances the validator never saw. A module without that line is composed as before.
+ADMITTED_FAMILIES = "_FORA_ADMITTED_FAMILIES"
+FAMILY_GUARD = f'''
+
+def _fora_admitted_only(module_separate, families):
+    families = frozenset(families)
+
+    def separate(instance, point, round_index):
+        """Issue 15: only cuts of the module's admitted families reach the model; every other cut is dropped."""
+        cuts = module_separate(instance, point, round_index)
+        return [cut for cut in (cuts or []) if isinstance(cut, (tuple, list)) and len(cut) == 4
+                and isinstance(cut[3], str) and cut[3] in families]
+
+    return separate
+
+
+separate = _fora_admitted_only(separate, {ADMITTED_FAMILIES})
+'''
+
 # The fixed command-line wrapper, the same for every problem: official sandbox invocation
 #   python solve.py --problem <slug> --instance <path> --output <path> --time-limit <seconds>
 # Its names are local to one function: a loader that bound module globals (it once looped `for _name in ...`)
@@ -135,7 +157,7 @@ MAIN_GUARD = 'if __name__ == "__main__":'
 
 
 def compose(solver: str, strengthening: str | None = None, *, seed: int | None = None, loader: str = "current") -> str:
-    """The exact solve.py: default hooks, solver body, optional A4 module, fixed loader.
+    """The exact solve.py: default hooks, solver body, optional A4 module (then FAMILY_GUARD when admitted), loader.
 
     `seed` (evaluation only, never released): for a solver whose solve() takes a `seed` parameter, the
     loader passes seed=<seed>, so repeated runs can differ by seed (fora.selection's variability reruns).
@@ -143,6 +165,8 @@ def compose(solver: str, strengthening: str | None = None, *, seed: int | None =
     parts = [DEFAULT_HOOKS, solver.rstrip(), "\n"]
     if strengthening:
         parts += ["\n\n", strengthening.rstrip(), "\n"]
+        if f"\n{ADMITTED_FAMILIES} = " in "\n" + strengthening:  # an admitted module (issue 15): restrict its cuts
+            parts.append(FAMILY_GUARD)
     return seeded("".join(parts) + LOADERS[loader], seed)
 
 

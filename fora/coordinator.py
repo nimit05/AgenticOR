@@ -177,13 +177,12 @@ def parse_sets(items: list[str] | None, toml_path: Path | None = None) -> dict:
 
 def _proof_of(review: Review, record: str) -> dict:
     """A C4 review of an A4 family's general proof: accepted only on PASS with the proof's assumptions checked (A5's
-    verdict "sound", "covered" true, no gaps, when the review carries its verdict)."""
+    structured verdict "sound", "covered" true, no gaps). Issue 15: a PASS without that verdict is not a proof."""
     verdict = (review.evidence or {}).get("verdict") if isinstance(review.evidence, dict) else None
     verdict = verdict if isinstance(verdict, dict) else {}
-    checked = not verdict or (verdict.get("verdict") == "sound" and verdict.get("covered") is True
-                              and not verdict.get("gaps"))
+    checked = verdict.get("verdict") == "sound" and verdict.get("covered") is True and not verdict.get("gaps")
     return {"kind": "general proof (reviewed)", "review": record, "decision": review.decision,
-            "accepted": review.decision == PASS and checked,
+            "accepted": review.decision == PASS and checked, "verdict": verdict.get("verdict"),
             "assumptions": list(verdict.get("assumptions") or []) or list(review.untested or []),
             "covered": verdict.get("covered") if verdict else None, "gaps": list(verdict.get("gaps") or [])}
 
@@ -2891,7 +2890,9 @@ class _Run:
         """Check A4's modules (best first) with the fixed validator on small cases (every cut generated there is
         certified), then A5 reviews the general proof of every family that was not refuted (C4). Only a module whose
         every family is "proved" enters the comparison (issue 15): the validator's sample checks and per-instance
-        certificates are recorded as evidence apart from the proof and never approve a family on their own."""
+        certificates are recorded as evidence apart from the proof and never approve a family on their own. A module
+        with an undeclared, refuted or incompletely checked family is rejected without review; an admitted one is
+        restricted to its families (a4.restrict: engine.compose drops any other cut at run time)."""
         small = [self.p.public[0], *self.kit.tiny]
         small_known = {k: v for k, v in known.items() if k in {c.name for c in small}}
         for index, module in enumerate(modules):
@@ -2903,7 +2904,11 @@ class _Run:
                 self.event("A4", "certify failed", why=f"{type(error).__name__}: {str(error)[:300]}")
                 continue
             statuses = {f: module.admission.get(f, {}).get("status", "open") for f in module.families}
-            if "refuted" not in statuses.values():
+            # Issue 15: a family the validator saw that the module did not declare (refuted or not), a refuted family
+            # and an incompletely checked one each reject the module before any review.
+            undeclared = {f: f"undeclared, {row.get('status', 'open')}" for f, row in module.admission.items()
+                          if f not in module.families}
+            if not undeclared and not {"refuted", "incomplete"} & set(statuses.values()):
                 for family, status in statuses.items():
                     if status == "proved":
                         continue
@@ -2917,6 +2922,8 @@ class _Run:
                     module.admission[family] = {**row, "status": "proved" if proof["accepted"] else "open",
                                                 "proof": proof, "review": self.last_record}
             statuses = {f: module.admission.get(f, {}).get("status", "open") for f in module.families}
+            if module.admitted():  # issue 15: at run time only the admitted families' cuts reach the model
+                module = replace(module, code=a4.restrict(module.code, module.families))
             self.ctx.save(f"{folder}/module-{index + 1}.json", module.to_dict())
             if module.admitted():
                 self.event("A4", "admitted", why=f"module {index + 1}: {statuses}")
@@ -2924,10 +2931,10 @@ class _Run:
                     self.remember("mathematics", {"family": family, "argument": module.arguments.get(family, ""),
                                                   "status": statuses[family], "conjecture": False})
                 return module
-            hypothesis = {"module": f"{folder}/module-{index + 1}.json", "families": statuses,
+            hypothesis = {"module": f"{folder}/module-{index + 1}.json", "families": statuses | undeclared,
                           "why": "not every family certified or proved; kept outside the verified solver"}
             self.st["hypotheses"].append(hypothesis)
-            self.event("A4", "excluded", why=f"module {index + 1}: {statuses}")
+            self.event("A4", "excluded", why=f"module {index + 1}: {statuses | undeclared}")
             for family in module.families:
                 self.remember("mathematics", {"family": family, "argument": module.arguments.get(family, ""),
                                               "status": statuses[family], "conjecture": True,

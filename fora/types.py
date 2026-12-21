@@ -363,19 +363,31 @@ class Kit:
 # ------------------------------------------------------------------------------------------- A4 output
 
 
+def _proved(row) -> bool:
+    """An admission row approved by a reviewed general proof (fora.coordinator._proof_of; issue 15)."""
+    proof = row.get("proof") if isinstance(row, dict) else None
+    return (isinstance(proof, dict) and row.get("status") == "proved" and proof.get("accepted") is True
+            and proof.get("verdict") == "sound" and proof.get("covered") is True and not proof.get("gaps"))
+
+
 @dataclass
 class Strengthening:
     code: str  # module defining separate(instance, point, round_index) -> list of cuts
     families: list[str]
     arguments: dict[str, str]  # family -> A4's validity argument
     metrics: dict = field(default_factory=dict)  # search fitness and proxy measures
-    admission: dict = field(default_factory=dict)  # family -> {"status": "refuted"|"open"|"proved", "checks",
-    #                                                "certificates", "proof", ...}
+    admission: dict = field(default_factory=dict)  # family -> {"status": "refuted"|"incomplete"|"open"|"proved",
+    #                                                "checks", "certificates", "proof", "undeclared", ...}
 
     def admitted(self) -> bool:
         """Every family is "proved": A5 accepted a general proof whose assumptions hold here (C4). Validator checks and
-        per-instance certificates are evidence about the cuts they saw, never an approval (issue 15)."""
-        return bool(self.families) and all(self.admission.get(f, {}).get("status") == "proved" for f in self.families)
+        per-instance certificates are evidence about the cuts they saw, never an approval (issue 15). Also issue 15: a
+        family in the admission record that the module did not declare (refuted or not) rejects the module, and a
+        "proved" row counts only with its reviewed proof: accepted, A5's explicit verdict "sound", its assumptions
+        covered and no gaps (a PASS without that verdict is not a proof)."""
+        if not self.families or any(f not in self.families for f in self.admission):
+            return False
+        return all(_proved(self.admission.get(f)) for f in self.families)
 
     def to_dict(self) -> dict:
         return asdict(self)

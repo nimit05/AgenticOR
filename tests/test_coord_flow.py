@@ -691,6 +691,8 @@ class ImproveTests(unittest.TestCase):
         h.evolved = [self.h_candidate()]
         h.modules = [Strengthening(code="# TAG:cuts\ndef separate(instance, point, round_index):\n    return []\n",
                                    families=["cover"], arguments={"cover": "standard cover argument"})]
+        h.reviews["V"] = [Review("C4", PASS, "family cover", evidence={"verdict": {  # issue 15: a bare PASS is no proof
+            "verdict": "sound", "covered": True, "assumptions": ["0/1 variables"], "gaps": []}})]
         h.incompatible = {"A3"}
         h.outcome = self.better("m1b1+cuts", value=11.0)
         state = coordinator.improve_phase(h.problem, h.ctx)

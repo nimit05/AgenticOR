@@ -155,6 +155,15 @@ An **A4 strengthening module** defines only `separate(instance, point, round_ind
 helpers), with its evolvable logic inside EVOLVE-BLOCKs, and is appended after the solver by
 `engine.compose(solver, strengthening)`.
 
+**Family tags (issue 15).** Every cut's `family` must be one of the families the module declared. The fixed validator
+reports every family it sees; a module whose cuts on the checked instances carry an undeclared family, or whose
+family is refuted or not completely checked, is rejected before C4, and only a family with A5's reviewed proof
+(verdict "sound", assumptions covered, no gaps) is admitted. At run time the admitted module is restricted to its
+admitted families: at admission the framework appends `_FORA_ADMITTED_FAMILIES = ("<family>", ...)` to the module
+(`a4_research.restrict`; A4 never writes it), and `engine.compose` then appends a fixed guard (`engine.FAMILY_GUARD`)
+that wraps `separate`: a cut that is not a 4-tuple/list with a `str` family among the admitted ones is dropped before
+the solver sees it. Solvers keep calling `separate(instance, point, r)` unchanged.
+
 ## Feasibility failures and repair (improvements 6 and 14)
 
 - **Failure classes** (`fora.feasibility.classify`): `empty` (empty or near-empty decisions, fewer than 5% of
