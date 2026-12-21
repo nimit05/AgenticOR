@@ -10,9 +10,11 @@ one winner (fora.coordinator._Run.release).
 
 1. Freeze at run start (prepare; fora.run --paired at launch): the evaluation protocol (protocol.json, read-only: the
    resolved selection weights, thresholds, minimum case counts, repeat schedule and retries, the suite minimums and
-   draw knobs, the reviewer and audit settings, the resource limits, the problem's specification and the code
-   revision, with its digest, fora.config.protocol_digest; finalize uses it, or holds with a difference report when
-   the code or the problem changed), the experiment (the pinned model pair, fora.toml [paired]: Opus authors track
+   draw knobs, the reviewer and audit settings, the resource limits, the problem's registry key (specification,
+   checker, environment) and the code revision, with its digest, fora.config.protocol_digest, also in budget.json;
+   finalize authenticates it against that launch record (load_protocol: a lost, malformed or rewritten protocol
+   holds, issue 14) and uses it, or holds with a difference report when the code or the problem's key changed), the
+   experiment (the pinned model pair, fora.toml [paired]: Opus authors track
    opus-author and is A5 of gpt-author; one GPT model, pinned, authors gpt-author and is A5 of opus-author; no fallback
    list), the problem's ONE declared budget (budget.json), and the registry's eligible incumbent (pin.json): its exact
    bytes copied read-only to pinned/solve.py with their SHA-256 and the registry token; its recovery (the recorded
@@ -198,20 +200,26 @@ def pin_incumbent(settings, problem, run_dir: Path, *, python: str, log=print, q
 # ------------------------------------------------------------------------------------------- protocol
 
 
+PROTOCOL_VERSION = 2  # 2: the problem section binds the whole registry key (specification, checker, environment)
+PROTOCOL_VERSIONS = (PROTOCOL_VERSION,)  # the versions finalize can authenticate (issue 14); any other holds
+
+
 def resolved_protocol(settings, problem, *, code: dict | None = None) -> dict:
     """The evaluation protocol a paired run is judged by (issue 14), resolved from the settings with every default
     filled in: the selection policy (weights, thresholds, minimum case counts, repeat schedule, retries, screen), the
     suite minimums and the knobs of fresh draws, the reviewer and audit settings, the resource limits, the release
-    settings, the problem's specification and the code revision (fora.config.code_revision)."""
+    settings, the problem's registry key (specification, checker and environment digests, fora.registry.key_of) and
+    the code revision (fora.config.code_revision)."""
     from dataclasses import asdict
 
+    key = registry.key_of(problem, settings)
     policy = selection.Policy.from_settings(settings)
     data = settings.data or {}
     found = data.get("suites") or {}
     cfg, tcfg = settings.paired, settings.tracks
     experiment = config.paired_experiment(cfg)
     return {
-        "version": 1,
+        "version": PROTOCOL_VERSION,
         "selection": asdict(policy),
         "suites": {"validation_min": int(found.get("validation_min", suites.MINIMUM[VALIDATION])),
                    "adversarial_min": int(found.get("adversarial_min", suites.MINIMUM[ADV_VALIDATION])),
@@ -231,7 +239,8 @@ def resolved_protocol(settings, problem, *, code: dict | None = None) -> dict:
                    "host_sleep_s": engine.HOST_SLEEP_S, "host_sleep_reruns": engine.HOST_SLEEP_RERUNS},
         "release": {"post_check": str(selection.section(settings, "release").get("post_check", "public")),
                     "fallback_reserve_minutes": float(selection.section(settings, "fallback").get("reserve_minutes", 10))},
-        "problem": {"slug": problem.slug, "specification": registry.spec_digest(problem)},
+        "problem": {"slug": problem.slug, "specification": key["spec"], "checker": key["checker"],
+                    "environment": key["env"], "key_id": registry.key_id(key)},
         "code": dict(code) if code is not None else config.code_revision(),
     }
 
@@ -269,25 +278,71 @@ def freeze_protocol(settings, problem, run_dir: Path, *, sets: list[str] | None 
     return protocol
 
 
-def apply_protocol(saved: dict | None, overrides: dict, problem, root) -> tuple[dict, dict]:
+def load_protocol(run_dir: Path, budget: dict) -> tuple[dict | None, list[str]]:
+    """The protocol frozen at launch, authenticated against the launch record (issue 14): (saved, problems), problems
+    non-empty -> finalize holds before anything opens. When budget.json (read first) records a protocol digest,
+    protocol.json must be readable, a JSON object of a version this code reads (PROTOCOL_VERSIONS), and its
+    recomputed digest must equal both its own recorded digest and the launch record's. (None, []) only for a run
+    demonstrably prepared before freezing existed: no digest in its launch record and no protocol file."""
+    path = Path(run_dir) / PROTOCOL
+    launch = budget.get("protocol_digest")
+    if not launch:
+        if path.exists():
+            return None, [f"{PROTOCOL} exists but the launch record (budget.json) names no protocol digest: it cannot "
+                          "be authenticated"]
+        return None, []
+    if not path.is_file():
+        return None, [f"{PROTOCOL} is missing although the launch record names protocol {str(launch)[:12]}"]
+    try:
+        saved = json.loads(path.read_text())
+    except (OSError, ValueError) as error:
+        return None, [f"{PROTOCOL} is unreadable or malformed ({type(error).__name__})"]
+    if not isinstance(saved, dict):
+        return None, [f"{PROTOCOL} is malformed (a JSON {type(saved).__name__}, not an object)"]
+    problems = []
+    if saved.get("version") not in PROTOCOL_VERSIONS:
+        problems.append(f"{PROTOCOL} has version {saved.get('version')!r}; this code authenticates "
+                        f"{list(PROTOCOL_VERSIONS)} only")
+    recomputed = config.protocol_digest(saved)
+    if saved.get("digest") != recomputed:
+        problems.append(f"{PROTOCOL} changed after it was frozen: its recorded digest {str(saved.get('digest'))[:12]} "
+                        f"does not match its content ({recomputed[:12]})")
+    if recomputed != launch:
+        problems.append(f"{PROTOCOL} is not the protocol frozen at launch: its content digest {recomputed[:12]} differs "
+                        f"from the launch record's {str(launch)[:12]}")
+    return saved, problems
+
+
+def apply_protocol(saved: dict | None, overrides: dict, problem, root, *,
+                   integrity: list[str] | None = None) -> tuple[dict, dict]:
     """(overrides, report) for finalize: the saved protocol's settings laid over `overrides` (the finalize process's
     own --set items), and the difference report: every field changed since launch ("differences", reproduced from
     the saved protocol), and what the saved protocol cannot restore ("unrestorable": the code revision, the problem's
-    specification or limits, a setting no override reaches): then "held"."""
+    registry key (specification, checker, environment) or limits, a setting no override reaches): then "held".
+    `integrity` (load_protocol's problems: a protocol the launch recorded is missing, malformed, of an unknown version
+    or rewritten) holds too, with nothing applied (issue 14)."""
     from fora import tracks
 
     code = config.code_revision()
     now = resolved_protocol(tracks._load(overrides, None, root), problem, code=code)
+    if integrity:
+        return overrides, {"frozen": True, "held": True, "integrity": list(integrity),
+                           "digest": (saved or {}).get("digest"), "digest_now": config.protocol_digest(now),
+                           "differences": config.protocol_differences(saved, now) if saved else [],
+                           "applied": "nothing: the protocol frozen at launch cannot be authenticated",
+                           "unrestorable": [], "code": {"launch": (saved or {}).get("code"), "now": code}}
     if not saved:
-        return overrides, {"frozen": False, "held": False, "digest_now": config.protocol_digest(now),
-                           "why": "no protocol.json (a run prepared before protocol freezing): the current settings apply"}
+        return overrides, {"frozen": False, "held": False, "integrity": [], "digest_now": config.protocol_digest(now),
+                           "why": "no protocol digest in the launch record and no protocol.json (a run prepared before "
+                                  "protocol freezing): the current settings apply"}
     merged = {section: dict(values) for section, values in overrides.items()}
     for section, values in protocol_overrides(saved).items():
         merged[section] = {**merged.get(section, {}), **values}
     effective = resolved_protocol(tracks._load(merged, None, root), problem, code=code)
     changed = config.protocol_differences(saved, now)
     left = config.protocol_differences(saved, effective)
-    return merged, {"frozen": True, "digest": saved.get("digest"), "digest_now": config.protocol_digest(now),
+    return merged, {"frozen": True, "integrity": [], "digest": saved.get("digest"),
+                    "digest_now": config.protocol_digest(now),
                     "digest_used": config.protocol_digest(effective), "differences": changed,
                     "applied": "saved protocol" if changed else "unchanged", "unrestorable": left, "held": bool(left),
                     "code": {"launch": saved.get("code"), "now": code}}
@@ -869,10 +924,17 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
     overrides.setdefault("tracks", {})["cross_reviewer"] = "opposite"
     if budget.get("hold"):  # issue 13: the budget held at dispatch: no track started, nothing is opened or compared
         return held_budget(problem, run_dir, pin, budget, overrides=overrides, python=python, log=log, root=root)
-    # Issue 14: the protocol saved at launch, never the settings as they are now (or a hold with the difference report)
-    overrides, protocol = apply_protocol(_read(run_dir / PROTOCOL, None), overrides, problem, root)
+    # Issue 14: the protocol saved at launch, authenticated against the launch record, never the settings as they are
+    # now (or a hold with the difference report); the specification, checker and environment are those of launch.
+    saved, integrity = load_protocol(run_dir, budget)
+    overrides, protocol = apply_protocol(saved, overrides, problem, root, integrity=integrity)
     base = tracks._load(overrides, None, root)
     names = track_names(base)
+    launch_key, key_now = pin.get("key_id"), registry.key_id(registry.key_of(problem, base))
+    if launch_key and launch_key != key_now:  # the pin's registry key: the same key throughout, legacy runs included
+        protocol["held"] = True
+        protocol["integrity"] = [*(protocol.get("integrity") or []), f"the registry key changed since launch "
+                                 f"({launch_key} -> {key_now}): the specification, checker or environment differs"]
     folder = run_dir / FINAL
     folder.mkdir(parents=True, exist_ok=True)
     if (folder / RECORD).is_file():  # a repeated finalize keeps the earlier record
@@ -895,9 +957,11 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
     def save() -> None:
         (folder / RECORD).write_text(json.dumps(record, indent=2, default=str))
 
-    if protocol.get("held"):  # the code or the problem changed since launch: nothing is opened, nothing is decided
-        report = "; ".join(f"{d['path']}: {str(d['launch'])[:80]} -> {str(d['now'])[:80]}"
-                           for d in protocol["unrestorable"][:12])
+    if protocol.get("held"):  # the protocol is lost or rewritten, or the code or the problem's key changed since launch:
+        #                       nothing is opened, nothing is decided (issue 14)
+        report = "; ".join([*(protocol.get("integrity") or []),
+                            *(f"{d['path']}: {str(d['launch'])[:80]} -> {str(d['now'])[:80]}"
+                              for d in (protocol.get("unrestorable") or [])[:12])])
         why = f"hold: the evaluation protocol frozen at launch cannot be reproduced ({report})"
         record["outcome"] = {"outcome": selection.HOLD, "winner": None, "ranking": [], "why": why, "suspend": None}
         record["decision"] = {"released": None, "outcome": selection.HOLD, "kept": None, "why": why}
