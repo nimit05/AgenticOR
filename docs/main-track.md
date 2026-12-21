@@ -56,6 +56,12 @@ The harness parses the published Python checker without executing it. It supplie
 
 All generated programs run with the starter's Docker restrictions. The published checker remains authoritative. Independent checks provide a second opinion. The synthetic examples do not guarantee coverage of every constraint or private instance. A new round needs fresh inputs and solver generation.
 
+### How partial designs inform repairs
+
+When no candidate passes training, the controller remembers the design that reached the furthest stage and passed the most checks there. If two approaches fail on the same input at that stage, the next proposal can build on this partial design. The prompt asks for an independent fallback with its own time allowance and one shared feasibility check. The controller records the reference hash in the schedule. A failed proposal cannot enter selection. Its replacement must pass every check from the beginning.
+
+This idea comes from reviewing revision 3's use of a shared verified solution across several search methods. The workflow does not load historical solver code for this repair. It uses only proposals from the current search. Problem-specific stress fixtures remain separate from the solver design instructions.
+
 ### Why tied approaches reach selection
 
 In the 20 December Crew benchmark, five candidates had identical objective values on all four original training cases. The runtime tie-break kept three candidates from only two of the four approaches. All three tied again on both selection repeats. The fastest finalist then crashed on two regression inputs.

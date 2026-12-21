@@ -546,7 +546,10 @@ def search(
                 parent=parent,
                 training=training,
             )
-        parent_hash = parent["id"] if parent else None
+        reference = study.repair_reference() if study and not population else None
+        parent_hash = (
+            parent["id"] if parent else (reference["id"] if reference else None)
+        )
         for repair in range(settings["repairs"] + 1):
             index = attempts
             attempts += 1
@@ -562,7 +565,9 @@ def search(
             }
             if study:
                 event["family"] = family
-                event["phase"] = "improve" if parent else "explore"
+                event["phase"] = (
+                    "improve" if parent else ("repair" if reference else "explore")
+                )
             try:
                 reply = study.ask(prompt) if study else request_proposal(model, prompt)
             except ModelUnavailable as error:
@@ -603,7 +608,7 @@ def search(
                 if study:
                     if isinstance(error, TrainingFailure):
                         event["training_failures"] = study.remember_failures(
-                            error.failures, stage, family
+                            error.failures, stage, family, code, splits[stage]
                         )
                         prompt += "\nFailed checks by stage: " + json.dumps(
                             event["training_failures"]

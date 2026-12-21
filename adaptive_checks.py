@@ -974,6 +974,15 @@ class AdaptiveTests(unittest.TestCase):
         self.assertIn("synthetic-train-stress", repair)
         self.assertIn("synthetic-train-random", repair)
         last = self.ask.call_args.args[1]
+        self.assertIn(FIRST, last)
+        self.assertNotIn(FIRST, self.ask.call_args_list[5].args[1])
+        self.assertIn('"passed": 4', last)
+        (schedule,) = self.root.rglob("schedule.json")
+        steps = json.loads(schedule.read_bytes())
+        self.assertEqual(steps[-1]["action"], "repair")
+        self.assertEqual(steps[-1]["parent"], harness.digest(FIRST.encode()))
+        shortlist = json.loads(schedule.with_name("shortlist.json").read_bytes())
+        self.assertEqual(shortlist["candidates"], [harness.digest(BEST.encode())])
         self.assertIn("Feasibility only", last)
         self.assertNotIn("PRIVATE-LOG", last)
         self.assertNotIn("synthetic-blind", last)
@@ -985,6 +994,26 @@ class AdaptiveTests(unittest.TestCase):
         self.assertTrue(
             all(r["families"] == [0, 1] and r["count"] == 4 for r in records)
         )
+
+    def test_repair_keeps_stronger_partial_design_only_on_shared_failures(self):
+        study = adaptive.Study(self.p, self.image, self.root, BUDGET, self.ask)
+        cases = [replace(self.p.instances[0], name=name) for name in ("a", "b", "c")]
+        study.train_sizes = {c.name: 1 for c in cases}
+
+        def record(family, code, names):
+            failures = [
+                InstanceResult(name, "timeout", "", 10, 10, None) for name in names
+            ]
+            study.remember_failures(failures, "construction", family, code, cases)
+
+        record(0, "zero", "abc")
+        self.assertIsNone(study.repair_seed)
+        study.training_failures.clear()
+        record(0, "weaker", "ab")
+        record(1, "stronger", "c")
+        self.assertIsNone(study.repair_reference())
+        record(2, "latest", "ac")
+        self.assertEqual(study.repair_reference()["code"], "stronger")
 
     def test_docker_failure_blocks_repair_across_entire_batch(self):
         def fail(algorithm, problem, instance, keep):

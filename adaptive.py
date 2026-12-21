@@ -47,8 +47,10 @@ solution dict, and a top-level is_feasible(instance, solution) that checks all h
 constraints and recomputes the objective. solve must call both directly. Establish
 and validate an incumbent early, before optional optimization. At budgets of 10
 seconds or less return the checked construction without optional optimization.
-Reserve time for checking and serialization. Use an independent construction if the
-first fails. Keep the verified incumbent unmodified during optimization and return
+Set a shared deadline and reserve time for an independent fallback before the
+first attempt. Pass every candidate through the same check against the original
+constraints, including after any reductions. Reserve time for serialization.
+Keep the verified incumbent unmodified during optimization and return
 it on timeout, unsuccessful improvement or optimizer errors. Never return an
 unchecked partial assignment. Do not assume the public examples bound the scale.
 The harness tests construct_feasible directly in a fresh process before testing
@@ -122,7 +124,7 @@ class ModelUnavailable(Rejected):
         self.retry = retry
 
 
-def scale_notes(problem):
+def collection_sizes(cases):
     """Summarize collection sizes, without including data rows or decision values."""
     sizes = {}
 
@@ -141,12 +143,17 @@ def scale_notes(problem):
         else:
             collect(next(iter(value.values())), path + "[*]", depth + 1)
 
-    for case in problem.instances:
+    for case in cases:
         collect(json.loads(case.path.read_bytes()), "input", 0)
     largest = sorted(sizes.items(), key=lambda item: -item[1])[:32]
+    return dict(largest)
+
+
+def scale_notes(problem):
+    largest = collection_sizes(problem.instances)
     return f"""
 Approximate public collection sizes (maximum per field, sampling the first nested
-row). These are scale indicators, not bounds or fixed sizes: {json.dumps(dict(largest))}.
+row). These are scale indicators, not bounds or fixed sizes: {json.dumps(largest)}.
 Plan for larger unseen dimensions and the product of nested dimensions. The final
 serialized solution must fit in {MAX_SOLUTION_BYTES} bytes, including JSON keys
 and whitespace. Estimate its size. Use sparse output when the contract permits
@@ -335,10 +342,40 @@ class Study:
     calls: int = 0
     recovery: str | None = None
     training_failures: dict = field(default_factory=dict)
+    repair_seed: dict | None = None
 
-    def remember_failures(self, failures, stage, family):
-        """Only store bounded categories and dimensions from development inputs."""
+    def repair_reference(self):
+        """Share a partial design only when independent methods hit the same input."""
+        if not self.repair_seed:
+            return None
+        for case in self.repair_seed["failed"]:
+            families = set()
+            for pattern in self.training_failures.values():
+                if (
+                    pattern["case"] == case
+                    and pattern["stage"] == self.repair_seed["stage"]
+                ):
+                    families.update(pattern["families"])
+            if len(families) >= 2:
+                return self.repair_seed
+        return None
+
+    def remember_failures(self, failures, stage, family, code, cases):
+        """Keep one repair reference in memory and persist only training summaries."""
         evidence = []
+        failed = {r.instance for r in failures}
+        passed = [c.name for c in cases if c.name not in failed]
+        rank_key = (stage == "train", len(passed))
+        if passed and (not self.repair_seed or rank_key > self.repair_seed["rank"]):
+            self.repair_seed = {
+                "id": digest(code.encode()),
+                "code": code,
+                "rank": rank_key,
+                "stage": stage,
+                "failed": sorted(failed),
+                "passed": len(passed),
+            }
+        by_name = {c.name: c for c in cases}
         for result in failures:
             name = result.instance
             reason = diagnosis(
@@ -350,6 +387,7 @@ class Study:
                 "diagnosis": reason,
                 "limit": result.time_limit_s,
                 "entries": self.train_sizes[name],
+                "collection_sizes": collection_sizes([by_name[name]]),
             }
             evidence.append(row)
             key = (stage, name, reason)
@@ -420,10 +458,8 @@ class Study:
                 )
 
     def prepare(self, spec, seed):
-        self.structure = probes.structural_guidance(self.problem)
         self.failed_sources = set()
         prior_inputs = set()
-        spec += self.structure
         if self.recovery:
             for previous in self.folder.parent.glob("[0-9]*"):
                 if previous == self.folder:
@@ -508,22 +544,41 @@ class Study:
             + "\nUse this approach: "
             + json.dumps(approaches[family])
         )
-        goal += FEASIBILITY + self.structure + self.failure_guidance()
-        if not training and any(
-            row["stage"] == "construction" and len(row["families"]) >= 2
-            for row in self.training_failures.values()
+        goal += FEASIBILITY + self.failure_guidance()
+        reference = self.repair_reference() if not training else None
+        if reference or (
+            not training
+            and any(
+                row["stage"] == "construction" and len(row["families"]) >= 2
+                for row in self.training_failures.values()
+            )
         ):
             goal += (
-                "\nFeasibility only. Multiple approaches failed the same construction check. "
+                "\nFeasibility only. Multiple approaches failed the same development check. "
                 "Use a different construction with a verified fallback. Spend the available "
                 "time on finding a complete solution. Return that checked solution directly "
                 "from solve. Defer optimization until a feasible parent exists.\n"
+                "Preserve working paths. Use the new approach as an independent fallback "
+                "with time reserved before the first method starts. Check each complete "
+                "candidate against the original constraints and retain the best valid one "
+                "even if a later method fails. Use input structure to choose methods.\n"
             )
         if self.recovery:
             goal += (
                 "\nPrior failure class: "
                 + self.recovery
                 + ". Prioritize robust construction on new inputs.\n"
+            )
+        if reference:
+            evidence = {k: reference[k] for k in ("stage", "passed", "failed")}
+            return (
+                family,
+                goal,
+                goal
+                + "\nIncomplete design for repair only. Preliminary checker results: "
+                + json.dumps(evidence)
+                + "\n"
+                + reference["code"],
             )
         if not parent:
             return family, goal, goal
@@ -572,6 +627,8 @@ class Study:
                 "family": family,
                 "parent": parent["id"] if parent else None,
             }
+            if not population and (reference := self.repair_reference()):
+                step.update(action="repair", parent=reference["id"])
             history.append(step)
             probes.save(self.folder / "schedule.json", history)
             generate(family, parent)

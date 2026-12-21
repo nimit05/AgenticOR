@@ -176,20 +176,6 @@ def partition_format(problem):
     )
 
 
-def structural_guidance(problem):
-    if not partition_format(problem):
-        return ""
-    return """
-For exact partitioning, check forced choices, components and parity before cost pruning.
-Analyze bridges in pair graphs and rare columns crossing otherwise disconnected
-components. An odd component cannot be covered by internal pairs alone. Account
-for all column sizes and resource constraints before declaring a choice mandatory.
-Use fast matching or another valid construction for large pair-dominated instances.
-Preserve full feasible coverage even with hundreds of thousands of columns.
-For mixed columns obtain a verified integer incumbent before costly optimization.
-"""
-
-
 def build_cases(problem, image, folder, seed, ids, reply):
     code = model_source(reply)
     rng = Random(seed)
