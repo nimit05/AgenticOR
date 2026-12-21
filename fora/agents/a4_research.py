@@ -27,7 +27,7 @@ import json
 from pathlib import Path
 
 from fora import dossier, engine, evolve_eval, evolve_run, evolve_store, llm, safety
-from fora.types import BudgetExceeded, Candidate, Case, Context, Formulation, Problem, Strengthening
+from fora.types import BudgetExceeded, Candidate, Case, Context, Formulation, Problem, Strengthening, cut_check_gaps
 
 VALIDATOR = Path(__file__).resolve().with_name("cut_validator.py")
 SPEC_CHARS = 8000
@@ -391,8 +391,9 @@ def certify(problem: Problem, baseline: Candidate, module: Strengthening, cases:
     coordinator's C4 review of A4's general proof (with its assumptions checked) makes it "proved".
     All of the validator's output counts (issue 15): every family it reports, declared or not (an undeclared one gets
     a row marked "undeclared" and rejects the module), a refutation reported by a run that then failed, and a family
-    whose cuts were not all checked (the run failed, a cut was never certified because the run sampled, or a cut was
-    unmapped or malformed) is "incomplete": no review can admit it."""
+    whose cuts were not all checked (the run failed, a cut was never certified because the run sampled, a cut was left
+    "open" because the deadline came first or its certificate's time limit ran out, a cut was unmapped or malformed, or
+    the counts are missing: fora.types.cut_check_gaps) is "incomplete": no review can admit it."""
     folder = ctx.run_dir / "research" / "certify" / evolve_store.digest(module.code)
     items = []
     for case in sorted(cases, key=lambda c: (Path(c.path).stat().st_size, c.name)):
@@ -425,12 +426,12 @@ def certify(problem: Problem, baseline: Candidate, module: Strengthening, cases:
                 continue
             status = "refuted" if info.get("refuted") or info.get("violated_known") else info.get("status", "open")
             instances[case] = status
-            unchecked = [f"{info[k]} {k}" for k in ("unchecked", "unmapped", "malformed") if info.get(k)]
-            if status != "refuted" and unchecked:
-                incomplete.append(f"{case}: cut(s) never checked: {', '.join(unchecked)}")
+            gaps = [] if status == "refuted" else cut_check_gaps(info)  # an open (time-limited) cut is not checked
+            if gaps:
+                incomplete.append(f"{case}: cut(s) not fully checked: {', '.join(gaps)}")
             checks[case] = {k: info.get(k) for k in ("status", "scope", "distinct", "checked", "certified",
                                                      "open", "unchecked", "unmapped", "malformed")}
-            if status == "certified":
+            if status == "certified" and not gaps:
                 certificates[case] = (f"every one of the {info.get('checked')} distinct cut(s) generated on this "
                                       "instance was certified (this use only)")
             if status == "refuted":

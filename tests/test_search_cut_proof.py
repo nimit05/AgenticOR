@@ -128,7 +128,9 @@ MODULE = Strengthening(code="# TAG:cuts\ndef separate(instance, point, round_ind
 def checked(status: str, **extra) -> dict:
     """An admission row as a4_research.certify writes it."""
     return {"status": status, "instances": {"tiny_instance": "certified" if status != "refuted" else "refuted"},
-            "checks": {"kind": "sample", "instances": {"tiny_instance": {"certified": 8, "distinct": 8}}},
+            "checks": {"kind": "sample", "instances": {"tiny_instance": {
+                "status": "certified", "scope": "instance", "distinct": 8, "checked": 8, "certified": 8, "open": 0,
+                "unchecked": 0, "unmapped": 0, "malformed": 0}}},
             "certificates": {"tiny_instance": "every one of the 8 distinct cut(s) ... (this use only)"} if status != "refuted"
             else {}, "proof": None, **extra}
 

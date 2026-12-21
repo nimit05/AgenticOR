@@ -170,7 +170,9 @@ helpers), with its evolvable logic inside EVOLVE-BLOCKs, and is appended after t
 **Family tags (issue 15).** Every cut's `family` must be one of the families the module declared. The fixed validator
 reports every family it sees; a module whose cuts on the checked instances carry an undeclared family, or whose
 family is refuted or not completely checked, is rejected before C4, and only a family with A5's reviewed proof
-(verdict "sound", assumptions covered, no gaps) is admitted. At run time the admitted module is restricted to its
+(verdict "sound", assumptions covered, no gaps) is admitted. The validator's `checked` counts only certified or
+refuted cuts; a cut skipped for time or left without a certificate is `open`, one never certified `unchecked`, and
+either leaves the family not completely checked. At run time the admitted module is restricted to its
 admitted families: at admission the framework appends `_FORA_ADMITTED_FAMILIES = ("<family>", ...)` to the module
 (`a4_research.restrict`; A4 never writes it), and `engine.compose` then appends a fixed guard (`engine.FAMILY_GUARD`)
 that wraps `separate`: a cut that is not a 4-tuple/list with a `str` family among the admitted ones is dropped before

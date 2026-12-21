@@ -119,7 +119,7 @@ class CertifiedFamilies(SearchCase, unittest.TestCase):
 def sample_output(case: str) -> dict:
     """A validator output that stopped certifying after eight cuts (a sample): the ninth was never checked."""
     return {"ok": True, "error": None, "case": case, "separate_errors": [], "known_errors": [], "known_checked": 2,
-            "families": {"pack": {"status": "open", "scope": "sample", "cuts": 9, "distinct": 9, "checked": 9,
+            "families": {"pack": {"status": "open", "scope": "sample", "cuts": 9, "distinct": 9, "checked": 8,
                                   "violated_known": 0, "certified": 8, "refuted": 0, "open": 0, "unchecked": 1,
                                   "unmapped": 0, "malformed": 0, "refuted_cuts": [], "witness": None,
                                   "notes": ["8 of 9 distinct cut(s) certified: a sample check"]}}}
@@ -127,7 +127,8 @@ def sample_output(case: str) -> dict:
 
 def crashed_output(case: str) -> dict:
     """A validator run that failed after refuting the ninth cut (its partial output is kept)."""
-    row = sample_output(case)["families"]["pack"] | {"status": "open", "scope": None, "refuted": 1, "unchecked": 0,
+    row = sample_output(case)["families"]["pack"] | {"status": "open", "scope": None, "checked": 9, "refuted": 1,
+                                                     "unchecked": 0,
                                                      "refuted_cuts": [{"index": 8, "source": "mip", "violation": 1.0}],
                                                      "witness": {"source": "mip", "violation": 1.0}}
     return {"ok": False, "error": "RuntimeError: the solver failed\n", "case": case, "separate_errors": [],
