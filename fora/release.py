@@ -495,30 +495,49 @@ def adopt(settings, slug: str, path: Path, *, why: str, run_dir: Path | None = N
 
 
 def recheck(settings, slug: str, problem, python: str, text: str, *, extra=(), workers: int = 2,
-            keep: Path | None = None) -> dict:
-    """A rollback target's recheck: the exact bytes on the public cases, the registry's CURRENT regression suite
-    (witnesses of confirmed failures) and `extra` cases known to be feasible; any feasibility failure or missing
-    measurement fails it. The result is what fora.registry.rollback requires. `keep`: where the outputs and logs
-    are kept (the run folder); "details" holds the captured failure detail of every failed or unmeasured case
-    (fora.failures: termination, output path, SHA-256 and size, the checker's message)."""
+            keep: Path | None = None, required: tuple | None = None) -> dict:
+    """A rollback target's (or a pinned incumbent's) recheck: the exact bytes on the public cases and the ONE required
+    regression list (issue 07; fora.required): `required` = (cases, record) as built for the comparison or C5, run
+    exactly as given; without it, built here from `extra` (cases known to be feasible) and the registry's CURRENT
+    regression suite, deduplicated by canonical CONTENT (a case is never dropped because another input has its name).
+    Any feasibility failure or missing measurement fails it; required evidence that is unavailable (a corrupt,
+    truncated, removed or unsealed registry index, a missing input or witness) HOLDS it before anything runs ("held").
+    The result is what fora.registry.rollback requires; "inputs" lists the canonical input digests it executed.
+    `keep`: where the outputs and logs are kept (the run folder); "details" holds the captured failure detail of every
+    failed or unmeasured case (issue 21; fora.failures: termination, output path, SHA-256 and size, the checker's
+    message)."""
     from fora import engine, failures, selection
+    from fora import required as required_list
+    from fora.types import Kit
 
     reg, key = _registry(), _key(settings, problem)
-    suite = reg.regression_cases(settings, key)
-    size = reg.view(settings, key)["regression"]
-    cases = [*problem.public, *suite, *[c for c in extra if c.name not in {s.name for s in suite}]]
+    if required is None:
+        given = Kit(invariants=[], verifier="", tiny=[], stress=[], regression=list(extra))
+        required = required_list.build(problem, settings, [("extra", given)], reserved={c.name for c in problem.public})
+    suite, record = tuple(required[0]), required[1]
+    out = {"sha256": sha256(text), "regression": len(reg.regression_rows(settings, key)), "public": len(problem.public),
+           "regression_cases": required_list.registry_names(record),
+           "required": {k: record.get(k) for k in ("count", "digest", "inputs_digest")},
+           "inputs": required_list.inputs(suite)}
+    if record.get("problems"):
+        return out | {"ok": False, "held": list(record["problems"]), "failed": [], "unmeasured": [], "cases": 0,
+                      "time": _now(), "details": {}}
+    cases = [*problem.public, *suite]
     report = engine.evaluate(text, cases, slug=slug, python=python, checker=problem.checker, workers=workers,
                              keep=keep)
-    required = selection.required_feasible(cases, strict=True) | {c.name for c in (*suite, *extra)}
+    # what must be answered feasibly: the strict public cases, every registry witness and every known-feasible case
+    from_registry = {e["id"] for e in record.get("cases") or []
+                     if any(str(x).startswith(required_list.REGISTRY + ":") for x in e.get("sources") or [])}
+    must = selection.required_feasible(cases, strict=True) | from_registry | \
+        {c.name for c in suite if (c.expected or {}).get("feasible") is True}
     unmeasured = sorted(r.case for r in report.results if not r.measured)
-    failed = sorted(set(selection.feasibility_failures([report], cases, known_feasible=required,
+    failed = sorted(set(selection.feasibility_failures([report], cases, known_feasible=must,
                                                        direction=problem.direction))
-                    | {r.case for r in report.results if r.measured and not r.ok and r.case in required})
-    return {"ok": not failed and not unmeasured, "sha256": sha256(text), "regression": size, "cases": len(cases),
-            "public": len(problem.public), "failed": failed, "unmeasured": unmeasured, "time": _now(),
-            "regression_cases": [c.name for c in suite],
-            "details": failures.capture(report, cases, names=[*failed, *unmeasured],
-                                        checker_version=(key or {}).get("checker"))}
+                    | {r.case for r in report.results if r.measured and not r.ok and r.case in must})
+    return out | {"ok": not failed and not unmeasured, "cases": len(cases), "failed": failed, "unmeasured": unmeasured,
+                  "time": _now(),
+                  "details": failures.capture(report, cases, names=[*failed, *unmeasured],
+                                              checker_version=(key or {}).get("checker"))}
 
 
 def replay(settings, slug: str, problem, python: str, text: str, cases, *, workers: int = 2,

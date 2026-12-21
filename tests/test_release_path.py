@@ -329,15 +329,16 @@ class RequiredRegressionTests(unittest.TestCase):
                                                   regression=kits["gpt-author"]))]
         seen = {}
 
-        def recheck(settings_, slug, problem, python, text, *, extra=(), workers=2, **_):  # keep= (issue 21)
-            seen["extra"] = [c.name for c in extra]
+        def recheck(settings_, slug, problem, python, text, *, extra=(), workers=2, required=None, **_):  # keep= (21)
+            seen["required"] = required
             return {"ok": False, "failed": [], "unmeasured": ["(not run in this test)"]}
 
         with mock.patch.object(releases, "recheck", side_effect=recheck):
             run.fallback("a test of the rollback's recheck")
-        required, _ = run.required_set()
-        registry_names = {c.name for c in registry.regression_cases(settings, key)}
-        self.assertEqual(set(seen["extra"]) | registry_names, {c.name for c in required})  # what recheck runs
+        required, record = run.required_set()
+        # what recheck runs: the very list C5 runs (issue 07: passed as it is, never rebuilt by name)
+        self.assertEqual([c.name for c in seen["required"][0]], [c.name for c in required])
+        self.assertEqual(seen["required"][1]["digest"], record["digest"])
         run.kit = replace(run.kit, regression=[replace(kits["opus-author"][0], expected={
             "feasible": True, "witness": str(h.tmp / "gone.json")})])
         seen.clear()

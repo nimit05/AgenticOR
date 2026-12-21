@@ -145,7 +145,9 @@ class RestoredRegressionTests(unittest.TestCase):
         Path(cases[0].expected["witness"]).chmod(0o644)
         Path(cases[0].expected["witness"]).unlink()
         suite = registry.regression_suite(self.settings, self.key)
-        self.assertEqual(len(suite["missing"]), 1)
+        rows = [m for m in suite["missing"] if not m["name"].startswith("(regression evidence")]
+        self.assertEqual([m["name"] for m in rows], [cases[0].name])
+        self.assertEqual(suite["evidence"]["state"], "inconsistent")  # issue 07: the sealed witness is gone
         self.assertTrue(coordinator.required_regressions(self.problem, self.settings, [])[1]["problems"])
 
     def test_hashes_suspended_by_the_old_migration_are_backfilled_and_stale_packages_invalidated(self):

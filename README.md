@@ -145,6 +145,8 @@ starter/.venv/bin/python -m fora.registry import-ledger state/releases --runs ru
                                                                                      # its failures as regression cases)
 starter/.venv/bin/python -m fora.registry list                                       # incumbents, eligible, suspended, awaiting
 starter/.venv/bin/python -m fora.registry regressions cordeau2006                    # restored cases, checker verdicts, failed_by
+starter/.venv/bin/python -m fora.registry seal-regressions --dry-run                 # issue 07: seal indexes written before the
+                                                                                     # seal (rerun without --dry-run; idempotent)
 starter/.venv/bin/python -m fora.registry replay cordeau2006 c82b73ba455c --suspend  # replay recorded bytes on the regression suite
 starter/.venv/bin/python -m fora.registry import-package <archive> --label "submission 2"  # archived solvers: awaiting qualification
 starter/.venv/bin/python -m fora.registry import-ledger ../AgenticOR-five-x/state/releases --runs ../AgenticOR-five-x/runs --awaiting

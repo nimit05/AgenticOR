@@ -1155,10 +1155,16 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
         kit = kits.get(n)
         if kit is None:
             continue
-        for c in [*kit.tiny, *[r for r in kit.regression if (r.expected or {}).get("feasible") is not False]]:
+        for c in kit.tiny:
             gates.append(Case(f"{short(n).lower()}-{c.name}", c.path, c.time_limit, c.kind, c.reference, c.expected))
-    gates += [Case(f"reg-{c.name}", c.path, c.time_limit, REGRESSION, None, c.expected)
-              for c in registry.regression_cases(base, key)]
+    # Issue 07: the ONE required regression list (both kits and the registry's suite, by canonical content, unique
+    # ids), resolved once here and passed as the same object to C5 (natively and in Docker) and to a rollback's recheck
+    kit_list = [(n, kits[n]) for n in names if kits.get(n) is not None]
+    required = coordinator.required_regressions(problem, base, kit_list, reserved={c.name for c in gates})
+    run.regression_kits, run.required_base = kit_list, required
+    record["evidence"]["required_regressions"] = {k: required[1].get(k) for k in (
+        "count", "digest", "inputs_digest", "problems", "registry", "cases")}
+    gates += [c for c in required[0] if (c.expected or {}).get("feasible") is not False]
     cases = run.labelled([*gates, *scored])
     sealed = {c.name for c in scored}
     record["evidence"]["cases"] = {"scored": {VALIDATION: sum(c.kind == VALIDATION for c in cases),
@@ -1306,14 +1312,14 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
         record["decision"] = _republish(problem, base, key, historical[winner], decision, pin, kits, python=python,
                                         workers=workers, folder=folder, log=log, overrides=paired_overrides, root=root,
                                         deadline=deadline, control=control, token=token,
-                                        decision_record=decision_record)
+                                        decision_record=decision_record, required=required)
         record["release"] = record["decision"].get("c5")
         winner = None
     if winner is not None:
         entry = candidates[winner]
         release_record = _c5(problem, run_dir, folder, entry, decision, pin, kits, overrides=paired_overrides,
                              root=root, python=python, log=log, deadline=deadline, control=control, token=token,
-                             decision_record=decision_record)
+                             decision_record=decision_record, required=required)
         record["release"] = release_record
         if release_record.get("passed") and release_record.get("published"):
             record["decision"] = {"released": winner, "candidate": entry["candidate"], "sha256": entry["sha256"],
@@ -1371,7 +1377,7 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
 
 def _republish(problem, base, key: dict, entry: dict, decision: dict, pin: dict, kits: dict, *, python: str,
                workers: int, folder: Path, log, overrides: dict, root, deadline: float, control: dict | None,
-               token: str | None = None, decision_record: dict | None = None) -> dict:
+               token: str | None = None, decision_record: dict | None = None, required: tuple | None = None) -> dict:
     """An earlier ELIGIBLE version won the common comparison (amendment section 1): a winner like any other
     (section 5). Its EXACT bytes go through C5 (coordinator.historical_release: all public cases, the ONE required
     regression list of both kits and the registry's suite, a fresh final suite bound to these bytes, natively and in
@@ -1411,7 +1417,8 @@ def _republish(problem, base, key: dict, entry: dict, decision: dict, pin: dict,
         python=python, log=log, workers=workers, deadline=deadline, token=token,
         anchor=pin["sha256"] if control is not None and decision.get("outcome") == selection.PROMOTE else None,
         why=why, a5_calls=int(rsettings.tracks.get("cross_calls", 6)),
-        regression_kits=[(m, kits[m]) for m in names if m != n], decision=decision_record, authors=found["models"])
+        regression_kits=[(m, kits[m]) for m in names if m != n], decision=decision_record, authors=found["models"],
+        required_base=required)
     out = {"historical": True, "sha256": entry["sha256"], "reviewer_track": n, "authorship": found,
            "c5": {k: result.get(k) for k in ("passed", "outcome", "review", "approval", "gate", "hold", "docker",
                                              "final_stress", "public", "required_regressions", "qualification")}}
@@ -1444,7 +1451,7 @@ def nominee_authors(track_dir: Path, entry: dict) -> list[str]:
 
 def _c5(problem, run_dir: Path, folder: Path, entry: dict, decision: dict, pin: dict, kits: dict, *, overrides: dict,
         root, python: str, log, deadline: float, control: dict | None, token: str | None = None,
-        decision_record: dict | None = None) -> dict:
+        decision_record: dict | None = None, required: tuple | None = None) -> dict:
     """C5 of the one frozen winner (fora.coordinator._Run.release) under its track's model map: the deterministic
     checks on the ONE required regression list (the registry's suite and BOTH tracks' kits), a fresh final suite bound
     to it, Docker replay; then the independent approval by its track's A5, the model opposite its authors (the
@@ -1508,6 +1515,7 @@ def _c5(problem, run_dir: Path, folder: Path, entry: dict, decision: dict, pin: 
         rrun.winner_why = why
     rrun.pinned_token = pin["token"] if token is None else token
     rrun.regression_kits = [(m, kits[m]) for m in kits if m != n and kits[m] is not None]
+    rrun.required_base = required  # the comparison's required list, ids resolved once (issue 07)
     rrun.author_models = nominee_authors(run_dir / n, entry) or None
     rrun.qualification = decision_record
     result = rrun.release(grace=True)

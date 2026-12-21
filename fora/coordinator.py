@@ -81,6 +81,7 @@ from fora import (config, coverage, docker_gate, engine, evolve_store, fallback 
                   plateau, registry, selection, suites, tracks)
 from fora import problem as problem_loader
 from fora import release as releases
+from fora import required as required_list
 from fora.agents import a1_formulation as a1
 from fora.agents import a2_programmer as a2
 from fora.agents import a3_evolution as a3
@@ -234,6 +235,7 @@ class _Run:
         self.regression_kits: list[tuple[str, Kit]] = []
         self.required: tuple[Case, ...] | None = None
         self.required_record: dict = {}
+        self.required_base: tuple | None = None  # a list resolved earlier (the paired comparison's): ids kept (issue 07)
         self.author_models: list[str] | None = None
         self.qualification: dict | None = None
         self.origin: dict | None = None
@@ -335,18 +337,16 @@ class _Run:
         if registry.view(settings, self.key)["incumbent"] is not None:
             return None
         # the same required list as this run's C5 (issue 07): every kit's regression cases plus the registry's suite,
-        # deduplicated by content; release.recheck adds the registry's suite itself, so only the rest is extra
+        # deduplicated by content; release.recheck runs exactly this list (never rebuilt by name)
         required, record = self.required_set()
         if record["problems"]:
             self.event("registry", "rollback held", why="required regression evidence unavailable: "
                        + "; ".join(record["problems"])[:400])
             return None
-        extra = [c for c, entry in zip(required, record["cases"])
-                 if not any(str(s).startswith("registry:") for s in entry["sources"]) and feasibility.known_feasible(c)]
         for sha, _info in registry.eligible(settings, self.key):
             try:
                 text = registry.solver_bytes(settings, self.key, sha).decode()
-                check = releases.recheck(settings, slug, self.p, self.ctx.python, text, extra=extra,
+                check = releases.recheck(settings, slug, self.p, self.ctx.python, text, required=(required, record),
                                          workers=self.ctx.workers, keep=self.ctx.run_dir / "rollback" / sha[:12])
             except Exception as error:  # noqa: BLE001
                 self.event("registry", "fallback recheck failed", why=f"{sha[:12]}: {type(error).__name__}: {error}")
@@ -355,7 +355,7 @@ class _Run:
                 if check["failed"]:  # issue 21: the exact failed cases (and their captured detail) go with it
                     from fora import failures
                     self.suspend_hash(sha, f"rollback recheck failed on {check['failed'][:10]}", witnesses=failures.witnesses(
-                        check, [*self.p.public, *registry.regression_cases(settings, self.key), *extra]))
+                        check, [*self.p.public, *required]))
                 continue
             try:
                 entry = releases.rollback(settings, slug, why=why, to=sha, actor="coordinator", problem=self.p,
@@ -868,6 +868,49 @@ class _Run:
         self.save()
         self.register([*self.p.public, *kit.tiny, *kit.stress, *kit.regression])
 
+    def merge_regressions(self) -> dict:
+        """Issue 18: the verified, disclosed regression cases of the current specification (the shared registry's suite
+        of this key: every row whose input and witness are readable) join the development kit at preparation and at
+        every resume, before C1. C1, C2, the incumbent check and the repair loop then run them, and a failure goes to
+        its owner through the C1/C2 routing (A1 a formulation defect, A2 an implementation defect), fresh starts with
+        no incumbent included. Local cases stay first and unchanged; inputs are deduplicated by canonical content with
+        the one required list (fora.required), so a resume adds nothing twice; an input already public or tiny is not
+        repeated. set_kit registers the new ones in the suite store as regression cases: they can never be drawn as
+        validation or final cases (Store.freeze, available and honest reject inputs seen under an unscored role).
+        Sealed cases are never touched (stress, validation and final suites stay as they are; no sealed name is
+        shown). Unavailable registry evidence is recorded: C5, qualification and rollbacks hold on it."""
+        if self.kit is None:
+            return {}
+        kit = self.kit
+        try:
+            reserved = {c.name for c in (*self.p.public, *kit.tiny, *kit.stress)}
+            cases, record = required_regressions(self.p, self.ctx.settings, [("kit", kit)], reserved=reserved)
+            seen = {h[0] for h in (suites.hashes(c.path) for c in (*self.p.public, *kit.tiny)) if h}
+            registry_only = set(required_list.from_registry_only(record))
+            contents = {e["id"]: e["content"] for e in record["cases"]}
+            fresh = []
+            for case in cases:
+                if case.name not in registry_only or contents.get(case.name) in seen:
+                    continue
+                source = next(s for e in record["cases"] if e["id"] == case.name for s in e["sources"])
+                expected = dict(case.expected or {}) | {"disclosed": {"by": "registry", "key_id": registry.key_id(self.key),
+                                                                      "name": source.split(":", 1)[1]}}
+                fresh.append(replace(case, kind=REGRESSION, expected=expected))
+        except Exception as error:  # noqa: BLE001 - recorded; C5 builds the required list again and holds on it
+            self.event("registry", "regressions not merged", why=f"{type(error).__name__}: {error}"[:400])
+            return {}
+        if fresh:
+            self.set_kit(replace(kit, regression=[*kit.regression, *fresh]))
+        row = {"time": _now(), "key_id": registry.key_id(self.key), "merged": [c.name for c in fresh],
+               "registry": record.get("registry"), "required": len(cases), "problems": record["problems"][:10]}
+        with self.lock:
+            self.st.setdefault("registry_regressions", []).append(row)
+        self.event("registry", "regressions merged into the kit",
+                   why=f"{len(fresh)} new registry regression case(s) {row['merged'][:8]}; the kit holds "
+                       f"{len(self.kit.regression)} regression case(s)"
+                       + (f"; evidence incomplete: {'; '.join(record['problems'])[:300]}" if record["problems"] else ""))
+        return row
+
     def _load_formulation(self) -> Formulation | None:
         path = self.ctx.run_dir / FORMULATION
         return Formulation.from_dict(json.loads(path.read_text())) if path.is_file() else None
@@ -1240,6 +1283,8 @@ class _Run:
         early = self.gate_size() > 0 and not (self.st.get("cases") or {}).get(TRAIN)
         wanted = [k for k in suites.SCORED_KINDS if not (self.st.get("suites") or {}).get("draws", {}).get(k)]
         drawn: dict[str, tuple[list[Case], dict]] = {}
+        if self.kit is not None:
+            self.merge_regressions()  # issue 18: a resumed run's kit takes the registry's regressions before C1
         if self.reviewed is None or self.kit is None or early or wanted:
             with ThreadPoolExecutor(max_workers=3 + len(wanted)) as pool:
                 f1 = pool.submit(self._retry, "A1 formulate", a1.formulate, self.p, ctx) if self.reviewed is None else None
@@ -1265,6 +1310,7 @@ class _Run:
             if kit is not self.kit:
                 self.set_kit(kit)
                 self.event("A5", "kit", why=f"{len(kit.tiny)} tiny, {len(kit.stress)} stress, {len(kit.invariants)} invariants")
+                self.merge_regressions()  # issue 18: before any suite is frozen and before C1
             if built is not None:
                 self.record_datasets(self.a6_cases(built), {})
                 self.choose_gate(built["train"])
@@ -1550,6 +1596,7 @@ class _Run:
                 return self.st
             if self.kit is None:
                 self.kit = Kit(invariants=[], verifier="", tiny=[], stress=[], notes="no kit recorded")
+            self.merge_regressions()  # issue 18: a new process per phase resumes with the registry's regressions
             self.dev_deadline()
             try:
                 if self.paired_mode:
@@ -2505,7 +2552,8 @@ class _Run:
         """The one required regression list of a release (required_regressions): the registry's suite, this run's
         kit, then every kit in self.regression_kits (the other track of a paired run)."""
         kits = [("kit", self.kit), *self.regression_kits]
-        return required_regressions(self.p, self.ctx.settings, kits, reserved={c.name for c in self.p.public})
+        return required_regressions(self.p, self.ctx.settings, kits, reserved={c.name for c in self.p.public},
+                                    base=self.required_base)
 
     def blocking_failures(self, report: Report, cases=None) -> list[str]:
         """Known-feasible regression cases (a planted witness, A5's enumeration, a disclosed witnessed stress
@@ -4360,63 +4408,15 @@ def own_update_token(settings, key: dict, token: str, *, actor: str, sha: str,
     return (None, record) if foreign else (view["token"], record)
 
 
-def required_regressions(problem, settings, kits, *, reserved=()) -> tuple[tuple[Case, ...], dict]:
-    """ONE immutable list of the regression cases a release must run (C5 natively, its Docker replay, and a
-    rollback's recheck), built once per C5 attempt: the regression cases of each (label, kit) in `kits`, in order
-    (this run's kit, then another track's), then the registry's regression suite of the key. Deduplicated by canonical input content (fora.suites.hashes: key order, file name and integral floats
-    ignored): an identical input under another name runs once, keeping the strongest expectation (a known-feasible
-    one with its witness). Every case gets a unique id: a name already taken by other content (or a public case) is
-    suffixed with its content hash, so two same-name cases with different content both run. Required evidence that is
-    unavailable (a registry row or kit case whose input cannot be read, a witness an expectation names but that is
-    gone) is listed in record["problems"]: the caller HOLDS verification. The record (ids, contents, sources, digest)
-    is kept with the C5 record."""
-    rows: list[tuple[str, Case]] = []
-    problems: list[str] = []
-    for label, kit in kits:
-        rows += [(str(label), c) for c in (kit.regression if kit is not None else [])]
-    try:
-        key = registry.key_of(problem, settings)
-        listed = int(registry.view(settings, key).get("regression") or 0)
-        found = registry.regression_cases(settings, key)
-        if len(found) < listed:
-            problems.append(f"{listed - len(found)} of {listed} registry regression case(s) have no readable input")
-        rows += [("registry", c) for c in found]
-    except Exception as error:  # noqa: BLE001 - recorded: verification holds
-        problems.append(f"the registry's regression suite is unavailable: {type(error).__name__}: {error}")
-    taken = set(reserved)
-    index: dict[str, int] = {}  # canonical content -> position in out
-    out: list[Case] = []
-    entries: list[dict] = []
-    for source, case in rows:
-        hashed = suites.hashes(case.path) if case.path else None
-        if hashed is None:
-            problems.append(f"required regression {case.name} ({source}): its input {case.path} cannot be read")
-            continue
-        content = hashed[0]
-        expected = dict(case.expected or {})
-        witness = expected.get("witness")
-        if witness and not Path(str(witness)).is_file():
-            problems.append(f"required regression {case.name} ({source}): its expected result {witness} is missing")
-            continue
-        if content in index:
-            k = index[content]
-            entries[k]["sources"].append(f"{source}:{case.name}")
-            if feasibility.known_feasible(case) and not feasibility.known_feasible(out[k]):
-                out[k] = replace(out[k], expected=expected)  # the stronger expectation of the same input
-            continue
-        name, n = case.name, 1
-        while name in taken:
-            name = f"{case.name}~{content[:8]}" + (f"-{n}" if n > 1 else "")
-            n += 1
-        taken.add(name)
-        index[content] = len(out)
-        out.append(replace(case, name=name, kind=REGRESSION, expected=expected or None))
-        entries.append({"id": name, "content": content, "sources": [f"{source}:{case.name}"]})
-    for entry, case in zip(entries, out):
-        entry["known_feasible"] = feasibility.known_feasible(case)
-    record = {"count": len(out), "cases": entries, "problems": problems,
-              "digest": hashlib.sha256(json.dumps([[e["id"], e["content"]] for e in entries]).encode()).hexdigest()}
-    return tuple(out), record
+def required_regressions(problem, settings, kits, *, reserved=(), base=None) -> tuple[tuple[Case, ...], dict]:
+    """ONE immutable list of the regression cases a release must run (C5 natively, its Docker replay, a comparison's
+    gates and a rollback's recheck): the regression cases of each (label, kit) in `kits`, in order (this run's kit,
+    then another track's), then the registry's regression suite of the key, deduplicated by canonical input content,
+    unique ids (a same-name case with other content is suffixed with its content hash, so both run); `base`: an earlier
+    list (cases, record) whose ids are kept (name collisions resolved once). Unavailable required evidence (issue 07:
+    a corrupt, truncated, removed or unsealed registry index, a missing input or witness) is listed in
+    record["problems"]: the caller HOLDS. fora.required.build has the details."""
+    return required_list.build(problem, settings, kits, reserved=reserved, base=base)
 
 
 def _dataset(made_by: str, purpose: str, cases: list[Case]) -> dict:
@@ -4506,7 +4506,7 @@ def historical_release(problem: Problem, settings, folder: Path, entry: dict, *,
                        python: str, log, workers: int, deadline: float | None, token: str | None, anchor: str | None,
                        why: str, extra_regression: list[Case] = (), a5_calls: int = 6,
                        regression_kits: list[tuple[str, Kit]] = (), decision: dict | None = None,
-                       authors: list[str] | None = None) -> dict:
+                       authors: list[str] | None = None, required_base: tuple | None = None) -> dict:
     """C5 of a historical winner's EXACT bytes (amendment section 5: a winner like any other), in its own folder:
     all public cases, the ONE required regression list (required_regressions: the registry's suite, `kit`'s,
     `regression_kits`' and `extra_regression`, deduplicated by content) and a fresh final suite bound to these bytes,
@@ -4565,6 +4565,7 @@ def historical_release(problem: Problem, settings, folder: Path, entry: dict, *,
     extra = [(f"extra-{k}", Kit(invariants=[], verifier="", tiny=[], stress=[], regression=[c]))
              for k, c in enumerate(extra_regression)]
     run.regression_kits = [*regression_kits, *extra]
+    run.required_base = required_base  # the comparison's required list: its ids and contents (issue 07)
     result = run.release(grace=True)
     return {k: v for k, v in result.items() if not k.endswith("_obj")} | {"authorship": found}
 
