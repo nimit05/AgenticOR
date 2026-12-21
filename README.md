@@ -149,6 +149,7 @@ starter/.venv/bin/python -m fora.registry replay cordeau2006 c82b73ba455c --susp
 starter/.venv/bin/python -m fora.registry import-package <archive> --label "submission 2"  # archived solvers: awaiting qualification
 starter/.venv/bin/python -m fora.registry import-ledger ../AgenticOR-five-x/state/releases --runs ../AgenticOR-five-x/runs --awaiting
 starter/.venv/bin/python -m fora.registry inventory                                  # every archived hash and its disposition
+starter/.venv/bin/python -m fora.registry dispositions --evidence ../AgenticOR-five* --record --dry-run  # one disposition per archived hash (issue 03)
 starter/.venv/bin/python -m fora.suites share state/suites --worktree NAME --runs runs   # share a store's exposure history
 starter/.venv/bin/python -m fora.submission snapshot hoffman1993 wang2019_lmts --out snap.json
 starter/.venv/bin/python -m fora.submission build hoffman1993 wang2019_lmts --snapshot snap.json --out submissions/<name>
