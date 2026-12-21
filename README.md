@@ -149,6 +149,10 @@ starter/.venv/bin/python -m fora.registry replay cordeau2006 c82b73ba455c --susp
 starter/.venv/bin/python -m fora.registry import-package <archive> --label "submission 2"  # archived solvers: awaiting qualification
 starter/.venv/bin/python -m fora.registry import-ledger ../AgenticOR-five-x/state/releases --runs ../AgenticOR-five-x/runs --awaiting
 starter/.venv/bin/python -m fora.registry inventory                                  # every archived hash and its disposition
+starter/.venv/bin/python -m fora.failures replay cordeau2006 --out /tmp/diag          # replay suspended bytes natively: failure
+                                                                                     # details under --out only (read-only)
+starter/.venv/bin/python -m fora.fallback counts cordeau2006                         # distinct confirmed failures per record
+starter/.venv/bin/python -m fora.fallback backfill-failures --runs runs --dry-run    # issue 21 migration (idempotent)
 starter/.venv/bin/python -m fora.suites share state/suites --worktree NAME --runs runs   # share a store's exposure history
 starter/.venv/bin/python -m fora.submission snapshot hoffman1993 wang2019_lmts --out snap.json
 starter/.venv/bin/python -m fora.submission build hoffman1993 wang2019_lmts --snapshot snap.json --out submissions/<name>
