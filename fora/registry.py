@@ -579,7 +579,11 @@ def _add_regression(folder: Path, witnesses: list, *, failed_by: str | None = No
     """Copy witness cases (fora.types.Case or dicts) into the key's regression suite, one row per CANONICAL input
     (a renamed or key-reordered copy of a known input adds nothing; its name is kept as an alias). `failed_by`: the
     exact hash whose confirmed failure these cases witness (recorded on the row, also for inputs already present).
-    A dict item may carry "registry": {"checker", "verified", "origin"} (the migration's resolved evidence).
+    A dict item may carry "registry": {"checker", "verified", "origin"} (the migration's resolved evidence) and
+    "failure": the captured failure detail (output, checker message, termination), kept as the entry's "detail".
+    Each failed_by entry names its failure identity (issue 21): the hash, the checker version ("checker") and the
+    canonical input ("canonical"); one entry per (hash, checker) on a row (an entry without a checker counts as the
+    row's, else the key's), so replaying a failure, or reporting it under another name, adds nothing.
     Returns {"added": [names], "noted": [names whose failed_by grew], "present": [names], "skipped": [why]}."""
     index_path = folder / "regression" / "cases.json"
     index = _regression_rows(folder)
@@ -589,6 +593,7 @@ def _add_regression(folder: Path, witnesses: list, *, failed_by: str | None = No
     for item in witnesses or []:
         row_in = item.to_dict() if hasattr(item, "to_dict") else dict(item)
         meta = dict(row_in.pop("registry", None) or {})
+        detail = row_in.pop("failure", None)
         source = Path(str(row_in.get("path") or ""))
         if not source.is_file():
             out["skipped"].append(f"{row_in.get('name')}: input file missing ({source})")
@@ -626,12 +631,24 @@ def _add_regression(folder: Path, witnesses: list, *, failed_by: str | None = No
             if meta.get("verified") and not row.get("verified"):
                 row["verified"], row["checker"] = meta.get("verified"), meta.get("checker")
                 changed = True
-        if failed_by and failed_by not in {f.get("sha256") for f in row.get("failed_by") or []}:
-            row.setdefault("failed_by", []).append({"sha256": failed_by, "case": row_in.get("name"),
-                                                    "why": str(why)[:300], "time": _now(), "actor": actor or None})
+        version = meta.get("checker") or checker or row.get("checker")
+        known = {(f.get("sha256"), f.get("checker") or row.get("checker") or checker) for f in row.get("failed_by") or []}
+        if failed_by and (failed_by, version) not in known:
+            entry = {"sha256": failed_by, "case": row_in.get("name"), "canonical": identity, "checker": version,
+                     "why": str(why)[:300], "time": _now(), "actor": actor or None}
+            if isinstance(detail, dict) and detail:
+                entry["detail"] = detail
+            row.setdefault("failed_by", []).append(entry)
             if row["name"] not in out["added"]:
                 out["noted"].append(row["name"])
             changed = True
+        elif failed_by and isinstance(detail, dict) and detail:  # the same failure again: keep a detail it lacked
+            for f in row.get("failed_by") or []:
+                if (f.get("sha256"), f.get("checker") or row.get("checker") or checker) == (failed_by, version) \
+                        and not f.get("detail"):
+                    f["detail"] = detail
+                    changed = True
+                    break
     if changed:
         _write_json(index_path, index)
     return out
@@ -677,14 +694,21 @@ def regression_rows(settings, key: dict) -> list[dict]:
     return _regression_rows(home(settings, key))
 
 
-def failures(settings, key: dict | None, sha: str, *, _folder: Path | None = None) -> list[dict]:
-    """Recorded failures of `sha` on the key's CURRENT regression suite: [{"name", "case", "why", "time"}]."""
+def failures(settings, key: dict | None, sha: str, *, _folder: Path | None = None,
+             _rows: list[dict] | None = None) -> list[dict]:
+    """Recorded failures of `sha` on the key's CURRENT regression suite: [{"name", "case", "why", "time",
+    "canonical", "checker", "detail"}], one per failed_by entry. The failure identity (issue 21) is (sha, checker,
+    canonical): an entry's own "canonical" and "checker", else the row's canonical input and checker version, else
+    the key's checker. `_rows`: rows to read instead of the stored index (a migration's dry run)."""
     folder = _folder if _folder is not None else home(settings, key)
     out = []
-    for row in _regression_rows(folder):
+    for row in (_rows if _rows is not None else _regression_rows(folder)):
         for f in row.get("failed_by") or []:
             if f.get("sha256") == sha:
-                out.append({"name": row.get("name"), "case": f.get("case"), "why": f.get("why"), "time": f.get("time")})
+                out.append({"name": row.get("name"), "case": f.get("case"), "why": f.get("why"), "time": f.get("time"),
+                            "canonical": f.get("canonical") or _row_identity(folder, row),
+                            "checker": f.get("checker") or row.get("checker") or (key or {}).get("checker"),
+                            "detail": f.get("detail")})
     return out
 
 
@@ -1631,6 +1655,9 @@ def replay_hash(settings, problem, sha: str, *, python: str, suspend_on_failure:
     attach(settings, key, sha, "replay", result)
     failing = [c for c in suite["cases"] if c.name in result["failed"]]
     why = (f"native replay with the published checker: {', '.join(f'{c.name}: ' + next((r['status'] + ' ' + r['message'][:80] for r in result['rows'] if r['case'] == c.name), '') for c in failing)}")
+    from fora import failures as failure_details  # issue 21: each failed case with its captured detail
+
+    failing = failure_details.witnesses(result, failing)
     if failing:
         if suspend_on_failure:
             suspend(settings, key, sha, why=why[:600], witnesses=failing, actor="replay")

@@ -19,6 +19,7 @@ is returned with status HOST_SLEPT, which is never a timeout or a defect and nev
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -37,7 +38,10 @@ from fora.types import (CHECKER_ERROR, CRASH, HOST_SLEPT, INFEASIBLE, INVALID_JS
                         TIMEOUT, TOO_LARGE, Case, Report, RunResult)
 
 MEMORY_MB = 4096
-MAX_SOLUTION_BYTES = 16 * 1024 * 1024
+MAX_SOLUTION_BYTES = 16 * 1024 * 1024  # the competition's 16 MiB answer limit (16,777,216 bytes; the official toolkit's
+#   frontieror.constants.MAX_SOLUTION_BYTES): a larger solution file is a measured failure (TOO_LARGE), never checked
+PROGRESS_MARK = "FORA_PROGRESS"  # optional solver progress line: "FORA_PROGRESS feasible <seconds> [<objective>]"
+PROGRESS_LINES = 10000  # lines of a run's log scanned for the first progress line
 MAX_OPEN_FILES = 1024  # the sandbox's --ulimit nofile=1024 (256 processes and threads: Docker's --pids-limit at C5)
 EXIT_ALLOWANCE_S = 1.0  # after the contract deadline: returning, writing the answer and exiting (fora.agents.a2)
 
@@ -199,6 +203,38 @@ def _last_line(text: str) -> str:
     return next((line.strip() for line in reversed(text.strip().splitlines()) if line.strip()), "")
 
 
+def _first_feasible(path: Path) -> float | None:
+    """Seconds to the solver's first validated complete answer, when it reports progress (CONTRACTS.md: a line
+    `FORA_PROGRESS feasible <seconds from _START> [<objective>]` on stdout); None when it reports none."""
+    try:
+        with path.open("rb") as handle:
+            for number, raw in enumerate(handle):
+                if number >= PROGRESS_LINES:
+                    break
+                parts = raw.decode(errors="replace").split()
+                if len(parts) >= 3 and parts[0] == PROGRESS_MARK and parts[1] == "feasible":
+                    try:
+                        value = float(parts[2])
+                    except ValueError:
+                        continue
+                    if math.isfinite(value) and value >= 0:
+                        return round(value, 3)
+    except OSError:
+        return None
+    return None
+
+
+def _file_digest(path: Path) -> str | None:
+    try:
+        digest = hashlib.sha256()
+        with path.open("rb") as handle:
+            for block in iter(lambda: handle.read(1 << 20), b""):
+                digest.update(block)
+        return digest.hexdigest()
+    except OSError:
+        return None
+
+
 def _wall() -> float:  # the wall clock, separate so tests can simulate a suspended host
     return time.time()
 
@@ -298,7 +334,9 @@ def run_case(program: Path, case: Case, *, slug: str, python: str, checker: str 
                                       f"(last attempt: {result.status})"),
                              objective=None, claimed=None, seconds=result.seconds, limit=result.limit,
                              solution=None, log=result.log, peak_mb=result.peak_mb, slept=round(slept, 1),
-                             attempts=attempts)
+                             attempts=attempts, exit_code=result.exit_code, signal=result.signal,
+                             output_bytes=result.output_bytes, output_sha256=result.output_sha256,
+                             first_feasible_s=result.first_feasible_s)
 
 
 def _attempt(program: Path, case: Case, *, slug: str, python: str, checker: str | None,
@@ -322,9 +360,12 @@ def _attempt(program: Path, case: Case, *, slug: str, python: str, checker: str 
             if output.is_file():
                 kept = keep / f"{case.name}.json"
                 shutil.copyfile(output, kept)
+        written = output.is_file()
         base = dict(case=case.name, kind=case.kind, seconds=round(run["seconds"], 3), limit=case.time_limit,
                     solution=str(kept) if kept else None, log=tail, peak_mb=round(run["peak_mb"], 1),
-                    slept=round(run.get("slept", 0.0), 3))
+                    slept=round(run.get("slept", 0.0), 3), exit_code=run["code"], signal=run["signal"],
+                    output_bytes=output.stat().st_size if written else None,
+                    output_sha256=_file_digest(output) if written else None, first_feasible_s=_first_feasible(log))
 
         def result(status, message, objective=None, claimed=None, checked=False):
             return RunResult(status=status, message=message, objective=objective, claimed=claimed,
@@ -341,7 +382,8 @@ def _attempt(program: Path, case: Case, *, slug: str, python: str, checker: str 
         if not output.is_file():
             return result(NO_OUTPUT, "The algorithm wrote no solution file")
         if output.stat().st_size > MAX_SOLUTION_BYTES:
-            return result(TOO_LARGE, "The solution file exceeds 16 MB")
+            return result(TOO_LARGE, f"The solution file exceeds the {MAX_SOLUTION_BYTES // 2**20} MiB limit "
+                                     f"({output.stat().st_size} bytes > {MAX_SOLUTION_BYTES})")
         try:
             solution = json.loads(output.read_bytes())
         except ValueError:

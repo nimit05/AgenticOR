@@ -102,6 +102,12 @@ class RunResult:
     checked: bool = False  # the published checker ran
     slept: float = 0.0  # seconds the host was suspended during the discarded attempts and this one
     attempts: int = 1  # runs made (a run during which the host slept is repeated, see fora.engine)
+    # Termination and output evidence (issues 04/19/20: the solver's outcome, kept apart from the checker's):
+    exit_code: int | None = None  # the solver process's exit code (None: ended by a signal, or not run)
+    signal: int | None = None  # the signal that ended it (the engine's kill at the time limit is SIGKILL)
+    output_bytes: int | None = None  # size of the solution file it wrote (None: no file)
+    output_sha256: str | None = None  # SHA-256 of that file's exact bytes
+    first_feasible_s: float | None = None  # solver-reported seconds to its first validated complete answer
 
     @property
     def ok(self) -> bool:

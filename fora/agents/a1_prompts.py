@@ -143,6 +143,30 @@ def current_formulation(formulation: Formulation) -> str:
     return json.dumps(data, indent=1)
 
 
+HIDDEN_ROWS = ("stress", "validation", "adversarial_validation")  # never shown to an author (unless disclosed)
+
+
+def failure_evidence(review: Review) -> str:
+    """The failing runs behind a C1/C2/C5 review in compact form (fora.failures; issues 04, 19, 20): per case the
+    solver's termination and the published checker's outcome apart, the checker's first line, sizes, and the
+    requirement ids the findings tie to it. Built from the review's own visible rows (A5's evidence "cases");
+    hidden suites never appear (a held-out case only once A5 disclosed it)."""
+    from fora import failures
+
+    evidence = review.evidence or {}
+    rows = evidence.get("cases")
+    if not isinstance(rows, list):
+        return ""
+    disclosed = set(evidence.get("disclosed") or [])
+    shown = [r for r in rows if isinstance(r, dict) and failures.failed(r)
+             and (r.get("kind") not in HIDDEN_ROWS or (r.get("kind") == "stress" and r.get("case") in disclosed))]
+    if not shown:
+        return ""
+    details = [failures.detail(r) for r in shown]
+    return failures.compact_block(details, requirements=failures.requirement_ids(
+        review.findings, [r.get("case") for r in shown]))
+
+
 def revision_messages(problem: Problem, formulation: Formulation, review: Review, findings: list,
                       feedback: str) -> list[dict]:
     lines = []
@@ -159,6 +183,10 @@ def revision_messages(problem: Problem, formulation: Formulation, review: Review
         + (f"Reviewer's action for you: {feedback}\n" if feedback else "")
         + ("Untested assumptions: " + "; ".join(review.untested) + "\n" if review.untested else "")
     )
+    failing = failure_evidence(review)
+    if failing:  # formulation-implicated failures: what the solver did and what the published checker said
+        review_text += ("Failing runs (solver outcome and published checker outcome apart; check that the model "
+                        "states every requirement these answers violate):\n" + failing + "\n")
     user = (
         f"{problem.spec_text()}\n\n## Current formulation (version {formulation.version})\n"
         "Its constraints are shown as one text; reply with them as a list again.\n"

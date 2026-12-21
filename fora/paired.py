@@ -68,7 +68,7 @@ import sys
 import time
 from pathlib import Path
 
-from fora import config, engine, registry, selection, suites
+from fora import config, engine, failures, registry, selection, suites
 from fora import release as releases
 from fora.types import (ADV_VALIDATION, PASS, PUBLIC, REGRESSION, STRESS, TINY, VALIDATION, Budget, Candidate, Case,
                         Context, Kit)
@@ -180,16 +180,20 @@ def pin_incumbent(settings, problem, run_dir: Path, *, python: str, log=print, q
     else:
         pin["why"] = "no editable source on record (a legacy release): replay control only after qualification"
     if qualify:
-        try:
-            check = releases.recheck(settings, problem.slug, problem, python, text, workers=int(settings.run.get("workers", 2)))
+        try:  # the outputs and logs stay in the run folder (pinned/qualification/); details per failed case
+            check = releases.recheck(settings, problem.slug, problem, python, text, workers=int(settings.run.get("workers", 2)),
+                                     keep=folder / "qualification")
         except Exception as error:  # noqa: BLE001
             check = {"ok": False, "failed": [], "unmeasured": [], "error": f"{type(error).__name__}: {error}"}
         pin["qualification"] = {k: check.get(k) for k in ("ok", "cases", "public", "regression", "failed", "unmeasured",
-                                                        "error")}
+                                                        "error", "regression_cases", "details")}
         pin["qualified"] = bool(check.get("ok"))
         if check.get("failed"):  # a confirmed failure on public or registry regression cases: never eligible again
+            # issue 21: the exact failed cases go with the suspension (failed_by per case, with the captured detail)
+            failed_cases = failures.witnesses(check, [*problem.public, *registry.regression_cases(settings, key)])
             registry.suspend(settings, key, sha, why=f"paired-run qualification failed on {check['failed'][:10]}",
-                             actor=f"paired {problem.slug}/{run_dir.name}")
+                             witnesses=failed_cases, actor=f"paired {problem.slug}/{run_dir.name}")
+            pin["qualification"]["witnesses"] = [c["name"] for c in failed_cases]
             pin["suspended"] = True
             pin["token"] = registry.view(settings, key)["token"]
     _write_once(run_dir / PIN, json.dumps(pin, indent=2, default=str).encode())

@@ -140,11 +140,13 @@ def convert(result, case: Case, keep: Path | None = None) -> RunResult:
             kept = keep / f"{case.name}.json"
             shutil.copyfile(solution_file, kept)
     ok = status == OK
+    written = solution_file is not None and Path(solution_file).is_file()  # the exact output (issues 04/19/20)
     return RunResult(case=case.name, kind=case.kind, status=status, message=message,
                      objective=result.objective if ok else None, claimed=claimed,
                      seconds=round(float(result.wall_s), 3), limit=int(result.time_limit_s),
                      solution=str(kept) if kept else None, log=(result.log or "")[-4000:], peak_mb=None,
-                     checked=bool(result.checked))
+                     checked=bool(result.checked), output_bytes=Path(solution_file).stat().st_size if written else None,
+                     output_sha256=engine._file_digest(Path(solution_file)) if written else None)
 
 
 def pick(cases: Sequence[Case], native: Report | None, k: int, features: dict[str, int] | None = None) -> list[Case]:

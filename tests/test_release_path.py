@@ -329,7 +329,7 @@ class RequiredRegressionTests(unittest.TestCase):
                                                   regression=kits["gpt-author"]))]
         seen = {}
 
-        def recheck(settings_, slug, problem, python, text, *, extra=(), workers=2):
+        def recheck(settings_, slug, problem, python, text, *, extra=(), workers=2, **_):  # keep= (issue 21)
             seen["extra"] = [c.name for c in extra]
             return {"ok": False, "failed": [], "unmeasured": ["(not run in this test)"]}
 

@@ -347,13 +347,15 @@ class _Run:
             try:
                 text = registry.solver_bytes(settings, self.key, sha).decode()
                 check = releases.recheck(settings, slug, self.p, self.ctx.python, text, extra=extra,
-                                         workers=self.ctx.workers)
+                                         workers=self.ctx.workers, keep=self.ctx.run_dir / "rollback" / sha[:12])
             except Exception as error:  # noqa: BLE001
                 self.event("registry", "fallback recheck failed", why=f"{sha[:12]}: {type(error).__name__}: {error}")
                 continue
             if not check["ok"]:
-                if check["failed"]:
-                    self.suspend_hash(sha, f"rollback recheck failed on {check['failed'][:10]}")
+                if check["failed"]:  # issue 21: the exact failed cases (and their captured detail) go with it
+                    from fora import failures
+                    self.suspend_hash(sha, f"rollback recheck failed on {check['failed'][:10]}", witnesses=failures.witnesses(
+                        check, [*self.p.public, *registry.regression_cases(settings, self.key), *extra]))
                 continue
             try:
                 entry = releases.rollback(settings, slug, why=why, to=sha, actor="coordinator", problem=self.p,
@@ -3782,7 +3784,9 @@ class _Run:
         problem = "post-release check failed: " + "; ".join(check["problems"])[:500]
         # A confirmed failure of the published bytes: suspended for good, then the most recent eligible earlier
         # version is proposed, rechecked against the current regression suite (fallback); none: unresolved.
-        self.suspend_hash(entry["sha256"], problem, candidate=cand.id)
+        from fora import failures  # issue 21: the exact failed public cases go with the suspension
+        self.suspend_hash(entry["sha256"], problem, candidate=cand.id,
+                          witnesses=failures.witnesses(check, list(self.p.public)))
         if self.shared:
             back = self.fallback(problem)
         else:  # a track's own ledger: back to its previous version, as before
