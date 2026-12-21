@@ -41,5 +41,34 @@ class DeferralsReachTheDispositions(unittest.TestCase):
         self.assertEqual(found[sha].get("run"), "toy/20261221-1")
 
 
+class PairedTrackReservesNoC5Time(unittest.TestCase):
+    """A paired track defers C5 to the common comparison's winner and the budget plan reserved C5 and the comparison
+    before the tracks' window (issue 13): the track's own development deadline must not subtract
+    final_testing_minutes again (found by the 21 December smoke run: a 12.7 min window was spent at once)."""
+
+    def run_for(self, run: dict):
+        from tests.support import make_ctx
+        from tests.test_coord_flow import toy_problem
+        ctx = make_ctx(None, overrides={"budget": {"final_testing_minutes": 15}, "run": run})
+        ctx.budget.deadline = 10_000.0
+        r = coordinator._Run(toy_problem(), ctx)
+        r.st["incumbent"] = {"id": "c1"}  # no rescue spare: only the C5 reserve is under test
+        r.dev_deadline()
+        return r, ctx.budget.deadline
+
+    def test_a_paired_track_keeps_its_whole_window_for_development(self):
+        r, deadline = self.run_for({"literature": False, "docker": False, "paired": "/tmp/pin.json"})
+        self.assertEqual(r.reserve, 0.0)
+        self.assertEqual(deadline, 10_000.0)
+
+    def test_the_single_track_run_and_the_paired_final_still_reserve_c5(self):
+        for run in ({"literature": False, "docker": False},
+                    {"literature": False, "docker": False, "paired": "/tmp/pin.json", "paired_final": True}):
+            with self.subTest(run=run):
+                r, deadline = self.run_for(run)
+                self.assertEqual(r.reserve, 900.0)
+                self.assertEqual(deadline, 10_000.0 - 900.0)
+
+
 if __name__ == "__main__":
     unittest.main()

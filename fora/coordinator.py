@@ -199,6 +199,12 @@ class _Run:
             self.st.setdefault(key, value)
         self.b = ctx.settings.budget
         self.reserve = 60.0 * float(self.b.get("final_testing_minutes", 0))
+        run_cfg = ctx.settings.run or {}
+        if run_cfg.get("paired") and not run_cfg.get("paired_final"):
+            # a paired run's track never runs C5 (deferred to the one winner, fora.paired), and the problem's budget
+            # plan already reserved C5 and the common comparison before the tracks' window (issue 13): reserving
+            # final_testing_minutes again inside the track would take it out of the development window twice
+            self.reserve = 0.0
         at = (ctx.settings.run or {}).get("deadline_at")
         if at:  # a paired run's track ends by the problem's one declared budget (fora.paired)
             if ctx.budget.deadline is None or ctx.budget.deadline > float(at):
