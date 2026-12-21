@@ -6,7 +6,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from fora import feasibility
+from fora import failures, feasibility
+from fora.failures import compact as _compact, detail as _detail
 from fora import problem as problems
 from fora.agents.a1_text import clip
 from fora.feasibility import EMPTY
@@ -85,6 +86,17 @@ solve a dedicated feasibility model (CP-SAT, or a HiGHS MIP through scipy.optimi
 simple objective and a time limit from the remaining time), using every constraint family. Only then \
 improve. Never return empty decisions unless the instance is proven infeasible (a feasibility model that \
 finished with "infeasible"); with no proof, return the best attempt that satisfies the most constraints.
+4b. Keep a validated answer (issues 04, 19, 20). Construct a COMPLETE answer first (every decision field filled, \
+every entity the statement requires covered), then run your validation function over every hard requirement \
+before you keep it. Keep the last validated answer through every improvement step: a step works on a copy and \
+replaces the kept answer only after the copy validates; a step that fails, raises or runs out of time leaves the \
+kept answer untouched. Never return an unchecked final construction attempt: when time runs short, return the \
+last validated answer; if none validated, validate the last attempt and return the attempt with the fewest \
+violations. Reserve time for recovery that grows with the input: every repair or feasibility model must accept \
+the whole instance (no fixed cap on the number of items, requests or rows; split or decompose instead), and \
+its share of the limit is set aside before improvement starts, larger for larger inputs. Optionally print one \
+line `FORA_PROGRESS feasible <seconds since _START> <objective>` when the first validated answer is kept \
+(diagnostics only; no other printing).
 5. At most 2 solver threads: highspy option `threads` = 2; OR-Tools CP-SAT `parameters.num_workers = 2` \
 (scipy.optimize.milp needs no setting). Always set the solver's time limit from the remaining time.
 6. Imports: the Python standard library (no os, sys, subprocess, socket, pickle, ctypes, importlib, \
@@ -137,7 +149,8 @@ ADVICE = {
                "the process or swallow the return value.",
     INVALID_JSON: "The output was not a JSON object with a finite numeric objective_value. Return a plain "
                   "dict following the solution schema, with objective_value a finite number.",
-    TOO_LARGE: "The solution file exceeded 16 MB. Return only the fields of the solution schema.",
+    TOO_LARGE: "The solution file exceeded the 16 MiB limit (16,777,216 bytes). Return only the fields of the "
+               "solution schema, without indentation or repeated data, and keep it under the limit at any size.",
     EMPTY: "It returned empty (or nearly empty) decisions on an instance that has a feasible solution: its "
            "construction failed and the solver gave up. Feasibility first (contract point 4a): build the first "
            "solution with a construction that honours every hard constraint family the instance activates, "
@@ -269,11 +282,19 @@ def visible_rows(report: Report | None) -> list[RunResult]:
     return [r for r in (report.results if report else []) if r.kind not in HIDDEN_KINDS]
 
 
-def report_text(report: Report | None) -> str:
+def report_text(report: Report | None, findings=None) -> str:
+    """The visible results: a summary line, then the failure details of every failing case (fora.failures:
+    the solver's termination and the checker's outcome apart, sizes, the requirement ids the review ties to it),
+    then the log tails. `findings`: the review's findings (requirement ids per case)."""
     rows = visible_rows(report)
     if not rows:
         return ""
     lines = [Report(rows).summary()]
+    failing = [r for r in rows if failures.failed(r)]
+    if failing:
+        lines.append("Failure details (solver outcome and checker outcome apart):\n" + failures.compact_block(
+            [failures.detail(r) for r in failing],
+            requirements=failures.requirement_ids(findings, [r.case for r in failing])))
     empty = [r.case for r in rows if r.solution and feasibility.emptiness(r.solution)["empty"]]
     if empty:
         lines.append(f"EMPTY decisions (the construction gave up) on: {', '.join(empty[:8])}. " + ADVICE[EMPTY])
@@ -301,7 +322,7 @@ def repair_messages(problem: Problem, formulation: Formulation, method: Method, 
     if lines:
         review_part += "Findings (owner in brackets; fix those owned by A2, keep the others in mind):\n" + "\n".join(lines)
     parts.append(review_part)
-    evidence = report_text(report)
+    evidence = report_text(report, review.findings)
     if evidence:
         parts.append("## Test results of the current solver\n" + evidence)
     parts.append("## Task\nRepair the implementation so that every finding owned by A2 is resolved, without "
@@ -330,7 +351,8 @@ def migration_messages(problem: Problem, formulation: Formulation, method: Metho
 def failure_message(result: RunResult) -> str:
     text = (f'The solver did not run correctly on the public case "{result.case}" (time limit {result.limit} s).\n'
             f"status: {result.status}\nmessage: {result.message}\n"
-            f"runtime: {result.seconds:.1f} s; peak memory: {result.peak_mb} MB\n")
+            f"runtime: {result.seconds:.1f} s; peak memory: {result.peak_mb} MB\n"
+            f"details: {failures.compact(failures.detail(result))}\n")
     if result.log.strip():
         text += f"log tail:\n```\n{clip(result.log, LOG_CHARS)}\n```\n"
     if result.status in ADVICE:
@@ -355,6 +377,7 @@ def gate_message(public: RunResult, failures: list[tuple[Case, RunResult, dict]]
                      f"{feasibility.describe(klass).upper()} (status {result.status})"
                      + (f"; checker: {clip(result.message, 400)}" if result.message and result.status != "ok" else "")
                      + (f"; a feasible solution with objective {target:.10g} exists" if target is not None else ""))
+        lines.append(f"  details: {_compact(_detail(result, case))}")  # `failures` is the argument here
         if result.log.strip() and result.status != "ok":
             lines.append(f"  log tail:\n```\n{clip(result.log, 1200)}\n```")
         try:

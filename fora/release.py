@@ -443,8 +443,13 @@ def post_check(settings, slug: str, problem, python: str, *, mode: str = "public
         result["public"] = {r.case: (r.objective if r.ok else r.status) for r in report.results}
         result["inconclusive"] = any(not r.measured for r in report.results) and not failed
         if failed:
+            from fora import failures
+
             result["ok"] = False
             result["problems"] += [f"{r.case}: {r.status}: {r.message[:160]}" for r in failed]
+            result["failed"] = [r.case for r in failed]  # issue 21: the exact failed cases and their details
+            result["details"] = failures.capture(report, list(problem.public), names=result["failed"],
+                                                 checker_version=(_key(settings, problem) or {}).get("checker"))
     if check.get("version"):
         with locked(settings, slug):
             ledger = load(settings, slug)
@@ -487,17 +492,21 @@ def adopt(settings, slug: str, path: Path, *, why: str, run_dir: Path | None = N
     return entry
 
 
-def recheck(settings, slug: str, problem, python: str, text: str, *, extra=(), workers: int = 2) -> dict:
+def recheck(settings, slug: str, problem, python: str, text: str, *, extra=(), workers: int = 2,
+            keep: Path | None = None) -> dict:
     """A rollback target's recheck: the exact bytes on the public cases, the registry's CURRENT regression suite
     (witnesses of confirmed failures) and `extra` cases known to be feasible; any feasibility failure or missing
-    measurement fails it. The result is what fora.registry.rollback requires."""
-    from fora import engine, selection
+    measurement fails it. The result is what fora.registry.rollback requires. `keep`: where the outputs and logs
+    are kept (the run folder); "details" holds the captured failure detail of every failed or unmeasured case
+    (fora.failures: termination, output path, SHA-256 and size, the checker's message)."""
+    from fora import engine, failures, selection
 
     reg, key = _registry(), _key(settings, problem)
     suite = reg.regression_cases(settings, key)
     size = reg.view(settings, key)["regression"]
     cases = [*problem.public, *suite, *[c for c in extra if c.name not in {s.name for s in suite}]]
-    report = engine.evaluate(text, cases, slug=slug, python=python, checker=problem.checker, workers=workers)
+    report = engine.evaluate(text, cases, slug=slug, python=python, checker=problem.checker, workers=workers,
+                             keep=keep)
     required = selection.required_feasible(cases, strict=True) | {c.name for c in (*suite, *extra)}
     unmeasured = sorted(r.case for r in report.results if not r.measured)
     failed = sorted(set(selection.feasibility_failures([report], cases, known_feasible=required,
@@ -505,27 +514,36 @@ def recheck(settings, slug: str, problem, python: str, text: str, *, extra=(), w
                     | {r.case for r in report.results if r.measured and not r.ok and r.case in required})
     return {"ok": not failed and not unmeasured, "sha256": sha256(text), "regression": size, "cases": len(cases),
             "public": len(problem.public), "failed": failed, "unmeasured": unmeasured, "time": _now(),
-            "regression_cases": [c.name for c in suite]}
+            "regression_cases": [c.name for c in suite],
+            "details": failures.capture(report, cases, names=[*failed, *unmeasured],
+                                        checker_version=(key or {}).get("checker"))}
 
 
-def replay(settings, slug: str, problem, python: str, text: str, cases, *, workers: int = 2) -> dict:
+def replay(settings, slug: str, problem, python: str, text: str, cases, *, workers: int = 2,
+           keep: Path | None = None) -> dict:
     """Run exact bytes on `cases` natively with the published checker (the evidence behind a recorded failure, e.g.
     a registry regression suite). Feasibility failures are judged as recheck() judges them (public cases and cases
     with a checker-accepted feasible solution; fora.selection.feasibility_failures); a row the host slept through is
     unmeasured, never a failure. Returns {"sha256", "ok", "failed", "unmeasured", "rows", "cases", "time"}."""
-    from fora import engine, selection
+    from fora import engine, failures, selection
 
     cases = list(cases)
-    report = engine.evaluate(text, cases, slug=slug, python=python, checker=problem.checker, workers=workers)
+    report = engine.evaluate(text, cases, slug=slug, python=python, checker=problem.checker, workers=workers,
+                             keep=keep)
     required = selection.required_feasible(cases, strict=True)
     unmeasured = sorted(r.case for r in report.results if not r.measured)
     failed = sorted(set(selection.feasibility_failures([report], cases, known_feasible=required,
                                                        direction=problem.direction))
                     | {r.case for r in report.results if r.measured and not r.ok and r.case in required})
     rows = [{"case": r.case, "kind": r.kind, "status": r.status, "objective": r.objective, "seconds": round(r.seconds, 2),
-             "limit": r.limit, "message": str(r.message)[:300], "measured": r.measured} for r in report.results]
+             "limit": r.limit, "message": str(r.message)[:300], "measured": r.measured, "exit_code": r.exit_code,
+             "signal": r.signal, "peak_mb": r.peak_mb, "output_bytes": r.output_bytes,
+             "output_sha256": r.output_sha256} for r in report.results]
+    key = _key(settings, problem)
     return {"sha256": sha256(text), "ok": not failed and not unmeasured, "failed": failed, "unmeasured": unmeasured,
-            "rows": rows, "cases": len(cases), "time": _now()}
+            "rows": rows, "cases": len(cases), "time": _now(),
+            "details": failures.capture(report, cases, names=[*failed, *unmeasured],
+                                        checker_version=(key or {}).get("checker"))}
 
 
 def note_suspension(settings, slug: str, sha: str, why: str) -> None:

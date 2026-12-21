@@ -85,8 +85,10 @@ must stop and answer: the limit is 10 s, 60 s or 5 min by the problem's time cla
 "the sandbox stops the algorithm when it runs out", and "an algorithm still running at its time limit is stopped and
 the instance scores 0, even if it has already written a solution"; "give your algorithm a time budget a few seconds
 under `--time-limit`, write the solution file and exit" (`SANDBOX_TIMEOUT_S` equals `--time-limit`). Memory is 4 GB
-with no swap (going over ends the run), the solution file at most 16 MB, 256 processes and threads, 1,024 open
-files; only /work/out and /tmp (64 MB) are writable.
+with no swap (going over ends the run), the solution file at most 16 MiB (`fora.engine.MAX_SOLUTION_BYTES` =
+16 x 1024 x 1024 = 16,777,216 bytes, the official toolkit's `frontieror.constants.MAX_SOLUTION_BYTES`; a larger file
+is the measured failure `too_large`, recorded with its size and never checked; issue 20), 256 processes and threads,
+1,024 open files; only /work/out and /tmp (64 MB) are writable.
 
 A solver body is Python source that:
 
@@ -120,6 +122,16 @@ A solver body is Python source that:
   (with no proof it returns the best attempt). A1's methods state their feasibility strategy
   (`Method.feasibility`, naming the constraint requirement ids it honours); A2's prompt carries the rule as
   contract point 4a, with the dossier's construction and repair ideas;
+- **keeps a validated answer** (contract point 4b; issues 04, 19, 20): it constructs a COMPLETE answer first
+  (every decision field filled, every required entity covered) and runs its own validation over every hard
+  requirement before keeping it; every improvement step works on a copy and replaces the kept answer only after the
+  copy validates, so a step that fails, raises or runs out of time leaves the last validated answer in place.
+  Never return an unchecked final construction attempt: with time short it returns the last validated answer, and
+  with none it validates the last attempt and returns the one with the fewest violations. Time for recovery (repair
+  or a feasibility model) is set aside before improvement and grows with the input; every recovery model accepts
+  the whole instance (no fixed cap on items, requests or rows: split or decompose instead). Optionally it prints
+  one stdout line `FORA_PROGRESS feasible <seconds since _START> <objective>` when the first validated answer is
+  kept; the engine records it as `RunResult.first_feasible_s` (diagnostics only; no other printing);
 - limits solver threads to 2 (HiGHS `threads`, CP-SAT `num_workers`);
 - does not import both `highspy` and `ortools` (the pinned Linux wheels cannot be loaded together in the
   official image; `scipy.optimize.milp` uses its own bundled HiGHS and is fine with either);
@@ -179,6 +191,22 @@ helpers), with its evolvable logic inside EVOLVE-BLOCKs, and is appended after t
   else A1/A2 as A5's C2 review attributes) and the C1/C2 loop runs in repair mode (same_failure_limit, back to
   the model, then `[budget] repair_switches` other methods). A repaired candidate reruns every regression case
   and becomes baseline and incumbent only after C2 and C5. Attempts are recorded in `state.json` `repairs`.
+- **Failure details** (issues 04, 19, 20; `fora/failures.py`): every engine run records the solver's termination
+  apart from the published checker's outcome: `RunResult.exit_code`, `signal`, `seconds`/`limit`, `peak_mb`,
+  `slept` (host sleep: never a failure), `output_bytes` and `output_sha256` of the exact solution file (kept under
+  the run folder when `keep` is given: `<keep>/<case>.json` and `.log`), and `first_feasible_s` (solver-reported).
+  `failures.detail(row, case)` is the record (`solver.outcome` exited/crash/timeout/memory/host_slept,
+  `output` path/bytes/sha256/over_limit against 16 MiB, `checker.outcome` feasible/infeasible/error/not_run with the
+  message, its first line and the checker version). Pin qualification (`pinned/qualification/`), `release.recheck`
+  and `release.replay` (`keep=`; `details` per failed or unmeasured case), C1/C2, the repair loop and every
+  comparison (`coordinator.evaluate`, `solutions/<candidate>/<label>/` and the saved report) keep it. A2's repair
+  and construction prompts (`a2_prompts.report_text`) and A1's revision prompt (`a1_prompts.failure_evidence`, from
+  the review's visible rows) show one compact line per failing visible case: the termination, elapsed/limit, peak
+  memory, input and output sizes, the checker's first line and the requirement ids the review's findings tie to
+  it. Hidden suites never appear. Diagnostic (read-only on the registry): `python -m fora.failures replay SLUG
+  [--hash H ...] --out DIR` replays exact recorded bytes (default: the key's suspended hashes, the incumbent and the
+  designated fallback) natively on the public cases and the registry's regression suite, at most `--workers` (2)
+  cases at once, and writes reports, kept outputs, `details.json` and `summary.json` under DIR only.
 
 ## Always a solver (the user's decision 3; `fora/fallback.py`)
 
@@ -214,7 +242,7 @@ failure keeps the eligible incumbent.
 | `add_regressions(settings, key, cases, failed_by=, why=)` / `suspend(..., witnesses=)` | add cases deduplicated by canonical input and record `failed_by`; new cases move the generation and invalidate every staged package carrying the problem |
 | `contenders(settings, key, exclude=, awaiting=False)` | the historical versions a comparison adds (above); `awaiting=True` (reserve sizing only, `paired.declare_budget`) also counts archived candidates awaiting qualification, each once |
 | `import_candidate`, `qualify(settings, key, sha, recheck=)`, `awaiting` | archived solvers awaiting qualification; `qualify` needs `release.recheck` of the exact bytes against the current suite and moves the generation; publish and add_eligible refuse an awaiting candidate |
-| `release.recheck` | also returns `regression_cases` (the names it ran); `rollback` and `qualify` require every current case among them |
+| `release.recheck` | also returns `regression_cases` (the names it ran); `rollback` and `qualify` require every current case among them; `keep=` keeps the outputs and logs (the run folder) and `details` carries `fora.failures.detail` of every failed or unmeasured case. `failures.witnesses(check, cases)` turns its failed cases into suspension witnesses (each with its `failure` note) |
 | `authorship(settings, key, sha)` | `{"models", "families", "sources", "status"}` recorded at import; `status` `unknown` means a release review must hold |
 | regression `Case.expected` | `feasible`, `witness` (the feasible solution's path), `witness_objective`, `checker` (the version that judged it); `Case.time_limit` the limit |
 
