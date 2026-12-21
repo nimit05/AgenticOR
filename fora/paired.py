@@ -531,12 +531,23 @@ def note_rotation(settings, key: dict, *, run: str, compared=(), deferred: dict 
 DEFER_UNPLANNED = "not in this run's historical batch (the budget plan's rotation): never run here, taken first next time"
 
 
+def measured_by(decision: dict) -> set[str]:
+    """The contenders a comparison decision actually MEASURED: at least one row of theirs, in any attempt, that is a
+    measurement (selection.measured). A decision that held before running anything measured none."""
+    reports = decision.get("observed") or decision.get("runs") or {}
+    return {name for name, reps in reports.items()
+            if any(selection.measured(r) for rep in reps or [] for r in rep.results)}
+
+
 def rotate_after(settings, key: dict, run: str, historical: dict, contenders: list[str], *, ran: bool,
-                 reductions: list[dict], unplanned: dict) -> dict:
-    """After the time check of the common comparison (issue 13): the historical versions that run are stamped as
-    compared (they move to the back of the rotation); those left out (not in the plan's batch, dropped by the declared
-    time rule, or every one when the comparison holds for time) are deferred and carried forward. Never fatal."""
-    compared = [historical[n]["sha256"] for n in contenders if n in historical] if ran else []
+                 reductions: list[dict], unplanned: dict, decision: dict) -> dict:
+    """After the common comparison (issue 13): the historical versions the decision actually measured (measured_by)
+    are stamped as compared (they move to the back of the rotation); those left out (not in the plan's batch, dropped
+    by the declared time rule, every one when the comparison holds for time, and every one it did not measure, e.g.
+    when it held for too few validation cases before anything ran) are deferred, with the reason, and carried forward.
+    Never fatal."""
+    measured = measured_by(decision) if ran else set()
+    compared = [historical[n]["sha256"] for n in contenders if n in historical and n in measured]
     deferred = dict(unplanned)
     for row in reductions:
         if row.get("dropped") in historical:
@@ -544,6 +555,13 @@ def rotate_after(settings, key: dict, run: str, historical: dict, contenders: li
     if not ran:
         deferred |= {historical[n]["sha256"]: "the comparison held for time: nothing ran" for n in contenders
                      if n in historical}
+    else:
+        counts = (decision.get("plan") or {}).get("counts") or {}
+        why = ((f"held: insufficient validation cases ({counts.get('ordinary', 0)} ordinary, "
+                f"{counts.get('adversarial', 0)} adversarial with a verified reference); not measured")
+               if (decision.get("plan") or {}).get("hold") else
+               "the comparison judged none of its answers (every row unmeasured: infrastructure); not measured")
+        deferred |= {historical[n]["sha256"]: why for n in contenders if n in historical and n not in measured}
     out = {"compared": compared, "deferred": [{"sha256": sha, "reason": why} for sha, why in deferred.items()]}
     if compared or deferred:
         try:
@@ -1246,7 +1264,7 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
                     "suspend": None, "plan": plan, "runs": {}, "profiles": {}, "blockers": {}, "incumbent_failures": []}
     record["rotation"] = rotate_after(base, key, f"{problem.slug}/{run_dir.name}", historical, contenders,
                                       ran=bool(contenders) and not held, reductions=record["reductions"],
-                                      unplanned=unplanned)  # issue 13: carried forward to the next run
+                                      unplanned=unplanned, decision=decision)  # issue 13: carried forward
     if decision.get("suspend") and control is not None:
         failing = [c for c in cases if c.name in decision["incumbent_failures"]]
         run.suspend_hash(pin["sha256"], "confirmed feasibility failure in the paired run's common comparison on "
@@ -1259,11 +1277,13 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
     record["archived"] += settled
     qualified_now = {r["name"] for r in settled if r["outcome"] == "qualified"}
     shas = {n: releases.sha256(texts[n]) for n in contenders}
+    measured = measured_by(decision)  # the contenders it really measured (a held decision: none)
     decision_record = run.record_decision(
         decision, kind="paired", contenders=shas, incumbent=CONTROL if control else None, cases=cases,
         extra={"run": f"{problem.slug}/{run_dir.name}", "experiment": pin["experiment"]["id"],
                "shortlist": [c for c in contenders if c != CONTROL and c not in historical],
-               "historical": [historical[n]["sha256"] for n in contenders if n in historical]})
+               "historical": [historical[n]["sha256"] for n in contenders if n in historical],
+               "measured": [shas[n] for n in contenders if n in measured]})
     run.sync_decisions()  # the suites retire with this decision (one comparison per suite)
     failing_scored = sorted({r.case for reps in (decision.get("observed") or decision.get("runs") or {}).values()
                              for rep in reps for r in rep.results

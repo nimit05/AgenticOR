@@ -21,10 +21,12 @@ from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
-from fora import config, coordinator, engine, paired, registry
+from fora import config, coordinator, dispositions, engine, paired, registry
 from fora import run as runner
+from fora.types import HOST_SLEPT, OK, VALIDATION, Report, RunResult
 from tests.support import algo_python, toy_problem
 from tests.test_paired import NAMES, Paired, tagged
+from tests.test_paired_archived import archive
 from tests.test_run_sched import data_with, fake_pin, paired_settings, temp_root
 
 STOCKSIM_WINDOWS = {5: 80.5, 6: 60.9, 7: 41.2, 8: 21.6, 9: 1.9, 10: -17.7}  # minutes, the present estimator
@@ -340,6 +342,60 @@ class FinalizeFollowsThePlan(unittest.TestCase):
         stored = paired.deferred_record(h.base, key)
         self.assertEqual({d["sha256"] for d in stored["deferred"]}, deferred)
         self.assertIn(admitted[0], stored["compared"])  # compared: it goes to the back of the rotation
+
+
+class HeldComparisonsCompareNobody(unittest.TestCase):
+    """Review P1 (21 December): a common comparison that holds before measuring anything (too few referenced
+    validation cases) stamped every admitted historical hash "compared", so the rotation never offered it again. Only
+    the contenders the decision actually measured are stamped; the others are carried forward as deferred."""
+
+    def test_a_comparison_held_for_too_few_validation_cases_defers_its_historical_contenders(self):
+        h = Paired(self, sets=["selection.min_ordinary=50"])  # more referenced ordinary cases than the suites hold
+        old = h.seed_incumbent("old0")  # published, then superseded: an eligible historical version
+        h.seed_incumbent("inc")
+        key = registry.key_of(h.problem, h.base)
+        paired.note_rotation(h.base, key, run="toyknap/R0", compared=[old])  # measured by an earlier comparison
+        arch = archive(h, "arch0")  # awaiting qualification, never compared
+        record = h.run()
+        self.assertEqual(record["outcome"]["outcome"], "hold")
+        self.assertIn("insufficient independent cases", record["outcome"]["why"])
+        entrants = {f"hist/{old[:12]}", f"arch/{arch[:12]}"}
+        self.assertLessEqual(entrants, set(record["contenders"]))  # both were admitted, and nothing was measured
+        stored = paired.deferred_record(h.base, key)
+        self.assertEqual(stored["compared"][old]["run"], "toyknap/R0")  # its earlier comparison stamp stays
+        self.assertNotIn(arch, stored["compared"])
+        waiting = {d["sha256"]: d for d in stored["deferred"]}
+        self.assertEqual(set(waiting), {old, arch})
+        for sha in (old, arch):
+            self.assertIn("not measured", waiting[sha]["reason"])
+            self.assertIn("insufficient validation cases", waiting[sha]["reason"])
+        self.assertEqual(record["rotation"]["compared"], [])
+        self.assertEqual(paired.rotation_order(stored, [old, arch]), [arch, old])  # taken first by the next plan
+        with flat_estimate(1300.0):  # the next run's plan admits one historical version: the deferred archive
+            budget = paired.declare_budget(h.base, h.problem, h.pin, h.tmp / "runs" / h.problem.slug / "R2")
+        self.assertEqual(budget["contenders"]["historical_hashes"], [arch])
+        rows = {r["sha256"]: r for r in dispositions.collect(h.base, evidence=[h.tmp])}
+        self.assertEqual(rows[arch]["disposition"], "deferred", rows[arch]["why"])  # never "compared" by this hold
+
+    def test_only_measured_contenders_are_stamped(self):
+        s = Scratch(self)
+        a, b = s.eligible("a"), s.eligible("b")
+        historical = {"hist/a": {"sha256": a}, "hist/b": {"sha256": b}}
+
+        def row(status: str) -> RunResult:
+            return RunResult(case="v0", kind=VALIDATION, status=status, message="", objective=None, claimed=None,
+                             seconds=1.0, limit=5)
+
+        decision = {"outcome": "hold", "plan": {"hold": None}, "runs": {"hist/a": [Report([row(OK)])],
+                                                                       "hist/b": [Report([row(HOST_SLEPT)])]},
+                    "observed": {"hist/a": [Report([row(OK)])], "hist/b": [Report([row(HOST_SLEPT)])]}}
+        out = paired.rotate_after(s.settings, s.key, "toyknap/R1", historical, ["hist/a", "hist/b"], ran=True,
+                                  reductions=[], unplanned={}, decision=decision)
+        self.assertEqual(out["compared"], [a])
+        self.assertEqual([d["sha256"] for d in out["deferred"]], [b])
+        self.assertIn("not measured", out["deferred"][0]["reason"])
+        stored = paired.deferred_record(s.settings, s.key)
+        self.assertEqual((list(stored["compared"]), [d["sha256"] for d in stored["deferred"]]), ([a], [b]))
 
 
 if __name__ == "__main__":
