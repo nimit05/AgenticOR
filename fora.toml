@@ -312,7 +312,7 @@ plan_historical = 1        # the historical versions the launch plan reserves fo
                            # finalize admits the rest from the spare time in rotation order (admission rule). At least
                            # one keeps the rotation moving even when finalize has no time to spare; 0: none reserved
 nominate_minutes = 8       # reserved in each track for its development comparisons and nominee reviews
-# LINE SCHEDULE (fora/track_lines.py, rule "incumbent-first/1"; fixed in each track's state "paired" "schedule" at its
+# LINE SCHEDULE (fora/track_lines.py, rule "incumbent-first/2"; fixed in each track's state "paired" "schedule" at its
 # first phase; deterministic, part of the code the frozen protocol is bound to). The incumbent line is PRIMARY whenever
 # the track has a usable incumbent parent (the eligible pinned incumbent recovered or migrated, runnable and passing its
 # blocking regression check); otherwise the fresh line is, as before. Lines work in the order incumbent, fresh. Every
@@ -322,13 +322,16 @@ nominate_minutes = 8       # reserved in each track for its development comparis
 # improve phase's shared steps: audit, A6's loop against both solvers at [data.adversary] minutes each, the blocking
 # checks) minus both lines' claims; a baseline verified by then is handed off, otherwise the fresh line ends without
 # a parent (and no in-track guaranteed chain runs: the pinned incumbent is the problem's solver). The secondary fresh
-# line repairs at its turn and stops where its own claim begins. At each line's turn: its nomination reserve, its
-# protected window, then the later line's claim with its own protected window when it fits; the rest is split
-# incumbent 1 - fresh_share, fresh fresh_share; A3/A4 iterations and calls likewise; unused time and calls pass on;
-# a line alone takes everything. Recorded per line in paired.json budget.tracks.<track>.line_budgets.
-search_min_minutes = 15    # the protected A3/A4 window of every line with a usable parent (the planner should keep
-                           # dev_min_minutes >= this x the starting points, plus their references and nomination
-                           # reserves: fora.track_lines.protected_minimum_s)
+# line repairs at its turn and stops where the work after its blocking check begins (its references, the protected
+# window actually held for it and its nomination reserve). At each line's turn: its nomination reserve, its protected
+# window, then the later line's claim with its own protected window when it fits (a reduced hold is labelled with its
+# shortfall); the rest is split incumbent 1 - fresh_share, fresh fresh_share; A3/A4 iterations and calls likewise;
+# A4 admission and nomination stop where the later line's hold begins; unused time and calls pass on; a line alone
+# takes everything. Recorded per line in paired.json budget.tracks.<track>.line_budgets (with "search": what A3/A4
+# actually did, calls, iterations and elapsed seconds).
+search_min_minutes = 15    # the protected A3/A4 window of every line with a usable parent (below 2 minutes it is also
+                           # the smallest search started, never refused as too short; the planner keeps the
+                           # development minimum at least this x the starting points: track_lines.protected_minimum_s)
 fresh_share = 0.3          # the fresh line's share beside a primary incumbent line: of the time beyond the protected
                            # windows and held claims, of A3/A4 iterations (at least 1) and of the A3/A4 calls left
 calls_per_track = 1.0      # each track's model calls = this x [budget] calls (one declaration for the problem)

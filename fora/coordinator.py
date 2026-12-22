@@ -276,6 +276,7 @@ class _Run:
         self.made: dict[str, str] = {}
         self._inputs: dict[tuple, tuple[str, int | None]] = {}
         self._evidence: evidence.Store | None = None  # the problem's evidence store (P2), opened on first use
+        self.search_record: dict = {}  # what the last searches() call actually ran (paired line budgets: "search")
 
     # ----------------------------------------------------------------- records
 
@@ -2406,7 +2407,7 @@ class _Run:
         for k, tag in enumerate(active):
             try:
                 if tag == "fresh" and track_lines.role(tag, active) == track_lines.SECONDARY:
-                    self.repair_fresh(fresh, keep=self.fresh_claim(fresh))  # at its turn, bounded by its own claim
+                    self.secondary_fresh_turn(fresh, lines)  # at its turn, bounded by the work after its check
                     if fresh.get("parent") is None:
                         fresh["budget"] = self.ended_budget("fresh", fresh, active)
                         self.event("paired", "line ended", why=f"fresh: {fresh['why'][-300:]}")
@@ -2605,14 +2606,41 @@ class _Run:
             out["role"] = track_lines.role(tag, active)
         return out
 
-    def fresh_claim(self, fresh: dict) -> float:
+    def fresh_claim(self, fresh: dict, *, protected: float | None = None, after_check: bool = False) -> float:
         """The fresh line's claim at its turn (fora.track_lines.claim): its references, its blocking check, its
-        protected window and its nomination reserve."""
+        protected window (`protected`: the window actually granted, default [paired] search_min_minutes) and its
+        nomination reserve. `after_check`: only the work that follows its blocking check (the check spends its own
+        allocation)."""
         dev = self.dev_cases()
         parent = fresh.get("parent")
-        return track_lines.claim(references_s=self.estimate(dev), check_s=self.blocking_check_s(),
+        search = self.schedule["settings"]["search_min_s"] if protected is None else max(0.0, float(protected))
+        return track_lines.claim(references_s=self.estimate(dev), check_s=0.0 if after_check else self.blocking_check_s(),
                                  reserve_s=self.nominate_reserve(dev, cuts=a4_applicable_safe(parent) if parent else True),
-                                 search_min_s=self.schedule["settings"]["search_min_s"])
+                                 search_min_s=search)
+
+    def granted_protection(self, tag: str, lines: dict) -> float | None:
+        """The protected search window an earlier line actually held for `tag` at its turn (fora.track_lines.window
+        "later": a reduced one included, 0 when nothing could be held); None when no earlier line recorded a hold."""
+        for other in self.LINES:
+            if other == tag:
+                break
+            for hold in (((lines.get(other) or {}).get("budget") or {}).get("held_for_later") or []):
+                if hold.get("tag") == tag:
+                    return round(float(hold.get("protected_s") or 0.0), 1)
+        return None
+
+    def secondary_fresh_turn(self, fresh: dict, lines: dict) -> None:
+        """The secondary fresh line's turn (fora.track_lines rule point 2): its blocking check and failure-driven
+        repair stop where the work that FOLLOWS the check begins: its references, the protected window the earlier
+        line actually granted it (a reduced one passed through; the configured one when none was recorded) and its
+        nomination reserve. The check spends its own allocation (a claim of exactly the time left fits). Recorded in
+        the line as "turn"."""
+        granted = self.granted_protection("fresh", lines)
+        keep = self.fresh_claim(fresh, protected=granted, after_check=True)
+        fresh["turn"] = {"left_s": round(self.ctx.budget.remaining_s(), 1), "claim_s": round(self.fresh_claim(
+            fresh, protected=granted), 1), "keep_s": round(keep, 1), "granted_protected_s": granted,
+            "check_s": round(self.blocking_check_s(), 1)}
+        self.repair_fresh(fresh, keep=keep)
 
     def repair_fresh(self, fresh: dict, *, keep: float | None = None) -> None:
         """The fresh parent's failure-driven repair (repair_failures). `keep`: seconds before the deadline where it
@@ -2916,25 +2944,50 @@ class _Run:
             for r, value in share.items():
                 if value is not None:
                     budget.calls[r] = used[r] + max(0, value)
+            self.search_record = {"ran": False, "why": "the search did not start", "started": _now()}
             try:
                 evolved, modules = self.searches(parent, search, {k: v for k, v in refs.items() if k in names},
                                                  {k: v for k, v in known.items() if k in {c.name for c in dev}}, dev,
                                                  tag=tag, reserve=reserve, window=window, iterations=iterations,
-                                                 note=self.window_note(plan))
+                                                 note=self.window_note(plan), floor=track_lines.floor_of(cfg["search_min_s"]))
             finally:
                 moved = {r: budget.calls.get(r, 0) - (used[r] + max(0, share[r])) for r in caps if share[r] is not None}
                 for r, cap in caps.items():
                     if cap is not None:
                         budget.calls[r] = cap + moved.get(r, 0)
+                calls = {r: budget.used.get(r, 0) - used[r] for r in caps}
+                done = dict(self.search_record)
                 line["budget"] = {k: v for k, v in plan.items() if k != "later"} | {
                     "window_s": None if window is None else round(max(0.0, window), 1), "reserve_s": round(reserve, 1),
-                    "held_for_later": [{k: h.get(k) for k in ("tag", "claim_s", "held_s", "protected_s", "why")}
-                                       for h in plan.get("later") or []],
+                    "held_for_later": [{k: h.get(k) for k in ("tag", "claim_s", "held_s", "protected_s", "short_s",
+                                                               "guaranteed", "why")} for h in plan.get("later") or []],
                     "iterations": {"a3": iterations[0], "a4": iterations[1]},
-                    "calls_share": share, "calls_used": {r: budget.used.get(r, 0) - used[r] for r in caps},
-                    "reassigned": {r: v for r, v in moved.items() if v}}
-            module = self.admit(parent, modules, known, folder=f"research/{tag}") if modules else None
-            nominee = self.nominate(tag, line, parent, evolved, module, refs, dev)
+                    "calls_share": share, "calls_used": calls,
+                    "reassigned": {r: v for r, v in moved.items() if v},
+                    # what A3/A4 actually did (implementation plan task 1: verified from the worker calls, the
+                    # iterations A3 was given and the elapsed time, never from the plan)
+                    "search": {"ran": bool(done.get("ran")), "why": done.get("why"), "window_s": done.get("window_s"),
+                               "iterations": done.get("iterations"), "candidates": done.get("candidates"),
+                               "calls": {r: calls.get(r, 0) for r in ("a3", "a4")}, "started": done.get("started"),
+                               "ended": done.get("ended") or _now(),
+                               "elapsed_s": round(float(done.get("ended") or _now()) - float(done["started"]), 1),
+                               "rounds": [{k: d.get(k) for k in ("round", "action", "folder")}
+                                          for d in self.st.get("search_decisions") or []
+                                          if d.get("line") == tag and float(d.get("time") or 0) >= float(done["started"])]}}
+            # Admission and nomination never consume a later line's hold (fora.track_lines rule point 2): they stop
+            # where the claims this line held for the later lines begin; the last line is bounded by the deadline.
+            held = round(sum(float(h.get("held_s") or 0.0) for h in plan.get("later") or []), 1)
+            ends = budget.deadline
+            line["budget"]["bounded"] = {"held_s": held, "why": (
+                f"A4 admission and nomination stop {held:.0f} s before the deadline: the later lines' held claims"
+                if held > 0 else "the last line: A4 admission and nomination are bounded by the deadline alone")}
+            if ends is not None and held > 0:
+                budget.deadline = ends - held
+            try:
+                module = self.admit(parent, modules, known, folder=f"research/{tag}") if modules else None
+                nominee = self.nominate(tag, line, parent, evolved, module, refs, dev)
+            finally:
+                budget.deadline = ends
             line["nominee"] = nominee if nominee is not None else line.get("default")
         finally:
             self.reviewed = saved
@@ -3783,12 +3836,18 @@ class _Run:
 
     def searches(self, base: Candidate, cases: list[Case], refs: dict, known: dict,
                  selection: list[Case], *, tag: str = "", reserve: float | None = None, window: float | None = None,
-                 iterations: tuple[int, int] | None = None, note: str = "") -> tuple[list[Candidate], list]:
+                 iterations: tuple[int, int] | None = None, note: str = "",
+                 floor: float | None = None) -> tuple[list[Candidate], list]:
         """A3 and A4 from the same frozen parent in two threads. A paired run calls it once per starting point
         (`tag`: its own evolution/<tag>/ and research/<tag>/ folders, populations and seeds), with that line's
         `reserve` (its development comparison), its window (fora.track_lines: protected part included) and its share
-        of the iterations; `note` says how the window was set (logged when the search cannot start)."""
+        of the iterations; `note` says how the window was set (logged when the search cannot start); `floor`: the
+        smallest window worth starting (default SEARCH_MIN_S; a paired line passes fora.track_lines.floor_of its
+        protected window, so a deliberately reduced window is used, not refused). What actually ran is kept in
+        `search_record` (ran or why not, the window, iterations given, candidates, start and end)."""
         ctx, b = self.ctx, self.b
+        self.search_record = {"ran": False, "why": None, "window_s": None, "iterations": None,
+                              "candidates": {"a3": 0, "a4": 0}, "started": _now(), "ended": None}
         evolution_dir = ctx.run_dir / "evolution" / tag if tag else ctx.run_dir / "evolution"
         research_dir = ctx.run_dir / "research" / tag if tag else ctx.run_dir / "research"
         try:
@@ -3810,9 +3869,14 @@ class _Run:
         reserve = self.compare_reserve(selection) if reserve is None else float(reserve)
         whole = ctx.budget.remaining_s() - reserve
         window = whole if window is None else min(float(window), whole)
-        if window < SEARCH_MIN_S:
-            self.event("search", "skipped", why=f"{max(window, 0):.0f} s for searches after reserving the comparison"
-                       + (f" ({tag})" if tag else "") + (f"; {note}" if note else ""))
+        minimum = SEARCH_MIN_S if floor is None else max(0.0, float(floor))
+        self.search_record.update(window_s=round(max(window, 0.0), 1),
+                                  iterations={"a3": iterations3, "a4": iterations4 if applicable else 0})
+        if window < minimum or window <= 0:
+            why = (f"{max(window, 0):.0f} s for searches after reserving the comparison" + (f" ({tag})" if tag else "")
+                   + (f"; {note}" if note else ""))
+            self.search_record.update(why=why, ended=_now())
+            self.event("search", "skipped", why=why)
             return [], []
         if tag:
             self.event("search", "window", why=f"{window:.0f} s for A3/A4 from the {tag} parent"
@@ -3843,6 +3907,7 @@ class _Run:
                         modules = found
         finally:
             ctx.budget.deadline = dev
+            self.search_record.update(ran=True, ended=_now(), candidates={"a3": len(evolved), "a4": len(modules)})
         for cand in evolved:
             self.store(cand)
         self.event("search", "done", why=f"A3 {len(evolved)} candidates, A4 {len(modules)} modules"

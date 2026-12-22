@@ -17,6 +17,7 @@ from unittest import mock
 from fora import config, coordinator, track_lines
 from fora.types import BudgetExceeded, Candidate
 from tests.test_paired import NAMES, Paired
+from tests.test_run_sched import FakeClock
 
 
 class RuleTests(unittest.TestCase):
@@ -69,6 +70,31 @@ class RuleTests(unittest.TestCase):
         # no time at all: a zero window, never a negative one, and the missing protection is reported
         spent = track_lines.window(100.0, reserve=500.0, search_min_s=900.0, share=1.0)
         self.assertEqual((spent["window_s"], spent["spare_s"], spent["short_s"]), (0.0, -400.0, 900.0))
+
+    def test_a_reduced_hold_reports_its_shortfall_instead_of_a_guarantee(self):
+        fresh = [{"tag": "fresh", "claim_s": 1400.0, "share": 0.3}]
+        # 3100 s after the reserve: 900 protected for this line, 2200 s left: the fresh claim fits with only 800 s of
+        # its 900 s window: held, but labelled reduced with its 100 s shortfall (once "fits", i.e. guaranteed)
+        held = track_lines.window(4300.0, reserve=1200.0, search_min_s=900.0, share=0.7, later=fresh)["later"][0]
+        self.assertEqual((held["held_s"], held["protected_s"], held["short_s"]), (2200.0, 800.0, 100.0))
+        self.assertFalse(held["guaranteed"])
+        self.assertIn("reduced", held["why"])
+        full = track_lines.window(6000.0, reserve=1200.0, search_min_s=900.0, share=0.7, later=fresh)["later"][0]
+        self.assertTrue(full["guaranteed"])
+        self.assertEqual(full["short_s"], 0.0)
+        plan = track_lines.window(100.0, reserve=500.0, search_min_s=900.0, share=1.0)
+        self.assertFalse(plan["guaranteed"])
+
+    def test_a_deliberately_reduced_protected_window_is_passed_through(self):
+        # [paired] search_min_minutes = 1: a 60 s protected window is a decision, not a window "too short to start"
+        self.assertEqual(track_lines.search_floor({"search_min_minutes": 1}), 60.0)
+        self.assertEqual(track_lines.search_floor({}), track_lines.SEARCH_FLOOR_S)
+        self.assertEqual(track_lines.search_floor({"search_min_minutes": 0}), track_lines.SEARCH_FLOOR_S)
+        fresh = [{"tag": "fresh", "claim_s": 1400.0, "share": 0.3}]
+        # 1490 s after this line's 60 s: the fresh claim and its own 60 s window fit (the 120 s floor would refuse)
+        plan = track_lines.window(2750.0, reserve=1200.0, search_min_s=60.0, share=0.7, later=fresh)
+        self.assertEqual((plan["later"][0]["held_s"], plan["later"][0]["protected_s"]), (1460.0, 60.0))
+        self.assertTrue(plan["later"][0]["guaranteed"])
 
     def test_claims_the_build_boundary_and_the_planner_hook(self):
         own = track_lines.claim(references_s=100, reserve_s=400, search_min_s=900, check_s=50)
@@ -205,6 +231,71 @@ class TrackTests(unittest.TestCase):
             self.assertEqual((lines["fresh"]["budget"]["role"], lines["fresh"]["budget"]["share"]), ("primary", 1.0))
             self.assertIn("fails blocking regression cases", lines["incumbent"]["budget"]["ended"])
 
+    def test_admission_and_nomination_never_consume_a_later_lines_hold(self):
+        """The incumbent line's A4 admission and nomination (development comparison and A5's reviews) stop where the
+        claim it held for the fresh line begins; the fresh line, the last one, is bounded by the deadline alone."""
+        h = Paired(self)
+        h.seed_incumbent("inc")
+        h.values = {"inc-h": 11.0}
+        seen = {}
+        original = coordinator._Run.nominate
+
+        def spy(run, tag, line, *args, **kw):
+            seen[(run.track, tag)] = (run.ctx.budget.remaining_s(), run.full - time.time())
+            return original(run, tag, line, *args, **kw)
+
+        with mock.patch.object(coordinator._Run, "nominate", spy):
+            h.run()
+        for name in NAMES:
+            lines = h.state(name)["paired"]["lines"]
+            inc = lines["incumbent"]["budget"]
+            held = inc["held_for_later"][0]["held_s"]
+            self.assertGreater(held, 0.0)
+            left, full = seen[(name, "incumbent")]
+            self.assertLessEqual(left, full - held + 1.0)
+            self.assertEqual(inc["bounded"]["held_s"], held)
+            left, full = seen[(name, "fresh")]
+            self.assertAlmostEqual(left, full, delta=1.0)
+            self.assertEqual(lines["fresh"]["budget"]["bounded"]["held_s"], 0.0)
+
+    def test_every_admitted_line_records_the_search_work_it_actually_did(self):
+        """Verify A3/A4 work from the worker calls, the iterations and the elapsed time (not from the plan)."""
+        h = Paired(self)
+        h.seed_incumbent("inc")
+        h.values = {"inc-h": 11.0}
+        record = h.run()
+        for name in NAMES:
+            lines = h.state(name)["paired"]["lines"]
+            evolved = {o[2]: o[3] for o in h.order if o[0] == "evolve" and o[1] == name}
+            for tag, parent in (("incumbent", "inc"), ("fresh", f"{name}-m1")):
+                budget = lines[tag]["budget"]
+                search = budget["search"]
+                self.assertTrue(search["ran"], search)
+                self.assertIsNone(search["why"])
+                self.assertEqual(search["calls"], {"a3": 1, "a4": 0})  # the fake A3 asks its model once
+                self.assertEqual(search["iterations"]["a3"], evolved[parent])  # what A3 was really given
+                self.assertEqual(search["candidates"], {"a3": 1, "a4": 0})
+                self.assertGreaterEqual(search["elapsed_s"], 0.0)
+                self.assertLessEqual(search["window_s"], budget["window_s"] + 1.0)
+                self.assertGreaterEqual(search["ended"], search["started"])
+            self.assertEqual(record["budget"]["tracks"][name]["line_budgets"]["incumbent"]["search"]["calls"]["a3"], 1)
+
+    def test_a_line_that_could_not_search_says_why(self):
+        h = Paired(self, sets=self.TIGHT)
+        h.seed_incumbent("inc")
+        h.values = {"inc-h": 11.0}
+        with mock.patch.object(coordinator._Run, "line_window",
+                               lambda run, tag, dev, reserve, later: {"role": "primary", "share": 1.0,
+                                                                      "search_min_s": 900.0, "reserve_s": reserve,
+                                                                      "rule": track_lines.VERSION, "window_s": 30.0,
+                                                                      "protected_s": 30.0, "short_s": 870.0,
+                                                                      "left_s": 30.0, "later": []}):
+            h.run()
+        search = h.state(NAMES[0])["paired"]["lines"]["incumbent"]["budget"]["search"]
+        self.assertFalse(search["ran"])
+        self.assertIn("for searches after reserving the comparison", search["why"])
+        self.assertEqual(search["calls"], {"a3": 0, "a4": 0})
+
     def test_the_settings_are_fixed_at_the_first_phase(self):
         h = Paired(self)
         h.seed_incumbent("inc")
@@ -257,6 +348,63 @@ class BoundaryTests(unittest.TestCase):
         why = run.boundary_stop(BudgetExceeded("C2: 400 s left before the release reserve, 700 s needed"))
         self.assertIn("ends without a parent", why)
         self.assertTrue(run.schedule["build"]["stopped"])  # the improve phase may resume it (resume_fresh_build)
+
+    def secondary_turn(self, seconds_left: float, granted: float | None = 900.0) -> tuple[dict, list]:
+        """The secondary fresh line's turn with `seconds_left` on a frozen clock: a 1,300 s claim = 50 s for its
+        blocking check, 150 s for its references, 200 s for its nomination and its 900 s protected search window; the
+        incumbent line held `granted` s of protected window for it (None: no hold recorded)."""
+        run = self.run
+        clock = FakeClock()
+        checked = []
+
+        def check(cand):  # repair_failures: the blocking check spends its own allocation; the parent passes
+            run.need("repair check", 50.0)
+            checked.append(run.ctx.budget.remaining_s())
+            return cand
+
+        fresh = {"tag": "fresh", "parent": Candidate(solver="x", origin="A2", method="m1"), "why": "baseline"}
+        hold = [] if granted is None else [{"tag": "fresh", "claim_s": 400.0, "held_s": 400.0 + granted,
+                                            "protected_s": granted}]
+        lines = {"incumbent": {"tag": "incumbent", "budget": {"held_for_later": hold}}, "fresh": fresh}
+        with clock.patch(), mock.patch.object(run, "estimate", return_value=150.0), \
+                mock.patch.object(run, "nominate_reserve", return_value=200.0), \
+                mock.patch.object(run, "blocking_check_s", return_value=50.0), \
+                mock.patch.object(run, "repair_failures", side_effect=check):
+            run.ctx.budget.deadline = clock.now + seconds_left
+            self.assertEqual(run.fresh_claim(fresh), 1300.0)
+            run.secondary_fresh_turn(fresh, lines)
+        return fresh, checked
+
+    def test_a_1300_s_claim_fits_its_blocking_check_without_another_50_s(self):
+        fresh, checked = self.secondary_turn(1300.0)
+        self.assertIsNotNone(fresh["parent"])  # the check spent its own 50 s; only the work after it was kept
+        self.assertEqual(checked, [50.0])
+        self.assertEqual(fresh["turn"]["keep_s"], 1250.0)
+        fresh, checked = self.secondary_turn(1299.0)  # one second short: the check does not fit, the line says so
+        self.assertIsNone(fresh["parent"])
+        self.assertIn("does not fit before its boundary", fresh["why"])
+
+    def test_the_protection_actually_granted_bounds_the_secondary_turn(self):
+        # the incumbent line could hold only 300 s of the fresh line's 900 s window: its turn keeps 150 + 300 + 200 s
+        # after its check, so the check runs with 950 s left instead of failing for want of the full 900 s window
+        fresh, checked = self.secondary_turn(1000.0, granted=300.0)
+        self.assertIsNotNone(fresh["parent"])
+        self.assertEqual(fresh["turn"]["keep_s"], 650.0)
+        self.assertEqual(fresh["turn"]["granted_protected_s"], 300.0)
+        self.assertEqual(checked, [350.0])
+
+    def test_a_search_starts_in_a_deliberately_reduced_protected_window(self):
+        run = self.run
+        run.ctx.budget.deadline = time.time() + 100.0
+        parent = Candidate(solver="x", origin="A2", method="m1")
+        with mock.patch.object(run, "a3_rounds", return_value=[]) as a3:
+            run.searches(parent, [], {}, {}, [], tag="incumbent", reserve=0.0, window=90.0, iterations=(1, 0),
+                         floor=60.0)
+        a3.assert_called_once()
+        with mock.patch.object(run, "a3_rounds", return_value=[]) as a3:  # the default floor: too short to start
+            run.searches(parent, [], {}, {}, [], tag="incumbent", reserve=0.0, window=90.0, iterations=(1, 0))
+        a3.assert_not_called()
+        self.assertFalse(run.search_record["ran"])
 
     def test_a_primary_fresh_repair_keeps_its_old_behaviour(self):
         run = self.run
