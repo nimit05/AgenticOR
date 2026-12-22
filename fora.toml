@@ -251,6 +251,25 @@ dev_min_minutes = 60       # issue 13: the tracks' development window the budget
                            # next run), then the reserved nominee slots down to one per track; if even that leaves
                            # less than this, the budget HOLDS: no track starts (the guaranteed chain keeps a solver)
 nominate_minutes = 8       # reserved in each track for its development comparisons and nominee reviews
+# LINE SCHEDULE (fora/track_lines.py, rule "incumbent-first/1"; fixed in each track's state "paired" "schedule" at its
+# first phase; deterministic, part of the code the frozen protocol is bound to). The incumbent line is PRIMARY whenever
+# the track has a usable incumbent parent (the eligible pinned incumbent recovered or migrated, runnable and passing its
+# blocking regression check); otherwise the fresh line is, as before. Lines work in the order incumbent, fresh. Every
+# line with a usable parent is guaranteed search_min_minutes for A3/A4; its CLAIM = its references + that window + its
+# nomination reserve. Builds, repairs, references and checks never run into a claim held for another line: while the
+# incumbent line is expected primary, the fresh A1/A2 build and its C0-C2 checks stop at the deadline minus (the
+# improve phase's shared steps: audit, A6's loop against both solvers at [data.adversary] minutes each, the blocking
+# checks) minus both lines' claims; a baseline verified by then is handed off, otherwise the fresh line ends without
+# a parent (and no in-track guaranteed chain runs: the pinned incumbent is the problem's solver). The secondary fresh
+# line repairs at its turn and stops where its own claim begins. At each line's turn: its nomination reserve, its
+# protected window, then the later line's claim with its own protected window when it fits; the rest is split
+# incumbent 1 - fresh_share, fresh fresh_share; A3/A4 iterations and calls likewise; unused time and calls pass on;
+# a line alone takes everything. Recorded per line in paired.json budget.tracks.<track>.line_budgets.
+search_min_minutes = 15    # the protected A3/A4 window of every line with a usable parent (the planner should keep
+                           # dev_min_minutes >= this x the starting points, plus their references and nomination
+                           # reserves: fora.track_lines.protected_minimum_s)
+fresh_share = 0.3          # the fresh line's share beside a primary incumbent line: of the time beyond the protected
+                           # windows and held claims, of A3/A4 iterations (at least 1) and of the A3/A4 calls left
 calls_per_track = 1.0      # each track's model calls = this x [budget] calls (one declaration for the problem)
 migrate = true             # a legacy solve.py without editable source: A2 may migrate it into a new candidate
 audit = "hold"             # the opposite-model audit of A5's test logic (a defect counts only when reproduced against

@@ -1559,6 +1559,7 @@ def account(run_dir: Path, names: list[str], budget: dict, states: dict, *, star
                             "calls_unused": {r: max(0, int(v) - used.get(r, 0)) for r, v in declared.items()},
                             "seconds_spent": clock.get("spent_s"), "closed": rec.get("closed"),
                             "line_budgets": {tag: (line or {}).get("budget") for tag, line in lines.items()},
+                            "schedule": rec.get("schedule"),  # fora.track_lines: primary line, fresh-build boundary
                             "reassigned": reassigned,
                             "spare_to_selection": [{k: d.get(k) for k in ("line", "why")} for d in spare]}
     out["final_calls"] = _calls_by_role(Path(run_dir) / FINAL)

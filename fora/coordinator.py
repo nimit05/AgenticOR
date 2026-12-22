@@ -82,6 +82,7 @@ from fora import (config, coverage, docker_gate, engine, evolve_store, fallback 
 from fora import problem as problem_loader
 from fora import release as releases
 from fora import required as required_list
+from fora import track_lines
 from fora.agents import a1_formulation as a1
 from fora.agents import a2_programmer as a2
 from fora.agents import a3_evolution as a3
@@ -986,9 +987,11 @@ class _Run:
 
     def dev_deadline(self) -> None:
         """Development stages stop final_testing_minutes before the deadline (C5's reserve); while the run has no
-        verified incumbent, also [fallback] reserve_minutes before it (the guaranteed chain's window, decision 3)."""
+        verified incumbent, also [fallback] reserve_minutes before it (the guaranteed chain's window, decision 3). A
+        paired track whose pinned incumbent is an eligible control with a line of its own keeps no chain reserve: it
+        runs no in-track chain (fora.track_lines rule point 2; the budget plan reserved none either)."""
         if self.full is not None:
-            spare = 0.0 if self.st.get("incumbent") else self.rescue_reserve
+            spare = 0.0 if self.st.get("incumbent") or self.incumbent_primary_expected() else self.rescue_reserve
             self.ctx.budget.deadline = self.full - self.reserve - spare
 
     def release_deadline(self, *, grace: bool) -> None:
@@ -1315,7 +1318,7 @@ class _Run:
             except BudgetExceeded as error:
                 self.event("budget", "stop", why=str(error))
                 if not self.st.get("incumbent"):
-                    self.unresolved(f"budget spent before a verified baseline: {error}")
+                    self.unresolved(self.boundary_stop(error) or f"budget spent before a verified baseline: {error}")
             except Exception as error:
                 self.event("error", "exception", why=f"{type(error).__name__}: {error}",
                            trace=traceback.format_exc()[-3000:])
@@ -1324,7 +1327,13 @@ class _Run:
             inc = self.st.get("incumbent")
             if inc and not inc.get("released") and not self.release_tried(inc["id"]):
                 self.release(grace=True)  # a verified (C2) baseline that has not passed C5 yet
-            self.ensure_solver()  # decision 3: never unresolved
+            if self.incumbent_primary_expected():  # fora.track_lines rule point 2: the pinned eligible incumbent is
+                if not inc:  # the problem's solver; an in-track chain would eat the incumbent line's claim
+                    self.event("fallback", "not run", why="a paired track whose pinned incumbent is an eligible control "
+                               "with a line of its own: no in-track chain (the incumbent line is primary; finalize "
+                               "keeps the problem-level chain)")
+            else:
+                self.ensure_solver()  # decision 3: never unresolved
             return self.st
         finally:
             self.end()
@@ -1370,7 +1379,8 @@ class _Run:
             for kind, (cases, info) in drawn.items():  # after A6's TRAIN is registered: overlap is checked against it
                 self.freeze_suite(kind, cases, info, purpose="frozen before search")
             self.coverage()
-        # 2. C0
+        # 2. C0 (a paired track: the fresh line's build stops at its boundary, fora.track_lines rule point 2)
+        self.fresh_build_boundary(before="C0")
         if self.reviewed is None:
             from fora import dossier  # A1's literature stage runs inside a1.formulate
 
@@ -1382,6 +1392,7 @@ class _Run:
             formulation, review = self.c0(formulation)
             self.set_reviewed(formulation, review)
         # 3-6. Build, first run, baseline, release; next method on repeated failure.
+        self.fresh_build_boundary(before="A2")
         tried = self.st["methods"]["tried"]
         method = self.next_method(tried)
         while method is not None:
@@ -1722,7 +1733,7 @@ class _Run:
 
     # ----------------------------------------------------------------- paired run: two starting points (P1·4)
 
-    LINES = ("incumbent", "fresh")  # the starting points of a paired run's track, in their order of work
+    LINES = track_lines.ORDER  # the starting points of a paired run's track, in their order of work (primary first)
 
     def _paired_body(self) -> None:
         """A paired run's track (amendment section 2): improve TWO starting points, the incumbent copy (recovered
@@ -1730,7 +1741,13 @@ class _Run:
         baseline, built without seeing the incumbent). A6 probes both; A3/A4 evolve each compatible parent in its
         own folders; B/H/C/HC are compared within each parent on DEVELOPMENT cases only; A5 checks each nominee
         (C3/C4). At most one reviewed candidate per starting point is nominated. The validation suites stay sealed:
-        they open once, in the common comparison after both tracks close (fora.paired.finalize)."""
+        they open once, in the common comparison after both tracks close (fora.paired.finalize).
+
+        The line schedule (fora.track_lines): the incumbent copy's blocking check runs first and decides the primary
+        line (the incumbent line whenever its parent is usable). A primary fresh line (no usable incumbent) goes
+        through its failure-driven repair before the lines, as before; a secondary fresh line repairs at its turn,
+        after the incumbent line, and stops where its own claim begins. Each line's window protects
+        [paired] search_min_minutes for A3/A4 and holds the later lines' claims (develop_line)."""
         rec = self.st.setdefault("paired", {})
         rec.update({"experiment": (self.pin.get("experiment") or {}).get("id"),
                     "pin": {k: self.pin.get(k) for k in ("sha256", "editable", "loader", "qualified", "version")},
@@ -1742,26 +1759,279 @@ class _Run:
         self.record_lines(lines)
         self.probe_parents(lines)  # A6: TRAIN made in the baseline phase, then its adversarial loop per starting solver
         self.block_defeats()
+        self.check_incumbent_line(lines["incumbent"])  # first: the incumbent copy's gates decide the primary line
         fresh = lines["fresh"]
-        if fresh.get("parent") is not None:  # the track's own baseline: the failure-driven repair (C5 deferred)
-            before = fresh["parent"]
-            repaired = self.repair_failures(before)
-            if repaired.id != before.id:
-                fresh.update(parent=repaired, review_record=(self.st.get("baseline") or {}).get("review_record"),
-                             why=f"{fresh['why']}; repaired after blocking failures: {before.id} -> {repaired.id}")
-            elif any(r.get("incumbent") == before.id and r.get("outcome") == "unresolved" for r in self.st.get("repairs") or []):
-                fresh.update(parent=None, why=f"{fresh['why']}; fails blocking regression cases and the repair is unresolved")
-        self.check_incumbent_line(lines["incumbent"])
+        if lines["incumbent"].get("parent") is None and fresh.get("parent") is None:
+            self.resume_fresh_build(fresh)  # the fresh build stopped for an incumbent line that proved unusable
+        lead = track_lines.primary([tag for tag in self.LINES if lines[tag].get("parent") is not None])
+        if lead == "fresh":  # the track's own baseline is primary: the failure-driven repair first (C5 deferred)
+            self.repair_fresh(fresh)
         active = [tag for tag in self.LINES if lines[tag].get("parent") is not None]
         rec["active"] = active
+        self.declare_lines(lines, active)
         self.record_lines(lines)
         for k, tag in enumerate(active):
             try:
-                self.develop_line(tag, lines[tag], lines_left=len(active) - k)
+                if tag == "fresh" and track_lines.role(tag, active) == track_lines.SECONDARY:
+                    self.repair_fresh(fresh, keep=self.fresh_claim(fresh))  # at its turn, bounded by its own claim
+                    if fresh.get("parent") is None:
+                        fresh["budget"] = self.ended_budget("fresh", fresh, active)
+                        self.event("paired", "line ended", why=f"fresh: {fresh['why'][-300:]}")
+                        self.record_lines(lines)
+                        continue
+                self.develop_line(tag, lines[tag], later=active[k + 1:])
             except BudgetExceeded as error:
                 lines[tag]["stopped"] = str(error)[:300]
                 self.event("paired", "line stopped", why=f"{tag}: {error}")
             self.record_lines(lines)
+
+    # ----------------------------------------------------------------- paired run: the line schedule (fora.track_lines)
+
+    @property
+    def schedule(self) -> dict:
+        """State "paired" "schedule": the declared rule and its settings, fixed at the track's first use and reused by
+        every later phase (fora.toml edits during a run change nothing), the baseline phase's fresh-build boundary
+        ("build"), and the improve phase's primary line, order and shares."""
+        rec = self.st.setdefault("paired", {}).setdefault("schedule", {})
+        if not rec.get("settings"):
+            rec["settings"] = track_lines.params(self.ctx.settings.paired)
+            rec["rule"] = track_lines.RULE
+        return rec
+
+    def incumbent_primary_expected(self) -> bool:
+        """Whether this paired track's incumbent line is expected to be primary (fora.track_lines rule point 1),
+        judged from the pin as fixed at launch: an eligible control (editable, or a qualified replay control) that is
+        not suspended (pin.json or the registry now) and has a starting point in the track (its recovered copy, or
+        A2's migration with [paired] migrate). Its check in the improve phase decides for good."""
+        pin = self.pin
+        if not self.paired_mode or (self.ctx.settings.run or {}).get("paired_final") or not pin.get("sha256"):
+            return False  # a track only: never the paired run's final step
+        if not (pin.get("editable") or (pin.get("qualified") and self.ctx.settings.paired.get("migrate", True))):
+            return False
+        return not self.pin_suspended()
+
+    def incumbent_needs_formulation(self) -> bool:
+        """Whether the incumbent line needs this track's reviewed formulation (C0): A2's migration of a pin without
+        editable source builds from it, and so does a recovered copy whose pinned formulation is missing."""
+        if not self.pin.get("editable"):
+            return True
+        path = self.pin.get("formulation")
+        return not (path and Path(path).is_file())
+
+    def pinned_candidate(self) -> Candidate | None:
+        """The pin's recorded editable candidate (None without one, or unreadable)."""
+        try:
+            return Candidate.from_dict(json.loads(Path(self.pin["candidate"]).read_text())) \
+                if self.pin.get("editable") and self.pin.get("candidate") else None
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+
+    def dev_cases(self) -> list[Case]:
+        """A line's development cases: public, TRAIN, tiny and regression (never a validation case)."""
+        kit = self.kit or Kit(invariants=[], verifier="", tiny=[], stress=[])
+        stored = self.st.get("cases") or {}
+        return [*self.p.public, *(Case.from_dict(c) for c in stored.get(TRAIN, [])), *kit.tiny, *kit.regression]
+
+    def blocking_check_s(self) -> float:
+        """Time of one blocking regression check (the incumbent copy's, or the fresh parent's repair check)."""
+        cases = [c for c in (self.kit.regression if self.kit else []) if feasibility.known_feasible(c)]
+        return self.estimate(cases) if cases else 0.0
+
+    def build_boundary(self, before: str) -> dict:
+        """The fresh build's boundary (fora.track_lines.build_keep) from now: the improve phase's shared steps (the
+        audit of A5's tests, A6's adversarial loop against both starting solvers at its declared [data.adversary]
+        minutes each, the two blocking checks, and A2's migration C2 when the pin has no editable source), the
+        incumbent line's claim and the fresh line's own claim, on the development cases known now (limits: no
+        reference run yet). Returns the record kept in state "paired" "schedule" "build"."""
+        cfg = self.schedule["settings"]
+        dev = self.dev_cases()
+        refs = self.estimate(dev)
+        pinned = self.pinned_candidate()
+        n_inc = self.nominate_reserve(dev, cuts=a4_applicable_safe(pinned) if pinned is not None else True)
+        n_fresh = self.nominate_reserve(dev, cuts=True)
+        adversary = dict(a6.ADVERSARY) | dict((self.ctx.settings.data or {}).get("adversary") or {})
+        probes = 2 * 60.0 * float(adversary.get("minutes", 10))
+        checks = 2 * self.blocking_check_s()
+        migration = 0.0
+        if not self.pin.get("editable") and self.kit is not None:
+            migration = self.estimate([*self.p.public, *self.kit.tiny, *self.kit.regression, *self.kit.stress,
+                                       *self.gate_cases()])
+        shared = track_lines.AUDIT_ALLOWANCE_S + probes + checks + migration
+        inc = track_lines.claim(references_s=refs, reserve_s=n_inc, search_min_s=cfg["search_min_s"])
+        own = track_lines.claim(references_s=refs, reserve_s=n_fresh, search_min_s=cfg["search_min_s"])
+        keep = track_lines.build_keep(shared_s=shared, incumbent_claim_s=inc, fresh_claim_s=own)
+        now = time.time()
+        deadline = float(self.ctx.budget.deadline)
+        return {"before": before, "time": round(now, 3), "boundary": round(deadline - keep, 3), "keep_s": round(keep, 1),
+                "left_s": round(deadline - now, 1), "build_s": round(deadline - keep - now, 1),
+                "parts": {"shared_s": round(shared, 1), "audit_s": track_lines.AUDIT_ALLOWANCE_S,
+                          "probes_s": round(probes, 1), "checks_s": round(checks, 1), "migration_s": round(migration, 1),
+                          "incumbent_claim_s": round(inc, 1), "fresh_claim_s": round(own, 1), "references_s": round(refs, 1),
+                          "search_min_s": cfg["search_min_s"], "incumbent_reserve_s": round(n_inc, 1),
+                          "fresh_reserve_s": round(n_fresh, 1)},
+                "stopped": False}
+
+    def fresh_build_boundary(self, before: str) -> None:
+        """fora.track_lines rule point 2, baseline phase: while the incumbent line is expected primary, the fresh line's
+        A1/A2 build and its C0-C2 checks stop at the boundary (build_boundary). Called before C0 (`before` "C0") and
+        before the build loop ("A2"); C0 is bounded too unless the incumbent line needs the track's reviewed
+        formulation (incumbent_needs_formulation: then C0 belongs to its setup and the boundary starts at the build).
+        The kit, the suites and A6's TRAIN (step 1) are never bounded: both lines need them. The deadline drops to the
+        boundary for the rest of the phase; a boundary already passed stops the build at once (BudgetExceeded): the
+        fresh line ends without a parent, a baseline frozen before it is handed off."""
+        if not self.paired_mode:
+            return
+        rec = self.schedule  # the rule's settings are fixed at the track's first phase
+        if self.full is None or self.ctx.budget.deadline is None or not self.incumbent_primary_expected():
+            return
+        build = rec.get("build")
+        if build is not None and build.get("lifted"):  # the fresh line became primary (resume_fresh_build)
+            return
+        if build is None:
+            if before == "C0" and self.incumbent_needs_formulation():
+                return
+            build = rec["build"] = self.build_boundary(before)
+            self.event("schedule", "fresh build bounded", why=(
+                f"the incumbent line is expected primary: the fresh line's {'C0-C2' if before == 'C0' else 'A2 build and C1-C2'} "
+                f"stop {build['keep_s']:.0f} s before the deadline ({build['build_s']:.0f} s from now): shared steps "
+                f"{build['parts']['shared_s']:.0f} s + incumbent claim {build['parts']['incumbent_claim_s']:.0f} s + "
+                f"fresh claim {build['parts']['fresh_claim_s']:.0f} s (each with its protected "
+                f"{build['parts']['search_min_s']:.0f} s search window)"))
+        boundary = float(build["boundary"])
+        if boundary < self.ctx.budget.deadline:
+            self.ctx.budget.deadline = boundary
+        if time.time() >= boundary:
+            raise BudgetExceeded(f"the fresh line's build stops at its boundary ({build['keep_s']:.0f} s before the "
+                                 "deadline are the incumbent line's and its own claims)")
+
+    def resume_fresh_build(self, fresh: dict) -> None:
+        """The incumbent copy proved unusable (no parent after its recovery and check) after the fresh build stopped at
+        its boundary: the fresh line is now primary (fora.track_lines rule point 1), so its build resumes here, as in
+        the baseline phase (C0 if it never ran, then the method loop through C2), bounded by the deadline only. The
+        method the boundary interrupted is tried again. A baseline verified now becomes the fresh parent."""
+        build = self.schedule.get("build")
+        if not build or not build.get("stopped") or build.get("lifted") or self.st.get("baseline"):
+            return
+        build["lifted"] = _now()
+        methods = self.st.setdefault("methods", {"tried": [], "current": None})
+        tried = methods.setdefault("tried", [])
+        if methods.get("current") and tried and tried[-1] == methods["current"]:
+            tried.pop()  # interrupted at the boundary, never judged: it gets its turn again
+        self.event("schedule", "fresh build resumed", why=f"no usable incumbent parent: the fresh line is primary; its "
+                   f"build resumes with {self.ctx.budget.remaining_s():.0f} s left (bounded by the deadline only)")
+        self._baseline_body()  # BudgetExceeded: the track's own deadline, the improve phase stops as before
+        base = self.st.get("baseline")
+        if base:
+            fresh.update(parent=self.candidate(base), review_record=base.get("review_record"),
+                         why=f"this track's A1/A2 baseline, built through C0-C2 without seeing the incumbent (resumed in "
+                             f"the improve phase after the incumbent copy proved unusable)")
+        else:
+            fresh["why"] = f"{fresh['why']}; the resumed build produced no verified baseline"
+
+    def boundary_stop(self, error: Exception) -> str | None:
+        """Why the baseline phase ended without a baseline, when the fresh build stopped at its boundary (recorded in
+        the schedule); None for any other stop (a model-call cap, or a stop before the boundary was set). Once set,
+        the boundary is the phase's deadline, so every time stop after it is the boundary's: the clock reaching it, or
+        need() refusing a stage (C1, C2) that would cross it."""
+        build = self.st.get("paired", {}).get("schedule", {}).get("build")
+        if not build or build.get("lifted") or "model calls used" in str(error):
+            return None
+        build["stopped"] = True
+        build["stopped_at"] = round(time.time(), 3)
+        return (f"the fresh line ends without a parent: its build stopped at the boundary that keeps the incumbent "
+                f"line's claim and its own ({build['keep_s']:.0f} s before the deadline; fora.track_lines): {error}")
+
+    def declare_lines(self, lines: dict, active: list[str]) -> None:
+        """The improve phase's schedule record: the primary line (with why), the order of work, the shares; a line
+        that has no parent gets a budget record saying why it ended."""
+        rec = self.schedule
+        cfg = rec["settings"]
+        lead = track_lines.primary(active)
+        inc = lines.get("incumbent") or {}
+        rec.update({"primary": lead, "order": list(active),
+                    "shares": track_lines.shares(active, cfg["fresh_share"]),
+                    "why": ("the incumbent copy is usable (recovered or migrated, passes its blocking regression check): "
+                            "the incumbent line is primary" if lead == "incumbent" else
+                            f"no usable incumbent parent ({(inc.get('why') or 'none')[-200:]}): the fresh line is primary"
+                            if lead == "fresh" else "no line has a usable parent"),
+                    "decided": _now()})
+        for tag, line in lines.items():
+            if line.get("parent") is None:
+                line["budget"] = self.ended_budget(tag, line, active)
+
+    def ended_budget(self, tag: str, line: dict, active: list[str]) -> dict:
+        """The budget record of a line that ended without a parent: no window, the reason, the build boundary."""
+        cfg = self.schedule["settings"]
+        why = line.get("why") or ""
+        out = {"role": None, "search_min_s": cfg["search_min_s"], "window_s": None, "protected_s": 0.0,
+               "ended": why if len(why) <= 400 else "... " + why[-400:], "rule": track_lines.VERSION}
+        build = self.schedule.get("build")
+        if tag == "fresh" and build:
+            out["build_boundary"] = {k: build.get(k) for k in ("before", "keep_s", "build_s", "stopped")}
+        if tag in active:  # a secondary line that lost its parent at its turn
+            out["role"] = track_lines.role(tag, active)
+        return out
+
+    def fresh_claim(self, fresh: dict) -> float:
+        """The fresh line's claim at its turn (fora.track_lines.claim): its references, its blocking check, its
+        protected window and its nomination reserve."""
+        dev = self.dev_cases()
+        parent = fresh.get("parent")
+        return track_lines.claim(references_s=self.estimate(dev), check_s=self.blocking_check_s(),
+                                 reserve_s=self.nominate_reserve(dev, cuts=a4_applicable_safe(parent) if parent else True),
+                                 search_min_s=self.schedule["settings"]["search_min_s"])
+
+    def repair_fresh(self, fresh: dict, *, keep: float | None = None) -> None:
+        """The fresh parent's failure-driven repair (repair_failures). `keep`: seconds before the deadline where it
+        stops (a secondary line: its own claim, fora.track_lines rule point 2): a repaired or unharmed parent is
+        handed off; a repair unresolved, or a check that does not fit before the boundary, ends the line without a
+        parent. Without `keep` (a primary line) the deadline alone bounds it, as before."""
+        before = fresh.get("parent")
+        if before is None:
+            return
+        saved = self.ctx.budget.deadline
+        if keep is not None and saved is not None:
+            self.ctx.budget.deadline = saved - keep
+            self.event("schedule", "fresh repair bounded", why=f"the secondary fresh line's blocking check and repair "
+                       f"stop {keep:.0f} s before the deadline (its own claim)")
+        try:
+            repaired = self.repair_failures(before)
+        except BudgetExceeded as error:
+            if keep is None:
+                raise
+            fresh.update(parent=None, why=f"{fresh['why']}; its blocking check does not fit before its boundary: {error}")
+            return
+        finally:
+            self.ctx.budget.deadline = saved
+        if repaired.id != before.id:
+            fresh.update(parent=repaired, review_record=(self.st.get("baseline") or {}).get("review_record"),
+                         why=f"{fresh['why']}; repaired after blocking failures: {before.id} -> {repaired.id}")
+        elif any(r.get("incumbent") == before.id and r.get("outcome") == "unresolved" for r in self.st.get("repairs") or []):
+            fresh.update(parent=None, why=f"{fresh['why']}; fails blocking regression cases and the repair is unresolved"
+                         + (" before its boundary" if keep is not None else ""))
+
+    def line_window(self, tag: str, dev: list[Case], reserve: float, later: list[str]) -> dict:
+        """fora.track_lines rule point 3 at a line's turn (after its references): its window, protected part, what it
+        holds for the later lines (their claims with the measured reference times, and their protected windows) and
+        its share; logged as "schedule: line window"."""
+        cfg = self.schedule["settings"]
+        active = list(self.st.get("paired", {}).get("active") or [tag])
+        weights = track_lines.shares(active, cfg["fresh_share"])
+        base = {"role": track_lines.role(tag, active), "share": weights.get(tag, 1.0), "search_min_s": cfg["search_min_s"],
+                "reserve_s": round(reserve, 1), "rule": track_lines.VERSION}
+        left = self.ctx.budget.remaining_s()
+        if left == float("inf"):
+            return base | {"window_s": None, "protected_s": None, "later": []}
+        claims = []
+        for m in later:
+            parent = (self.lines.get(m) or {}).get("parent")
+            claims.append({"tag": m, "share": weights.get(m, 0.0), "claim_s": self.estimate(dev) + self.nominate_reserve(
+                dev, cuts=a4_applicable_safe(parent) if parent is not None else True)
+                + (self.blocking_check_s() if m == "fresh" and track_lines.role(m, active) == track_lines.SECONDARY else 0.0)})
+        plan = base | track_lines.window(left, reserve=reserve, search_min_s=cfg["search_min_s"],
+                                         share=weights.get(tag, 1.0), later=claims) | {"left_s": round(left, 1)}
+        self.event("schedule", "line window", why=track_lines.describe(tag, plan))
+        return plan
 
     def record_lines(self, lines: dict) -> None:
         """The lines in state "paired" (candidates by entry, never by object)."""
@@ -1959,17 +2229,22 @@ class _Run:
                 line.update(parent=None, why=f"{line['why']}; the incumbent copy fails blocking regression cases "
                                              f"{fails}: not evolved")
 
-    def nominate_reserve(self, cases: list[Case]) -> float:
-        """Time a line's development comparison needs: B, `finalists` A3 candidates, C and HC on the development
-        cases (with the sealed C2 set), then the nominee reviews."""
+    def nominate_reserve(self, cases: list[Case], *, cuts: bool = True) -> float:
+        """Time a line's development comparison needs: B, `finalists` A3 candidates and, when A4 applies to the parent
+        (`cuts`; otherwise C and HC are never run), C and HC on the development cases (with the sealed C2 set), then the
+        nominee reviews ([paired] nominate_minutes / 2)."""
         sealed = list(self.kit.stress) if self.policy.sealed and self.kit else []
-        return (3 + self.policy.finalists) * self.expect([*cases, *sealed]) + 60.0 * float(
+        variants = 1 + self.policy.finalists + (2 if cuts else 0)
+        return variants * self.expect([*cases, *sealed]) + 60.0 * float(
             self.ctx.settings.paired.get("nominate_minutes", 8)) / 2
 
-    def develop_line(self, tag: str, line: dict, *, lines_left: int) -> None:
+    def develop_line(self, tag: str, line: dict, *, later=()) -> None:
         """One starting point: its references on development cases, A3/A4 from the parent (its own folders,
-        populations and seeds; this line's share of the window, iterations and calls, unused shares passing to the
-        next line), A4's admission, and the development comparison that nominates at most one reviewed candidate."""
+        populations and seeds), A4's admission, and the development comparison that nominates at most one reviewed
+        candidate. The line schedule (fora.track_lines, rule point 3): after the references the line's window is
+        fixed (line_window: its nomination reserve, its protected search window, the claims held for the `later`
+        lines, then its share of the rest); its A3/A4 iterations are its share of the track's, its A3/A4 calls its
+        share of what is left (the last line gets every call left); unused time and calls pass to the next line."""
         p, kit, ctx = self.p, self.kit, self.ctx
         parent = line["parent"]
         formulation = line.get("formulation") or self.reviewed
@@ -1992,37 +2267,55 @@ class _Run:
             self.record_lines(self.lines)
             search = [*p.public, *train]
             names = {c.name for c in search}
-            reserve = self.nominate_reserve(dev)
-            left = ctx.budget.remaining_s()
-            window = (left - lines_left * reserve) / max(1, lines_left) if left != float("inf") else None
+            reserve = self.nominate_reserve(dev, cuts=a4_applicable_safe(parent))
+            plan = self.line_window(tag, dev, reserve, list(later))
+            window = plan.get("window_s")
             b, budget = self.b, ctx.budget
-            lines_total = max(1, len(self.st["paired"].get("active") or []))
-            iterations = tuple(max(1, n // lines_total) if n > 0 else 0 for n in (
+            cfg = self.schedule["settings"]
+            active = list(self.st["paired"].get("active") or [tag])
+            weights = track_lines.shares(active, cfg["fresh_share"])
+            iterations = tuple(track_lines.split_count(n, tag, active, cfg["fresh_share"]) for n in (
                 int(b.get("evolution_iterations", 16)), int(b.get("research_iterations", 10))))
             caps = {r: budget.calls.get(r) for r in ("a3", "a4")}
             used = {r: budget.used.get(r, 0) for r in caps}
-            share = {r: (cap - used[r]) // max(1, lines_left) if cap is not None else None for r, cap in caps.items()}
+            share = {r: track_lines.portion_now(cap - used[r], tag, [tag, *later], weights) if cap is not None else None
+                     for r, cap in caps.items()}
             for r, value in share.items():
                 if value is not None:
                     budget.calls[r] = used[r] + max(0, value)
             try:
                 evolved, modules = self.searches(parent, search, {k: v for k, v in refs.items() if k in names},
                                                  {k: v for k, v in known.items() if k in {c.name for c in dev}}, dev,
-                                                 tag=tag, reserve=reserve, window=window, iterations=iterations)
+                                                 tag=tag, reserve=reserve, window=window, iterations=iterations,
+                                                 note=self.window_note(plan))
             finally:
                 moved = {r: budget.calls.get(r, 0) - (used[r] + max(0, share[r])) for r in caps if share[r] is not None}
                 for r, cap in caps.items():
                     if cap is not None:
                         budget.calls[r] = cap + moved.get(r, 0)
-                line["budget"] = {"window_s": None if window is None else round(window, 1), "reserve_s": round(reserve, 1),
-                                  "iterations": {"a3": iterations[0], "a4": iterations[1]},
-                                  "calls_share": share, "calls_used": {r: budget.used.get(r, 0) - used[r] for r in caps},
-                                  "reassigned": {r: v for r, v in moved.items() if v}}
+                line["budget"] = {k: v for k, v in plan.items() if k != "later"} | {
+                    "window_s": None if window is None else round(max(0.0, window), 1), "reserve_s": round(reserve, 1),
+                    "held_for_later": [{k: h.get(k) for k in ("tag", "claim_s", "held_s", "protected_s", "why")}
+                                       for h in plan.get("later") or []],
+                    "iterations": {"a3": iterations[0], "a4": iterations[1]},
+                    "calls_share": share, "calls_used": {r: budget.used.get(r, 0) - used[r] for r in caps},
+                    "reassigned": {r: v for r, v in moved.items() if v}}
             module = self.admit(parent, modules, known, folder=f"research/{tag}") if modules else None
             nominee = self.nominate(tag, line, parent, evolved, module, refs, dev)
             line["nominee"] = nominee if nominee is not None else line.get("default")
         finally:
             self.reviewed = saved
+
+    @staticmethod
+    def window_note(plan: dict) -> str:
+        """Why a line's window is what it is, for the "search: skipped" event (the protection made visible)."""
+        if plan.get("window_s") is None:
+            return ""
+        if plan.get("short_s"):
+            return (f"{plan['role']} line: only {plan['protected_s']:.0f} s of its protected {plan['search_min_s']:.0f} s "
+                    f"fit ({plan['left_s']:.0f} s left, {plan['reserve_s']:.0f} s nomination reserve): the track's time "
+                    "is spent")
+        return f"{plan['role']} line: protected {plan['protected_s']:.0f} s of {plan['search_min_s']:.0f} s"
 
     def default_nominee(self, tag: str, line: dict, parent: Candidate) -> dict | None:
         """The unchanged parent, when it already carries an independent review in this run (the fresh baseline's C2;
@@ -2804,10 +3097,11 @@ class _Run:
 
     def searches(self, base: Candidate, cases: list[Case], refs: dict, known: dict,
                  selection: list[Case], *, tag: str = "", reserve: float | None = None, window: float | None = None,
-                 iterations: tuple[int, int] | None = None) -> tuple[list[Candidate], list]:
+                 iterations: tuple[int, int] | None = None, note: str = "") -> tuple[list[Candidate], list]:
         """A3 and A4 from the same frozen parent in two threads. A paired run calls it once per starting point
         (`tag`: its own evolution/<tag>/ and research/<tag>/ folders, populations and seeds), with that line's
-        `reserve` (its development comparison), its share of the window and of the iterations."""
+        `reserve` (its development comparison), its window (fora.track_lines: protected part included) and its share
+        of the iterations; `note` says how the window was set (logged when the search cannot start)."""
         ctx, b = self.ctx, self.b
         evolution_dir = ctx.run_dir / "evolution" / tag if tag else ctx.run_dir / "evolution"
         research_dir = ctx.run_dir / "research" / tag if tag else ctx.run_dir / "research"
@@ -2832,8 +3126,11 @@ class _Run:
         window = whole if window is None else min(float(window), whole)
         if window < SEARCH_MIN_S:
             self.event("search", "skipped", why=f"{max(window, 0):.0f} s for searches after reserving the comparison"
-                       + (f" ({tag})" if tag else ""))
+                       + (f" ({tag})" if tag else "") + (f"; {note}" if note else ""))
             return [], []
+        if tag:
+            self.event("search", "window", why=f"{window:.0f} s for A3/A4 from the {tag} parent"
+                       + (f" ({note})" if note else ""))
         dev = ctx.budget.deadline
         if dev is not None:
             ctx.budget.deadline = min(dev - reserve, time.time() + window)
