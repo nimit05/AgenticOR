@@ -1,0 +1,19 @@
+{
+  "about": "Implementation plan task 1 replay: the four problems with an eligible incumbent on 22 December 2026. Counts, time limits and stage durations only, read from runs/<slug>/<run>/{pin,budget}.json and <track>/state.json (kit tiny and stress limits; seconds from the baseline phase's start to A1's formulation, and from there to the C2 baseline freeze). public: the public cases' time limits (data/problems). planner_minutes: the tracks' window of an isolated replay of the 200-minute default against the saved registry at 5fb0fb2 (the plan's table). TRAIN: [data] train (3 cases) plus the two extra scale cases (medium and large tiers), each at the public limit.",
+  "coordinator_maximum_minutes": 100,
+  "train": 5,
+  "problems": {
+    "barnhart2000": {"run": "20261222-045427", "public": [60], "incumbent_public_seconds": null, "planner_minutes": 144.4,
+                     "tracks": {"opus-author": {"tiny": [10, 10, 10, 10], "stress": [60, 60], "prepare_s": 377.0, "build_s": 969.1},
+                                "gpt-author": {"tiny": [10, 10, 10, 10], "stress": [60, 60], "prepare_s": 903.1, "build_s": 557.4}}},
+    "bodur2017": {"run": "20261222-012842", "public": [60, 60], "incumbent_public_seconds": 50.672, "planner_minutes": 118.2,
+                  "tracks": {"opus-author": {"tiny": [10, 10, 10, 10], "stress": [], "prepare_s": 1058.5, "build_s": null},
+                             "gpt-author": {"tiny": [10, 10, 10, 10], "stress": [60, 60], "prepare_s": 1636.8, "build_s": 454.3}}},
+    "fischetti1998": {"run": "20261222-025215", "public": [60, 60], "incumbent_public_seconds": 50.933, "planner_minutes": 105.0,
+                      "tracks": {"opus-author": {"tiny": [10, 10, 10, 10], "stress": [], "prepare_s": 1092.9, "build_s": 1234.0},
+                                 "gpt-author": {"tiny": [10, 10, 10, 10], "stress": [60, 60], "prepare_s": 836.3, "build_s": 602.5}}},
+    "nagy2015": {"run": "20261222-045427", "public": [60, 60], "incumbent_public_seconds": 50.75, "planner_minutes": 112.3,
+                 "tracks": {"opus-author": {"tiny": [10, 10, 10, 10], "stress": [], "prepare_s": 1303.3, "build_s": 2483.9},
+                            "gpt-author": {"tiny": [10, 10, 10, 10], "stress": [60, 60], "prepare_s": 1225.2, "build_s": 1707.3}}}
+  }
+}

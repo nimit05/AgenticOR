@@ -24,7 +24,9 @@ cache_days = 30    # HTTP answers cached under state/literature/http/
 [budget]
 # Separate limits for model calls, compute time, repairs and final testing (architecture section 8).
 calls = { a1 = 10, a2 = 16, a3 = 40, a4 = 30, a5 = 30, a6 = 8, generator = 6 }  # a5: + its two validation generators
-compute_minutes = 100        # wall clock per problem, both phases
+compute_minutes = 100        # wall clock per problem, both phases (phase time only; a phase whose process died is
+                             # counted up to its last event on resume). A standalone run's limit: a paired run's
+                             # tracks end by [paired] compute_minutes' declared deadline instead, never clipped
 final_testing_minutes = 15   # reserved for the release check (C5)
 repairs = 3                  # A2 repairs per build before escalating
 formulation_revisions = 2    # C0 revise loop
@@ -343,7 +345,20 @@ plan_historical = 1        # the historical versions the launch plan reserves fo
                            # finalize admits the rest from the spare time in rotation order (admission rule). At least
                            # one keeps the rotation moving even when finalize has no time to spare; 0: none reserved
 nominate_minutes = 8       # reserved in each track for its development comparisons and nominee reviews
-# LINE SCHEDULE (fora/track_lines.py, rule "incumbent-first/1"; fixed in each track's state "paired" "schedule" at its
+plan_work = true           # plan the tracks' actual work before dispatch (fora.track_lines.WORK_RULE; budget.json
+                           # "work"): the shared preparation, the audit, A6's loop per reserved starting solver, the
+                           # fresh build and every reserved line's claim (references, blocking checks, protected search
+                           # window, nomination: B, the finalists and C/HC only where A4 may apply), at the case limits
+                           # and the incumbent's observed seconds. Levels in order, the comparison reduced first in each
+                           # (historical versions, then nominee slots; never the control): full; variants (B and one
+                           # finalist reserved); incumbent (the secondary fresh line is not reserved beside a usable
+                           # incumbent line); then "short" (dev_min_minutes alone, each line records its shortfall), then
+                           # the hold. false: dev_min_minutes and the protected windows alone (the 5fb0fb2 rule)
+prepare_minutes = 20       # the shared preparation (A5's kit and suites, A1's formulation, C0, A6's TRAIN) the plan
+                           # counts when no recent run of the problem under the same registry key observed it (the
+                           # largest observed one otherwise; 22 December: 6-27 minutes)
+build_minutes = 30         # the fresh line's A2 build through C1-C2, likewise (22 December: 8-41 minutes)
+# LINE SCHEDULE (fora/track_lines.py, rule "incumbent-first/2"; fixed in each track's state "paired" "schedule" at its
 # first phase; deterministic, part of the code the frozen protocol is bound to). The incumbent line is PRIMARY whenever
 # the track has a usable incumbent parent (the eligible pinned incumbent recovered or migrated, runnable and passing its
 # blocking regression check); otherwise the fresh line is, as before. Lines work in the order incumbent, fresh. Every
@@ -353,13 +368,16 @@ nominate_minutes = 8       # reserved in each track for its development comparis
 # improve phase's shared steps: audit, A6's loop against both solvers at [data.adversary] minutes each, the blocking
 # checks) minus both lines' claims; a baseline verified by then is handed off, otherwise the fresh line ends without
 # a parent (and no in-track guaranteed chain runs: the pinned incumbent is the problem's solver). The secondary fresh
-# line repairs at its turn and stops where its own claim begins. At each line's turn: its nomination reserve, its
-# protected window, then the later line's claim with its own protected window when it fits; the rest is split
-# incumbent 1 - fresh_share, fresh fresh_share; A3/A4 iterations and calls likewise; unused time and calls pass on;
-# a line alone takes everything. Recorded per line in paired.json budget.tracks.<track>.line_budgets.
-search_min_minutes = 15    # the protected A3/A4 window of every line with a usable parent (the planner should keep
-                           # dev_min_minutes >= this x the starting points, plus their references and nomination
-                           # reserves: fora.track_lines.protected_minimum_s)
+# line repairs at its turn and stops where the work after its blocking check begins (its references, the protected
+# window actually held for it and its nomination reserve). At each line's turn: its nomination reserve, its protected
+# window, then the later line's claim with its own protected window when it fits (a reduced hold is labelled with its
+# shortfall); the rest is split incumbent 1 - fresh_share, fresh fresh_share; A3/A4 iterations and calls likewise;
+# A4 admission and nomination stop where the later line's hold begins; unused time and calls pass on; a line alone
+# takes everything. Recorded per line in paired.json budget.tracks.<track>.line_budgets (with "search": what A3/A4
+# actually did, calls, iterations and elapsed seconds).
+search_min_minutes = 15    # the protected A3/A4 window of every line with a usable parent (below 2 minutes it is also
+                           # the smallest search started, never refused as too short; the planner keeps the
+                           # development minimum at least this x the starting points: track_lines.protected_minimum_s)
 fresh_share = 0.3          # the fresh line's share beside a primary incumbent line: of the time beyond the protected
                            # windows and held claims, of A3/A4 iterations (at least 1) and of the A3/A4 calls left
 calls_per_track = 1.0      # each track's model calls = this x [budget] calls (one declaration for the problem)

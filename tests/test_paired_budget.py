@@ -26,16 +26,21 @@ from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
-from fora import config, coordinator, dispositions, engine, paired, registry, selection
+from fora import config, coordinator, dispositions, engine, paired, registry, selection, track_lines
 from fora import run as runner
-from fora.types import HOST_SLEPT, OK, VALIDATION, Report, RunResult
-from tests.support import algo_python, toy_problem
+from fora.types import (HOST_SLEPT, OK, STRESS, TINY, TRAIN, VALIDATION, Budget, BudgetExceeded, Candidate, Case,
+                        Context, Kit, Report, RunResult)
+from tests.support import FIXTURES, algo_python, toy_problem
 from tests.test_paired import NAMES, Paired, tagged
 from tests.test_paired_archived import archive, row_of
 from tests.test_paired_protocol import finalize_with, six_solvers
 from tests.test_run_sched import data_with, fake_pin, paired_settings, temp_root
 
 STOCKSIM_WINDOWS = {5: 80.5, 6: 60.9, 7: 41.2, 8: 21.6, 9: 1.9, 10: -17.7}  # minutes, the present estimator
+# The tests of this module pin the comparison arithmetic (reserve, rotation, admission, hold) of the development minimum
+# alone, as at 5fb0fb2; the planned track work (fora.track_lines.WORK_RULE, [paired] plan_work) has its own tests below
+# (PlannedWork, ReplayOfTheFourEligibleIncumbents).
+ARITHMETIC = "paired.plan_work=false"
 
 
 class Scratch:
@@ -45,7 +50,7 @@ class Scratch:
     def __init__(self, test: unittest.TestCase, *sets: str):
         self.tmp = Path(tempfile.mkdtemp(prefix="fora-budget-"))
         test.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
-        self.settings = config.load(overrides=coordinator.parse_sets(["run.literature=false", *sets]))
+        self.settings = config.load(overrides=coordinator.parse_sets(["run.literature=false", ARITHMETIC, *sets]))
         self.settings.root = self.tmp
         toy = toy_problem()
         self.problem = replace(toy, public=(replace(toy.public[0], time_limit=60),))
@@ -197,7 +202,7 @@ class ControlsAndStartingPoints(unittest.TestCase):
         self.assertEqual(unqualified["plan"]["fallback_reserve_s"], 600.0)
 
     def test_the_tracks_do_not_develop_the_copy_of_a_suspended_pin(self):
-        h = Paired(self)
+        h = Paired(self, sets=[ARITHMETIC])
         h.seed_incumbent("inc")
         h.blocked = {"inc": {"tiny_instance"}}  # the pinned bytes fail a public case at qualification: suspended
         record = h.run()
@@ -239,7 +244,7 @@ class BudgetHold(unittest.TestCase):
         self.assertLessEqual(held["tracks_deadline"], held["declared"] + 0.001)  # no window at all
 
     def test_a_held_first_run_starts_no_track_and_the_guaranteed_chain_designates_a_solver(self):
-        h = Paired(self, sets=["paired.compute_minutes=30"])  # 30 min < the 60-minute development minimum
+        h = Paired(self, sets=[ARITHMETIC, "paired.compute_minutes=30"])  # 30 min < the 60-minute development minimum
         pin, budget = paired.prepare(h.base, h.problem, h.run_dir, python=algo_python(), log=lambda m: None)
         self.assertTrue(budget["hold"])
         self.assertFalse(budget["hold"]["eligible_incumbent"])
@@ -259,7 +264,7 @@ class BudgetHold(unittest.TestCase):
         self.assertEqual(state["budget_hold"]["why"], budget["hold"]["why"])
 
     def test_a_held_run_with_an_eligible_incumbent_keeps_it_and_runs_no_chain(self):
-        h = Paired(self, sets=["paired.compute_minutes=30"])
+        h = Paired(self, sets=[ARITHMETIC, "paired.compute_minutes=30"])
         inc = h.seed_incumbent("inc")
         pin, budget = paired.prepare(h.base, h.problem, h.run_dir, python=algo_python(), log=lambda m: None)
         self.assertTrue(budget["hold"])
@@ -332,7 +337,7 @@ class FinalizeFollowsThePlan(unittest.TestCase):
 
     def test_without_spare_time_only_the_planned_batch_runs_and_the_rest_is_carried_forward(self):
         # small protected windows (fora.track_lines): both lines of each track nominate, as the plan assumes
-        h = Paired(self, sets=["paired.search_min_minutes=1", "data.adversary.minutes=1"])
+        h = Paired(self, sets=[ARITHMETIC, "paired.search_min_minutes=1", "data.adversary.minutes=1"])
         old = [h.seed_incumbent(f"old{i}") for i in range(3)]  # each published, then superseded: three eligible
         h.seed_incumbent("inc")
         patches = finalize_with(h, 450.0)  # 100 s per contender: the four planned ones fit, a fifth does not
@@ -368,7 +373,7 @@ class HeldComparisonsCompareNobody(unittest.TestCase):
     the contenders the decision actually measured are stamped; the others are carried forward as deferred."""
 
     def test_a_comparison_held_for_too_few_validation_cases_defers_its_historical_contenders(self):
-        h = Paired(self, sets=["selection.min_ordinary=50"])  # more referenced ordinary cases than the suites hold
+        h = Paired(self, sets=[ARITHMETIC, "selection.min_ordinary=50"])  # more referenced ordinary cases than the suites hold
         old = h.seed_incumbent("old0")  # published, then superseded: an eligible historical version
         h.seed_incumbent("inc")
         key = registry.key_of(h.problem, h.base)
@@ -602,7 +607,7 @@ class CalibratedTimeCheck(unittest.TestCase):
     short."""
 
     def test_finalize_records_its_timing_and_the_next_plan_calibrates_from_it(self):
-        h = Paired(self)
+        h = Paired(self, sets=[ARITHMETIC])
         h.seed_incumbent("inc")
         record = h.run()
         timing = record["timing"]
@@ -623,7 +628,7 @@ class CalibratedTimeCheck(unittest.TestCase):
     def run_short(self, seconds_left: float | None, per_case_run_s: float = 0.5) -> tuple[Paired, dict, set, dict]:
         """six_solvers (the control, four nominees, one historical version) planned with a calibration of
         `per_case_run_s` (and a measured 20 s C5, Docker off), finalized with `seconds_left` (None: as planned)."""
-        h, shas = six_solvers(self)
+        h, shas = six_solvers(self, ARITHMETIC)
         s = type("S", (), {"problem": h.problem, "key": registry.key_of(h.problem, h.base), "tmp": h.tmp})
         sibling(s, "R0", timed(s, measured=1, case_runs=10, comparison_s=10 * per_case_run_s, setup_s=0.0,
                                c5_s=20.0, docker=False))
@@ -685,7 +690,7 @@ class SuspendedPinReference(unittest.TestCase):
         self.assertAlmostEqual(with_reference - base, 1.5 * 2.0 * (14 + policy.repeats * 2), places=0)
 
     def test_the_time_check_counts_the_reference_when_the_planned_control_was_suspended_during_the_run(self):
-        h = Paired(self)
+        h = Paired(self, sets=[ARITHMETIC])
         inc = h.seed_incumbent("inc")
         key = registry.key_of(h.problem, h.base)
         calls = []
@@ -703,11 +708,82 @@ class SuspendedPinReference(unittest.TestCase):
         reference = record["time_check"]["reference"]
         self.assertEqual((reference["counted"], reference["cases"], reference["sha256"]), (True, scored, inc))
         self.assertTrue(calls and set(calls) == {scored})  # every need of the time check counts it
-        plain = Paired(self)  # an eligible control: no reference
+        plain = Paired(self, sets=[ARITHMETIC])  # an eligible control: no reference
         plain.seed_incumbent("inc")
         record = plain.run()
         self.assertEqual((record["time_check"]["reference"]["counted"], record["time_check"]["reference"]["cases"]),
                          (False, 0))
+
+
+class ReferenceCostAndAvailability(unittest.TestCase):
+    """Implementation plan task 1: one calibrated cost model admits and runs the suspended reference; a pin suspended
+    at its qualification counts too; a reference that cannot run is recorded with why and its comparison marked
+    unavailable; it never takes C5's time and never gates publication."""
+
+    def test_one_calibrated_cost_model_for_admitting_and_running_the_reference(self):
+        s = Scratch(self)  # one public case, 60 s limit
+        policy = selection.Policy.from_settings(s.settings)
+        cal = {"used": True, "factor": 1.5, "per_case_run_s": 2.0, "case_runs": 22, "setup_s": 0.0, "c5_s": 10.0}
+        args = dict(seconds={}, settings=s.settings, problem=s.problem, cases=20, repeat_cases=2, regressions=0,
+                    policy=policy, workers=2, calibration=cal)
+        counted = paired.final_need(["a", "b"], **args, reference_cases=14) - paired.final_need(["a", "b"], **args)
+        cost = paired.reference_seconds(s.settings, s.problem, measured=None, scored=14, repeat_cases=2, regressions=0,
+                                        policy=policy, workers=2, calibration=cal)
+        self.assertAlmostEqual(cost["reference_s"], counted, places=1)  # what the time check admitted is what runs
+        self.assertAlmostEqual(cost["reference_s"], 1.5 * 2.0 * (14 + policy.repeats * 2), places=1)
+        self.assertEqual(cost["c5_s"], 15.0)  # the measured C5 x the factor: the C5 the time check keeps
+        self.assertTrue(cost["calibrated"])
+        plain = paired.reference_seconds(s.settings, s.problem, measured=None, scored=14, repeat_cases=2,
+                                         regressions=0, policy=policy, workers=2)
+        self.assertFalse(plain["calibrated"])
+        self.assertGreater(plain["reference_s"], cost["reference_s"])  # the pessimistic model, without measurements
+
+    def test_a_pin_suspended_at_its_qualification_is_counted_and_measured_as_the_reference(self):
+        h = Paired(self, sets=[ARITHMETIC])
+        inc = h.seed_incumbent("inc")
+        h.blocked = {"inc": {"tiny_instance"}}  # the pinned bytes fail a public case at qualification: suspended
+        record = h.run()
+        self.assertTrue(h.pin["suspended"])
+        self.assertEqual(h.budget["plan"]["control"]["count"], 0)  # never planned as the control
+        scored = sum(record["evidence"]["cases"]["scored"].values())
+        counted = record["time_check"]["reference"]
+        self.assertEqual((counted["counted"], counted["cases"], counted["sha256"]), (True, scored, inc))
+        self.assertGreater(counted["seconds"]["reference_s"], 0.0)
+        self.assertEqual(record["reference"]["comparison"], "measured")
+        self.assertIsNone(record["reference"].get("skipped"))
+
+    def run_unavailable(self, why: str) -> dict:
+        h = Paired(self, sets=[ARITHMETIC])
+        inc = h.seed_incumbent("inc")
+        key = registry.key_of(h.problem, h.base)
+        original = paired.finalize
+
+        def broken(problem, run_dir, **kw):
+            pinned = run_dir / paired.PINNED / "solve.py"
+            pinned.chmod(0o644)
+            pinned.write_text(pinned.read_text() + "\n# changed after the pin\n")
+            return original(problem, run_dir, **kw)
+
+        patches = [mock.patch.object(paired, "finalize", side_effect=broken)] if why == "bytes" else \
+            [mock.patch.object(paired, "reference_seconds", return_value={"reference_s": 1e9, "c5_s": 0.0,
+                                                                          "calibrated": False})]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        return h.run(before_tracks=lambda: registry.suspend(h.base, key, inc, why="confirmed failure (test)"))
+
+    def test_a_reference_that_cannot_run_is_recorded_unavailable_and_never_gates_publication(self):
+        for why, text in (("time", "insufficient time"), ("bytes", "pinned bytes")):
+            with self.subTest(why):
+                record = self.run_unavailable(why)
+                reference = record["reference"]
+                self.assertEqual(reference["comparison"], "unavailable", reference)
+                self.assertIn(text, reference["skipped"])
+                self.assertEqual(record["decision"]["reference"]["comparison"], "unavailable")
+                self.assertIn(text, record["decision"]["reference"]["skipped"])
+                # never a gate: the comparison's winner is still published (the no-incumbent rule) or designated
+                self.assertTrue(record["decision"].get("released") or (record.get("fallback") or {}).get("tier"),
+                                record["decision"])
 
 
 class AdmissionAtFinalize(unittest.TestCase):
@@ -716,7 +792,7 @@ class AdmissionAtFinalize(unittest.TestCase):
     the deferred versions before validation opens, in rotation order, while the comparison with each still fits."""
 
     def test_with_spare_time_the_deferred_versions_join_in_rotation_order_and_are_stamped_compared(self):
-        h = Paired(self)
+        h = Paired(self, sets=[ARITHMETIC])
         old = [h.seed_incumbent(f"old{i}") for i in range(3)]
         h.seed_incumbent("inc")
         with flat_estimate(1300.0):  # the plan admits one of three; finalize has hours left (the real final_need)
@@ -748,7 +824,7 @@ class AdmissionAtFinalize(unittest.TestCase):
         self.assertEqual(sorted(decision["historical"]), sorted(old))
 
     def test_the_launch_batch_is_capped_and_finalize_admits_the_rest_from_spare_time(self):
-        h = Paired(self)  # [paired] plan_historical = 1; the real cost model (no flat estimate): all three would fit
+        h = Paired(self, sets=[ARITHMETIC])  # [paired] plan_historical = 1; the real cost model (no flat estimate): all three would fit
         old = [h.seed_incumbent(f"old{i}") for i in range(3)]
         h.seed_incumbent("inc")
         record = h.run()
@@ -769,7 +845,7 @@ class AdmissionAtFinalize(unittest.TestCase):
 
     def test_admissions_stop_at_the_first_version_that_does_not_fit(self):
         # small protected windows (fora.track_lines): both lines of each track nominate, as the plan assumes
-        h = Paired(self, sets=["paired.search_min_minutes=1", "data.adversary.minutes=1"])
+        h = Paired(self, sets=[ARITHMETIC, "paired.search_min_minutes=1", "data.adversary.minutes=1"])
         [h.seed_incumbent(f"old{i}") for i in range(3)]
         h.seed_incumbent("inc")
         patches = finalize_with(h, 550.0)  # 100 s per contender: four planned + one admitted = 500 s; six do not fit
@@ -786,7 +862,7 @@ class AdmissionAtFinalize(unittest.TestCase):
         self.assertIn(first, stored["compared"])
 
     def test_an_admitted_archived_candidate_is_qualified_and_can_win_like_a_planned_one(self):
-        h = Paired(self)
+        h = Paired(self, sets=[ARITHMETIC])
         h.seed_incumbent("inc")
         sha = archive(h, "qwin")
         h.values = {"qwin": 12.0}  # better than every other contender
@@ -804,7 +880,7 @@ class AdmissionAtFinalize(unittest.TestCase):
         self.assertEqual(registry.view(h.base, registry.key_of(h.problem, h.base))["incumbent"], sha)
 
     def test_a_budget_declared_before_the_rule_admits_nothing(self):
-        h = Paired(self)
+        h = Paired(self, sets=[ARITHMETIC])
         [h.seed_incumbent(f"old{i}") for i in range(3)]
         h.seed_incumbent("inc")
         original = paired.declare_budget
@@ -827,3 +903,230 @@ class AdmissionAtFinalize(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+WORK = "paired.plan_work=true"
+
+
+def observed_run(s, run: str, *, prepare_s: float, build_s: float | None, key_id: str | None = None,
+                 start: float = 1_800_000_000.0) -> None:
+    """An earlier paired run of the problem: pin.json under `key_id` (default: the scratch key) and both tracks'
+    baseline histories (start, A1's formulation `prepare_s` later, the C2 freeze `build_s` after that)."""
+    folder = s.tmp / "runs" / s.problem.slug / run
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / paired.PIN).write_text(json.dumps({"key_id": key_id or registry.key_id(s.key)}))
+    for k, name in enumerate(NAMES):
+        history = [{"time": start, "phase": "baseline", "stage": "baseline", "event": "start"},
+                   {"time": start + prepare_s - 60 * k, "phase": "baseline", "stage": "A1", "event": "formulation"}]
+        if build_s is not None:
+            history.append({"time": start + prepare_s - 60 * k + build_s, "phase": "baseline", "stage": "C2",
+                            "event": "baseline frozen"})
+        (folder / name).mkdir(exist_ok=True)
+        (folder / name / "state.json").write_text(json.dumps({"history": history}))
+
+
+class PlannedWork(unittest.TestCase):
+    """Implementation plan task 1: the plan counts the tracks' actual work before dispatch (fora.track_lines.WORK_RULE)
+    and reduces the optional history and variants before any required work; a reduced plan is explicit."""
+
+    def stocksim(self, *sets: str) -> tuple[Scratch, str, list[str]]:
+        s = Scratch(self, WORK, *sets)
+        historical = [s.eligible(f"old{i}") for i in range(3)]
+        return s, s.incumbent("inc"), historical
+
+    def test_history_then_variants_then_the_secondary_fresh_line_are_reduced_never_the_control(self):
+        s, inc, historical = self.stocksim("paired.plan_historical=5")
+        budget = s.declare(s.pin(inc))
+        work = budget["work"]
+        # the StockSim shape: one public case (60 s), 3 + 2 scale TRAIN, 4 tiny (10 s), 2 sealed stress cases
+        self.assertEqual(work["sources"]["cases"], {"dev": 10, "train": 5, "sealed": 2, "checks": 0})
+        self.assertEqual([(t["level"], minutes(t["minimum_s"]), t["fits"]) for t in work["levels"]],
+                         [("full", 171.8, False), ("variants", 141.3, False), ("incumbent", 68.2, True)])
+        self.assertIsNone(budget["hold"])
+        self.assertEqual(work["level"], "incumbent")
+        self.assertEqual(budget["plan"]["work_level"], "incumbent")
+        self.assertEqual(budget["plan"]["dev_min_s"], work["minimum_s"])
+        # the comparison was reduced first: no historical version (the 5fb0fb2 rule reserved one: 60.9 min window)
+        self.assertEqual({k: budget["contenders"][k] for k in ("nominees", "control", "historical")},
+                         {"nominees": 4, "control": 1, "historical": 0})
+        self.assertEqual(minutes(budget["tracks_window_s"]), 80.5)
+        self.assertGreaterEqual(budget["tracks_window_s"], work["minimum_s"])
+        lines = work["lines"]
+        self.assertTrue(lines["incumbent"]["reserved"])
+        self.assertEqual((lines["incumbent"]["variants"], lines["incumbent"]["search_min_s"]), (2, 900.0))
+        self.assertFalse(lines["fresh"]["reserved"])
+        self.assertIn("not reserved", lines["fresh"]["why"])
+        self.assertTrue(any(r.startswith("fresh: not reserved") for r in work["reduced"]))
+        self.assertTrue(any("2 of 5 variants" in r for r in work["reduced"]))
+        self.assertEqual(work["variants_cap"], 2)
+        for name in NAMES:  # both author directions get the same window and the same reserved lines
+            self.assertEqual(budget["tracks"][name]["window_s"], budget["tracks_window_s"])
+            self.assertEqual(budget["tracks"][name]["reserved_lines"], ["incumbent"])
+            self.assertEqual(budget["tracks"][name]["starting_points"], ["incumbent", "fresh"])
+        off = Scratch(self, "paired.plan_historical=5")  # the development minimum alone: one historical version
+        for i in range(3):
+            off.eligible(f"old{i}")
+        old = off.declare(off.pin(off.incumbent("inc")))
+        self.assertEqual((old["work"]["level"], old["contenders"]["historical"], minutes(old["tracks_window_s"])),
+                         ("off", 1, 60.9))
+
+    def test_with_room_the_full_work_of_both_lines_is_reserved(self):
+        s, inc, _ = self.stocksim("paired.compute_minutes=400")
+        budget = s.declare(s.pin(inc))
+        work = budget["work"]
+        self.assertEqual(work["level"], "full")
+        self.assertEqual(work["reduced"], [])
+        self.assertIsNone(work["variants_cap"])
+        self.assertTrue(all(row["reserved"] for row in work["lines"].values()))
+        self.assertEqual(work["lines"]["fresh"]["variants"], 5)  # B, two finalists, C and HC (A4 may apply)
+        self.assertEqual(work["shared"]["build_s"], 1800.0)  # [paired] build_minutes: nothing observed
+        self.assertEqual(work["sources"]["prepare"], "[paired] prepare_minutes")
+        self.assertGreaterEqual(budget["tracks_window_s"], work["minimum_s"])
+        self.assertEqual(budget["contenders"]["historical"], 1)  # the comparison was not reduced for it
+
+    def test_observed_preparation_and_build_replace_the_allowances(self):
+        s, inc, _ = self.stocksim("paired.compute_minutes=400")
+        observed_run(s, "R0", prepare_s=1303.3, build_s=2483.9)  # Nagy, 22 December (opus-author)
+        observed_run(s, "R00", prepare_s=1636.8, build_s=None)  # a track that never froze a baseline: preparation only
+        observed_run(s, "Rx", prepare_s=9999.0, build_s=9999.0, key_id="another-key")  # another registry key: ignored
+        budget = s.declare(s.pin(inc))
+        work = budget["work"]
+        self.assertEqual((work["observed"]["prepare_s"], work["observed"]["build_s"]), (1636.8, 2483.9))
+        self.assertEqual(sorted({r["run"] for r in work["observed"]["sources"]}),
+                         [f"{s.problem.slug}/R0", f"{s.problem.slug}/R00"])
+        self.assertEqual((work["shared"]["prepare_s"], work["shared"]["build_s"]), (1636.8, 2483.9))
+        self.assertEqual((work["sources"]["prepare"], work["sources"]["build"]), ("observed", "observed"))
+        rows = paired.observe_track_work(Scratch(self, "paired.calibration_runs=1").settings, s.problem,
+                                         s.tmp / "runs" / s.problem.slug / "R1", key=s.key)
+        self.assertEqual(len({r["run"] for r in rows["sources"]}), 1)  # [paired] calibration_runs: the most recent
+
+    def test_a_first_run_whose_work_does_not_fit_is_short_never_held(self):
+        s = Scratch(self, WORK, "paired.compute_minutes=135")  # 64.4 min for the tracks; the work needs 98 at least
+        budget = s.declare(s.pin(None))
+        work = budget["work"]
+        self.assertIsNone(budget["hold"])  # the development minimum (60 min) still fits: the 5fb0fb2 hold rule
+        self.assertEqual(work["level"], "short")
+        self.assertEqual([t["level"] for t in work["levels"]], ["full", "variants"])  # no incumbent line to protect
+        self.assertTrue(work["reduced"][-1].startswith("short: the planned work"))
+        self.assertEqual(budget["plan"]["dev_min_s"], 3600.0)
+        held = Scratch(self, WORK, "paired.compute_minutes=30").declare(s.pin(None), run="R2")
+        self.assertTrue(held["hold"])  # below the development minimum: the hold, as before
+
+
+REPLAY = json.loads((FIXTURES / "paired_replay_20261222.json").read_text())
+
+
+class ReplayOfTheFourEligibleIncumbents(unittest.TestCase):
+    """Implementation plan task 1 acceptance: both tracks of the four eligible incumbents of 22 December with two extra
+    scale cases (tests/fixtures/paired_replay_20261222.json). The previous calculation kept 108-117 minutes before the
+    fresh construction against the 100 minutes every track had; now every track gets its planner window, and every
+    admitted line gets its recorded opportunity (its claim with a guaranteed protected window) or an explicit reason."""
+
+    EXPECTED_KEEP = {("barnhart2000", "opus-author"): 111.7, ("barnhart2000", "gpt-author"): 111.7,
+                     ("bodur2017", "opus-author"): 108.4, ("bodur2017", "gpt-author"): 117.1,
+                     ("fischetti1998", "opus-author"): 108.4, ("fischetti1998", "gpt-author"): 117.1,
+                     ("nagy2015", "opus-author"): 108.4, ("nagy2015", "gpt-author"): 117.1}
+    EXPECTED_LEVEL = {"barnhart2000": "full", "bodur2017": "incumbent", "fischetti1998": "incumbent",
+                      "nagy2015": "incumbent"}
+
+    def scratch(self, slug: str, spec: dict) -> tuple[Scratch, str, Path]:
+        s = Scratch(self, WORK)
+        toy = toy_problem()
+        s.problem = replace(toy, slug=slug, public=tuple(
+            replace(toy.public[k % len(toy.public)], name=f"public-{k}", time_limit=limit)
+            for k, limit in enumerate(spec["public"])))
+        s.key = registry.key_of(s.problem, s.settings)
+        cand = Candidate(solver=tagged("inc"), origin="A2", method="m1")
+        text = engine.compose(cand.solver)
+        seconds = spec["incumbent_public_seconds"]
+        registry.save_record(s.settings, s.key, text.encode(), info={
+            "origin": "A2", "run": "old/run", **({"scores": {"public_seconds": {"public-0": seconds}}} if seconds else {})})
+        sha = registry.sha256(text)
+        registry.publish(s.settings, s.key, sha, expected=registry.view(s.settings, s.key)["token"], why="seeded")
+        path = s.tmp / "pinned-candidate.json"
+        path.write_text(json.dumps(cand.to_dict()))
+        folder = s.tmp / "runs" / slug / "R0"  # the run of 22 December: its observed preparation and build
+        for name, track in spec["tracks"].items():
+            (folder / name).mkdir(parents=True, exist_ok=True)
+            history = [{"time": 1.0e9, "phase": "baseline", "stage": "baseline", "event": "start"},
+                       {"time": 1.0e9 + track["prepare_s"], "phase": "baseline", "stage": "A1", "event": "formulation"}]
+            if track["build_s"] is not None:
+                history.append({"time": 1.0e9 + track["prepare_s"] + track["build_s"], "phase": "baseline",
+                                "stage": "C2", "event": "baseline frozen"})
+            (folder / name / "state.json").write_text(json.dumps({"history": history}))
+        (folder / paired.PIN).write_text(json.dumps({"key_id": registry.key_id(s.key)}))
+        return s, sha, path
+
+    def track(self, s: Scratch, name: str, spec: dict, candidate: Path, sha: str, *, seconds: float,
+              work: dict | None) -> coordinator._Run:
+        """The track's coordinator at its C0 (the shared preparation done), `seconds` before its deadline."""
+        settings = config.load(overrides=coordinator.parse_sets(["run.literature=false"]), track=name)
+        settings.root = s.tmp
+        folder = s.tmp / "runs" / s.problem.slug / "R1" / name
+        folder.mkdir(parents=True, exist_ok=True)
+        ctx = Context(run_dir=folder, settings=settings, python=algo_python(),
+                      budget=Budget(dict(settings.budget["calls"]), time.time() + seconds), memory=None,
+                      log=lambda m: None, workers=2)
+        run = coordinator._Run(s.problem, ctx, state=coordinator.new_state(s.problem.slug, "R1"))
+        path = s.problem.public[0].path
+        top = max(spec["public"])
+        run.kit = Kit(invariants=[], verifier="", regression=[],
+                      tiny=[Case(f"tiny-{k}", path, x, TINY) for k, x in enumerate(spec["tracks"][name]["tiny"])],
+                      stress=[Case(f"stress-{k}", path, x, STRESS) for k, x in enumerate(spec["tracks"][name]["stress"])])
+        run.st["cases"] = {TRAIN: [Case(f"train-{k}", path, top, TRAIN).to_dict() for k in range(REPLAY["train"])]}
+        run.pin = {"sha256": sha, "editable": True, "candidate": str(candidate)}
+        run._work = work or {}
+        return run
+
+    def test_every_admitted_line_gets_its_recorded_opportunity_or_an_explicit_reason(self):
+        cap = 60.0 * REPLAY["coordinator_maximum_minutes"]
+        for slug, spec in REPLAY["problems"].items():
+            with self.subTest(slug):
+                s, sha, candidate = self.scratch(slug, spec)
+                window = 60.0 * spec["planner_minutes"]
+                # the previous calculation (5fb0fb2): every track ended within 100 minutes; the build boundary kept more
+                for name in NAMES:
+                    run = self.track(s, name, spec, candidate, sha, seconds=cap, work=None)
+                    before = run.build_boundary("C0")
+                    self.assertEqual(minutes(before["keep_s"]), self.EXPECTED_KEEP[(slug, name)])
+                    self.assertLess(before["build_s"], 0.0)  # no time at all before the fresh construction
+                # now: the plan counts the work; the tracks get the planner's window (the comparison as replayed)
+                with mock.patch.object(paired, "final_estimate", side_effect=lambda settings, problem, *, contenders=5,
+                                       measured=None, regressions=0, historical=0: {
+                                           "seconds": 12000.0 - window, "contenders": contenders,
+                                           "historical": historical}):
+                    budget = s.declare(s.pin(sha, candidate=str(candidate)))
+                work = budget["work"]
+                self.assertIsNone(budget["hold"])
+                self.assertAlmostEqual(budget["tracks_window_s"], window, places=0)
+                self.assertEqual(work["level"], self.EXPECTED_LEVEL[slug], work["levels"])
+                self.assertGreaterEqual(window, work["minimum_s"])
+                self.assertEqual(work["sources"]["prepare"], "observed")
+                for tag in ("incumbent", "fresh"):  # each admitted line: reserved, or an explicit reason
+                    row = work["lines"][tag]
+                    self.assertTrue(row["reserved"] or (row["why"] and "not reserved" in row["why"]), (slug, tag))
+                self.assertTrue(work["lines"]["incumbent"]["reserved"])
+                for name in NAMES:
+                    prepared = spec["tracks"][name]["prepare_s"]
+                    run = self.track(s, name, spec, candidate, sha, seconds=window - prepared, work=work)
+                    build = run.build_boundary("C0")  # C0 starts after the observed preparation
+                    parts = build["parts"]
+                    fresh_reserved = work["lines"]["fresh"]["reserved"]
+                    self.assertEqual(build["plan"]["fresh_reserved"], fresh_reserved)
+                    if fresh_reserved:  # its build gets at least the planned (observed) build time before its boundary
+                        self.assertGreaterEqual(build["build_s"], work["shared"]["build_s"], (slug, name))
+                    else:  # it builds only on what the incumbent line leaves, and says so when it stops
+                        run.schedule["build"] = build
+                        why = run.boundary_stop(BudgetExceeded("the boundary"))
+                        self.assertIn("did not reserve it (work level incumbent", why)
+                    # the incumbent line's turn after the improve phase's shared steps, the fresh line built or not:
+                    # its whole protected window is granted, and a built fresh line's claim is held with its own
+                    left = min(build["keep_s"], window - prepared) - parts["shared_s"] - parts["references_s"]
+                    later = [{"tag": "fresh", "claim_s": parts["fresh_claim_s"] - parts["search_min_s"], "share": 0.3}] \
+                        if fresh_reserved and build["build_s"] > 0 else []
+                    turn = track_lines.window(left, reserve=parts["incumbent_reserve_s"], search_min_s=900.0,
+                                              share=0.7 if later else 1.0, later=later)
+                    self.assertTrue(turn["guaranteed"], (slug, name, turn))
+                    self.assertEqual(turn["protected_s"], 900.0)
+                    for hold in turn["later"]:
+                        self.assertTrue(hold["guaranteed"], (slug, name, hold))

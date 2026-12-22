@@ -501,14 +501,26 @@ runs/<slug>/<run id>/        a paired run (fora.paired): protocol.json (version 
                              exact bytes, candidate and formulation), <track>/ (one coordinator run per track; reviews/AUDIT-<n>
                              is the audit of A5's tests), final/ (paired.json, the common comparison, C5 of the one winner;
                              under a budget hold, issue 13: the hold record, state.json budget_hold and the guaranteed chain;
-                             paired.json "reference": the suspended pinned incumbent measured as a non-competing reference,
+                             paired.json "reference": the suspended pinned incumbent measured as a non-competing reference
+                             ("comparison": "measured", or "unavailable" with "skipped": why; time_check reference
+                             "seconds": its cost by paired.reference_cost, the same model that runs it),
                              "decision.reference" / "decision.quality_regression": the winner's V and Q against it;
                              "token": own, experiment (a verified track's suspension of the pin), foreign, regressions).
                              budget.json "calibration" (the reserve calibrated from the problem's measured finalize
                              steps: used or why not, sources with per-contender seconds, factor), "tracks_window_s" and
                              "admission_rule"; paired.json "timing" (version 1: key_id, limits, workers, docker,
                              measured contenders, case_runs, setup_s, comparison_s, after_s, c5_s; the next plans read it)
-                             and time_check "admitted"/"admission" (deferred historical versions admitted from spare time)
+                             and time_check "admitted"/"admission" (deferred historical versions admitted from spare time).
+                             budget.json "work" (fora.track_lines.WORK_RULE; [paired] plan_work): the level
+                             (full, variants, incumbent, short, off), minimum_s, shared (prepare_s, audit_s, probes_s,
+                             migration_s, build_s), lines.<line> (reserved, references_s, check_s, search_min_s,
+                             variants, reserve_s, claim_s, why), reduced (every reduction with its reason),
+                             variants_cap (the tracks' nomination reserve honours it), observed (sources) and levels
+                             (each level tried: minimum_s, fits); "tracks.<track>.reserved_lines"; plan.work_level.
+                             budget.json "tracks_deadline" is each track's authoritative limit ([run] deadline_at) in
+                             every phase and on resume (a track's state.json clock "mode" "paired"; [budget]
+                             compute_minutes never clips it); `fora.run --paired --run-id` resumes with the run's own
+                             budget.json and pin.json, never re-declared
 <registry>/<slug>/<key id>/deferred.json   issue 13: the historical rotation (written under the key's lock, never an
                              eligibility change): {"version": 1, "problem", "key_id", "serial", "updated", "deferred":
                              [{"sha256", "reason", "run": "<slug>/<run id>", "time", "since", "serial", "first_serial"}],

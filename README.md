@@ -229,10 +229,15 @@ frozen at launch (`protocol.json`, binding the specification, checker and enviro
 `fora.toml` or `--set` changed since (the differences are reported), and holds before anything opens when the code,
 the checker or the environment changed, or when the protocol the launch recorded is missing, malformed or rewritten
 (issue 14). The budget is planned before dispatch
-(issue 13): it counts each track's real starting points and an eligible control only, keeps `[paired] dev_min_minutes`
-(default 60) for the tracks and the `[fallback]` reserve when nothing is eligible, and admits historical versions by a
-deterministic rotation (the rest deferred in the registry's `deferred.json`, taken first next run); when even the
-minimum plan cannot fit, the budget holds and no track starts (the guaranteed chain keeps a solver). A final step short
+(issue 13): it counts each track's real starting points and an eligible control only, keeps the tracks' planned work
+(`[paired] plan_work`: the shared preparation and the fresh build as the problem's recent runs observed them, else
+`prepare_minutes` and `build_minutes`, the audit, A6's loop, and every reserved line's references, checks, protected
+search window and nomination; `budget.json` `work`) and at least `[paired] dev_min_minutes` (default 60) for the tracks
+and the `[fallback]` reserve when nothing is eligible, and admits historical versions by a deterministic rotation (the
+rest deferred in the registry's `deferred.json`, taken first next run). When the work does not fit, the optional history
+and nominee slots go first, then the nomination variants beyond B and one finalist, then the secondary fresh line's
+reservation (each listed with its reason), then the development minimum alone ("short"); when even that cannot fit, the
+budget holds and no track starts (the guaranteed chain keeps a solver). A final step short
 of time drops contenders by the rule declared in `budget.json`, or holds:
 
 ```sh
@@ -259,7 +264,8 @@ starter/.venv/bin/python -m unittest discover -s tests -t . -p 'test_coord*.py' 
 
 Per problem (`fora.toml [budget]`): model calls per role, `compute_minutes` of wall clock for both phases
 together (only time spent inside a phase counts, so a problem waiting for the other problems' baseline pass
-keeps its improvement time), `final_testing_minutes` reserved for the release check, `repairs` per build,
+keeps its improvement time; a paired run's tracks end instead by the problem's one declared budget, an absolute
+deadline in every phase and on resume, which `[budget] compute_minutes` never clips), `final_testing_minutes` reserved for the release check, `repairs` per build,
 `formulation_revisions` per C0 loop, `same_failure_limit`, search iterations, `patience` and the smallest
 quality gain that counts (`threshold`). When the deadline nears, the coordinator stops generating and
 verifies and releases the incumbent. No problem ever ends unresolved (`[fallback]`, docs/ARCHITECTURE.md "Always a
@@ -318,8 +324,8 @@ state/literature/            HTTP answer cache, pacing files and reusable dossie
 runs/summary-<time>.json     the summary of a fora.run invocation
 ```
 
-`state.json` in brief: `status` (`released`, `verified`, `fallback`, `last-resort`, `rolled-back`, `no-solver`, `rescue-pending`; never `unresolved`), `fallback` (the guaranteed chain's choice: tier, hash, ranking, unresolved failures), `candidates` (every runnable candidate of the run), `kills` (watchdog), `clock` (`budget_s`, `spent_s`,
-`deadline`), `calls_used`, `formulation` (version, C0 decision, untested assumptions carried), `kit`
+`state.json` in brief: `status` (`released`, `verified`, `fallback`, `last-resort`, `rolled-back`, `no-solver`, `rescue-pending`; never `unresolved`), `fallback` (the guaranteed chain's choice: tier, hash, ranking, unresolved failures), `candidates` (every runnable candidate of the run), `kills` (watchdog), `clock` (`mode` standalone or paired, `budget_s`, `spent_s`,
+`deadline`, `deadline_at`, `recovered`), `calls_used`, `formulation` (version, C0 decision, untested assumptions carried), `kit`
 (counts and disclosed regression cases), `methods.tried`, `baseline` and `incumbent` (candidate id, origin,
 method, path, verified, released, why), `verified` (earlier incumbents, for revert), `held` (candidates on
 HOLD), `references` (the frozen baseline's objectives per case), `known` (kept solution paths), `cases`

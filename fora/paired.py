@@ -35,8 +35,12 @@ one winner (fora.coordinator._Run.release).
    is CALIBRATED (calibrate, CALIBRATION_RULE; review of 22 December: 7496-8349 s reserved, 711-1143 s used) from the
    problem's own measured finalize steps under the same registry key and limits: the safety factor ([paired]
    calibration_factor) x the measured seconds per contender case run, never above the pessimistic model, which stays
-   the rule without such a step (budget.json "calibration": sources, per-contender seconds, factor). Issue 13: the
-   plan (plan_budget) counts only what can run (each track's real starting points, an ELIGIBLE control: never a
+   the rule without such a step (budget.json "calibration": sources, per-contender seconds, factor). The tracks'
+   window must hold their planned work (implementation plan task 1, [paired] plan_work, fora.track_lines.WORK_RULE,
+   budget.json "work": the shared preparation and fresh build as observed, the audit, A6's loop, every reserved line's
+   references, checks, protected window and nomination), tried at levels full, variants (B and one finalist reserved),
+   incumbent (the secondary fresh line not reserved), each with the comparison reduced first, then "short" (the
+   development minimum alone). Issue 13: the plan (plan_budget) counts only what can run (each track's real starting points, an ELIGIBLE control: never a
    suspended pin), keeps the [fallback] reserve apart when there is no eligible control and protects [paired]
    dev_min_minutes for the tracks: the historical batch is at most [paired] plan_historical (default 1) versions, the
    first of a deterministic rotation, and is reduced first (the rest deferred, recorded in the registry's deferred.json,
@@ -47,7 +51,9 @@ one winner (fora.coordinator._Run.release).
    calls between its starting points, a line's unused share passing to the next (recorded per line). The clock starts
    when the problem's work starts: fora.run --paired pins every problem at launch, but declares a problem's budget only
    when a slot is free for both its tracks, which then start together (fora.run.pipeline gangs), so a problem that
-   waits for a slot loses none of its window and neither track starts ahead of the other.
+   waits for a slot loses none of its window and neither track starts ahead of the other. That deadline is each
+   track's authoritative limit in every phase ([budget] compute_minutes never clips it, fora.coordinator.phase_clock),
+   and a resumed run (fora.run --paired --run-id) keeps its declared budget and pin (resumed_budget): never a new clock.
 3. Both tracks run their phases (fora.coordinator in paired mode, `[run] paired` = pin.json): the fresh solver through
    C0-C2 without the incumbent, A6 probing both starting solvers, A3/A4 per parent, B/H/C/HC per parent on
    development cases, A5's C3/C4 on the nominee, the opposite-model audit of A5's tests; C5 deferred. A review that is
@@ -69,7 +75,9 @@ one winner (fora.coordinator._Run.release).
    the registry, atomic against the token pinned at run start, advanced only by the experiment's own updates (the
    comparison's suspension of a failing control and its archived settlements, and a verified track of this run that
    suspended the pinned incumbent, whose witnesses the winner then faces in the gates or in C5). A pinned incumbent
-   suspended during the run is measured as a NON-COMPETING reference on the scored cases (step 5b): the winner's V and
+   suspended at its qualification or during the run is measured as a NON-COMPETING reference on the scored cases
+   (step 5b; one cost model admits and runs it, reference_cost; when it cannot run, why is recorded and its comparison
+   marked unavailable; never C5's time, never a gate): the winner's V and
    Q against it are recorded, and a winner worse on ordinary validation is flagged quality_regression (registry note,
    package build warning), never blocked. With no eligible incumbent afterwards the guaranteed chain designates the
    best available solver (decision 3, paired.json "fallback"), every shortlisted solver measured under identical
@@ -402,8 +410,9 @@ REDUCTION_RULE = (
     "rotation) and those the admission rule admits at finalize from spare time (budget.json admission_rule); every "
     "other one is deferred unrun and carried forward. The need is the calibrated one when the budget declared a "
     "calibration (budget.json calibration), never above the pessimistic model; when the pinned incumbent was "
-    "suspended during the run, the need also counts its one non-competing reference run on the scored cases with "
-    "the same repeats and retries (paired.json time_check reference)")
+    "suspended (at its qualification or during the run), the need also counts its one non-competing reference run on "
+    "the scored cases with the same repeats and retries, at the cost 5b checks before it runs (reference_cost; "
+    "paired.json time_check reference)")
 
 
 def _cap(value, count: int) -> int:
@@ -491,27 +500,30 @@ def final_need(labels: list[str], *, seconds: dict, settings, problem, cases: in
     per = [per_case_seconds(limit, seconds.get(label), factor=1.5) for label in labels]
     parts = comparison_seconds(per, cases=cases, repeat_cases=repeat_cases, policy=policy, workers=workers)
     reference = 0.0
-    if reference_cases > 0:
-        reference = sum(comparison_seconds([per_case_seconds(limit, reference_seconds, factor=1.5)],
-                                           cases=reference_cases, repeat_cases=repeat_cases, policy=policy,
-                                           workers=workers).values())
+    if reference_cases > 0:  # the same cost the reference is admitted at and run against (reference_cost)
+        reference = reference_cost(settings, problem, measured=reference_seconds, scored=reference_cases,
+                                   repeat_cases=repeat_cases, regressions=regressions, policy=policy, workers=workers,
+                                   calibration=calibration)["reference_s"]
     final = int((data.get("suites") or {}).get("final_min", 2)) + int((data.get("suites") or {}).get("final_typical", 1))
     c5 = c5_seconds(settings, limit=limit, public=len(problem.public), final=final, regressions=regressions,
                     workers=workers)
-    model = sum(parts.values()) + reference + c5["native_s"] + c5["docker_s"] + REVIEW_S
+    model = sum(parts.values()) + c5["native_s"] + c5["docker_s"] + REVIEW_S
     if not (calibration or {}).get("used"):
-        return model
-    extra = (reference_cases + policy.repeats * repeat_cases) if reference_cases > 0 else 0
+        return model + reference
     found = calibrated_seconds(calibration, contenders=len(labels), case_runs=cases + policy.repeats * repeat_cases,
-                               c5_model_s=c5["native_s"] + c5["docker_s"] + REVIEW_S, setup=False, extra_runs=extra)
-    return min(model, found["seconds"])
+                               c5_model_s=c5["native_s"] + c5["docker_s"] + REVIEW_S, setup=False)
+    return min(model, found["seconds"]) + reference
 
 
 REFERENCE_RULE = (
-    "a pinned incumbent suspended during the run (the plan's control, no longer eligible at finalize) is measured as a "
-    "non-competing reference on the comparison's scored cases only (ordinary and adversarial validation), with the "
-    "same repeats and retries; the time check counts that one extra run in the need (final_need reference_cases), so "
-    "the declared reduction and the admission rule leave room for it; it never competes and is never reduced")
+    "a pinned incumbent suspended at its qualification or during the run (no longer eligible at finalize) is measured "
+    "as a non-competing reference on the comparison's scored cases only (ordinary and adversarial validation), with "
+    "the same repeats and retries; ONE cost model (reference_cost, calibrated like the comparison when the budget "
+    "declared a calibration) both admits it in the time check (final_need reference_cases), so the declared reduction "
+    "and the admission rule leave room for it, and decides before it runs whether it still fits beside the winner's C5 "
+    "and the [fallback] reserve: it never takes C5's time. When it cannot run (insufficient time, or pinned bytes "
+    "missing or changed) the reason is recorded and its comparison marked unavailable (paired.json reference "
+    "comparison \"unavailable\"); it never competes, is never reduced and never gates publication")
 
 
 # Calibration (21-22 December review): the model above assumes every case runs to its limit (or 1.5-3 x a slowest
@@ -871,6 +883,111 @@ def starting_points(settings, pin: dict, suspended: dict | None = None) -> dict:
                        else "; migration off: the fresh start only"))}
 
 
+PREPARE_EVENTS = (("A1", "formulation"), ("schedule", "fresh build bounded"))  # the end of the shared preparation
+BUILD_EVENT = ("C2", "baseline frozen")  # the end of the fresh build
+
+
+def observe_track_work(settings, problem, run_dir: Path, *, key: dict | None = None) -> dict:
+    """The shared preparation and the fresh build as the problem's recent runs MEASURED them under the same registry
+    key (fora.track_lines.WORK_RULE; read-only): in each sibling run's track (and a standalone run's) state.json
+    history, the seconds from the baseline phase's start to the end of the preparation (A1's formulation, or the
+    fresh-build boundary) and from there to the C2 baseline freeze. The [paired] calibration_runs most recent runs
+    count; the largest of each wins (conservative). Returns {"prepare_s", "build_s" (None when not observed),
+    "sources": [{"run", "track", "prepare_s", "build_s"}], "why"}."""
+    cfg = settings.paired
+    runs = max(0, int(cfg.get("calibration_runs", CALIBRATION_RUNS)))
+    out: dict = {"prepare_s": None, "build_s": None, "sources": [], "runs": runs}
+    try:
+        key_id = registry.key_id(key if key is not None else registry.key_of(problem, settings))
+    except Exception as error:  # noqa: BLE001 - no key: nothing comparable
+        out["why"] = f"no registry key ({type(error).__name__}): nothing observed"
+        return out
+    run_dir = Path(run_dir)
+    folder = run_dir.parent
+    found = []
+    for sibling in sorted(folder.iterdir()) if folder.is_dir() and runs > 0 else []:
+        if sibling.name == run_dir.name or not sibling.is_dir():
+            continue
+        marker = _read(sibling / PIN, None) or (_read(sibling / PROTOCOL, None) or {}).get("problem") or {}
+        if not isinstance(marker, dict) or marker.get("key_id") != key_id:
+            continue
+        for state_path in sorted(sibling.glob("*/state.json")):
+            state = _read(state_path, None)
+            history = [e for e in (state or {}).get("history") or [] if isinstance(e, dict)
+                       and isinstance(e.get("time"), (int, float))] if isinstance(state, dict) else []
+            start = next((e["time"] for e in history if (e.get("stage"), e.get("event")) == ("baseline", "start")), None)
+            if start is None:
+                continue
+            prepared = next((e["time"] for e in history if e.get("phase") == "baseline"
+                             and (e.get("stage"), e.get("event")) in PREPARE_EVENTS and e["time"] >= start), None)
+            built = next((e["time"] for e in history if (e.get("stage"), e.get("event")) == BUILD_EVENT
+                          and prepared is not None and e["time"] >= prepared), None)
+            if prepared is None:
+                continue
+            found.append({"run": f"{problem.slug}/{sibling.name}", "track": state_path.parent.name, "time": start,
+                          "prepare_s": round(prepared - start, 1),
+                          "build_s": None if built is None else round(built - prepared, 1)})
+    recent = sorted({f["run"] for f in found}, key=lambda r: max(f["time"] for f in found if f["run"] == r),
+                    reverse=True)[:runs]
+    used = [f for f in found if f["run"] in recent]
+    builds = [f["build_s"] for f in used if f["build_s"] is not None]
+    out.update(prepare_s=max((f["prepare_s"] for f in used), default=None), build_s=max(builds, default=None),
+               sources=[{k: f[k] for k in ("run", "track", "prepare_s", "build_s")} for f in used],
+               why=(f"{len(used)} track(s) of {len(recent)} recent run(s) under the same registry key" if used else
+                    "no earlier run of this problem under the same registry key recorded its preparation"))
+    return out
+
+
+def track_work(settings, problem, pin: dict, start: dict, *, measured: float | None, regressions: int,
+               observed: dict, level: str) -> dict:
+    """fora.track_lines.work_plan for a paired run's track at launch (WORK_RULE), on what is known before dispatch:
+    the public limits, [data] train (plus the scale ladder's medium and large tiers and its regression sizes when the
+    gate is on), [data] tiny_cases at the tiny limit, the registry's required regressions (also the blocking checks),
+    [data] stress (the sealed C2 set), the incumbent's observed public seconds, whether A4 can apply to the pinned
+    candidate, the observed preparation and build (observe_track_work) or [paired] prepare_minutes / build_minutes,
+    A6's loop at [data.adversary] minutes, and A2's migration C2 for a pin without editable source."""
+    from fora.agents import a5_checker, a6_adversary
+
+    data = settings.data or {}
+    cfg = settings.paired
+    limits = _limits(problem)
+    top = max(limits)
+    tiny = max(1, min([int(data.get("tiny_time_limit", a5_checker.TINY_TIME_LIMIT)), *limits]))
+    train = len(data.get("train") or [])
+    if data.get("scale", True) and int(data.get("gate", 0) or 0) > 0:
+        train += 2 + min(int(data.get("scale_regression", 2) or 0), int(regressions))
+    dev = [*limits, *([top] * train), *([tiny] * int(data.get("tiny_cases", 4))), *([top] * int(regressions))]
+    sealed = [top] * len(data.get("stress") or [])
+    checks = [top] * int(regressions)
+    workers = max(1, int(settings.run.get("workers", 2)))
+    cuts = {"fresh": True, "incumbent": True}
+    if pin.get("editable") and pin.get("candidate"):
+        try:
+            from fora.agents import a4_research
+
+            cand = Candidate.from_dict(json.loads(Path(pin["candidate"]).read_text()))
+            cuts["incumbent"] = bool(a4_research.applicable(cand))
+        except Exception:  # noqa: BLE001 - unreadable: conservative
+            cuts["incumbent"] = True
+    adversary = dict(a6_adversary.ADVERSARY) | dict(data.get("adversary") or {})
+    prepare = observed.get("prepare_s")
+    build = observed.get("build_s")
+    migration = 0.0 if pin.get("editable") or "incumbent" not in start["lines"] else \
+        track_lines.stage_s([*limits, *([tiny] * int(data.get("tiny_cases", 4))), *checks, *sealed], workers=workers)
+    plan = track_lines.work_plan(
+        cfg, lines=start["lines"], dev=dev, sealed=sealed, checks=checks, workers=workers, seen=measured,
+        finalists=selection.Policy.from_settings(settings).finalists, cuts=cuts,
+        prepare_s=prepare if prepare is not None else 60.0 * float(cfg.get("prepare_minutes",
+                                                                           track_lines.PREPARE_MINUTES)),
+        build_s=build if build is not None else 60.0 * float(cfg.get("build_minutes", track_lines.BUILD_MINUTES)),
+        probe_s=60.0 * float(adversary.get("minutes", 10)), migration_s=migration, level=level)
+    plan["sources"] = {"prepare": "observed" if prepare is not None else "[paired] prepare_minutes",
+                       "build": "observed" if build is not None else "[paired] build_minutes",
+                       "cases": {"dev": len(dev), "train": train, "sealed": len(sealed), "checks": len(checks)},
+                       "cuts": cuts}
+    return plan
+
+
 def plan_budget(total: float, *, tracks: list[str], lines: list[str], control: int, historical: list[str],
                 estimate, final_s: float, dev_min_s: float, fallback_s: float, cap: int | None = None) -> dict:
     """The plan fixed before dispatch (issue 13): the largest comparison whose reserve leaves both tracks at least
@@ -952,9 +1069,47 @@ def declare_budget(settings, problem, pin: dict, run_dir: Path, *, started: floa
                                                   regressions=regressions, historical=batch), calibration)
 
     cap = max(0, int(cfg.get("plan_historical", PLAN_HISTORICAL)))
-    plan = plan_budget(total, tracks=names, lines=start["lines"], control=start["control"], historical=historical,
-                       estimate=estimate, final_s=60.0 * float(cfg.get("final_minutes", 20)), dev_min_s=dev_min_s,
-                       fallback_s=fallback_s, cap=cap)
+
+    def planned(minimum: float) -> dict:
+        return plan_budget(total, tracks=names, lines=start["lines"], control=start["control"], historical=historical,
+                           estimate=estimate, final_s=60.0 * float(cfg.get("final_minutes", 20)), dev_min_s=minimum,
+                           fallback_s=fallback_s, cap=cap)
+
+    # Implementation plan task 1: the tracks' window must hold their actual work (fora.track_lines.WORK_RULE); the work
+    # levels are tried in order, each with the comparison reduced first (plan_budget), then "short" (the development
+    # minimum alone, every line recording its shortfall), then the hold.
+    work, tried, plan, observed = None, [], None, {}
+    if cfg.get("plan_work", True):
+        try:  # read-only: the problem's earlier runs
+            observed = observe_track_work(settings, problem, run_dir, key=key)
+        except Exception as error:  # noqa: BLE001 - unreadable records: the allowances
+            observed = {"prepare_s": None, "build_s": None, "sources": [],
+                        "why": f"observation failed ({type(error).__name__}: {error}): the allowances"}
+        found = None
+        for level in track_lines.levels_for(start["lines"]):
+            found = track_work(settings, problem, pin, start, measured=measured, regressions=regressions,
+                               observed=observed, level=level)
+            need = max(dev_min_s, found["minimum_s"])
+            attempt = planned(need)
+            tried.append({"level": level, "minimum_s": found["minimum_s"], "dev_min_s": round(need, 1),
+                          "fits": attempt["chosen"] is not None,
+                          "window_s": (attempt["chosen"] or attempt["minimum"])["window_s"]})
+            if attempt["chosen"] is not None:
+                work, plan, dev_min_s = found, attempt, need
+                break
+        if work is None and found is not None:
+            best = max((t["window_s"] for t in tried), default=0.0)
+            work = found | {"level": "short", "reduced": [*found["reduced"], (
+                f"short: the planned work ({found['minimum_s'] / 60:.1f} min even at the {found['level']} level) "
+                f"exceeds every window the plan can give ({best / 60:.1f} min at most): the development minimum alone "
+                f"({dev_min_s / 60:.1f} min) is protected; the lines take what is left in the rule's order and each "
+                "records its shortfall (fora.track_lines)")]}
+    if plan is None:
+        plan = planned(dev_min_s)
+    if work is None:
+        work = {"level": "off", "why": "[paired] plan_work = false: the development minimum alone (dev_min_minutes "
+                                       "and the protected search windows)", "reduced": [], "variants_cap": None}
+    work |= {"rule": track_lines.WORK_RULE, "observed": observed, "levels": tried}
     chosen = plan["chosen"]
     run_key = f"{problem.slug}/{Path(run_dir).name}"
     hold = None
@@ -1005,7 +1160,8 @@ def declare_budget(settings, problem, pin: dict, run_dir: Path, *, started: floa
                              "historical_hashes": batch, "total": contenders},
               "reduction_rule": REDUCTION_RULE,
               "admission_rule": ADMISSION_RULE,
-              "plan": {"dev_min_s": dev_min_s, "fallback_reserve_s": fallback_s,
+              "work": work,
+              "plan": {"dev_min_s": dev_min_s, "work_level": work["level"], "fallback_reserve_s": fallback_s,
                        "final_min_s": 60.0 * float(cfg.get("final_minutes", 20)),
                        "control": {"count": start["control"], "why": start["why"]}, "lines": start["lines"],
                        "nominee_lines": len(names) * len(start["lines"]), "historical": batch,
@@ -1017,8 +1173,9 @@ def declare_budget(settings, problem, pin: dict, run_dir: Path, *, started: floa
               "hold": hold,
               "protocol_digest": (_read(Path(run_dir) / PROTOCOL, {}) or {}).get("digest"),
               "estimate": used["estimate"], "incumbent_public_seconds": measured,
-              "tracks": {n: {"window_s": round(window, 1), "calls": calls, "starting_points": list(start["lines"])}
-                         for n in names},
+              "tracks": {n: {"window_s": round(window, 1), "calls": calls, "starting_points": list(start["lines"]),
+                             "reserved_lines": [t for t, row in (work.get("lines") or {}).items() if row["reserved"]]
+                             if work.get("lines") else list(start["lines"])} for n in names},
               "calls_total": {role: n * len(names) for role, n in calls.items()},
               "short": window < 0.4 * total,
               "per_line": "each track splits its search window, A3/A4 iterations and calls between its starting points; "
@@ -1062,8 +1219,24 @@ def prepare(settings, problem, run_dir: Path, *, python: str, log=print) -> tupl
     return pin, budget
 
 
+def resumed_budget(run_dir: Path) -> dict | None:
+    """The budget a resumed paired run already declared (budget.json; None when the run never declared one). Its
+    absolute deadlines stand: a resume never re-declares, so the clock never restarts (implementation plan task 1).
+    An unreadable or incomplete budget.json is refused (never silently replaced by a fresh window)."""
+    path = Path(run_dir) / BUDGET
+    if not path.is_file():
+        return None
+    data = _read(path, None)
+    if not isinstance(data, dict) or not all(isinstance(data.get(k), (int, float)) for k in
+                                             ("declared", "deadline", "tracks_deadline")):
+        raise ValueError(f"{path} exists but is unreadable or incomplete: the declared budget cannot be resumed and is "
+                         "never re-declared (that would restart the clock)")
+    return data
+
+
 def track_sets(name: str, run_dir: Path, budget: dict) -> list[str]:
-    """--set items of a paired track's coordinator processes."""
+    """--set items of a paired track's coordinator processes. run.deadline_at is the track's authoritative limit
+    (fora.coordinator.phase_clock, CLOCK_RULE): every phase and every resume ends by it."""
     items = [f"run.track={name}", f"run.paired={Path(run_dir).resolve() / PIN}",
              f"run.deadline_at={budget['tracks_deadline']}", "tracks.cross_reviewer=opposite"]
     calls = (budget.get("tracks") or {}).get(name, {}).get("calls") or {}
@@ -1316,12 +1489,15 @@ def experiment_coverage(problem, settings, kits: list, required: tuple, rows: li
                    "missing": [r for r in rows if r not in now], "problems": list(fresh[1].get("problems") or [])}
 
 
-def reference_seconds(settings, problem, *, measured: float | None, scored: int, repeat_cases: int, regressions: int,
-                      policy, workers: int) -> dict:
-    """The non-competing reference (finalize 5b): seconds for its run on the scored cases (repeats and retries
-    included, final_need's cost model for one solver) and what the winner's C5 still needs after it (natively and in
-    Docker with every required regression, plus the review allowance). The reference runs only when both fit before
-    the deadline (beside the [fallback] reserve), so it never takes C5's time."""
+def reference_cost(settings, problem, *, measured: float | None, scored: int, repeat_cases: int, regressions: int,
+                   policy, workers: int, calibration: dict | None = None) -> dict:
+    """The non-competing reference (finalize 5b, REFERENCE_RULE): ONE cost model, used by the time check (final_need)
+    to admit it and by 5b before it runs. Its run on the scored cases with the repeats and retries (the pessimistic
+    model: final_need's per-case cost for one solver), calibrated like the comparison when the budget declared a
+    calibration (the factor x the measured seconds per case run x its case runs, never above the model), and what the
+    winner's C5 still needs after it (calibrated likewise: the measured C5 x the factor, else the model's C5 and review
+    allowance). The reference runs only when both fit before the deadline beside the [fallback] reserve, so it never
+    takes C5's time. Returns {"reference_s", "c5_s", "model_reference_s", "calibrated"}."""
     limit = max(_limits(problem))
     data = settings.data or {}
     parts = comparison_seconds([per_case_seconds(limit, measured, factor=1.5)], cases=scored, repeat_cases=repeat_cases,
@@ -1329,7 +1505,19 @@ def reference_seconds(settings, problem, *, measured: float | None, scored: int,
     final = int((data.get("suites") or {}).get("final_min", 2)) + int((data.get("suites") or {}).get("final_typical", 1))
     c5 = c5_seconds(settings, limit=limit, public=len(problem.public), final=final, regressions=regressions,
                     workers=workers)
-    return {"reference_s": round(sum(parts.values()), 1), "c5_s": round(c5["native_s"] + c5["docker_s"] + REVIEW_S, 1)}
+    model_ref = sum(parts.values()) if scored > 0 else 0.0
+    model_c5 = c5["native_s"] + c5["docker_s"] + REVIEW_S
+    out = {"reference_s": round(model_ref, 1), "c5_s": round(model_c5, 1), "model_reference_s": round(model_ref, 1),
+           "calibrated": False}
+    if (calibration or {}).get("used"):
+        found = calibrated_seconds(calibration, contenders=0, case_runs=0, c5_model_s=model_c5, setup=False,
+                                   extra_runs=(scored + policy.repeats * repeat_cases) if scored > 0 else 0)
+        out.update(reference_s=round(min(model_ref, found["comparison_s"]), 1), c5_s=round(found["c5_s"], 1),
+                   calibrated=True)
+    return out
+
+
+reference_seconds = reference_cost  # 5b's name for the same model (one cost model: REFERENCE_RULE)
 
 
 def fallback_suites(problem, run, kits: dict, names: list[str], run_dir: Path, settings: dict, states: dict, *,
@@ -1655,11 +1843,14 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
     regressions = sum(1 for c in cases if c.kind == REGRESSION)
     fallback_s = 0.0 if control else 60.0 * float(selection.section(base, "fallback").get("reserve_minutes", 10))
     calibration = budget.get("calibration") if (budget.get("calibration") or {}).get("used") else None
-    # REFERENCE_RULE: the plan's control was suspended during the run (no longer eligible now): it is measured as a
-    # non-competing reference on the scored cases, so its one extra run is counted in every need below.
-    planned_control = int((((budget.get("plan") or {}).get("control")) or {}).get("count") or 0)
-    reference = bool(planned_control) and control is None and pin.get("sha256") in (view.get("suspended") or {})
+    # REFERENCE_RULE: the pinned incumbent was suspended (at its qualification or during the run; no longer eligible
+    # now): its readable pinned bytes are measured as a non-competing reference on the scored cases, so its one extra
+    # run is counted in every need below, at the same cost 5b checks before it runs (reference_cost).
+    reference = pinned_ok and control is None and pin.get("sha256") in (view.get("suspended") or {})
     reference_cases = sum(1 for c in cases if c.kind in suites.SCORED_KINDS) if reference else 0
+    reference_need = reference_cost(base, problem, measured=budget.get("incumbent_public_seconds"),
+                                    scored=reference_cases, repeat_cases=len(plan["repeat"]), regressions=regressions,
+                                    policy=policy, workers=workers, calibration=calibration) if reference else None
 
     def need(labels: list[str], *, calibrated: bool = True) -> float:
         return final_need(labels, seconds=seconds, settings=base, problem=problem, cases=len(cases),
@@ -1781,7 +1972,8 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
                             "admission_rule": budget.get("admission_rule"), "admitted": admitted,
                             "admission": admission,
                             "reference": {"counted": reference, "cases": reference_cases, "rule": REFERENCE_RULE,
-                                          "sha256": pin.get("sha256") if reference else None},
+                                          "sha256": pin.get("sha256") if reference else None,
+                                          "seconds": reference_need},
                             "at": _now()}
     save()
 
@@ -1833,13 +2025,20 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
     if adopting and control is not None and decision.get("suspend") == CONTROL and CONTROL in decision["profiles"]:
         ref_profile = decision["profiles"][CONTROL]
         reference = {"name": CONTROL, "source": "the comparison's control, suspended by it: measured with the contenders",
-                     "suspended": f"failed {selection.alias(decision.get('incumbent_failures') or [], sealed)} here"}
+                     "suspended": f"failed {selection.alias(decision.get('incumbent_failures') or [], sealed)} here",
+                     "comparison": "measured"}
+    elif adopting and control is None and pin.get("sha256") and pin["sha256"] in view["suspended"] and not pinned_ok:
+        reference = {"name": REFERENCE, "suspended": (view["suspended"][pin["sha256"]] or {}).get("why"),
+                     "source": "the pinned bytes (non-competing)", "comparison": "unavailable",
+                     "evidence": selection.INSUFFICIENT,
+                     "skipped": "the pinned bytes are missing or no longer match the pinned SHA-256: the reference "
+                                "cannot run, so no comparison against it is available"}
     elif adopting and control is None and pinned_ok and pin["sha256"] in view["suspended"]:
         reference = {"name": REFERENCE, "suspended": (view["suspended"][pin["sha256"]] or {}).get("why"),
                      "source": "the pinned bytes, measured apart on the comparison's scored cases (non-competing)"}
         cost = reference_seconds(base, problem, measured=budget.get("incumbent_public_seconds"),
                                  scored=len(plan["scored"]), repeat_cases=len(plan["repeat"]),
-                                 regressions=len(required[0]), policy=policy, workers=workers)
+                                 regressions=len(required[0]), policy=policy, workers=workers, calibration=calibration)
         spare = deadline - time.time() - 60.0 * float(selection.section(base, "fallback").get("reserve_minutes", 10)) \
             - cost["c5_s"]
         reference["seconds"] = cost | {"spare_s": round(spare, 1)}
@@ -1847,7 +2046,9 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
             reference["skipped"] = (f"insufficient time: the reference needs {cost['reference_s']:.0f} s and only "
                                     f"{max(0.0, spare):.0f} s are left beside C5 and the fallback reserve")
             reference["evidence"] = selection.INSUFFICIENT
+            reference["comparison"] = "unavailable"
         else:
+            reference["comparison"] = "measured"
             texts[REFERENCE] = Path(pin["path"]).read_text()
             measured_ref = selection.reference_profile(REFERENCE, cases, measure, plan_=plan, direction=problem.direction,
                                                        policy=policy, seeded=selection.takes_seed(texts[REFERENCE]),
@@ -2002,7 +2203,7 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
     best = decision.get("winner")
     if reference is not None and reference.get("skipped"):
         record["decision"]["reference"] = {"sha256": pin["sha256"], "skipped": reference["skipped"],
-                                           "evidence": selection.INSUFFICIENT}
+                                           "evidence": selection.INSUFFICIENT, "comparison": "unavailable"}
     elif best in against:
         shown = {k: against[best].get(k) for k in ("V", "Q", "A", "reference_V", "reference_Q", "reference_A", "gain",
                                                    "required", "noise", "evidence", "missing")}
@@ -2278,6 +2479,12 @@ def run_all(slugs: list[str], *, root: Path, settings, python: str, data: str | 
         folder = runs_dir / slug / run_ids[slug]
         try:
             freeze_protocol(settings, problem, folder, sets=sets, log=lambda m, s=slug: runner._say(f"[{s}] {m}"))
+            kept = _read(folder / PIN, None) if (folder / BUDGET).is_file() else None
+            if isinstance(kept, dict) and kept.get("experiment"):  # a resumed run: the pin its budget planned stands
+                runner._say(f"[{slug}] pin: resumed, the pin of {folder.name} stands "
+                            f"({str(kept.get('sha256') or 'no incumbent')[:12]})")
+                pinned[slug] = (problem, kept)
+                continue
             pinned[slug] = (problem, pin_incumbent(settings, problem, folder, python=python,
                                                    log=lambda m, s=slug: runner._say(f"[{s}] {m}")))
         except Exception as error:  # noqa: BLE001 - one problem's pin never stops the others
@@ -2290,10 +2497,22 @@ def run_all(slugs: list[str], *, root: Path, settings, python: str, data: str | 
     budgets: dict[str, dict] = {}
 
     def start(slug) -> bool:
-        """The problem's one declared budget, from now: both its tracks start right after."""
+        """The problem's one declared budget, from now: both its tracks start right after. A resumed run (its
+        budget.json already declared: fora.run --paired --run-id after an interrupt or a crash) keeps it: the clock
+        never restarts (resumed_budget)."""
         problem, pin = pinned[slug]
         try:
-            budgets[slug] = declare_budget(settings, problem, pin, runs_dir / slug / run_ids[slug])
+            folder = runs_dir / slug / run_ids[slug]
+            kept = resumed_budget(folder)
+            if kept is not None:
+                budgets[slug] = kept
+                runner._say(f"[{slug}] budget: resumed, the declared deadline stands: "
+                            f"{max(0.0, float(kept['tracks_deadline']) - time.time()) / 60:.1f} min left for the tracks "
+                            f"(declared {(time.time() - float(kept['declared'])) / 60:.1f} min ago)")
+                if kept.get("hold"):
+                    exits[slug]["budget"] = "hold"
+                return True
+            budgets[slug] = declare_budget(settings, problem, pin, folder)
         except Exception as error:  # noqa: BLE001 - one problem's failure never stops the others
             runner._say(f"[{slug}] could not declare the budget: {type(error).__name__}: {error}")
             exits[slug]["budget"] = -1
