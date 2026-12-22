@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from fora import coordinator, registry, release, submission
+from fora import coordinator, registry, release, selection, submission
 from fora.types import OK, Candidate, Case
 from tests.support import FIXTURES
 from tests.test_coord_flow import Harness, tagged
@@ -371,6 +371,241 @@ class RegressionEvidenceStateTests(unittest.TestCase):
         self.assertTrue(any("predates" in p for p in result["problems"]), result)
 
 
+class DesignationBindingTests(unittest.TestCase):
+    """Task 6 (bullet 4): a fallback designation is bound by a digest over its whole content (tier, evidence,
+    unresolved cases, quality warnings) to the snapshot, the package registration and verification. Redesignating the
+    SAME hash with a different warning makes every staged copy stale (invalidated, and rejected even when the
+    invalidation is lost), refuses a build from an earlier snapshot or during registration; a rebuild passes."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="fora-pkg-designation-"))
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        self.settings = settings_at(self.root)
+        self.data = problem_data(self.root, ["toyknap", "toyknap2"])
+        self.problems = {s: registry._problem(self.data, s) for s in ("toyknap", "toyknap2")}
+        self.keys = {s: registry.key_of(p, self.settings) for s, p in self.problems.items()}
+        complete(self.settings, self.problems["toyknap"], "# toyknap\nprint(1)\n", self.root)
+        key = self.keys["toyknap2"]
+        self.fallback = registry.save_record(self.settings, key, b"# toyknap2 construction\n",
+                                             info={"origin": "A2 (construction)"},
+                                             evidence={"release.json": {"public": {"tiny_instance": 9.0}}})["sha256"]
+        self.designate("the best available solver", ["no Docker replay of its public cases"])
+
+    def designate(self, why: str, unresolved: list[str]) -> dict:
+        return registry.set_fallback(self.settings, self.keys["toyknap2"], self.fallback, tier="fallback", why=why,
+                                     unresolved=unresolved, rank={"public_native": True, "blocking_count": 0})
+
+    def warn(self) -> dict:
+        """The same hash designated again with a quality warning (paired finalize 5b) and another unresolved case."""
+        return self.designate(f"the best available solver; QUALITY REGRESSION ({selection.QUALITY_REGRESSION}): worse "
+                              "on ordinary validation than the suspended incumbent",
+                              ["no Docker replay of its public cases", "1 required case unmeasured"])
+
+    def build(self, name="pkg", **kw) -> dict:
+        return submission.build(self.settings, ["toyknap", "toyknap2"], self.root / name, data_dir=self.data,
+                                log=lambda m: None, **kw)
+
+    def copy(self, name: str) -> Path:
+        target = self.root / name
+        shutil.copytree(self.root / "pkg", target)
+        shutil.copyfile(submission.manifest_path(self.root / "pkg"), submission.manifest_path(target))
+        return target
+
+    def test_the_designation_digest_is_bound_to_snapshot_registration_and_row(self):
+        manifest = self.build()
+        row = {r["problem"]: r for r in manifest["problems"]}["toyknap2"]
+        designated = registry.fallback(self.settings, self.keys["toyknap2"])
+        self.assertEqual(row["fallback"]["digest"], designated["digest"])
+        self.assertEqual(row["fallback"]["digest"], registry.designation_digest(row["designation"]))
+        self.assertEqual(row["designation"]["unresolved"], ["no Docker replay of its public cases"])
+        self.assertEqual(manifest["snapshot"]["problems"]["toyknap2"]["fallback_digest"], designated["digest"])
+        registered = next(r for r in registry.packages(self.settings) if r["id"] == manifest["package_id"])
+        self.assertEqual(registered["designations"], {"toyknap2": designated["digest"]})
+        auth = row["authorization"]  # bullet 5: the designation's own authorization, of the current serial
+        self.assertEqual((auth["kind"], auth["designation"]["serial"], auth["designation"]["digest"]),
+                         ("designation", designated["serial"], designated["digest"]))
+        self.assertEqual(auth["packaging"], manifest["packaging"])
+        self.assertEqual(submission.verify(self.settings, self.root / "pkg"), {"ok": True, "problems": []})
+
+    def test_redesignating_the_same_hash_with_another_warning_makes_every_copy_stale(self):
+        self.build()
+        copy = self.copy("pkg-copy")
+        self.assertTrue(submission.verify(self.settings, copy)["ok"])
+        self.warn()
+        self.assertEqual(registry.view(self.settings, self.keys["toyknap2"])["fallback"], self.fallback)  # same hash
+        self.assertFalse(any(r.get("valid") for r in registry.packages(self.settings)))  # invalidated at once
+        for package in (self.root / "pkg", copy):
+            result = submission.verify(self.settings, package)
+            self.assertFalse(result["ok"], package)
+            self.assertTrue(any("toyknap2: stale: the fallback designation" in p for p in result["problems"]), result)
+        manifest = self.build("pkg-rebuilt")  # rebuilt from a fresh snapshot: the new warning is in the row
+        row = {r["problem"]: r for r in manifest["problems"]}["toyknap2"]
+        self.assertEqual(row["sha256"], self.fallback)
+        self.assertTrue(row["quality_regression"])
+        self.assertIn("1 required case unmeasured", row["unresolved"])
+        self.assertEqual(manifest["quality_regressions"], ["toyknap2"])
+        designations = [a for a in registry.authorizations(self.settings, self.keys["toyknap2"], self.fallback)
+                        if a["kind"] == "designation"]
+        self.assertEqual(len(designations), 2)  # one authorization per designation, the earlier one kept
+        self.assertEqual(row["authorization"]["id"], designations[-1]["id"])
+        self.assertEqual(submission.verify(self.settings, self.root / "pkg-rebuilt"), {"ok": True, "problems": []})
+
+    def test_a_lost_invalidation_still_fails_verification(self):
+        self.build()
+        with mock.patch.object(registry, "invalidate_problem_packages", return_value=[]):
+            self.warn()
+        result = submission.verify(self.settings, self.root / "pkg")
+        self.assertFalse(result["ok"])
+        self.assertTrue(any("changed since the package was built" in p for p in result["problems"]), result)
+        self.assertTrue(any("changed since the snapshot" in p for p in result["problems"]), result)
+
+    def test_a_snapshot_taken_before_a_redesignation_is_refused(self):
+        snap = submission.take_snapshot(self.settings, ["toyknap", "toyknap2"], self.data)
+        self.warn()
+        with self.assertRaises(submission.Refused) as raised:
+            self.build(snapshot=snap)
+        self.assertIn("toyknap2: the fallback designation", str(raised.exception))
+        self.assertFalse((self.root / "pkg").exists())
+
+    def test_a_redesignation_while_the_package_is_registered_refuses_the_build(self):
+        register = registry.register_package
+        for lost in (False, True):
+            with self.subTest(invalidation_lost=lost):
+                def early(*args, **kw):
+                    out = register(*args, **kw)
+                    if lost:
+                        with mock.patch.object(registry, "invalidate_problem_packages", return_value=[]):
+                            self.warn()
+                    else:
+                        self.warn()
+                    return out
+
+                with mock.patch.object(registry, "register_package", side_effect=early):
+                    with self.assertRaises(submission.Refused):
+                        self.build("pkg-lost" if lost else "pkg")
+                self.assertFalse(any(r.get("valid") for r in registry.packages(self.settings)))
+        self.assertFalse((self.root / "pkg").exists())
+
+    def test_a_snapshot_or_manifest_from_before_the_binding_is_refused(self):
+        snap = submission.take_snapshot(self.settings, ["toyknap", "toyknap2"], self.data)
+        for row in snap["problems"].values():
+            row.pop("fallback_digest")
+        with self.assertRaises(submission.Refused) as raised:
+            self.build(snapshot=snap)
+        self.assertIn("toyknap2: the snapshot predates the binding of fallback designations", str(raised.exception))
+        self.assertNotIn("toyknap:", str(raised.exception))  # an incumbent-only problem is unaffected
+        self.build()
+        path = submission.manifest_path(self.root / "pkg")
+        manifest = json.loads(path.read_text())
+        row = next(r for r in manifest["problems"] if r["problem"] == "toyknap2")
+        row["fallback"].pop("digest")
+        manifest["snapshot"]["problems"]["toyknap2"].pop("fallback_digest")
+        text = json.dumps(manifest, indent=2)
+        path.write_text(text)
+        rows = registry.packages(self.settings)
+        next(r for r in rows if r["id"] == manifest["package_id"])["manifest_sha256"] = registry.sha256(text)
+        (registry.location(self.settings) / registry.PACKAGES).write_text(json.dumps(rows))
+        result = submission.verify(self.settings, self.root / "pkg")
+        self.assertFalse(result["ok"])
+        self.assertTrue(any("predates the binding of fallback designations" in p for p in result["problems"]), result)
+
+
+class AlwaysASolverTests(unittest.TestCase):
+    """Task 6 (bullet 6): the always-a-solver chain in a package: an eligible release, a successfully rechecked
+    eligible rollback, a designated (suspended) fallback, an explicit last-resort designation and a builder-chosen entry
+    are counted apart; a suspended fallback is never described as eligible; genuine coverage gaps on an intact suite
+    are disclosed, never refused; a problem with no solver bytes is reported and no package of it verifies. (The
+    bounded construction and the last-resort tier of the chain itself: tests.test_coord_flow, 771-810.)"""
+
+    SLUGS = ["pa", "pb", "pc", "pd", "pe"]
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="fora-pkg-chain-"))
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        self.settings = settings_at(self.root)
+        self.data = problem_data(self.root, self.SLUGS + ["pz"])
+        self.problems = {s: registry._problem(self.data, s) for s in self.SLUGS + ["pz"]}
+        self.keys = {s: registry.key_of(p, self.settings) for s, p in self.problems.items()}
+        self.sha = {"pa": complete(self.settings, self.problems["pa"], "# pa\nprint(1)\n", self.root)}
+        # pb: its incumbent was suspended; an earlier eligible release came back through a rechecked rollback
+        earlier = complete(self.settings, self.problems["pb"], "# pb earlier\nprint(1)\n", self.root)
+        later = complete(self.settings, self.problems["pb"], "# pb later\nprint(2)\n", self.root)
+        registry.suspend(self.settings, self.keys["pb"], later, why="confirmed failure on block-1")
+        registry.rollback(self.settings, self.keys["pb"], earlier, expected=registry.view(self.settings, self.keys["pb"])
+                          ["token"], recheck={"ok": True, "sha256": earlier, "regression": 0, "regression_cases": [],
+                                              "inputs": []}, why="rechecked rollback")
+        self.sha["pb"] = earlier
+        # pc: a suspended solver designated as the fallback, on an intact suite that its evidence does not cover
+        suspended = complete(self.settings, self.problems["pc"], "# pc\nprint(1)\n", self.root)
+        registry.suspend(self.settings, self.keys["pc"], suspended, why="confirmed failure on block-2")
+        registry.add_regressions(self.settings, self.keys["pc"], [regression_case(self.problems["pc"], self.root, "gap")],
+                                 why="a restored case nobody ran")
+        registry.set_fallback(self.settings, self.keys["pc"], suspended, tier="fallback", why="the best available",
+                              unresolved=["suspended: confirmed failure on block-2"])
+        self.sha["pc"] = suspended
+        # pd: nothing passes the public cases: an explicit last-resort designation
+        self.sha["pd"] = registry.save_record(self.settings, self.keys["pd"], b"# pd attempt\n",
+                                              info={"origin": "A2 (construction)"})["sha256"]
+        registry.set_fallback(self.settings, self.keys["pd"], self.sha["pd"], tier="last-resort",
+                              why="no candidate passes every public case", unresolved=["fails tiny_instance"])
+        # pe: a recorded, suspended solver and no designation: chosen by the builder
+        self.sha["pe"] = complete(self.settings, self.problems["pe"], "# pe\nprint(1)\n", self.root)
+        registry.suspend(self.settings, self.keys["pe"], self.sha["pe"], why="confirmed failure on block-3")
+
+    def build(self, slugs=None, name="pkg", lines=None) -> dict:
+        return submission.build(self.settings, list(slugs or self.SLUGS), self.root / name, data_dir=self.data,
+                                log=(lines.append if lines is not None else (lambda m: None)))
+
+    def test_every_tier_is_counted_apart_and_a_suspended_fallback_is_never_eligible(self):
+        lines = []
+        manifest = self.build(lines=lines)
+        rows = {r["problem"]: r for r in manifest["problems"]}
+        self.assertEqual({s: rows[s]["sha256"] for s in self.SLUGS}, self.sha)
+        self.assertEqual({s: rows[s]["status"] for s in ("pa", "pb", "pc", "pd")},
+                         {"pa": "incumbent", "pb": "incumbent", "pc": "fallback", "pd": "last-resort"})
+        self.assertEqual((rows["pb"]["authorization"]["kind"], rows["pa"]["authorization"]["kind"]),
+                         ("rollback", "publication"))
+        counts = manifest["counts"]
+        self.assertEqual((counts["incumbent"], counts["last-resort"], counts["chosen_by_builder"], counts["other"]),
+                         (2, 1, 1, 0))
+        self.assertEqual(counts["fallback"] + counts["last-resort"], 3)
+        self.assertTrue(any(line.startswith("entries: 2 eligible incumbent(s)") for line in lines), lines)
+        for slug in ("pc", "pe"):  # suspended: flagged so, never presented as eligible
+            self.assertNotEqual(rows[slug]["status"], "incumbent")
+            self.assertTrue(any(f.startswith("SUSPENDED (not eligible)") for f in rows[slug]["flags"]), rows[slug])
+            self.assertIn(slug, manifest["fallback_entries"])
+        self.assertTrue(any("does not cover 1 of 1 current required regression case" in f for f in rows["pc"]["flags"]))
+        self.assertTrue(rows["pd"]["flags"][0].startswith("LAST-RESORT"))
+        self.assertEqual(submission.verify(self.settings, self.root / "pkg"), {"ok": True, "problems": []})
+        path = submission.manifest_path(self.root / "pkg")
+        manifest["counts"]["last-resort"] = 0  # counts that disagree with the rows fail (the manifest is re-registered)
+        text = json.dumps(manifest, indent=2, default=str)
+        path.write_text(text)
+        rows_ = registry.packages(self.settings)
+        next(r for r in rows_ if r["id"] == manifest["package_id"])["manifest_sha256"] = registry.sha256(text)
+        (registry.location(self.settings) / registry.PACKAGES).write_text(json.dumps(rows_))
+        result = submission.verify(self.settings, self.root / "pkg")
+        self.assertFalse(result["ok"])
+        self.assertTrue(any("entry counts" in p for p in result["problems"]), result)
+
+    def test_a_problem_without_solver_bytes_is_reported_and_no_package_of_it_verifies(self):
+        with self.assertRaises(submission.Refused) as raised:
+            self.build(self.SLUGS + ["pz"])
+        self.assertIn("pz: no solver bytes are recorded for it under any key", str(raised.exception))
+        self.assertFalse((self.root / "pkg").exists())
+        result = submission.verify(self.settings, self.root / "pkg")
+        self.assertFalse(result["ok"])
+        self.assertTrue(result["problems"][0].startswith("no manifest"), result)
+
+    def test_damaged_required_evidence_is_refused_while_a_genuine_gap_is_only_disclosed(self):
+        self.build(["pc"])  # an intact suite: the uncovered case is disclosed (above), the build is not refused
+        index = registry.home(self.settings, self.keys["pc"]) / "regression" / "cases.json"
+        index.write_text("[]")  # damaged: refused, whatever the solver
+        with self.assertRaises(submission.Refused) as raised:
+            self.build(["pc"], name="pkg-2")
+        self.assertIn("pc: the required regression evidence is held", str(raised.exception))
+
+
 # ------------------------------------------------------------------------------------------------- issue 17
 
 
@@ -454,6 +689,66 @@ class PublicationRecordTests(unittest.TestCase):
         self.assertEqual((row["generation"]["run"], row["generation"]["source"], row["generation"]["authorship"]),
                          ("old/run", "submission 2 archive", authorship))
         self.assertEqual(row["provenance"]["generating_run"], "old/run")
+        self.assertEqual(submission.verify(self.settings, out), {"ok": True, "problems": []})
+
+    def test_every_successful_publication_reapproval_and_recheck_appends_its_own_authorization(self):
+        """Task 6 (bullet 5): the generation record stays immutable; a publication, a same-byte reapproval and a
+        rechecked rollback each append a distinct authorization (generating phase and revision, authors, parent,
+        comparison, protocol, native and Docker evidence, C5A); a later failed attempt appends nothing; the manifest
+        points to the latest successful applicable one, with its packaging revision."""
+        old = "# archived solver\nprint(1)\n"
+        authorship = registry._authorship(["claude-opus-4"], ["submission 2: its author call records"])
+        sha = registry.import_candidate(self.settings, self.key, old.encode(), provenance={
+            "source": "submission 2 archive", "label": "submission 2", "run": "old/run", "candidate": "c-old",
+            "authorship": authorship})["sha256"]
+        original = registry.record(self.settings, self.key, sha)
+        registry.qualify(self.settings, self.key, sha, why="rechecked",
+                         recheck={"ok": True, "sha256": sha, "regression": 0, "regression_cases": []})
+        self.publish(old, sha, "protocol-1", "toyknap/r-p1")
+        newer = complete(self.settings, self.problem, "# newer\nprint(2)\n", self.root)
+        self.publish(old, sha, "protocol-2", "toyknap/r-p2")  # a same-byte reapproval under a new protocol
+        with self.assertRaises(release.Conflict):  # a later failed attempt (a stale comparison)
+            self.publish(old, sha, "protocol-3", "toyknap/r-p3", token="0:-", review="REVISE", docker="fail")
+        found = registry.authorizations(self.settings, self.key, sha)
+        self.assertEqual([(a["kind"], a.get("protocol")) for a in found],
+                         [("qualification", None), ("publication", "protocol-1"), ("publication", "protocol-2")])
+        self.assertEqual(len({a["id"] for a in found}), 3)
+        latest = registry.authorization(self.settings, self.key, sha)
+        self.assertEqual((latest["kind"], latest["protocol"], latest["c5a"], latest["docker"], latest["candidate"]),
+                         ("publication", "protocol-2", "PASS", "pass", "c-old"))
+        self.assertEqual(latest["publication"], registry.publication(self.settings, self.key, sha)["id"])
+        self.assertEqual((latest["authors"]["models"], latest["generating"]["run"]), (["claude-opus-4"], "old/run"))
+        self.assertTrue(latest["evidence"]["release.json"] and latest["evidence"]["docker.json"])
+        # a rechecked rollback is an authorization of its own, relying on the latest publication's evidence
+        registry.publish(self.settings, self.key, newer, expected=registry.view(self.settings, self.key)["token"],
+                         why="the newer version again")
+        check = {"ok": True, "sha256": sha, "regression": 0, "regression_cases": [], "inputs": []}
+        registry.rollback(self.settings, self.key, sha, expected=registry.view(self.settings, self.key)["token"],
+                          recheck=check, why="back to the archived solver")
+        rolled = registry.authorization(self.settings, self.key, sha)
+        self.assertEqual((rolled["kind"], rolled["publication"], rolled["protocol"], rolled["recheck"]["ok"]),
+                         ("rollback", latest["publication"], "protocol-2", True))
+        # later failed attempts append nothing: a stale token, a count-only recheck
+        token = registry.view(self.settings, self.key)["token"]
+        registry.publish(self.settings, self.key, newer, expected=token, why="newer once more")
+        for attempt in (lambda: registry.rollback(self.settings, self.key, sha, expected=token, recheck=check, why="x"),
+                        lambda: registry.rollback(self.settings, self.key, sha, why="x", recheck={
+                            "ok": True, "sha256": sha, "regression": 0},
+                            expected=registry.view(self.settings, self.key)["token"])):
+            with self.assertRaises((registry.Conflict, registry.Refused)):
+                attempt()
+        self.assertEqual(registry.authorization(self.settings, self.key, sha)["id"], rolled["id"])
+        registry.rollback(self.settings, self.key, sha, expected=registry.view(self.settings, self.key)["token"],
+                          recheck=check, why="back again")
+        again = registry.authorization(self.settings, self.key, sha)
+        self.assertNotEqual(again["id"], rolled["id"])
+        self.assertEqual(registry.record(self.settings, self.key, sha), original)  # the generation record never changed
+        out = self.root / "pkg"
+        manifest = submission.build(self.settings, ["toyknap"], out, data_dir=FIXTURES, log=lambda m: None)
+        row = manifest["problems"][0]
+        self.assertEqual((row["authorization"]["id"], row["authorization"]["kind"]), (again["id"], "rollback"))
+        self.assertEqual(row["authorization"]["packaging"], manifest["packaging"])
+        self.assertEqual((row["authorization"]["protocol"], row["publication"]["id"]), ("protocol-2", latest["publication"]))
         self.assertEqual(submission.verify(self.settings, out), {"ok": True, "problems": []})
 
     def test_a_solver_generated_after_a_revision_change_keeps_its_own_phase_revision(self):

@@ -342,5 +342,126 @@ class RollbackWrites(unittest.TestCase):
         self.assertNotEqual(registry.view(self.settings, self.key)["incumbent"], self.earlier)
 
 
+class FirstReleaseWrites(unittest.TestCase):
+    """Task 6 (bullet 3): a single-track release with no comparison token (the baseline's first release, a release
+    contest) publishes only against the token read before C5 ran anything; a foreign write during C5 holds it, and the
+    token is never reread to force the publication."""
+
+    def run_baseline(self, kind: str | None):
+        h = Harness(self)
+        settings = h.ctx.settings
+        key = registry.key_of(h.problem, settings)
+        write = concurrent(kind, h) if kind else None
+
+        def approve(*args, **kw):  # another worktree writes while C5 runs (before the independent approval answers)
+            if write is not None:
+                write(settings, key)
+            return h.approve(*args, **kw)
+
+        h.mock_approve_release.side_effect = approve
+        state = coordinator.baseline_phase(h.problem, h.ctx)
+        return h, state, registry.view(settings, key)
+
+    def test_a_foreign_write_during_c5_holds_the_first_release(self):
+        for kind in ("publication", "eligible", "regression"):
+            with self.subTest(kind=kind):
+                h, state, view = self.run_baseline(kind)
+                published = [e for e in registry.history(h.ctx.settings, registry.key_of(h.problem, h.ctx.settings))
+                             if e.get("action") == "publish" and e.get("actor") != FOREIGN]
+                self.assertEqual(published, [], kind)  # never published against a token read after C5
+                if kind == "publication":
+                    self.assertEqual(view["incumbent"], registry.sha256(engine.compose(tagged("foreign-pub"))))
+                required = state.get("comparisons_required") or []
+                self.assertTrue(required and required[-1]["operation"] == "publication", required)
+                self.assertTrue(required[-1]["foreign"])
+
+    def test_an_unchanged_registry_lets_the_first_release_publish(self):
+        h, state, view = self.run_baseline(None)
+        self.assertEqual(state["status"], "released")
+        self.assertIsNotNone(view["incumbent"])
+        self.assertFalse(state.get("comparisons_required"))
+
+
+class DesignationWrites(unittest.TestCase):
+    """Task 6 (bullet 3): the fallback designation is a registry write like any other: it carries the token and the
+    designation serial its ranking saw, an eligible incumbent refuses it, a foreign write during the ranking holds it
+    (the earlier designation stays; a new ranking is recorded as required), a stale designation write is refused."""
+
+    def setUp(self):
+        self.h = Harness(self)
+        self.settings = self.h.ctx.settings
+        self.key = registry.key_of(self.h.problem, self.settings)
+        self.run = coordinator._Run(self.h.problem, self.h.ctx)
+        self.run.kit = Kit(invariants=[], verifier="", tiny=[], stress=[])
+        text = engine.compose(tagged("fb"))
+        self.sha = registry.sha256(text)
+        self.pool = [{"name": "fb", "sha256": self.sha, "text": text, "candidate": "fb", "origin": "A2",
+                      "source": "test"}]
+
+    def ranking(self, during=None):
+        def rank_pool(pool, **kw):  # the measurement of the pool; another worktree may write meanwhile
+            if during is not None:
+                during(self.settings, self.key)
+            return [{"name": "fb", "sha256": self.sha, "tier": "fallback", "unresolved": ["no Docker replay"],
+                     "public_native": True, "public_docker": None, "public_failed": [], "blocking_count": 0, "Q": None,
+                     "source": "test"}]
+        return rank_pool
+
+    def earlier(self) -> str:
+        sha = foreign_record(self.settings, self.key, "earlier-fallback")
+        registry.set_fallback(self.settings, self.key, sha, tier="last-resort", why="an earlier ranking")
+        return sha
+
+    def test_a_foreign_write_during_the_ranking_holds_the_designation(self):
+        for kind in ("publication", "eligible", "regression"):
+            with self.subTest(kind=kind):
+                self.setUp()
+                before = self.earlier()
+                with mock.patch.object(self.run, "rank_pool", side_effect=self.ranking(concurrent(kind, self.h))):
+                    record = self.run.chain(self.pool, "test chain")
+                self.assertIn("registry_error", record)
+                self.assertNotIn("registry", record)
+                designated = registry.fallback(self.settings, self.key)
+                if kind == "publication":  # the publication superseded the earlier designation: nothing replaces it
+                    self.assertIsNone(designated)
+                    self.assertIsNotNone(registry.view(self.settings, self.key)["incumbent"])
+                else:
+                    self.assertEqual(designated["sha256"], before)  # the earlier designation stays
+                required = self.run.st.get("comparisons_required") or []
+                self.assertTrue(required and required[-1]["operation"] == "fallback designation", required)
+                self.assertEqual(required[-1]["sha256"], self.sha)
+
+    def test_an_unchanged_registry_lets_the_ranking_designate(self):
+        self.earlier()
+        with mock.patch.object(self.run, "rank_pool", side_effect=self.ranking()):
+            record = self.run.chain(self.pool, "test chain")
+        self.assertTrue(record.get("registry"), record)
+        self.assertEqual(registry.fallback(self.settings, self.key)["sha256"], self.sha)
+        self.assertFalse(self.run.st.get("comparisons_required"))
+
+    def test_the_registry_refuses_a_stale_or_unauthenticated_designation(self):
+        sha = foreign_record(self.settings, self.key, "designated")
+        view = registry.view(self.settings, self.key)
+        token, serial = view["token"], view["fallback_serial"]
+        other = self.earlier()  # another chain designated after this one read the serial
+        with self.assertRaises(registry.Conflict):
+            registry.set_fallback(self.settings, self.key, sha, tier="fallback", why="stale", expected=token,
+                                  serial=serial)
+        self.assertEqual(registry.fallback(self.settings, self.key)["sha256"], other)
+        view = registry.view(self.settings, self.key)
+        registry.set_fallback(self.settings, self.key, sha, tier="fallback", why="current", expected=view["token"],
+                              serial=view["fallback_serial"])
+        self.assertEqual(registry.fallback(self.settings, self.key)["sha256"], sha)
+        concurrent("eligible", self.h)(self.settings, self.key)  # a later eligibility change: the old token is stale
+        with self.assertRaises(registry.Conflict):
+            registry.set_fallback(self.settings, self.key, other, tier="fallback", why="old token", expected=token)
+        published = foreign_record(self.settings, self.key, "published")
+        registry.publish(self.settings, self.key, published, expected=registry.view(self.settings, self.key)["token"],
+                         why="a release")
+        with self.assertRaises(registry.Conflict):  # never a designation beside an eligible incumbent
+            registry.set_fallback(self.settings, self.key, sha, tier="fallback", why="beside an incumbent")
+        self.assertIsNone(registry.fallback(self.settings, self.key))
+
+
 if __name__ == "__main__":
     unittest.main()

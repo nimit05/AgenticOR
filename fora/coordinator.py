@@ -339,6 +339,8 @@ class _Run:
         self.pin = self._load_pin()  # a paired run's pinned incumbent (fora.paired; {} otherwise)
         self.exact: dict[str, str] = {}  # candidate id -> its exact released bytes (a historical version's C5)
         self.pinned_token: str | None = None  # publish only against this registry token (the comparison's token)
+        self.release_token: str | None = None  # task 6: the token read before C5 ran anything (no comparison token)
+        self.designation_seen: dict | None = None  # task 6: the registry view a fallback ranking started from
         self.compared_token: tuple | None = None  # (token, own-update record) of the last improve comparison
         self.lines: dict = {}  # a paired run's starting points (paired_parents)
         # Release verification (C5): other kits whose regression cases every release must also pass (the other track
@@ -712,6 +714,8 @@ class _Run:
         cands = {c["name"]: c["_cand"] for c in pool if c.get("_cand") is not None}
         items = {c["name"]: c for c in pool}
         reuse = {"offered": len(ranked or []), "pool": len(items), "why": "no decision ranking offered"}
+        # task 6: the designation is written only against the registry this ranking starts from (designate)
+        self.designation_seen = registry.view(self.ctx.settings, self.key) if self.shared else None
         if ranked:
             ranked = [dict(r, sha256=r.get("sha256") or items[r["name"]]["sha256"], source=items[r["name"]].get("source"),
                            candidate=items[r["name"]].get("candidate"), origin=items[r["name"]].get("origin"))
@@ -987,6 +991,8 @@ class _Run:
                                    "time": _now()}
             self.save()
             return self.st["fallback"]
+        # task 6: the designation is written only against the registry this ranking starts from (designate)
+        self.designation_seen = registry.view(settings, self.key) if self.shared else None
         saved_deadline = self.ctx.budget.deadline
         if self.full is not None:
             self.ctx.budget.deadline = max(self.full, time.time() + self.rescue_reserve)
@@ -1078,13 +1084,22 @@ class _Run:
                     registry.save_record(settings, self.key, texts[best["name"]].encode(), info=info,
                                          evidence={"fallback.json": {"ranking": record["ranking"], "why": why}},
                                          parent=self.parent_artifacts(cand) if cand else None, defects=best["unresolved"])
+                seen = self.designation_seen or {}  # task 6: the token and designation serial the ranking saw
                 fallbacks.designate(settings, self.key, best, why=f"{why}: the best available solver (decision 3)"
                                     + (f"; {note}" if note else ""),
                                     actor=f"coordinator {self.p.slug}/{self.ctx.run_dir.name}",
                                     evidence=fallbacks.designation_record(best, checker=self.key.get("checker"), extra={
                                         "pool": PoolLedger.compact(ledger),
-                                        "ranking": {"size": len(ranked), "reuse": (reuse or {}).get("why")}}))
+                                        "ranking": {"size": len(ranked), "reuse": (reuse or {}).get("why")}}),
+                                    expected=seen.get("token"), serial=seen.get("fallback_serial"))
                 record["registry"] = True
+            except registry.Conflict as error:  # the registry moved during the ranking: held, never retried against
+                record["registry_error"] = f"Conflict: {error}"  # a newer token; the newer decision stays
+                before = (self.designation_seen or {}).get("token")
+                moved = registry_changes(settings, self.key, before) if before else {"token": None, "events": []}
+                self.comparison_required("fallback designation", before, moved | {"foreign": [
+                    *(moved.get("events") or []), str(error)[:300]]}, sha=best["sha256"], candidate=best.get("candidate"),
+                    why=f"the designation of {best['sha256'][:12]} was not written: {error}"[:600])
             except Exception as error:  # noqa: BLE001 - recorded; the run's state keeps the choice
                 record["registry_error"] = f"{type(error).__name__}: {error}"
         record["pool"] = self.pool_signature()  # after the record is saved: unchanged until a new solver appears
@@ -4527,6 +4542,9 @@ class _Run:
         # A5 HOLD) HOLDS it (hold). Either way the incumbent stays; C5 never reorders or ranks other candidates.
         gate: list[str] = []
         hold: list[str] = []
+        # task 6 (issue 08): a release without a comparison token publishes only against the token read now, before C5
+        # ran anything (publish); it is never reread afterwards
+        self.release_token = registry.view(ctx.settings, self.key)["token"] if self.shared else None
         # ONE immutable list of required regressions (issue 07): the registry's suite and every kit's cases (both
         # tracks' in a paired run), deduplicated by content, unique ids; the same list runs natively, in Docker and
         # in a rollback's recheck. Required evidence that is unavailable holds the release.
@@ -4588,6 +4606,11 @@ class _Run:
             if docker_info["status"] == "unavailable":
                 hold.append(f"C5 could not run in the target Docker image: {docker_info.get('message', '')[:200]}")
         ctx.save(str(folder / "docker.json"), docker_info | ({"report": docker.to_dict()} if docker else {}))
+        # the required list rehashed at execution (fora.required.verify): after the native run and the Docker replay,
+        # an input, witness, expectation or limit that changed since it was frozen, or a case that never ran, holds C5
+        drifted = required_list.verify(required, required_record, ran=native)
+        if drifted:
+            hold.append("required regression evidence changed or did not run: " + "; ".join(drifted)[:600])
         deps = self.dependencies(source)
         if deps.get("problem"):
             gate.append(deps["problem"])
@@ -4653,7 +4676,8 @@ class _Run:
             "approval": {"decision": approval.decision if approval else None, "record": approval_record,
                          "requested": approval is not None, "review_status": labelled.get("review_status"),
                          "independent": labelled.get("independent")},  # issue 23
-            "required_regressions": {k: required_record.get(k) for k in ("digest", "count", "problems", "cases")},
+            "required_regressions": {k: required_record.get(k) for k in ("digest", "count", "problems", "cases", "seal",
+                                                                       "version")},
             "outcome": outcome, "hold": hold,
             "gate": gate, "public": {r.case: (r.objective if r.ok else r.status) for r in native.of(PUBLIC)},
             "public_seconds": {r.case: r.seconds for r in native.of(PUBLIC)},
@@ -5017,6 +5041,10 @@ class _Run:
             moved = registry_changes(settings, self.key, self.pinned_token)
             if moved["changed"]:
                 return held(self.pinned_token, moved, "publication")
+        elif prob is not None and self.release_token:  # task 6: no comparison token (a single-track first release, a
+            moved = registry_changes(settings, self.key, self.release_token)  # release contest): the token read before
+            if moved["changed"]:  # C5 ran must still hold; a foreign write during C5 holds, nothing is reread
+                return held(self.release_token, moved, "publication")
         qual = None
         for _try in range(2):
             view = registry.view(settings, self.key)
@@ -5232,11 +5260,12 @@ class _Run:
                         if selection.measured(r) and r.ok}
             unmeasured = [c for c in public if c not in ok_cases]
             missing = [m["name"] for m in suite["missing"]]
-            ran = []
+            ran, inputs = [], []
             for c in suite["cases"]:
                 hashed = suites.hashes(c.path)
                 if hashed and any(n in ok_cases for n in contents.get(hashed[0], [])):
                     ran.append(c.name)
+                    inputs.append(hashed[0])  # what it executed, by content (registry._check_recheck)
                 else:
                     unmeasured.append(f"registry regression {c.name}")
             if unmeasured or missing:
@@ -5248,7 +5277,7 @@ class _Run:
                 rows.append(row | {"outcome": "measured only", "why": UNKNOWN_AUTHORS})
                 continue
             recheck = {"ok": True, "sha256": sha, "regression": suite["size"], "regression_cases": ran,
-                       "public": len(public), "cases": len(cases), "time": _now(),
+                       "inputs": sorted(inputs), "public": len(public), "cases": len(cases), "time": _now(),
                        "source": f"{label} of {self.run_key}: every hard gate passed on the public cases, the required "
                                  "regressions and the sealed gates, the same limits and attempts as every contender"}
             try:

@@ -26,6 +26,9 @@ SHA-256:
                                                            named by the eligibility entry and the history event)
                                                            and per later attempt that published nothing (status
                                                            recorded); the original record is never rewritten
+        authorizations/<id>.json                           task 6: one read-only file per SUCCESSFUL authorization
+                                                           (publication, rechecked rollback, qualification,
+                                                           designation); a failed attempt appends nothing
     <registry>/<slug>/<key id>/eligibility.json            MUTABLE, under the key's lock: generation, incumbent,
                                                            eligible hashes, suspended hashes (with reasons)
     <registry>/<slug>/<key id>/fallback.json               MUTABLE, under the key's lock: the FALLBACK designation
@@ -309,6 +312,8 @@ def view(settings, key: dict) -> dict:
             "regression": _regression_count(folder),
             "known": (folder / ELIGIBILITY).is_file(),
             "fallback": designated.get("sha256") if designated.get("active", True) else None,
+            "fallback_serial": int(designated.get("serial", 0) or 0),  # task 6: what a designation write must still see
+            "fallback_digest": designation_digest(designated),  # task 6: the designation's whole content
             "awaiting": sorted(s for s, c in cands.items() if c.get("status") == AWAITING),
             "qualified": sorted(s for s, c in cands.items() if c.get("status") == QUALIFIED)}
 
@@ -366,29 +371,60 @@ def _save_eligibility(folder: Path, data: dict, key: dict) -> None:
     _write_json(folder / ELIGIBILITY, data)
 
 
+def designation_digest(data) -> str | None:
+    """Task 6: the canonical digest of an ACTIVE designation's WHOLE content, as stored in fallback.json (hash, tier,
+    why with its quality warnings, unresolved cases, rank and evidence, serial, time, and every field a designation
+    gains later), None without one. Any rewrite, even of the same hash with another warning, changes it: snapshots,
+    package registrations and package verification bind it (fora.submission)."""
+    if not (isinstance(data, dict) and data.get("active", True) and data.get("sha256")):
+        return None
+    return _digest({k: v for k, v in data.items() if k != "digest"})
+
+
 def fallback(settings, key: dict) -> dict | None:
     """The key's active FALLBACK designation ({"sha256", "tier", "why", "unresolved", "rank", "evidence", "time",
-    "actor", "serial"}; "evidence" only in designations written since plan task 5), or None."""
+    "actor", "serial", ...} as stored; "evidence" only in designations written since plan task 5), plus "digest":
+    designation_digest of it, or None."""
     data = _read_json(home(settings, key) / FALLBACK, None)
-    return data if isinstance(data, dict) and data.get("active", True) and data.get("sha256") else None
+    if not (isinstance(data, dict) and data.get("active", True) and data.get("sha256")):
+        return None
+    return data | {"digest": designation_digest(data)}
 
 
 def set_fallback(settings, key: dict, sha: str, *, tier: str, why: str, unresolved: list | None = None,
-                 rank: dict | None = None, actor: str = "coordinator", evidence: dict | None = None) -> dict:
+                 rank: dict | None = None, actor: str = "coordinator", evidence: dict | None = None,
+                 expected: str | None = None, serial: int | None = None) -> dict:
     """Designate a recorded hash as the problem's fallback (decision 3: nothing is eligible, but something must
     always be submitted). Suspended hashes may be designated: suspension removes a hash from eligibility and
     ranking, the fallback tier only keeps a solver to submit. Refused when the hash has no record. Eligibility (and
     so the comparison token) is unchanged. `evidence` (plan task 5; fora.fallback.designation_record): the ranking's
     per-case results of these bytes (native public results, Docker status, every required input's outcome, sealed
     counts, unknowns, the pool's accounting), kept in the designation and in its "fallback" attachment, where
-    fora.fallback.record_row reads it back."""
+    fora.fallback.record_row reads it back; designation_digest covers it with the rest of the record.
+
+    Task 6 (issue 08): a designation is a registry write like any other, checked under the key's lock. `expected`: the
+    registry token its ranking saw before it measured anything (view()["token"]); any eligibility change since (a
+    publication, an eligible solver, a regression case, a suspension) raises Conflict. `serial`: the designation serial
+    its ranking saw (view()["fallback_serial"]); a designation written meanwhile raises Conflict (a stale write is
+    refused, never merged). An eligible incumbent refuses every designation (Conflict): a designation never stands
+    beside one. The caller never retries against a newer token: it holds and a new ranking is required."""
     if tier not in FALLBACK_TIERS:
         raise ValueError(f"fallback tier must be one of {FALLBACK_TIERS}, got {tier!r}")
     folder = home(settings, key)
     with locked(settings, key):
         if record(settings, key, sha) is None:
             raise Refused(f"{key['problem']}: no record of {sha[:12]}: save_record first")
+        eligibility = _eligibility(folder)
+        if eligibility["incumbent"]:
+            raise Conflict(f"{key['problem']}: {eligibility['incumbent'][:12]} is the eligible incumbent: no fallback "
+                           f"designation of {sha[:12]} stands beside it")
+        if expected is not None and token(eligibility) != expected:
+            raise Conflict(f"{key['problem']}: the registry changed since the fallback ranking (now "
+                           f"{token(eligibility)}, the ranking saw {expected}): a new ranking is required")
         previous = _read_json(folder / FALLBACK, {}) or {}
+        if serial is not None and int(previous.get("serial", 0)) != int(serial):
+            raise Conflict(f"{key['problem']}: the fallback designation changed since the ranking (serial "
+                           f"{previous.get('serial', 0)}, the ranking saw {serial}): a stale designation is refused")
         data = {"sha256": sha, "tier": tier, "why": why, "unresolved": list(unresolved or []), "rank": rank or {},
                 "time": _now(), "actor": actor, "active": True, "serial": int(previous.get("serial", 0)) + 1,
                 "replaces": previous.get("sha256") if previous.get("active", True) else None}
@@ -398,10 +434,18 @@ def set_fallback(settings, key: dict, sha: str, *, tier: str, why: str, unresolv
             _write_json(folder / "key.json", key | {"key_id": key_id(key)})
         _write_json(folder / FALLBACK, data)
         _history(folder, "fallback", sha=sha, tier=tier, why=why, unresolved=len(data["unresolved"]), actor=actor,
-                 replaces=data["replaces"])
+                 replaces=data["replaces"], serial=data["serial"], digest=designation_digest(data))
+        _authorize(settings, key, sha, kind="designation", generation=eligibility["generation"],
+                   token_before=expected if expected is not None else token(eligibility), actor=actor, why=why,
+                   info=(record(settings, key, sha) or {}).get("info"),
+                   extra={"designation": {"serial": data["serial"], "digest": designation_digest(data), "tier": tier,
+                                          "unresolved": len(data["unresolved"])}})
     attach(settings, key, sha, "fallback", {k: data[k] for k in ("tier", "why", "unresolved", "rank", "actor",
                                                                  "evidence") if k in data})
-    return data
+    # task 6: a package carrying this problem was built on the earlier designation (even of the same hash): stale
+    invalidate_problem_packages(settings, key["problem"], f"fallback designation changed: {sha[:12]} ({tier}, serial "
+                                f"{data['serial']}): {str(why)[:200]}")
+    return data | {"digest": designation_digest(data)}
 
 
 def _supersede_fallback(folder: Path, why: str) -> None:
@@ -572,6 +616,90 @@ def publication(settings, key: dict, sha: str) -> dict | None:
     return entry
 
 
+AUTHORIZATIONS = "authorizations"  # <record>/authorizations/<id>.json: task 6, one per successful authorization
+APPLICABLE = {"incumbent": ("publication", "rollback"), "fallback": ("designation",)}  # what authorizes a package row
+
+
+def _evidence_digest(item) -> str | None:
+    """SHA-256 of one evidence item as it was given: a file's bytes, or the canonical JSON of data."""
+    if isinstance(item, Path):
+        try:
+            return sha256(item.read_bytes())
+        except OSError:
+            return None
+    return None if item is None else _digest(item)
+
+
+def _authorize(settings, key: dict, sha: str, *, kind: str, generation: int, token_before: str | None, actor: str,
+               why: str, publication: str | None = None, info: dict | None = None, evidence: dict | None = None,
+               extra: dict | None = None) -> dict | None:
+    """Task 6: append ONE authorization of recorded bytes, <record>/authorizations/<id>.json, written once and made
+    read-only (the generation record and every earlier authorization are never rewritten). Written only by a write
+    that SUCCEEDED, under the key's lock: a publication (same-byte reapprovals included), a rechecked rollback, a
+    qualification, a fallback designation; a failed attempt appends nothing, so it can never replace one. It records
+    what authorized these exact bytes: kind, the registry generation it produced and the token it was checked against,
+    the publication whose evidence it relies on, the generating phase and revision, the authors, the parent, the
+    comparison, the protocol, the native and Docker evidence, the C5A decision, the digest of every evidence item, and
+    `extra` (a rollback's recheck, a designation's serial and digest). None when the bytes have no record."""
+    folder = record_dir(settings, key, sha)
+    if not folder.is_dir():
+        return None
+    info = json.loads(json.dumps(info or {}, default=str))
+    prov = info.get("provenance") if isinstance(info.get("provenance"), dict) else {}
+    given = dict(evidence or {})
+    c5 = given.get("release.json")
+    if isinstance(c5, Path):
+        c5 = _read_json(c5, {})
+    c5 = c5 if isinstance(c5, dict) else {}
+    aid = f"{int(time.time() * 1000)}-{kind}-{os.getpid()}-{os.urandom(4).hex()}"
+    entry = {"id": aid, "version": 1, "kind": kind, "status": "successful", "sha256": sha, "key_id": key_id(key),
+             "time": _now(), "generation": generation, "token_before": token_before, "publication": publication,
+             "actor": actor, "why": str(why or "")[:600],
+             "generating": {"phase": prov.get("generating_phase") or info.get("phase"),
+                            "commit": prov.get("generating_commit"), "dirty": prov.get("generating_dirty"),
+                            "run": prov.get("generating_run") or info.get("run")},
+             "authors": {k: authorship(settings, key, sha).get(k) for k in ("status", "models", "families")},
+             "models": c5.get("models"), "parent": info.get("parent"), "candidate": info.get("candidate"),
+             "comparison": info.get("head_to_head") or ({"evidence": _evidence_digest(given["comparison.json"])}
+                                                        if "comparison.json" in given else None),
+             "protocol": prov.get("protocol_digest"),
+             "native": {"public": c5.get("public"), "regression": c5.get("regression"),
+                        "required_regressions": (c5.get("required_regressions") or {}).get("digest")} if c5 else None,
+             "docker": (c5.get("docker") or {}).get("status") if c5 else None,
+             "c5a": (c5.get("approval") or {}).get("decision") if c5 else None,
+             "review_status": prov.get("review_status"),
+             "evidence": {str(name): _evidence_digest(item) for name, item in given.items()}} | dict(extra or {})
+    target = folder / AUTHORIZATIONS / f"{aid}.json"
+    _write(target, json.dumps(entry, indent=2, default=str).encode())
+    target.chmod(stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
+    return entry
+
+
+def authorizations(settings, key: dict, sha: str) -> list[dict]:
+    """Every authorization of the bytes (task 6), oldest first."""
+    folder = record_dir(settings, key, sha) / AUTHORIZATIONS
+    rows = [_read_json(p, None) for p in folder.glob("*.json") if not p.name.startswith(".")] if folder.is_dir() else []
+    return sorted((r for r in rows if isinstance(r, dict) and r.get("id") and r.get("sha256") == sha),
+                  key=lambda r: (float(r.get("time") or 0.0), str(r.get("id"))))
+
+
+def authorization(settings, key: dict, sha: str, *, kinds=APPLICABLE["incumbent"], serial: int | None = None) -> dict | None:
+    """The LATEST SUCCESSFUL APPLICABLE authorization of the bytes (task 6): of a kind in `kinds` (an incumbent: a
+    publication or a rechecked rollback; a fallback: a designation, with `serial` the one of the current designation).
+    A later failed attempt appends nothing, so it never replaces it. Bytes authorized before the log existed: their
+    authorizing publication (publication()), marked "legacy"; None when nothing authorized them."""
+    rows = [r for r in authorizations(settings, key, sha) if r.get("kind") in kinds and r.get("status") == "successful"
+            and (serial is None or int((r.get("designation") or {}).get("serial", -1)) == int(serial))]
+    if rows:
+        return rows[-1]
+    if "publication" in kinds:
+        pub = publication(settings, key, sha)
+        if pub:
+            return {"id": pub["id"], "kind": "publication", "legacy": True, "sha256": sha, "time": pub.get("time"),
+                    "generation": pub.get("generation"), "publication": pub["id"]}
+    return None
+
+
 def attach(settings, key: dict, sha: str, what: str, data, *, _locked: bool = False) -> Path | None:
     """Later evidence about recorded bytes (post-release checks, suspensions, repeated releases): a new file."""
     folder = record_dir(settings, key, sha)
@@ -637,11 +765,14 @@ def publish(settings, key: dict, sha: str, *, expected: str, why: str, actor: st
                                  "publication": (pub or {}).get("id")}
         data["incumbent"] = sha
         _save_eligibility(folder, data, key)
+        auth = _authorize(settings, key, sha, kind="publication", generation=data["generation"], token_before=expected,
+                          actor=actor, why=why, publication=(pub or {}).get("id"), info=given.get("info"),
+                          evidence=given.get("evidence"), extra={"claim": claim})  # task 6: this publication's own
         if sha in cands:
             cands[sha] |= {"status": "published", "published": {"time": _now(), "why": why}}
             _write_json(folder / CANDIDATES, cands)
         _history(folder, "publish", sha=sha, replaces=previous, why=why, actor=actor, claim=claim,
-                 generation=data["generation"], publication=(pub or {}).get("id"))
+                 generation=data["generation"], publication=(pub or {}).get("id"), authorization=(auth or {}).get("id"))
         _supersede_fallback(folder, f"{sha[:12]} published")
     return view(settings, key)
 
@@ -1174,8 +1305,11 @@ def suspend(settings, key: dict, sha: str, *, why: str, witnesses: list | None =
 
 def _check_recheck(key: dict, folder: Path, sha: str, recheck: dict, what: str, settings=None) -> None:
     """A recheck must show that these exact bytes passed the key's CURRENT regression suite: ok, the hash, the suite
-    size and, when the recheck names the cases it ran (`regression_cases`), every current case. Incomplete regression
-    evidence (issue 07: a corrupt, truncated, removed or unsealed index) refuses whatever the recheck says."""
+    size, the names of the cases it ran (`regression_cases`: a count-only recheck is refused) covering every current
+    case and, when the suite is not empty, the canonical input digests it executed (`inputs`) covering every current
+    row's input (cases swapped at a constant count, or a row whose input changed under its name, are refused).
+    Incomplete regression evidence (issue 07: a corrupt, truncated, removed or unsealed index) refuses whatever the
+    recheck says."""
     evidence = _evidence(folder, unsealed=_unsealed_policy(settings))
     if not evidence["ok"]:
         raise Refused(f"{key['problem']}: {what} {sha[:12]} holds: the required regression evidence is "
@@ -1183,11 +1317,24 @@ def _check_recheck(key: dict, folder: Path, sha: str, recheck: dict, what: str, 
     rows = _regression_rows(folder)
     suite = len(rows)
     ran = recheck.get("regression_cases") if isinstance(recheck, dict) else None
-    missing = sorted({r["name"] for r in rows} - set(ran or [])) if ran is not None else []
+    executed = recheck.get("inputs") if isinstance(recheck, dict) else None
+    problems = []
+    if not isinstance(ran, list):
+        problems.append("it names no regression cases it ran (a count-only recheck)")
+        ran = []
+    missing = sorted({r["name"] for r in rows} - set(ran))
+    if missing:
+        problems.append(f"not run: {missing}")
+    if rows and not isinstance(executed, list):
+        problems.append("it records no input digests it executed")
+    elif rows:
+        unrun = sorted(str(r.get("name")) for r in rows if _row_identity(folder, r) not in set(map(str, executed)))
+        if unrun:
+            problems.append(f"the inputs it executed are not the current ones of {unrun[:8]}")
     if not recheck or recheck.get("ok") is not True or recheck.get("sha256") != sha \
-            or int(recheck.get("regression", -1)) != suite or missing:
+            or int(recheck.get("regression", -1)) != suite or problems:
         raise Refused(f"{key['problem']}: {what} {sha[:12]} needs a passing recheck of these bytes against the current "
-                      f"regression suite ({suite} case(s)" + (f"; not run: {missing}" if missing else "")
+                      f"regression suite ({suite} case(s)" + (f"; {'; '.join(problems)}" if problems else "")
                       + f"); got {recheck}")
 
 
@@ -1212,6 +1359,15 @@ def rollback(settings, key: dict, sha: str, *, expected: str, recheck: dict, why
         _history(folder, "rollback", sha=sha, replaces=previous, why=why, actor=actor,
                  recheck={k: recheck.get(k) for k in ("ok", "regression", "public", "cases")},
                  generation=data["generation"])
+        basis = publication(settings, key, sha)  # the publication whose release evidence the rollback relies on
+        base_folder = record_dir(settings, key, sha) / PUBLICATIONS / str((basis or {}).get("id"))
+        _authorize(settings, key, sha, kind="rollback", generation=data["generation"], token_before=expected, actor=actor,
+                   why=why, publication=(basis or {}).get("id"), info=(basis or {}).get("info") or (
+                       record(settings, key, sha) or {}).get("info"),
+                   evidence={n: base_folder / "evidence" / n for n in (basis or {}).get("evidence") or []},
+                   extra={"recheck": {k: recheck.get(k) for k in ("ok", "regression", "regression_cases", "inputs",
+                                                                  "required", "public", "cases", "time")},
+                          "replaces": previous})  # task 6: a successful recheck is its own authorization
     attach(settings, key, sha, "rollback-recheck", recheck)
     return view(settings, key)
 
@@ -1395,6 +1551,10 @@ def qualify(settings, key: dict, sha: str, *, recheck: dict, why: str, actor: st
         _write_json(folder / CANDIDATES, cands)
         _save_eligibility(folder, data, key)
         _history(folder, "qualified", sha=sha, why=why, actor=actor, generation=data["generation"])
+        _authorize(settings, key, sha, kind="qualification", generation=data["generation"], token_before=None,
+                   actor=actor, why=why, info=(record(settings, key, sha) or {}).get("info"),
+                   extra={"recheck": {k: recheck.get(k) for k in ("ok", "regression", "regression_cases", "inputs",
+                                                                  "required", "public", "cases", "time")}})
     attach(settings, key, sha, "qualification", recheck)
     return view(settings, key)
 
@@ -1752,16 +1912,17 @@ def snapshot(settings, problems: dict[str, dict]) -> dict:
         required = package_regression_digest(settings, key)
         rows[slug] = {"key": key, "key_id": v["key_id"], "generation": v["generation"], "incumbent": v["incumbent"],
                       "token": v["token"], "suspended": sorted(v["suspended"]), "fallback": v["fallback"],
+                      "fallback_digest": v["fallback_digest"], "fallback_serial": v["fallback_serial"],
                       "regression": v["regression"], "regression_digest": required["digest"],
                       "regression_state": required["state"], "regression_evidence": required["evidence"]}
     return {"registry": str(location(settings)), "time": _now(), "problems": rows,
-            "digest": _digest({s: [r["key_id"], r["generation"], r["incumbent"], r["fallback"], r["regression_digest"]]
-                               for s, r in rows.items()})}
+            "digest": _digest({s: [r["key_id"], r["generation"], r["incumbent"], r["fallback"], r["regression_digest"],
+                                   r["fallback_digest"]] for s, r in rows.items()})}
 
 
 def stale(settings, snap: dict) -> list[str]:
-    """Problems whose eligibility or required regression evidence changed since `snap` was taken (empty: the
-    snapshot is current)."""
+    """Problems whose eligibility, fallback designation (task 6: its whole content, by designation_digest, even with
+    the same hash) or required regression evidence changed since `snap` was taken (empty: the snapshot is current)."""
     out = []
     for slug, row in (snap.get("problems") or {}).items():
         v = view(settings, row["key"])
@@ -1770,6 +1931,10 @@ def stale(settings, snap: dict) -> list[str]:
             out.append(f"{slug}: generation {row['generation']} -> {v['generation']}, incumbent "
                        f"{(row['incumbent'] or '-')[:12]} -> {(v['incumbent'] or '-')[:12]}, fallback "
                        f"{(row.get('fallback') or '-')[:12]} -> {(v['fallback'] or '-')[:12]}")
+        elif "fallback_digest" in row and v["fallback_digest"] != row["fallback_digest"]:
+            out.append(f"{slug}: the fallback designation of {(v['fallback'] or '-')[:12]} changed (serial "
+                       f"{row.get('fallback_serial')} -> {v['fallback_serial']}: its tier, evidence, unresolved cases "
+                       "or warnings)")
         elif row.get("regression_digest") is not None:
             now = package_regression_digest(settings, row["key"])
             if now["digest"] != row["regression_digest"]:
@@ -1783,15 +1948,17 @@ PACKAGE_PENDING, PACKAGE_READY = "pending", "ready"
 
 
 def register_package(settings, manifest: Path, entries: dict[str, str], digest: str, *,
-                     status: str = PACKAGE_READY) -> str:
+                     status: str = PACKAGE_READY, designations: dict[str, str] | None = None) -> str:
     """Register a staged package (issue 24: the builder registers it PENDING before its last freshness check, so an
-    invalidation that lands meanwhile marks it; package_ready then completes it). Returns the package id."""
+    invalidation that lands meanwhile marks it; package_ready then completes it). `designations`: problem ->
+    designation_digest of each designated fallback entry it carries (task 6; verification compares them). Returns the
+    package id."""
     pid = f"pkg-{int(time.time() * 1000)}-{os.getpid()}-{os.urandom(4).hex()}"
     with _flock(location(settings) / ".packages.lock"):
         path = location(settings) / PACKAGES
         rows = _read_json(path, [])
         rows.append({"id": pid, "manifest": str(manifest), "entries": entries, "snapshot": digest, "time": _now(),
-                     "valid": True, "status": status})
+                     "valid": True, "status": status, "designations": dict(designations or {})})
         _write_json(path, rows)
     return pid
 

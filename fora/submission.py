@@ -39,7 +39,9 @@ build
   5. Each row names the publication that authorized its bytes and its evidence (issue 17: "publication", "gates",
      "provenance" release fields) beside their original generation ("generation", the "provenance" generating
      fields), and the evidence covering the problem's current required regression cases ("coverage"; missing coverage
-     is flagged).
+     is flagged). Task 6: "authorization" is the latest successful applicable authorization of the bytes
+     (registry.authorization: an incumbent's publication or rechecked rollback, a fallback's designation) with the
+     packaging revision; verify fails a row whose authorization is no longer the latest.
   A refusal stops the whole build (exit 1); nothing is left at DIR.
 
 verify
@@ -47,8 +49,9 @@ verify
   manifest's hashes; exactly one row and one algorithms/<slug>/solve.py per requested problem, matching the snapshot
   and the registered entries in both directions; fallback_entries exactly the flagged non-incumbent rows; the
   registration completed and valid with this manifest; each problem's key, generation, incumbent, fallback
-  designation and required regression digest unchanged since the snapshot, on evidence that is still verified or
-  empty. A stale package is invalidated: rebuild.
+  designation (task 6: its digest over the whole designation, so the same hash redesignated with another warning is
+  stale) and required regression digest unchanged since the snapshot, on evidence that is still verified or empty. A
+  stale package is invalidated: rebuild.
   Malformed data fails with its reason, never an exception.
 """
 
@@ -115,6 +118,27 @@ def quality_regression(note) -> str | None:
     return text[max(0, start):][:600]
 
 
+def authorization_of(settings, key: dict, sha: str, status: str, designated: dict | None = None) -> dict | None:
+    """Task 6: the manifest's summary of the LATEST SUCCESSFUL APPLICABLE authorization of a row's bytes
+    (registry.authorization): an incumbent's latest publication or rechecked rollback, a designated fallback's
+    designation of the current serial. None for a fallback the builder chose (nothing authorized it)."""
+    if status == "incumbent":
+        found = registry.authorization(settings, key, sha, kinds=registry.APPLICABLE["incumbent"])
+    elif designated:
+        found = registry.authorization(settings, key, sha, kinds=registry.APPLICABLE["fallback"],
+                                       serial=designated.get("serial")) or {
+            "id": None, "kind": "designation", "legacy": True, "sha256": sha,
+            "designation": {"serial": designated.get("serial"), "digest": designated.get("digest")}}
+    else:
+        return None
+    if not found:
+        return None
+    return {k: found.get(k) for k in ("id", "kind", "time", "generation", "token_before", "publication", "actor",
+                                      "generating", "authors", "parent", "candidate", "comparison", "protocol",
+                                      "native", "docker", "c5a", "review_status", "recheck", "designation", "legacy")
+            if k in found}
+
+
 def check_entry(settings, slug: str, key: dict, sha: str | None) -> tuple[dict, list[str]]:
     """(manifest row, reasons for refusal) of one problem's incumbent: refusals are missing or tampered bytes only;
     incomplete evidence is listed in the row's "flags"."""
@@ -128,6 +152,10 @@ def check_entry(settings, slug: str, key: dict, sha: str | None) -> tuple[dict, 
         return row, [f"{slug}: {sha[:12]} is not the eligible incumbent (now {(view['incumbent'] or '-')[:12]})"]
     row["status"] = "incumbent"
     row["quality_regression"] = quality_regression((row.get("publication") or {}).get("why"))
+    row["authorization"] = authorization_of(settings, key, sha, "incumbent")
+    if row["authorization"] is None:
+        row["flags"].append(f"incomplete: no recorded authorization of {sha[:12]} (published before authorizations "
+                            "and publication records were kept)")
     return row, []
 
 
@@ -314,12 +342,19 @@ def choose(settings, slug: str, key: dict, snap_row: dict) -> tuple[dict, list[s
         return check_entry(settings, slug, key, incumbent)
     designated = registry.fallback(settings, key)
     if designated and designated["sha256"] == (snap_row or {}).get("fallback", designated["sha256"]):
+        if (snap_row or {}).get("fallback_digest", designated["digest"]) != designated["digest"]:
+            return {}, [f"{slug}: the fallback designation of {designated['sha256'][:12]} changed since the snapshot "
+                        "(the same hash, another content): take a fresh snapshot"]
         row, refusals = _row(settings, slug, key, designated["sha256"])
         if refusals:
             return row, refusals
+        # task 6: the designation is bound by its digest over its WHOLE content (tier, evidence, unresolved cases,
+        # warnings and any field it gains), kept in the row as it was designated
         row |= {"status": designated["tier"], "unresolved": list(designated.get("unresolved") or []),
-                "fallback": {k: designated.get(k) for k in ("tier", "why", "time", "actor", "serial", "rank")},
-                "quality_regression": quality_regression(designated.get("why"))}
+                "fallback": {k: designated.get(k) for k in ("tier", "why", "time", "actor", "serial", "rank", "digest")},
+                "designation": {k: v for k, v in designated.items() if k != "digest"},
+                "quality_regression": quality_regression(designated.get("why")),
+                "authorization": authorization_of(settings, key, designated["sha256"], designated["tier"], designated)}
         row["flags"] = [f"{designated['tier'].upper()}: no eligible incumbent; the registry's designated "
                         f"{designated['tier']} ({designated.get('why')})"] + row["flags"]
         return row, []
@@ -384,6 +419,9 @@ def build(settings, slugs: list[str], out: Path, *, data_dir: Path, snapshot: di
         elif row.get("regression_state") is None:  # its digest is of the form before the issue-07 seal binding
             reasons.append(f"{slug}: the snapshot predates the binding of packages to the regression seal (no "
                            "regression state): take a fresh snapshot")
+        elif "fallback_digest" not in row and (row.get("fallback") or registry.view(settings, keys[slug])["fallback"]):
+            reasons.append(f"{slug}: the snapshot predates the binding of fallback designations (no designation "
+                           "digest): take a fresh snapshot")
         else:
             held = evidence_held(registry.package_regression_digest(settings, keys[slug]))
             if held:
@@ -408,6 +446,10 @@ def build(settings, slugs: list[str], out: Path, *, data_dir: Path, snapshot: di
                                          if p.is_file()), None)
     if toml is None or not toml.is_file():
         raise Refused("no frontieror.toml to stage (pass --toml)")
+    packaging = packaging_revision(settings)
+    for row in rows:  # task 6: each authorization names the packaging revision that carried it
+        if isinstance(row.get("authorization"), dict):
+            row["authorization"]["packaging"] = packaging
     stage = out.with_name(f".{out.name}.staging-{os.getpid()}")
     shutil.rmtree(stage, ignore_errors=True)
     try:
@@ -425,17 +467,21 @@ def build(settings, slugs: list[str], out: Path, *, data_dir: Path, snapshot: di
         if late:
             raise Refused("refused: the registry changed while staging: " + "; ".join(late))
         flagged = [r["problem"] for r in rows if r.get("status") != "incumbent"]
+        counts = tiers(rows)
         manifest = {"package": str(out), "built": registry._now(), "registry": snap.get("registry"),
                     # the code that PACKAGED, kept apart from each solver's generating commit (row "provenance")
-                    "packaging": packaging_revision(settings),
+                    "packaging": packaging,
                     "data": str(Path(data_dir).resolve()),  # where verify recomputes each problem's key (issue 24)
                     "snapshot": {"digest": snap.get("digest"), "time": snap.get("time"),
                                  "problems": {s: {k: snap["problems"][s].get(k) for k in (
-                                     "key", "key_id", "generation", "incumbent", "fallback", "regression",
-                                     "regression_digest", "regression_state", "regression_evidence")} for s in slugs}},
+                                     "key", "key_id", "generation", "incumbent", "fallback", "fallback_digest",
+                                     "fallback_serial", "regression", "regression_digest", "regression_state",
+                                     "regression_evidence")} for s in slugs}},
                     "problems": [{k: v for k, v in r.items() if k != "key"} | {"key_of_entry": registry.key_id(r["key"])}
                                  for r in rows],
                     "fallback_entries": flagged,
+                    # task 6: eligible, fallback and last-resort entries counted apart (and how many the builder chose)
+                    "counts": counts,
                     "warning": (f"FALLBACK ENTRIES: {flagged} have no eligible incumbent; each carries the best "
                                 "available solver with its unresolved failures (decision 3)") if flagged else None,
                     # fora.paired 5b: entries adopted in place of a suspended incumbent that scored better on ordinary
@@ -455,7 +501,9 @@ def build(settings, slugs: list[str], out: Path, *, data_dir: Path, snapshot: di
         return registry.stale(settings, {"problems": {s: snap["problems"][s] for s in slugs}})
 
     package = registry.register_package(settings, path, {r["problem"]: r["sha256"] for r in rows}, snap.get("digest"),
-                                        status=registry.PACKAGE_PENDING)
+                                        status=registry.PACKAGE_PENDING, designations={
+                                            r["problem"]: r["fallback"]["digest"] for r in rows
+                                            if (r.get("fallback") or {}).get("digest")})
     manifest["package_id"] = package
     placed = False
     try:
@@ -490,6 +538,8 @@ def build(settings, slugs: list[str], out: Path, *, data_dir: Path, snapshot: di
         elif row.get("flags"):
             log(f"!   {row['problem']}: incumbent {row['sha256'][:12]} with incomplete evidence: "
                 + "; ".join(row["flags"])[:400])
+    log(f"entries: {counts['incumbent']} eligible incumbent(s), {counts['fallback']} fallback(s), "
+        f"{counts['last-resort']} last-resort; {counts['chosen_by_builder']} chosen by the builder without a designation")
     log(f"staged {len(rows)} problem(s) in {out}"
         + (f" ({len(manifest['fallback_entries'])} FALLBACK entr{'y' if len(manifest['fallback_entries']) == 1 else 'ies'}: "
            f"{manifest['fallback_entries']})" if manifest["fallback_entries"] else "")
@@ -498,6 +548,16 @@ def build(settings, slugs: list[str], out: Path, *, data_dir: Path, snapshot: di
 
 
 STATUSES = ("incumbent",) + tuple(registry.FALLBACK_TIERS)  # the only statuses a manifest row may carry
+
+
+def tiers(rows: list[dict]) -> dict:
+    """Task 6: the package's entries counted by status (incumbent, fallback, last-resort, others) and how many of the
+    non-incumbent ones the builder chose itself (no registry designation: fallback without a serial)."""
+    out = {s: sum(1 for r in rows if r.get("status") == s) for s in STATUSES}
+    out["other"] = sum(1 for r in rows if r.get("status") not in STATUSES)
+    out["chosen_by_builder"] = sum(1 for r in rows if r.get("status") != "incumbent"
+                                   and (r.get("fallback") or {}).get("serial") is None)
+    return out
 _SOLVER_FILE = re.compile(r"algorithms/([^/]+)/solve\.py")
 
 
@@ -635,6 +695,8 @@ def _verify(settings, out: Path, path: Path, raw: bytes, data_dir: Path | None) 
     problems += [f"{slug}: listed more than once in fallback_entries" for slug in sorted(set(listed))
                  if listed.count(slug) > 1]
     problems += [f"{slug}: listed in fallback_entries but has no manifest row" for slug in sorted(set(listed) - set(by_slug))]
+    if "counts" in manifest and manifest.get("counts") != tiers(rows):
+        problems.append(f"the manifest's entry counts {manifest.get('counts')} disagree with its rows {tiers(rows)}")
     # --- each row: its hash, status, flags, snapshot agreement, lineage and recorded failures
     stale: list[str] = []
     for row in rows:
@@ -672,6 +734,14 @@ def _verify(settings, out: Path, path: Path, raw: bytes, data_dir: Path | None) 
             differ = sorted(k for k in set(lineage) | set(row.get("provenance") or {})
                             if (row.get("provenance") or {}).get(k) != json.loads(json.dumps(lineage.get(k), default=str)))
             problems.append(f"{slug}: the manifest's lineage of {sha[:12]} differs from its registry record ({differ})")
+        auth = row.get("authorization")
+        if isinstance(auth, dict) and auth.get("id") and not auth.get("legacy"):  # task 6 (older rows carry none)
+            kinds = registry.APPLICABLE["incumbent" if status == "incumbent" else "fallback"]
+            serial = (auth.get("designation") or {}).get("serial") if status != "incumbent" else None
+            latest = registry.authorization(settings, key, sha, kinds=kinds, serial=serial)
+            if latest is None or latest.get("id") != auth["id"]:
+                stale.append(f"{slug}: stale: the latest authorization of {sha[:12]} is now "
+                             f"{(latest or {}).get('id') or 'none'}, not the package's {auth['id']}: rebuild")
         failed = sorted(str(f.get("name")) for f in registry.failures(settings, key, sha))
         if failed != list(row.get("recorded_failures") or []):
             stale.append(f"{slug}: stale: the recorded failures of {sha[:12]} changed "
@@ -686,10 +756,25 @@ def _verify(settings, out: Path, path: Path, raw: bytes, data_dir: Path | None) 
         # a fallback entry stays right while nothing became eligible and the designation did not move
         current = _key_of_row(settings, {"problem": slug, "key_id": (snap or {}).get("key_id") or row.get("key_id")})
         now = registry.view(settings, {"problem": slug, **current}) if current else view
+        designated = (row.get("fallback") or {}).get("serial") is not None
         if now["incumbent"]:
             stale.append(f"{slug}: stale: an eligible incumbent exists now ({now['incumbent'][:12]}); rebuild")
-        elif (row.get("fallback") or {}).get("serial") is not None and now["fallback"] != sha:
+        elif designated and now["fallback"] != sha:
             stale.append(f"{slug}: stale: the fallback designation is now {(now['fallback'] or '-')[:12]}")
+        elif designated:  # task 6: the designation's whole content, rechecked even when the hash is the same
+            digest = row["fallback"].get("digest")
+            if digest is None:
+                stale.append(f"{slug}: the manifest predates the binding of fallback designations (no designation "
+                             "digest): rebuild from a fresh snapshot")
+            elif now["fallback_digest"] != digest:
+                stale.append(f"{slug}: stale: the fallback designation of {sha[:12]} changed since the package was "
+                             "built (the same hash; its tier, evidence, unresolved cases or warnings): rebuild")
+            if digest is not None and isinstance(row.get("designation"), dict) \
+                    and registry.designation_digest(row["designation"]) != digest:
+                problems.append(f"{slug}: the manifest's designation of {sha[:12]} does not match its digest")
+            if digest is not None and registered is not None and "designations" in registered \
+                    and (registered.get("designations") or {}).get(slug) != digest:
+                problems.append(f"{slug}: the designation digest is not the one registered with the package")
     # --- freshness (issue 24): each requested problem's key, generation, incumbent, designation, required evidence
     data = Path(data_dir or manifest.get("data") or settings.data_dir)
     for slug in sorted(requested):
@@ -716,6 +801,12 @@ def _verify(settings, out: Path, path: Path, raw: bytes, data_dir: Path | None) 
         if view["fallback"] != snap.get("fallback"):
             stale.append(f"{slug}: stale: the fallback designation moved from {str(snap.get('fallback') or '-')[:12]} "
                          f"to {(view['fallback'] or '-')[:12]}")
+        elif "fallback_digest" in snap and view["fallback_digest"] != snap["fallback_digest"]:
+            stale.append(f"{slug}: stale: the fallback designation of {(view['fallback'] or '-')[:12]} changed since "
+                         "the snapshot (the same hash; its tier, evidence, unresolved cases or warnings)")
+        elif "fallback_digest" not in snap and snap.get("fallback"):
+            stale.append(f"{slug}: the snapshot predates the binding of fallback designations: rebuild from a fresh "
+                         "snapshot")
         if snap.get("regression_digest") is None:
             stale.append(f"{slug}: the snapshot records no required regression digest (built before issue 24)")
         elif snap.get("regression_state") is None:

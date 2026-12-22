@@ -27,7 +27,7 @@ from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
-from fora import config, coordinator, docker_gate, engine, paired, registry, suites
+from fora import config, coordinator, docker_gate, engine, paired, registry, required, suites
 from fora import release as releases
 from fora.types import OK, REGRESSION, REVISE, VALIDATION, Case, Finding, Kit, Report, Review, RunResult
 from tests.support import algo_python, toy_problem
@@ -295,6 +295,236 @@ class RecheckByContentTests(unittest.TestCase):
         self.assertEqual(given["inputs"], contents(required[0]))
 
 
+class FrozenListTests(unittest.TestCase):
+    """Task 6 (bullet 1): the required list freezes each case's canonical input and witness digests, id, expectation,
+    checker version and limit; every path that runs it rehashes at execution (before and after the replay) and
+    verifies the executed set. A file replaced with valid JSON, readable but modified bytes, cases swapped at a constant
+    count, a changed or unavailable witness, a changed expectation or limit, a case without a result and a damaged
+    index all HOLD (nothing suspended on them); the unchanged list runs."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="fora-frozen-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.settings = config.load()
+        self.settings.root = self.tmp
+        self.problem = toy_problem()
+        self.registry_names = restored(self.settings, self.problem, self.tmp / "material", 1)
+        self.a = witnessed(self.tmp / "kit", "kit-a", instance(self.problem, 11))
+        self.b = witnessed(self.tmp / "kit", "kit-b", instance(self.problem, 22))
+        self.reserved = {c.name for c in self.problem.public}
+        self.frozen = coordinator.required_regressions(self.problem, self.settings,
+                                                       [("kit", Kit([], "", [], [], [self.a, self.b]))],
+                                                       reserved=self.reserved)
+        self.assertEqual(self.frozen[1]["problems"], [])
+        self.ran: list[list[Case]] = []
+
+    def evaluate(self, source, cases, **kw):
+        self.ran.append(list(cases))
+        return Report([RunResult(case=c.name, kind=c.kind, status=OK, message="feasible", objective=1.0,
+                                 claimed=1.0, seconds=0.1, limit=c.time_limit, checked=True) for c in cases])
+
+    def rebuilt(self) -> tuple:
+        return coordinator.required_regressions(self.problem, self.settings, [], reserved=self.reserved, base=self.frozen)
+
+    def recheck(self, evaluate=None) -> dict:
+        with mock.patch.object(engine, "evaluate", side_effect=evaluate or self.evaluate):
+            return releases.recheck(self.settings, self.problem.slug, self.problem, algo_python(), SOLVER,
+                                    required=self.frozen)
+
+    def assert_held(self, why: str) -> None:
+        """The refreshed list records `why`; the recheck holds before anything runs and suspends on nothing."""
+        _, record = self.rebuilt()
+        self.assertTrue(any(why in p for p in record["problems"]), record["problems"])
+        self.ran.clear()
+        check = self.recheck()
+        self.assertFalse(check["ok"])
+        self.assertTrue(any(why in p for p in check["held"]), check["held"])
+        self.assertEqual((self.ran, check["failed"]), ([], []))
+
+    def test_the_record_freezes_every_field_and_the_unchanged_list_runs(self):
+        cases, record = self.frozen
+        self.assertEqual((record["version"], record["count"]), (required.VERSION, 3))
+        for entry in record["cases"]:
+            self.assertTrue(all(k in entry for k in required.FROZEN), entry)
+            self.assertTrue(entry["input"] and entry["witness"] and entry["feasible"] is True, entry)
+        self.assertEqual(required.verify(cases, record), [])
+        self.assertEqual(self.rebuilt()[1]["seal"], record["seal"])  # refreshing an unchanged list changes nothing
+        check = self.recheck()
+        self.assertTrue(check["ok"], check)
+        self.assertEqual(check["required"]["seal"], record["seal"])
+        self.assertEqual(regressions_run(self.ran[0]), contents(cases))
+
+    def test_a_file_replaced_with_valid_json_after_freezing_holds(self):
+        Path(self.a.path).write_text(json.dumps(instance(self.problem, 99)))
+        self.assert_held("kit-a: its input content changed")
+
+    def test_readable_but_modified_bytes_hold(self):
+        Path(self.a.path).write_text(json.dumps(instance(self.problem, 11, reverse=True)))  # same canonical content
+        self.assert_held("kit-a: its input bytes changed")
+
+    def test_cases_swapped_at_a_constant_count_hold(self):
+        a, b = Path(self.a.path), Path(self.b.path)
+        first, second = a.read_bytes(), b.read_bytes()
+        a.write_bytes(second)
+        b.write_bytes(first)
+        self.assert_held("kit-b: its input content changed")
+        cases, record = self.frozen  # another case in place of a frozen one, at the same count
+        other = witnessed(self.tmp / "kit", "kit-c", instance(self.problem, 33))
+        problems = required.verify([*[c for c in cases if c.name != "kit-b"], other], record)
+        self.assertTrue(any("executed required set differs" in p for p in problems), problems)
+
+    def test_a_changed_or_unavailable_witness_holds(self):
+        witness = Path(self.a.expected["witness"])
+        witness.write_text(json.dumps({"objective_value": 2.0, "chosen": [1]}))
+        self.assert_held("kit-a: its expected result changed")
+        witness.unlink()
+        self.assert_held("kit-a: its expected result")
+        _, record = self.rebuilt()
+        self.assertTrue(any("is unavailable" in p for p in record["problems"]), record["problems"])
+
+    def test_a_changed_expectation_checker_or_limit_is_drift(self):
+        cases, record = self.frozen
+        for what, change in {"time limit": lambda c: replace(c, time_limit=c.time_limit - 1),
+                             "feasible": lambda c: replace(c, expected=dict(c.expected, feasible=None)),
+                             "witness objective": lambda c: replace(c, expected=dict(c.expected, witness_objective=9.0)),
+                             "checker": lambda c: replace(c, expected=dict(c.expected, checker="another"))}.items():
+            with self.subTest(what):
+                changed = [change(c) if c.name == "kit-a" else c for c in cases]
+                problems = required.verify(changed, record)
+                self.assertTrue(any(f"kit-a: its {what} changed" in p for p in problems), problems)
+        edited = dict(record, cases=[dict(e, time_limit=1) for e in record["cases"]])  # the record edited, not the cases
+        self.assertTrue(any("its own seal" in p for p in required.verify(cases, edited)))
+
+    def test_an_input_rewritten_during_the_replay_or_a_case_without_a_result_holds(self):
+        def rewriting(source, cases, **kw):
+            Path(self.a.path).write_text(json.dumps(instance(self.problem, 77)))
+            return self.evaluate(source, cases, **kw)
+
+        good = Path(self.a.path).read_bytes()
+        check = self.recheck(rewriting)
+        self.assertFalse(check["ok"])
+        self.assertTrue(any("kit-a: its input content changed" in p for p in check["held"]), check["held"])
+        self.assertEqual(check["failed"], [])  # a changed test is never a solver failure
+        Path(self.a.path).write_bytes(good)
+
+        def dropping(source, cases, **kw):
+            return Report([r for r in self.evaluate(source, cases, **kw).results if r.case != "kit-b"])
+
+        check = self.recheck(dropping)
+        self.assertFalse(check["ok"])
+        self.assertTrue(any("no result in the run" in p and "kit-b" in p for p in check["held"]), check["held"])
+        self.assertTrue(self.recheck()["ok"])  # restored: the frozen list runs again
+
+    def test_a_damaged_index_holds_the_frozen_list(self):
+        index = registry.home(self.settings, registry.key_of(self.problem, self.settings)) / "regression" / "cases.json"
+        good = index.read_bytes()
+        index.write_bytes(b"{not json")
+        self.assert_held("registry regression")
+        index.write_bytes(good)
+        self.assertTrue(self.recheck()["ok"])
+
+
+class DuplicateInputTests(unittest.TestCase):
+    """Task 6 (bullet 2): identical inputs under different names keep every source, the strongest verified expectation
+    and the stricter limit; a limit shortened after freezing holds; same-name, different-content collisions are
+    resolved once; contradictory evidence holds for investigation; a verified empty list is not a lost one."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="fora-duplicates-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.settings = config.load()
+        self.settings.root = self.tmp
+        self.problem = toy_problem()
+        self.reserved = {c.name for c in self.problem.public}
+
+    def build(self, *kits, base=None) -> tuple:
+        return coordinator.required_regressions(self.problem, self.settings,
+                                                [(f"kit{i}", Kit([], "", [], [], list(k))) for i, k in enumerate(kits)],
+                                                reserved=self.reserved, base=base)
+
+    def plain(self, name: str, data: dict, limit: int, **expected) -> Case:
+        path = self.tmp / "plain" / f"{name}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data))
+        return Case(name, str(path), limit, REGRESSION, expected=expected or None)
+
+    def test_identical_inputs_keep_every_source_the_strongest_expectation_and_the_stricter_limit(self):
+        data = instance(self.problem, 5)
+        loose = self.plain("dup-loose", data, 10)  # no expectation, a 10 s limit
+        unwitnessed = self.plain("dup-feasible", dict(reversed(list(data.items()))), 8, feasible=True)
+        strong = replace(witnessed(self.tmp / "w", "dup-witnessed", data), time_limit=3)
+        cases, record = self.build([loose], [unwitnessed, strong])
+        self.assertEqual(len(cases), 1)
+        entry, case = record["cases"][0], cases[0]
+        self.assertEqual((case.name, entry["sources"]), ("dup-loose", ["kit0:dup-loose", "kit1:dup-feasible",
+                                                                       "kit1:dup-witnessed"]))
+        self.assertEqual((case.expected["feasible"], case.expected["witness"]), (True, strong.expected["witness"]))
+        self.assertEqual((case.time_limit, entry["time_limit"], entry["witness"]),
+                         (3, 3, required._file_sha(strong.expected["witness"])))
+        self.assertEqual(record["problems"], [])
+        self.assertEqual(required.verify(cases, record), [])
+
+    def test_a_duplicates_limit_shortened_after_freezing_holds(self):
+        restored(self.settings, self.problem, self.tmp / "material", 1)
+        row = registry.regression_rows(self.settings, registry.key_of(self.problem, self.settings))[0]
+        kit = witnessed(self.tmp / "kit", "kit-dup", json.loads(Path(row["path"]).read_text()))  # the registry's input
+        frozen = self.build([kit])
+        self.assertEqual((frozen[1]["count"], frozen[1]["problems"]), (1, []))
+        self.assertEqual(frozen[0][0].time_limit, 5)
+        index = registry.home(self.settings, registry.key_of(self.problem, self.settings)) / "regression" / "cases.json"
+        rows = json.loads(index.read_text())
+        rows[0]["time_limit"] = 2  # the registry now requires the same input within 2 s
+        index.write_text(json.dumps(rows))
+        self.assertEqual(registry.regression_evidence(self.settings, registry.key_of(self.problem, self.settings))["state"],
+                         "verified")  # the seal binds inputs and witnesses, not limits: only the frozen list sees it
+        _, record = self.build(base=frozen)
+        self.assertTrue(any("requires 2 s, stricter than the frozen list's 5 s" in p for p in record["problems"]),
+                        record["problems"])
+        ran = []
+        with mock.patch.object(engine, "evaluate", side_effect=lambda source, cases, **kw: ran.append(cases)):
+            check = releases.recheck(self.settings, self.problem.slug, self.problem, algo_python(), SOLVER,
+                                     required=frozen)
+        self.assertFalse(check["ok"])
+        self.assertTrue(any("stricter" in p for p in check["held"]), check["held"])
+        self.assertEqual(ran, [])
+        fresh, record = self.build([kit])  # a list built now takes the stricter limit
+        self.assertEqual((fresh[0].time_limit, record["problems"]), (2, []))
+
+    def test_same_name_different_content_is_resolved_once(self):
+        first = self.plain("clash", instance(self.problem, 1), 5)
+        second = self.plain("clash-2", instance(self.problem, 2), 5)
+        second = replace(second, name="clash")
+        frozen = self.build([first], [second])
+        self.assertEqual([c.name for c in frozen[0]], ["clash", f"clash~{frozen[1]['cases'][1]['content'][:8]}"])
+        again = self.build([second], [first], base=frozen)  # the other order later: the same ids, nothing appended
+        self.assertEqual(([c.name for c in again[0]], again[1]["problems"]), ([c.name for c in frozen[0]], []))
+        self.assertEqual(again[1]["seal"], frozen[1]["seal"])
+
+    def test_contradictory_evidence_holds_for_investigation(self):
+        data = instance(self.problem, 9)
+        feasible = witnessed(self.tmp / "w", "says-feasible", data)
+        infeasible = self.plain("says-infeasible", data, 5, feasible=False)
+        _, record = self.build([feasible], [infeasible])
+        self.assertTrue(any("contradictory evidence" in p and "held for investigation" in p for p in record["problems"]),
+                        record["problems"])
+
+    def test_a_verified_empty_list_is_not_a_lost_one(self):
+        empty = self.build()
+        self.assertEqual((empty[0], empty[1]["count"], empty[1]["problems"], empty[1]["registry"]["state"]),
+                         ((), 0, [], "empty"))
+        self.assertEqual(self.build(base=empty)[1]["problems"], [])  # explicitly empty, and verifiably so
+        kit = witnessed(self.tmp / "kit", "kept", instance(self.problem, 4))
+        frozen = self.build([kit])
+        for what, record in {"its entries lost": dict(frozen[1], cases=[]),
+                             "its record lost": {},
+                             "its count lost": {k: v for k, v in frozen[1].items() if k != "count"}}.items():
+            with self.subTest(what):
+                _, rebuilt = self.build(base=(frozen[0], record))
+                self.assertTrue(any("frozen required list" in p for p in rebuilt["problems"]), rebuilt["problems"])
+        _, rebuilt = self.build(base=((), {}))
+        self.assertTrue(any("is lost" in p for p in rebuilt["problems"]), rebuilt["problems"])
+
+
 class PairedRequiredListTests(unittest.TestCase):
     """Issue 07 (b): the paired run's comparison, C5 (natively and in Docker) and its automatic rollback execute the
     same required inputs: a case unique to each track, a registry-only case, one input under two names and one name
@@ -376,6 +606,27 @@ class PairedRequiredListTests(unittest.TestCase):
         required = record["evidence"]["required_regressions"]
         self.assertEqual(sorted(e["content"] for e in required["cases"]), self.expected)
         self.assertEqual(record["release"]["required_regressions"]["digest"], required["digest"])
+
+    def test_a_required_input_rewritten_during_c5_holds_the_winner(self):
+        """Task 6 (bullet 1): C5 rehashes the required list after its native run and its Docker replay: an input
+        rewritten in between (valid JSON, the same name) holds the winner; nothing is published."""
+        h = Recorder(self, sets=["run.docker=true"])
+        kits = self.material(h)
+        inc = h.seed_incumbent("inc")
+        h.values = {"inc-h": 11.0, "opus-author-m1-h": 12.0}
+        target = Path(kits["opus-author"][0].path)
+
+        def replay(problem, source, cases=None, **kw):  # the file changes after the native run, during the replay
+            target.write_text(json.dumps(instance(h.problem, 999)))
+            return h.replay(problem, source, cases, **kw)
+
+        with mock.patch.object(docker_gate, "available", return_value=True), \
+                mock.patch.object(docker_gate, "replay", side_effect=replay):
+            record = h.run()
+        self.assertFalse(record["decision"].get("released"), record["decision"])
+        held = " ".join(record["release"].get("hold") or [])
+        self.assertIn("only-o: its input content changed", held)
+        self.assertEqual(registry.view(h.base, registry.key_of(h.problem, h.base))["incumbent"], inc)
 
 
 # ------------------------------------------------------------------------------------------------- issue 18
