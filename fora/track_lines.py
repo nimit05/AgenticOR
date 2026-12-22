@@ -59,9 +59,11 @@ THE RULE (declared in fora.toml [paired], in state "paired" "schedule" and in ev
    "build"; the log says "schedule: line window", "schedule: fresh build bounded" and, when a search cannot start,
    why.
 
-Planner hook: protected_minimum_s(cfg, lines) is the least development window a track needs for the protected search
-windows of its starting points; fora.paired's budget planner keeps the development minimum at
-least this large (declare_budget: the larger of it and [paired] dev_min_minutes).
+Planner hooks: protected_minimum_s(cfg, lines) is the least development window a track needs for the protected search
+windows of its starting points; fora.paired's budget planner keeps the development minimum at least this large
+(declare_budget: the larger of it and [paired] dev_min_minutes). work_plan (WORK_RULE, below) is the work the planner
+keeps for the tracks before dispatch, with the same formulas as the coordinator; its "variants_cap" reaches the
+tracks' nomination reserve through budget.json "work" (fora.coordinator._Run.planned_work).
 """
 
 from __future__ import annotations
@@ -250,3 +252,96 @@ def describe(tag: str, plan: dict) -> str:
     return (f"{tag} ({plan.get('role')}, share {plan.get('share')}): window {plan['window_s']:.0f} s = protected "
             f"{plan['protected_s']:.0f} s + {plan['portion']:.2f} x {plan['extra_s']:.0f} s beyond the held claims; "
             f"nomination reserve {plan.get('reserve_s', 0):.0f} s" + (f"; {held}" if held else "") + short)
+
+
+# ------------------------------------------------------------------------------------------- the planned work
+# Implementation plan task 1 ("plan the actual work before dispatch"): the budget planner (fora.paired.declare_budget)
+# keeps for the tracks the time their work needs, not only [paired] dev_min_minutes. Replay of 22 December at 5fb0fb2:
+# the build boundary of both tracks of the four eligible incumbents (two extra scale cases) kept 108-117 minutes for the
+# improve phase's shared steps and both lines' claims, while every track had at most 100 minutes: the fresh build had
+# no time before it started. The same formulas as the coordinator (estimate, expect, nominate_reserve, build_boundary),
+# on the cases known at launch.
+
+PREPARE_MINUTES = 20.0  # [paired] prepare_minutes: the shared preparation (A5's kit and suites, A1's formulation, C0,
+#                         A6's TRAIN) when no earlier run of the problem observed it (22 December: 6-27 minutes)
+BUILD_MINUTES = 30.0  # [paired] build_minutes: the fresh line's A2 build through C1-C2, when not observed (8-41 minutes)
+LEVELS = ("full", "variants", "incumbent")  # the work levels tried in order (WORK_RULE); then "short", then a hold
+WORK_RULE = (
+    "plan the work before dispatch (budget.json work): the shared preparation (A5's kit and suites, A1's formulation, "
+    "C0, A6's TRAIN: the largest one observed in the problem's recent runs under the same registry key, else [paired] "
+    "prepare_minutes), the audit of A5's tests, A6's loop against each reserved starting solver ([data.adversary] "
+    "minutes), the fresh line's build through C2 (observed likewise, else [paired] build_minutes) and every reserved "
+    "line's claim: its references and blocking checks (case limits), its protected search window ([paired] "
+    "search_min_minutes) and its nomination reserve (B, the finalists and C/HC only where A4 may apply, on the "
+    "development and sealed cases at 1.5 x the incumbent's observed seconds per case capped at the limit, plus half of "
+    "[paired] nominate_minutes for the reviews). Levels, in order, each with the comparison reduced first (historical "
+    "versions, then nominee slots down to one per author track; never the control): full; variants (every nomination "
+    "reserves B and one finalist only); incumbent (beside a usable incumbent line, the secondary fresh line is not "
+    "reserved: it builds and searches only on the time the incumbent line leaves). None fits: short (the 5fb0fb2 rule: "
+    "the development minimum alone; each line records its shortfall), else the budget holds. Every unreserved line and "
+    "reduced variant is listed with its reason")
+
+
+def stage_s(limits, *, workers: int, seen: float | None = None, factor: float = 1.5) -> float:
+    """One evaluation stage, as fora.coordinator._Run.estimate (`seen` None: every case to its limit) and expect (each
+    case min(limit, factor x seen)): + 5 s per case, over the workers, + 15 s. No case: 0."""
+    limits = [float(x) for x in limits or []]
+    if not limits:
+        return 0.0
+    per = [(x if seen is None else min(x, factor * float(seen))) + 5.0 for x in limits]
+    return round(sum(per) / max(1, int(workers)) + 15.0, 1)
+
+
+def work_plan(cfg: dict | None, *, lines, dev, sealed, checks, workers: int, seen: float | None, finalists: int,
+              cuts: dict, prepare_s: float, build_s: float, probe_s: float, audit_s: float = AUDIT_ALLOWANCE_S,
+              migration_s: float = 0.0, level: str = "full") -> dict:
+    """The work a track's starting points `lines` need at `level` (WORK_RULE), on the case limits known at launch:
+    `dev` (a line's development cases), `sealed` (the sealed C2 set), `checks` (the known-feasible blocking regression
+    cases), `seen` (the incumbent's observed seconds per case, or None), `cuts` ({line: whether C/HC may run}).
+    Returns {"level", "minimum_s", "shared": {...}, "lines": {line: {"reserved", "references_s", "check_s",
+    "search_min_s", "variants", "reserve_s", "claim_s", "why"}}, "reduced": [reasons], "variants_cap"}."""
+    p = params(cfg)
+    review_s = 60.0 * float((cfg or {}).get("nominate_minutes", 8)) / 2
+    lines = [t for t in ORDER if t in lines] + [t for t in lines if t not in ORDER]
+    both = INCUMBENT in lines and FRESH in lines
+    references = stage_s(dev, workers=workers)
+    nominated = stage_s([*dev, *sealed], workers=workers, seen=seen)
+    check = stage_s(checks, workers=workers)
+    reduced: list[str] = []
+    cap = None if level == "full" else 2
+    out_lines: dict = {}
+    for tag in lines:
+        reserved = not (level == "incumbent" and both and tag == FRESH)
+        full_variants = 1 + int(finalists) + (2 if cuts.get(tag, True) else 0)
+        variants = full_variants if cap is None else min(full_variants, cap)
+        if variants < full_variants:
+            reduced.append(f"{tag}: the nomination reserves {variants} of {full_variants} variants (B and one finalist; "
+                           "the others run only on time left)")
+        # the incumbent line checks the pinned bytes and its copy; the fresh line its own parent
+        checks_s = (2 if tag == INCUMBENT else 1) * check
+        reserve = variants * nominated + review_s
+        claim_s = references + checks_s + p["search_min_s"] + reserve
+        row = {"reserved": reserved, "references_s": round(references, 1), "check_s": round(checks_s, 1),
+               "search_min_s": p["search_min_s"], "variants": variants, "reserve_s": round(reserve, 1),
+               "claim_s": round(claim_s, 1), "why": None}
+        if not reserved:
+            row["why"] = ("not reserved: the work of both lines does not fit the window even with reduced variants; "
+                          "beside the usable incumbent line the fresh line builds and searches only on the time the "
+                          "incumbent line leaves (its build stops at the boundary; its record says why it ended)")
+            reduced.append(f"{tag}: {row['why']}")
+        out_lines[tag] = row
+    fresh_reserved = FRESH in out_lines and out_lines[FRESH]["reserved"]
+    parents = sum(1 for row in out_lines.values() if row["reserved"])
+    shared = {"prepare_s": round(float(prepare_s), 1), "audit_s": round(float(audit_s), 1),
+              "probes_s": round(float(probe_s) * parents, 1), "migration_s": round(float(migration_s), 1),
+              "build_s": round(float(build_s), 1) if fresh_reserved else 0.0}
+    minimum = sum(shared.values()) + sum(row["claim_s"] for row in out_lines.values() if row["reserved"])
+    return {"level": level, "minimum_s": round(minimum, 1), "shared": shared, "lines": out_lines, "reduced": reduced,
+            "variants_cap": cap, "per_case": {"references_s": references, "nomination_stage_s": nominated,
+                                              "check_s": check, "seen_s": seen}}
+
+
+def levels_for(lines) -> list[str]:
+    """The work levels that apply to these starting points (the incumbent level only beside a fresh line)."""
+    lines = list(lines)
+    return [lv for lv in LEVELS if lv != "incumbent" or (INCUMBENT in lines and FRESH in lines)]

@@ -417,6 +417,12 @@ runs/<slug>/<run id>/        a paired run (fora.paired): protocol.json (version 
                              "admission_rule"; paired.json "timing" (version 1: key_id, limits, workers, docker,
                              measured contenders, case_runs, setup_s, comparison_s, after_s, c5_s; the next plans read it)
                              and time_check "admitted"/"admission" (deferred historical versions admitted from spare time).
+                             budget.json "work" (fora.track_lines.WORK_RULE; [paired] plan_work): the level
+                             (full, variants, incumbent, short, off), minimum_s, shared (prepare_s, audit_s, probes_s,
+                             migration_s, build_s), lines.<line> (reserved, references_s, check_s, search_min_s,
+                             variants, reserve_s, claim_s, why), reduced (every reduction with its reason),
+                             variants_cap (the tracks' nomination reserve honours it), observed (sources) and levels
+                             (each level tried: minimum_s, fits); "tracks.<track>.reserved_lines"; plan.work_level.
                              budget.json "tracks_deadline" is each track's authoritative limit ([run] deadline_at) in
                              every phase and on resume (a track's state.json clock "mode" "paired"; [budget]
                              compute_minutes never clips it); `fora.run --paired --run-id` resumes with the run's own

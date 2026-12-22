@@ -406,6 +406,18 @@ class BoundaryTests(unittest.TestCase):
         a3.assert_not_called()
         self.assertFalse(run.search_record["ran"])
 
+    def test_the_track_reads_the_planned_work_and_reserves_only_its_variants(self):
+        run = self.run
+        self.assertTrue(run.planned_work.get("level"))
+        self.assertEqual(run.planned_work["level"], self.h.budget["work"]["level"])  # budget.json beside pin.json
+        cases = list(run.p.public)
+        run._work = {"level": "full", "variants_cap": None}
+        full = run.nominate_reserve(cases, cuts=True)  # B, two finalists, C and HC
+        run._work = {"level": "variants", "variants_cap": 2}
+        reduced = run.nominate_reserve(cases, cuts=True)  # B and one finalist: the others only on time left
+        review = 60.0 * 8 / 2
+        self.assertAlmostEqual(reduced - review, 2 / 5 * (full - review), places=3)
+
     def test_a_primary_fresh_repair_keeps_its_old_behaviour(self):
         run = self.run
         run.ctx.budget.deadline = time.time() + 1000.0

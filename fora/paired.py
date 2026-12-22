@@ -35,8 +35,12 @@ one winner (fora.coordinator._Run.release).
    is CALIBRATED (calibrate, CALIBRATION_RULE; review of 22 December: 7496-8349 s reserved, 711-1143 s used) from the
    problem's own measured finalize steps under the same registry key and limits: the safety factor ([paired]
    calibration_factor) x the measured seconds per contender case run, never above the pessimistic model, which stays
-   the rule without such a step (budget.json "calibration": sources, per-contender seconds, factor). Issue 13: the
-   plan (plan_budget) counts only what can run (each track's real starting points, an ELIGIBLE control: never a
+   the rule without such a step (budget.json "calibration": sources, per-contender seconds, factor). The tracks'
+   window must hold their planned work (implementation plan task 1, [paired] plan_work, fora.track_lines.WORK_RULE,
+   budget.json "work": the shared preparation and fresh build as observed, the audit, A6's loop, every reserved line's
+   references, checks, protected window and nomination), tried at levels full, variants (B and one finalist reserved),
+   incumbent (the secondary fresh line not reserved), each with the comparison reduced first, then "short" (the
+   development minimum alone). Issue 13: the plan (plan_budget) counts only what can run (each track's real starting points, an ELIGIBLE control: never a
    suspended pin), keeps the [fallback] reserve apart when there is no eligible control and protects [paired]
    dev_min_minutes for the tracks: the historical batch is at most [paired] plan_historical (default 1) versions, the
    first of a deterministic rotation, and is reduced first (the rest deferred, recorded in the registry's deferred.json,
@@ -873,6 +877,111 @@ def starting_points(settings, pin: dict, suspended: dict | None = None) -> dict:
                        else "; migration off: the fresh start only"))}
 
 
+PREPARE_EVENTS = (("A1", "formulation"), ("schedule", "fresh build bounded"))  # the end of the shared preparation
+BUILD_EVENT = ("C2", "baseline frozen")  # the end of the fresh build
+
+
+def observe_track_work(settings, problem, run_dir: Path, *, key: dict | None = None) -> dict:
+    """The shared preparation and the fresh build as the problem's recent runs MEASURED them under the same registry
+    key (fora.track_lines.WORK_RULE; read-only): in each sibling run's track (and a standalone run's) state.json
+    history, the seconds from the baseline phase's start to the end of the preparation (A1's formulation, or the
+    fresh-build boundary) and from there to the C2 baseline freeze. The [paired] calibration_runs most recent runs
+    count; the largest of each wins (conservative). Returns {"prepare_s", "build_s" (None when not observed),
+    "sources": [{"run", "track", "prepare_s", "build_s"}], "why"}."""
+    cfg = settings.paired
+    runs = max(0, int(cfg.get("calibration_runs", CALIBRATION_RUNS)))
+    out: dict = {"prepare_s": None, "build_s": None, "sources": [], "runs": runs}
+    try:
+        key_id = registry.key_id(key if key is not None else registry.key_of(problem, settings))
+    except Exception as error:  # noqa: BLE001 - no key: nothing comparable
+        out["why"] = f"no registry key ({type(error).__name__}): nothing observed"
+        return out
+    run_dir = Path(run_dir)
+    folder = run_dir.parent
+    found = []
+    for sibling in sorted(folder.iterdir()) if folder.is_dir() and runs > 0 else []:
+        if sibling.name == run_dir.name or not sibling.is_dir():
+            continue
+        marker = _read(sibling / PIN, None) or (_read(sibling / PROTOCOL, None) or {}).get("problem") or {}
+        if not isinstance(marker, dict) or marker.get("key_id") != key_id:
+            continue
+        for state_path in sorted(sibling.glob("*/state.json")):
+            state = _read(state_path, None)
+            history = [e for e in (state or {}).get("history") or [] if isinstance(e, dict)
+                       and isinstance(e.get("time"), (int, float))] if isinstance(state, dict) else []
+            start = next((e["time"] for e in history if (e.get("stage"), e.get("event")) == ("baseline", "start")), None)
+            if start is None:
+                continue
+            prepared = next((e["time"] for e in history if e.get("phase") == "baseline"
+                             and (e.get("stage"), e.get("event")) in PREPARE_EVENTS and e["time"] >= start), None)
+            built = next((e["time"] for e in history if (e.get("stage"), e.get("event")) == BUILD_EVENT
+                          and prepared is not None and e["time"] >= prepared), None)
+            if prepared is None:
+                continue
+            found.append({"run": f"{problem.slug}/{sibling.name}", "track": state_path.parent.name, "time": start,
+                          "prepare_s": round(prepared - start, 1),
+                          "build_s": None if built is None else round(built - prepared, 1)})
+    recent = sorted({f["run"] for f in found}, key=lambda r: max(f["time"] for f in found if f["run"] == r),
+                    reverse=True)[:runs]
+    used = [f for f in found if f["run"] in recent]
+    builds = [f["build_s"] for f in used if f["build_s"] is not None]
+    out.update(prepare_s=max((f["prepare_s"] for f in used), default=None), build_s=max(builds, default=None),
+               sources=[{k: f[k] for k in ("run", "track", "prepare_s", "build_s")} for f in used],
+               why=(f"{len(used)} track(s) of {len(recent)} recent run(s) under the same registry key" if used else
+                    "no earlier run of this problem under the same registry key recorded its preparation"))
+    return out
+
+
+def track_work(settings, problem, pin: dict, start: dict, *, measured: float | None, regressions: int,
+               observed: dict, level: str) -> dict:
+    """fora.track_lines.work_plan for a paired run's track at launch (WORK_RULE), on what is known before dispatch:
+    the public limits, [data] train (plus the scale ladder's medium and large tiers and its regression sizes when the
+    gate is on), [data] tiny_cases at the tiny limit, the registry's required regressions (also the blocking checks),
+    [data] stress (the sealed C2 set), the incumbent's observed public seconds, whether A4 can apply to the pinned
+    candidate, the observed preparation and build (observe_track_work) or [paired] prepare_minutes / build_minutes,
+    A6's loop at [data.adversary] minutes, and A2's migration C2 for a pin without editable source."""
+    from fora.agents import a5_checker, a6_adversary
+
+    data = settings.data or {}
+    cfg = settings.paired
+    limits = _limits(problem)
+    top = max(limits)
+    tiny = max(1, min([int(data.get("tiny_time_limit", a5_checker.TINY_TIME_LIMIT)), *limits]))
+    train = len(data.get("train") or [])
+    if data.get("scale", True) and int(data.get("gate", 0) or 0) > 0:
+        train += 2 + min(int(data.get("scale_regression", 2) or 0), int(regressions))
+    dev = [*limits, *([top] * train), *([tiny] * int(data.get("tiny_cases", 4))), *([top] * int(regressions))]
+    sealed = [top] * len(data.get("stress") or [])
+    checks = [top] * int(regressions)
+    workers = max(1, int(settings.run.get("workers", 2)))
+    cuts = {"fresh": True, "incumbent": True}
+    if pin.get("editable") and pin.get("candidate"):
+        try:
+            from fora.agents import a4_research
+
+            cand = Candidate.from_dict(json.loads(Path(pin["candidate"]).read_text()))
+            cuts["incumbent"] = bool(a4_research.applicable(cand))
+        except Exception:  # noqa: BLE001 - unreadable: conservative
+            cuts["incumbent"] = True
+    adversary = dict(a6_adversary.ADVERSARY) | dict(data.get("adversary") or {})
+    prepare = observed.get("prepare_s")
+    build = observed.get("build_s")
+    migration = 0.0 if pin.get("editable") or "incumbent" not in start["lines"] else \
+        track_lines.stage_s([*limits, *([tiny] * int(data.get("tiny_cases", 4))), *checks, *sealed], workers=workers)
+    plan = track_lines.work_plan(
+        cfg, lines=start["lines"], dev=dev, sealed=sealed, checks=checks, workers=workers, seen=measured,
+        finalists=selection.Policy.from_settings(settings).finalists, cuts=cuts,
+        prepare_s=prepare if prepare is not None else 60.0 * float(cfg.get("prepare_minutes",
+                                                                           track_lines.PREPARE_MINUTES)),
+        build_s=build if build is not None else 60.0 * float(cfg.get("build_minutes", track_lines.BUILD_MINUTES)),
+        probe_s=60.0 * float(adversary.get("minutes", 10)), migration_s=migration, level=level)
+    plan["sources"] = {"prepare": "observed" if prepare is not None else "[paired] prepare_minutes",
+                       "build": "observed" if build is not None else "[paired] build_minutes",
+                       "cases": {"dev": len(dev), "train": train, "sealed": len(sealed), "checks": len(checks)},
+                       "cuts": cuts}
+    return plan
+
+
 def plan_budget(total: float, *, tracks: list[str], lines: list[str], control: int, historical: list[str],
                 estimate, final_s: float, dev_min_s: float, fallback_s: float, cap: int | None = None) -> dict:
     """The plan fixed before dispatch (issue 13): the largest comparison whose reserve leaves both tracks at least
@@ -954,9 +1063,47 @@ def declare_budget(settings, problem, pin: dict, run_dir: Path, *, started: floa
                                                   regressions=regressions, historical=batch), calibration)
 
     cap = max(0, int(cfg.get("plan_historical", PLAN_HISTORICAL)))
-    plan = plan_budget(total, tracks=names, lines=start["lines"], control=start["control"], historical=historical,
-                       estimate=estimate, final_s=60.0 * float(cfg.get("final_minutes", 20)), dev_min_s=dev_min_s,
-                       fallback_s=fallback_s, cap=cap)
+
+    def planned(minimum: float) -> dict:
+        return plan_budget(total, tracks=names, lines=start["lines"], control=start["control"], historical=historical,
+                           estimate=estimate, final_s=60.0 * float(cfg.get("final_minutes", 20)), dev_min_s=minimum,
+                           fallback_s=fallback_s, cap=cap)
+
+    # Implementation plan task 1: the tracks' window must hold their actual work (fora.track_lines.WORK_RULE); the work
+    # levels are tried in order, each with the comparison reduced first (plan_budget), then "short" (the development
+    # minimum alone, every line recording its shortfall), then the hold.
+    work, tried, plan, observed = None, [], None, {}
+    if cfg.get("plan_work", True):
+        try:  # read-only: the problem's earlier runs
+            observed = observe_track_work(settings, problem, run_dir, key=key)
+        except Exception as error:  # noqa: BLE001 - unreadable records: the allowances
+            observed = {"prepare_s": None, "build_s": None, "sources": [],
+                        "why": f"observation failed ({type(error).__name__}: {error}): the allowances"}
+        found = None
+        for level in track_lines.levels_for(start["lines"]):
+            found = track_work(settings, problem, pin, start, measured=measured, regressions=regressions,
+                               observed=observed, level=level)
+            need = max(dev_min_s, found["minimum_s"])
+            attempt = planned(need)
+            tried.append({"level": level, "minimum_s": found["minimum_s"], "dev_min_s": round(need, 1),
+                          "fits": attempt["chosen"] is not None,
+                          "window_s": (attempt["chosen"] or attempt["minimum"])["window_s"]})
+            if attempt["chosen"] is not None:
+                work, plan, dev_min_s = found, attempt, need
+                break
+        if work is None and found is not None:
+            best = max((t["window_s"] for t in tried), default=0.0)
+            work = found | {"level": "short", "reduced": [*found["reduced"], (
+                f"short: the planned work ({found['minimum_s'] / 60:.1f} min even at the {found['level']} level) "
+                f"exceeds every window the plan can give ({best / 60:.1f} min at most): the development minimum alone "
+                f"({dev_min_s / 60:.1f} min) is protected; the lines take what is left in the rule's order and each "
+                "records its shortfall (fora.track_lines)")]}
+    if plan is None:
+        plan = planned(dev_min_s)
+    if work is None:
+        work = {"level": "off", "why": "[paired] plan_work = false: the development minimum alone (dev_min_minutes "
+                                       "and the protected search windows)", "reduced": [], "variants_cap": None}
+    work |= {"rule": track_lines.WORK_RULE, "observed": observed, "levels": tried}
     chosen = plan["chosen"]
     run_key = f"{problem.slug}/{Path(run_dir).name}"
     hold = None
@@ -1007,7 +1154,8 @@ def declare_budget(settings, problem, pin: dict, run_dir: Path, *, started: floa
                              "historical_hashes": batch, "total": contenders},
               "reduction_rule": REDUCTION_RULE,
               "admission_rule": ADMISSION_RULE,
-              "plan": {"dev_min_s": dev_min_s, "fallback_reserve_s": fallback_s,
+              "work": work,
+              "plan": {"dev_min_s": dev_min_s, "work_level": work["level"], "fallback_reserve_s": fallback_s,
                        "final_min_s": 60.0 * float(cfg.get("final_minutes", 20)),
                        "control": {"count": start["control"], "why": start["why"]}, "lines": start["lines"],
                        "nominee_lines": len(names) * len(start["lines"]), "historical": batch,
@@ -1019,8 +1167,9 @@ def declare_budget(settings, problem, pin: dict, run_dir: Path, *, started: floa
               "hold": hold,
               "protocol_digest": (_read(Path(run_dir) / PROTOCOL, {}) or {}).get("digest"),
               "estimate": used["estimate"], "incumbent_public_seconds": measured,
-              "tracks": {n: {"window_s": round(window, 1), "calls": calls, "starting_points": list(start["lines"])}
-                         for n in names},
+              "tracks": {n: {"window_s": round(window, 1), "calls": calls, "starting_points": list(start["lines"]),
+                             "reserved_lines": [t for t, row in (work.get("lines") or {}).items() if row["reserved"]]
+                             if work.get("lines") else list(start["lines"])} for n in names},
               "calls_total": {role: n * len(names) for role, n in calls.items()},
               "short": window < 0.4 * total,
               "per_line": "each track splits its search window, A3/A4 iterations and calls between its starting points; "

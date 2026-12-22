@@ -312,6 +312,19 @@ plan_historical = 1        # the historical versions the launch plan reserves fo
                            # finalize admits the rest from the spare time in rotation order (admission rule). At least
                            # one keeps the rotation moving even when finalize has no time to spare; 0: none reserved
 nominate_minutes = 8       # reserved in each track for its development comparisons and nominee reviews
+plan_work = true           # plan the tracks' actual work before dispatch (fora.track_lines.WORK_RULE; budget.json
+                           # "work"): the shared preparation, the audit, A6's loop per reserved starting solver, the
+                           # fresh build and every reserved line's claim (references, blocking checks, protected search
+                           # window, nomination: B, the finalists and C/HC only where A4 may apply), at the case limits
+                           # and the incumbent's observed seconds. Levels in order, the comparison reduced first in each
+                           # (historical versions, then nominee slots; never the control): full; variants (B and one
+                           # finalist reserved); incumbent (the secondary fresh line is not reserved beside a usable
+                           # incumbent line); then "short" (dev_min_minutes alone, each line records its shortfall), then
+                           # the hold. false: dev_min_minutes and the protected windows alone (the 5fb0fb2 rule)
+prepare_minutes = 20       # the shared preparation (A5's kit and suites, A1's formulation, C0, A6's TRAIN) the plan
+                           # counts when no recent run of the problem under the same registry key observed it (the
+                           # largest observed one otherwise; 22 December: 6-27 minutes)
+build_minutes = 30         # the fresh line's A2 build through C1-C2, likewise (22 December: 8-41 minutes)
 # LINE SCHEDULE (fora/track_lines.py, rule "incumbent-first/2"; fixed in each track's state "paired" "schedule" at its
 # first phase; deterministic, part of the code the frozen protocol is bound to). The incumbent line is PRIMARY whenever
 # the track has a usable incumbent parent (the eligible pinned incumbent recovered or migrated, runnable and passing its

@@ -222,10 +222,15 @@ frozen at launch (`protocol.json`, binding the specification, checker and enviro
 `fora.toml` or `--set` changed since (the differences are reported), and holds before anything opens when the code,
 the checker or the environment changed, or when the protocol the launch recorded is missing, malformed or rewritten
 (issue 14). The budget is planned before dispatch
-(issue 13): it counts each track's real starting points and an eligible control only, keeps `[paired] dev_min_minutes`
-(default 60) for the tracks and the `[fallback]` reserve when nothing is eligible, and admits historical versions by a
-deterministic rotation (the rest deferred in the registry's `deferred.json`, taken first next run); when even the
-minimum plan cannot fit, the budget holds and no track starts (the guaranteed chain keeps a solver). A final step short
+(issue 13): it counts each track's real starting points and an eligible control only, keeps the tracks' planned work
+(`[paired] plan_work`: the shared preparation and the fresh build as the problem's recent runs observed them, else
+`prepare_minutes` and `build_minutes`, the audit, A6's loop, and every reserved line's references, checks, protected
+search window and nomination; `budget.json` `work`) and at least `[paired] dev_min_minutes` (default 60) for the tracks
+and the `[fallback]` reserve when nothing is eligible, and admits historical versions by a deterministic rotation (the
+rest deferred in the registry's `deferred.json`, taken first next run). When the work does not fit, the optional history
+and nominee slots go first, then the nomination variants beyond B and one finalist, then the secondary fresh line's
+reservation (each listed with its reason), then the development minimum alone ("short"); when even that cannot fit, the
+budget holds and no track starts (the guaranteed chain keeps a solver). A final step short
 of time drops contenders by the rule declared in `budget.json`, or holds:
 
 ```sh

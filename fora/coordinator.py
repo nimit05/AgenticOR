@@ -277,6 +277,7 @@ class _Run:
         self._inputs: dict[tuple, tuple[str, int | None]] = {}
         self._evidence: evidence.Store | None = None  # the problem's evidence store (P2), opened on first use
         self.search_record: dict = {}  # what the last searches() call actually ran (paired line budgets: "search")
+        self._work: dict | None = None  # a paired run's planned work (budget.json "work"), read on first use
 
     # ----------------------------------------------------------------- records
 
@@ -2496,7 +2497,10 @@ class _Run:
         keep = track_lines.build_keep(shared_s=shared, incumbent_claim_s=inc, fresh_claim_s=own)
         now = time.time()
         deadline = float(self.ctx.budget.deadline)
-        return {"before": before, "time": round(now, 3), "boundary": round(deadline - keep, 3), "keep_s": round(keep, 1),
+        work = self.planned_work
+        fresh = (work.get("lines") or {}).get("fresh") or {}
+        return {"plan": {"level": work.get("level"), "fresh_reserved": fresh.get("reserved"), "why": fresh.get("why")},
+                "before": before, "time": round(now, 3), "boundary": round(deadline - keep, 3), "keep_s": round(keep, 1),
                 "left_s": round(deadline - now, 1), "build_s": round(deadline - keep - now, 1),
                 "parts": {"shared_s": round(shared, 1), "audit_s": track_lines.AUDIT_ALLOWANCE_S,
                           "probes_s": round(probes, 1), "checks_s": round(checks, 1), "migration_s": round(migration, 1),
@@ -2530,7 +2534,9 @@ class _Run:
                 f"stop {build['keep_s']:.0f} s before the deadline ({build['build_s']:.0f} s from now): shared steps "
                 f"{build['parts']['shared_s']:.0f} s + incumbent claim {build['parts']['incumbent_claim_s']:.0f} s + "
                 f"fresh claim {build['parts']['fresh_claim_s']:.0f} s (each with its protected "
-                f"{build['parts']['search_min_s']:.0f} s search window)"))
+                f"{build['parts']['search_min_s']:.0f} s search window)"
+                + (f"; the budget plan did not reserve the fresh line (work level {build['plan']['level']})"
+                   if build["plan"].get("fresh_reserved") is False else "")))
         boundary = float(build["boundary"])
         if boundary < self.ctx.budget.deadline:
             self.ctx.budget.deadline = boundary
@@ -2572,8 +2578,11 @@ class _Run:
             return None
         build["stopped"] = True
         build["stopped_at"] = round(time.time(), 3)
+        planned = build.get("plan") or {}
         return (f"the fresh line ends without a parent: its build stopped at the boundary that keeps the incumbent "
-                f"line's claim and its own ({build['keep_s']:.0f} s before the deadline; fora.track_lines): {error}")
+                f"line's claim and its own ({build['keep_s']:.0f} s before the deadline; fora.track_lines): {error}"
+                + (f"; the budget plan did not reserve it (work level {planned.get('level')}; budget.json work)"
+                   if planned.get("fresh_reserved") is False else ""))
 
     def declare_lines(self, lines: dict, active: list[str]) -> None:
         """The improve phase's schedule record: the primary line (with why), the order of work, the shares; a line
@@ -2601,7 +2610,7 @@ class _Run:
                "ended": why if len(why) <= 400 else "... " + why[-400:], "rule": track_lines.VERSION}
         build = self.schedule.get("build")
         if tag == "fresh" and build:
-            out["build_boundary"] = {k: build.get(k) for k in ("before", "keep_s", "build_s", "stopped")}
+            out["build_boundary"] = {k: build.get(k) for k in ("before", "keep_s", "build_s", "stopped", "plan")}
         if tag in active:  # a secondary line that lost its parent at its turn
             out["role"] = track_lines.role(tag, active)
         return out
@@ -2890,12 +2899,32 @@ class _Run:
                 line.update(parent=None, why=f"{line['why']}; the incumbent copy fails blocking regression cases "
                                              f"{fails}: not evolved")
 
+    @property
+    def planned_work(self) -> dict:
+        """A paired track's planned work (budget.json "work" beside pin.json; fora.track_lines.WORK_RULE): its level,
+        the reserved lines and the nomination variant cap the plan fixed before dispatch. {} outside a track or when
+        the budget declares none (a budget prepared before the rule)."""
+        if self._work is None:
+            self._work = {}
+            run_cfg = self.ctx.settings.run or {}
+            if run_cfg.get("paired") and not run_cfg.get("paired_final"):
+                try:
+                    data = json.loads((Path(run_cfg["paired"]).parent / "budget.json").read_text())
+                    self._work = dict(data.get("work") or {}) if isinstance(data, dict) else {}
+                except (OSError, ValueError, TypeError):
+                    self._work = {}
+        return self._work
+
     def nominate_reserve(self, cases: list[Case], *, cuts: bool = True) -> float:
         """Time a line's development comparison needs: B, `finalists` A3 candidates and, when A4 applies to the parent
         (`cuts`; otherwise C and HC are never run), C and HC on the development cases (with the sealed C2 set), then the
-        nominee reviews ([paired] nominate_minutes / 2)."""
+        nominee reviews ([paired] nominate_minutes / 2). A paired plan that reduced the variants (budget.json work
+        "variants_cap") reserves only that many: the others run only on time left (need() skips them otherwise)."""
         sealed = list(self.kit.stress) if self.policy.sealed and self.kit else []
         variants = 1 + self.policy.finalists + (2 if cuts else 0)
+        cap = self.planned_work.get("variants_cap")
+        if isinstance(cap, int) and cap > 0:
+            variants = min(variants, cap)
         return variants * self.expect([*cases, *sealed]) + 60.0 * float(
             self.ctx.settings.paired.get("nominate_minutes", 8)) / 2
 
