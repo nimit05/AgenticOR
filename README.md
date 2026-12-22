@@ -181,7 +181,10 @@ starter/.venv/bin/python -m fora.submission verify submissions/<name>           
 
 Every requested problem gets an entry: the eligible incumbent, else the registry's fallback designation, else the
 best recorded solver by the fallback criteria; every non-incumbent entry is flagged (`!!!` on the console;
-`status`, `flags`, `unresolved` and `fallback_entries` in the manifest). The builder refuses only changed, stale or
+`status`, `flags`, `unresolved` and `fallback_entries` in the manifest). A designation compares its whole pool on
+matched evidence: a solver missing a measurement never wins by averaging fewer cases, and the designation keeps its
+per-case evidence (missing cases, distinct blockers, Docker status, the pool's accounting), which the manifest's
+`fallback.rank` and `unresolved` carry. The builder refuses only changed, stale or
 tampered bytes (and a problem that never produced code). `verify` fails a package whose manifest misses, repeats or
 adds a problem, or whose registry state moved since its snapshot (a new regression case, a publication, a changed
 designation), even with unchanged solver files: rebuild it from a fresh snapshot. Each row names the publication

@@ -313,8 +313,22 @@ the failing cases; (4) last resort: the best candidate anyway, tier `last-resort
 fallback tier only. Every solver a designation compares is measured under identical conditions (the same public,
 regression and validation cases, limits, retries and Docker replay of the leaders; `_Run.fallback_evidence` /
 `fallback_measure` / `fallback_ranking`): rows measured in different places are never mixed, so a decision's own
-ranking stands in only when it covers the whole pool (`_Run.chain`), and a track's constructions run on the very cases
-its pool ran (`_Run.rescue`). `selection.head_to_head` returns outcome `fallback` (with its `fallback` ranking) instead
+ranking stands in only when it matches the pool (`_Run.reusable`: every member, the same bytes, one recorded
+measurement, i.e. one `evidence_signature` of cases, limits, seeds, retries and protocol, and complete evidence), and a
+track's constructions run on the very cases its pool ran (`_Run.rescue`). Plan task 5 (matched evidence): the pool is
+deduplicated by full SHA-256 and every hash considered is accounted for (`coordinator.PoolLedger`: included, a
+duplicate alias, or excluded with the reason, such as the predeclared `[fallback] contenders` limit); a measurement
+still missing after the retries is disclosed on its row (`incomplete`, `required_unmeasured`, `unknown`) and never
+counted as a failure, but ranks as not shown to pass: at the same count of required cases not shown to pass the
+complete row wins, so a solver never benefits from dropping its worst observation; Q is compared only between rows
+with the identical, complete and sufficiently populated scored set (else `quality_withheld`, Q None); the final tie
+break is the full SHA-256. A designation keeps its ranked row (`rank`, `fallback.RANK_FIELDS`) and its per-case
+evidence (`evidence`, `fallback.designation_record`: native public results, Docker status and note, every required
+input's canonical hash and outcome, sealed cases as counts, blockers, unknowns, quality, the pool's accounting) in
+`fallback.json` and the record's `fallback` attachment; `fallback.record_row` reconciles it with the C5 record and
+the failure records, so a reread reproduces the designation's public status, distinct blockers and unknowns. A
+non-competing suspended reference (paired finalize 5b) needs the same completeness (`selection.matched_sets`):
+otherwise `insufficient evidence` with the missing cases or the skipped reason, and no quality warning. `selection.head_to_head` returns outcome `fallback` (with its `fallback` ranking) instead
 of `unresolved` whenever a contender ran; `state.json` `status` is never `unresolved`. `fora.submission.build` gives
 every requested problem an entry (incumbent, else designation, else `fallback.rank_records`) and flags every
 non-incumbent entry; it refuses only changed, stale or tampered bytes, a problem with no recorded bytes at all, and
