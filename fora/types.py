@@ -108,6 +108,10 @@ class RunResult:
     output_bytes: int | None = None  # size of the solution file it wrote (None: no file)
     output_sha256: str | None = None  # SHA-256 of that file's exact bytes
     first_feasible_s: float | None = None  # solver-reported seconds to its first validated complete answer
+    # The published checker's own resources on this answer, monitored apart from the solver's (plan task 3; None:
+    # not run, or no reading: unknown, never 0). A checker stopped at its memory limit gives CHECKER_ERROR.
+    checker_seconds: float | None = None
+    checker_mb: float | None = None
 
     @property
     def ok(self) -> bool:

@@ -30,6 +30,21 @@ A case whose witness was accepted carries expected = {"feasible": True, "objecti
 "witness": <path>, "witness_objective": <float>, "checker_seconds": <float>, "checker_mb": <float>}: known
 feasible, optimum unknown.
 
+Structure, not bytes (plan task 3). Every generated case also records its DIMENSIONS (`dimensions`/`shape`: the
+length of every top-level collection and the common length of every uniform nested one, by path, e.g.
+"routes[]" or "arrivals[].counts[]"), its instance and witness bytes, the generator's version and its memory. Bytes
+are diagnostics only: a byte ratio is never turned into a size multiplier. Contract 2 takes an optional
+knobs["dimensions"] = {path: count} (set those dimensions independently of the size knob); a module declares the
+paths it honours in DIMENSIONS. A dropped draw (wrong structure, generator error, witness above the answer limit,
+witness the checker could not judge or rejected) keeps its diagnostics in rejected/records.json (`rejections`):
+seed, knobs, dimensions, bytes, witness bytes and digest, checker cost, generator version and the reason.
+
+Resources are monitored per process: the generator (its batch under engine.MEMORY_MB, and its own peak per call),
+the checker (bounded by its allowance while it judges a witness) and, in fora.engine, the solver and the checker
+separately. A reading that could not be taken is UNKNOWN (None), never 0. An unusually expensive witness check (over
+RECHECK_SHARE of the allowance, or of unknown cost) is run again: the higher reading counts, and differing verdicts
+make the case a defective test (dropped).
+
 Checker cost (a TEST-VALIDITY rule only, never a size rule): a case whose witness the published checker cannot
 judge cannot serve as a measurement (its reference is unverified), so it is dropped. The allowance is the checker's
 own real limits: engine.CHECKER_TIMEOUT_S (120 s, the sandbox's checker timeout) and the checker container's
@@ -45,6 +60,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+import hashlib
 import json
 import math
 import re
@@ -68,6 +84,8 @@ SYSTEM = ("You are an operations-research engineer who writes instance generator
 AXES = ("size", "density", "tightness", "hardness")
 SMALL_BYTES = 0.15  # a case asked for size >= 2 whose JSON is smaller than this x size x the largest public is reported
 CHECKER_SHARE = 1.0  # the published checker must judge a witness within its own real limits (120 s, 4 GB): validity only
+RECHECK_SHARE = 0.5  # a witness check above this share of the allowance (time or memory), or of unknown cost, runs twice
+MAX_DIMENSIONS = 64  # dimension paths recorded per instance (the largest first)
 
 
 class GeneratorFailed(RuntimeError):
@@ -105,7 +123,7 @@ def write_generator(problem: Problem, ctx: Context, *, role: str, purpose: str, 
 def generate(problem: Problem, code: str, ctx: Context, *, kind: str, scales: list[float] | None = None,
              out_dir: Path, seed: int, per_scale: int = 1, time_limit: int | None = None,
              verifier: Callable[[str, str], dict] | None = None, timeout: float | None = None,
-             knobs: list[dict] | None = None, prefix: str | None = None) -> tuple[list[Case], list[str]]:
+             knobs: list[dict] | None = None, prefix: str | None = None, start: int = 0) -> tuple[list[Case], list[str]]:
     """Run the generator in the algorithm environment (engine.run_helper), write instances to out_dir,
     check structure against the public instances, check witnesses with the published checker. `scale` is a
     multiple of the largest public instance's size. Returns (cases of `kind`, problems found). Cases use
@@ -116,8 +134,8 @@ def generate(problem: Problem, code: str, ctx: Context, *, kind: str, scales: li
     generator run (default: GEN_TIMEOUT_S per call, within the remaining budget). Problems are model-facing.
 
     `knobs` (contract 2) replaces `scales`: one case per entry (levels, see the module docstring), named
-    f"{prefix or kind}-k{index}-{seed}" with seed, seed+1, ...; a case without a witness is reported as a
-    problem (every contract-2 case should carry a planted solution)."""
+    f"{prefix or kind}-k{index}-{seed}" with seed, seed+1, ... (index counted from `start`); a case without a witness
+    is reported as a problem (every contract-2 case should carry a planted solution)."""
     try:
         safety.check(code, entry="generate", arity=2)
     except safety.Unsafe as error:
@@ -125,13 +143,13 @@ def generate(problem: Problem, code: str, ctx: Context, *, kind: str, scales: li
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     if knobs is not None:
-        jobs = [{"name": _knob_name(prefix or kind, i, seed + i), "seed": seed + i, "levels": _levels(k)}
+        jobs = [{"name": _knob_name(prefix or kind, start + i, seed + i), "seed": seed + i, "levels": _levels(k)}
                 for i, k in enumerate(knobs)]
     else:
         scaled = [float(s) for s in (scales or [1.0]) for _ in range(max(1, per_scale))]
         jobs = [{"name": _name(kind, s, seed + i), "seed": seed + i, "scale": s} for i, s in enumerate(scaled)]
     publics = [json.loads(Path(c.path).read_text()) for c in problem.public]
-    shape = functools.reduce(_combine, [signature(p) for p in publics]) if publics else None
+    shape_sig = functools.reduce(_combine, [signature(p) for p in publics]) if publics else None
     largest = max((len(_compact(p)) for p in publics), default=0)
     limit = int(time_limit or _public_limit(problem))
     budget = timeout or (20 + GEN_TIMEOUT_S * (len(jobs) + 1))
@@ -141,7 +159,9 @@ def generate(problem: Problem, code: str, ctx: Context, *, kind: str, scales: li
     cases: list[Case] = []
     problems: list[str] = []
     records: dict[str, dict] = {}
+    rejected: dict[str, dict] = {}
     allowance = checker_allowance(ctx)
+    version, full = _digest(code), hashlib.sha256(code.encode()).hexdigest()  # the store's version; the full SHA-256
 
     def batch(work: Path, todo: list[dict], label: str) -> bool:
         """Run `todo` through the generator; keep the good cases. False when the module failed to load."""
@@ -153,7 +173,13 @@ def generate(problem: Problem, code: str, ctx: Context, *, kind: str, scales: li
         if loaded.is_file():
             problems.append(f"The generator module failed when loaded: {json.loads(loaded.read_text())['error']}")
             return False
-        if run["timed_out"]:
+        stopped = ""
+        if run.get("memory_killed"):  # the generator's own memory, monitored apart from the solver's and the checker's
+            stopped = f"stopped at the {engine.MEMORY_MB} MB memory limit"
+            problems.append(f"The generator was stopped at the {engine.MEMORY_MB} MB memory limit (peak "
+                            f"{_mb(run.get('peak_mb'))}); build instances in memory linear in their size")
+        elif run["timed_out"]:
+            stopped = f"stopped after {budget:.0f} s"
             problems.append(f"The generator did not finish all {len(todo)} calls within {budget:.0f} s; make "
                             f"generate() faster (about {GEN_TIMEOUT_S // 2} s per call at most)")
         elif run["code"] or run["signal"]:
@@ -164,23 +190,36 @@ def generate(problem: Problem, code: str, ctx: Context, *, kind: str, scales: li
             name = job["name"]
             call = f"generate(seed={job['seed']}, scale={job['scale']:g})" if "scale" in job else \
                 f"generate(seed={job['seed']}, knobs={_show(job['levels'])})"
+            base = {"seed": job["seed"], "levels": job.get("levels"), "scale": job.get("scale"), "generator": version,
+                    "generator_sha256": full}
             status_file = staged / f"{name}.status.json"
             if not status_file.is_file():
                 problems.append(f"{call}: no result (the process ended before this call finished)")
+                rejected[name] = base | {"reason": f"no result ({stopped or 'the process ended first'})",
+                                         "generator_mb": _rounded(run.get("peak_mb"))}
                 continue
             status = json.loads(status_file.read_text())
             if status.get("knobs"):
                 call = f"generate(seed={job['seed']}, knobs={_show(status['knobs'])})"
+            base |= {"knobs": status.get("knobs"), "seconds": status.get("seconds"), "bytes": status.get("bytes"),
+                     "generator_mb": _rounded(status.get("peak_mb")), "declared": status.get("dimensions")}
             if not status.get("ok"):
                 problems.append(f"{call} failed: {status.get('error')}")
+                rejected[name] = base | {"reason": f"generator error: {str(status.get('error'))[:300]}"}
                 continue
             instance = json.loads((staged / f"{name}.json").read_text())
-            differences = _diff(shape, signature(instance), "") if shape is not None else []
+            dims = shape(dimensions(instance))
+            witness_file = staged / f"{name}.witness.json"
+            witness_bytes = witness_file.stat().st_size if status.get("witness") and witness_file.is_file() else None
+            base |= {"dims": dims, "witness_bytes": witness_bytes}
+            differences = _diff(shape_sig, signature(instance), "") if shape_sig is not None else []
             if differences:
                 problems.append(f"{call}: the instance's structure differs from the public instances: "
                                 + "; ".join(differences[:8]) + (f"; and {len(differences) - 8} more"
                                                                 if len(differences) > 8 else ""))
                 _stash(staged / f"{name}.json", out_dir / "rejected" / f"{name}.json")
+                rejected[name] = base | {"reason": "structure differs from the public instances: "
+                                         + "; ".join(differences[:3])}
                 continue
             if "scale" in job:
                 ratio = status.get("bytes", 0) / max(1.0, job["scale"] * largest)
@@ -190,7 +229,8 @@ def generate(problem: Problem, code: str, ctx: Context, *, kind: str, scales: li
                                     f"{largest // 1024} KB); size the instance by `scale`")
             else:
                 size = float((status.get("knobs") or {}).get("size", 1.0))
-                if largest and size >= 2 and status.get("bytes", 0) < SMALL_BYTES * size * largest:
+                if largest and size >= 2 and status.get("bytes", 0) < SMALL_BYTES * size * largest \
+                        and not (status.get("knobs") or {}).get("dimensions"):
                     problems.append(f"{call}: the instance has {status.get('bytes', 0) // 1024} KB of JSON although "
                                     f"knobs['size'] = {size:g} asks for about {size:g} times the entities of the largest "
                                     f"public instance ({largest // 1024} KB); grow the main dimensions with knobs['size']")
@@ -200,12 +240,14 @@ def generate(problem: Problem, code: str, ctx: Context, *, kind: str, scales: li
             if status.get("deterministic") is False:
                 problems.append(f"{call}: two calls with the same seed and scale gave different output; draw all "
                                 f"randomness from random.Random(seed) or numpy.random.default_rng(seed)")
-            witness_file = staged / f"{name}.witness.json"
-            if status.get("witness") and witness_file.is_file() and witness_file.stat().st_size > engine.MAX_SOLUTION_BYTES:
-                problems.append(f"{call}: the witness is {witness_file.stat().st_size // 2**20} MB, above the "
+            if witness_bytes is not None and witness_bytes > engine.MAX_SOLUTION_BYTES:
+                problems.append(f"{call}: the witness is {witness_bytes // 2**20} MB, above the "
                                 f"{engine.MAX_SOLUTION_BYTES // 2**20} MB solution limit: it is not a submittable answer, so "
                                 "the case cannot serve as a measurement and is dropped")
                 _stash(staged / f"{name}.json", out_dir / "rejected" / f"{name}.json")
+                rejected[name] = base | {"reason": f"witness of {witness_bytes} bytes above the "
+                                         f"{engine.MAX_SOLUTION_BYTES}-byte answer limit (not a submittable answer)",
+                                         "witness_sha256": engine._file_digest(witness_file)}
                 continue
             target = out_dir / f"{name}.json"
             shutil.copyfile(staged / f"{name}.json", target)
@@ -213,23 +255,40 @@ def generate(problem: Problem, code: str, ctx: Context, *, kind: str, scales: li
             if status.get("witness"):
                 expected, problem_text, cost = _check_witness(problem, ctx, target, staged / f"{name}.witness.json",
                                                               out_dir, name, verifier, allowance)
-                if cost.get("too_costly"):
+                if cost.get("too_costly") or cost.get("unstable"):
                     shutil.move(str(target), str(_stashed(out_dir / "rejected" / f"{name}.json")))
-                    problems.append(f"{call}: the published checker could not judge the planted witness within its "
-                                    f"limits ({cost['seconds']:.1f} s and {cost['peak_mb']:.0f} MB measured; allowance "
-                                    f"{allowance[0]:.0f} s and {allowance[1]:.0f} MB, the checker's {engine.CHECKER_TIMEOUT_S} s "
-                                    f"and {engine.MEMORY_MB} MB): the case cannot serve as a measurement and is dropped "
-                                    "(a test-validity rule, not a size limit)")
+                    if cost.get("unstable"):
+                        why = (f"the published checker gave different verdicts on the planted witness in two runs "
+                               f"({cost['unstable']}): a defective test, dropped")
+                    else:
+                        why = (f"the published checker could not judge the planted witness within its limits "
+                               f"({cost['seconds']:.1f} s and {_mb(cost['peak_mb'])} measured; allowance "
+                               f"{allowance[0]:.0f} s and {allowance[1]:.0f} MB, the checker's {engine.CHECKER_TIMEOUT_S} s "
+                               f"and {engine.MEMORY_MB} MB): the case cannot serve as a measurement and is dropped "
+                               "(a test-validity rule, not a size limit)")
+                    problems.append(f"{call}: {why}")
+                    rejected[name] = base | {"reason": why[:400], "checker_seconds": cost.get("seconds"),
+                                             "checker_mb": cost.get("peak_mb"), "rechecked": cost.get("rechecked"),
+                                             "witness_sha256": engine._file_digest(witness_file)}
                     continue
                 if problem_text:
                     problems.append(f"{call}: {problem_text}")
+                    rejected[name] = base | {"reason": f"witness refused: {problem_text[:300]}", "kept": True,
+                                             "checker_seconds": cost.get("seconds"), "checker_mb": cost.get("peak_mb"),
+                                             "witness_sha256": engine._file_digest(witness_file)}
             cases.append(Case(name=name, path=str(target.resolve()), time_limit=limit, kind=kind, expected=expected))
             records[name] = {"seed": job["seed"], "levels": job.get("levels"), "scale": job.get("scale"),
                              "knobs": status.get("knobs"), "size_max": status.get("size_max"),
                              "measures": status.get("measures"), "seconds": status.get("seconds"),
                              "bytes": status.get("bytes"), "witness": bool(expected and expected.get("feasible")),
                              "witness_objective": (expected or {}).get("witness_objective"),
-                             "checker_seconds": cost.get("seconds"), "checker_mb": cost.get("peak_mb")}
+                             "checker_seconds": cost.get("seconds"), "checker_mb": cost.get("peak_mb"),
+                             "dims": dims, "witness_bytes": witness_bytes, "generator": version, "generator_sha256": full,
+                             "generator_mb": _rounded(status.get("peak_mb")), "declared": status.get("dimensions")}
+            if cost.get("rechecked"):
+                records[name]["rechecked"] = cost["rechecked"]
+            if cost.get("memory") == "unknown":
+                records[name]["checker_memory"] = "unknown"
         return True
 
     with tempfile.TemporaryDirectory(prefix="fora-gen-") as scratch:
@@ -239,6 +298,8 @@ def generate(problem: Problem, code: str, ctx: Context, *, kind: str, scales: li
             return [], problems[-1:]
     if records:
         _merge_records(out_dir, records)
+    if rejected:
+        _merge_records(out_dir / "rejected", rejected)
     return cases, problems
 
 
@@ -301,6 +362,9 @@ def make(problem: Problem, ctx: Context, *, role: str, purpose: str, kind: str, 
     chosen_records = records(attempts / str(chosen))
     if chosen_records:
         _merge_records(out_dir, {c.name: chosen_records[c.name] for c in final if c.name in chosen_records})
+    dropped = rejections(attempts / str(chosen))
+    if dropped:  # the diagnostics of the chosen generator's dropped draws stay with its dataset
+        _merge_records(out_dir / "rejected", dropped)
     shutil.rmtree(attempts, ignore_errors=True)
     (out_dir / "generator.py").write_text(code)
     (out_dir / "generator.json").write_text(json.dumps(
@@ -468,12 +532,21 @@ its own, with the others held fixed:
   the statement allows, with those constraints ACTIVE: present, non-trivial and close to binding as tightness
   says), "none" (leave the optional parts absent or off, as in the public instances), or a list of feature ids
   (exercise exactly those).
+- knobs.get("dimensions") (optional dict, usually absent): exact counts for named DIMENSIONS, which then do not
+  follow knobs["size"]: {{"<path>": count}}. Paths name collections of the instance: "x[]" is the length of the
+  list x, "x[].y[]" the common length of the list y inside every element of x, "x{{}}" the number of entries of an
+  id-keyed object. The public instances have these dimensions: {_dimension_text(problem)}.
+  Real instances do not keep every dimension proportional (e.g. many options but few requests, or the reverse):
+  set every named dimension to its count on its own, keep the others following knobs["size"], and keep the
+  instance feasible, the witness small enough to submit (well under 16 MB) and the data consistent.
 
 SIZE_MAX: the size of the largest REALISTIC instance of this problem class (as large as the largest instances in
 the published benchmark literature). It calibrates the size axis (size level 1 = SIZE_MAX); it is NOT a limit:
 callers may ask for any size of 1 or more, larger than SIZE_MAX too, and generate() must honour it (never clamp,
 reject or shrink a requested size). Build instances directly, in time and memory linear in the size, so that one
 call takes at most about {GEN_TIMEOUT_S // 2} seconds at size = SIZE_MAX with density 1.
+DIMENSIONS (optional): {{"<path>": "<what it counts>"}}, the dimension paths generate() sets from
+knobs["dimensions"]; declare only those it honours.
 
 Requirements:
 1. Format. `instance` is a dict in the instance schema above with the structure of the public instances: the
@@ -496,6 +569,15 @@ Requirements:
    create them.
 7. Plain JSON values only: dicts with string keys, lists, str, int, float, bool, None (no NaN or infinity).
 {repair}"""
+
+
+def _dimension_text(problem: Problem) -> str:
+    """The dimension paths of the public instances with their largest counts, e.g. "routes[] (4), x[].y[] (2)"."""
+    found: dict[str, int] = {}
+    for case in problem.public:
+        for path, count in (case_shape(case.path) or {}).items():
+            found[path] = max(found.get(path, 0), count)
+    return ", ".join(f"{path} ({count})" for path, count in list(found.items())[:12]) or "(none found)"
 
 
 def _feedback(code: str | None, problems: list[str]) -> str:
@@ -676,7 +758,23 @@ def _levels(knob: dict) -> dict:
         multiple = None
     if multiple is not None and math.isfinite(multiple):
         out["multiple"] = round(max(1.0, multiple), 4)
+    dims = _dimension_request(knob.get("dimensions"))
+    if dims:
+        out["dimensions"] = dims
     return out
+
+
+def _dimension_request(value) -> dict[str, int]:
+    """knobs["dimensions"] as {path: count >= 1} (unusable entries dropped)."""
+    out = {}
+    for path, count in (value.items() if isinstance(value, dict) else ()):
+        try:
+            number = float(count)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(number) and number >= 1 and str(path).strip():
+            out[str(path).strip()[:120]] = int(round(number))
+    return dict(list(out.items())[:MAX_DIMENSIONS])
 
 
 def _show(knobs: dict) -> str:
@@ -686,6 +784,8 @@ def _show(knobs: dict) -> str:
     features = knobs.get("features")
     if features is not None:
         parts.append(f"features={features if isinstance(features, str) else ','.join(map(str, features))}")
+    if isinstance(knobs.get("dimensions"), dict) and knobs["dimensions"]:
+        parts.append("dimensions={" + ", ".join(f"{p}: {n}" for p, n in knobs["dimensions"].items()) + "}")
     return "{" + ", ".join(parts) + "}"
 
 
@@ -737,9 +837,10 @@ def checker_allowance(ctx: Context) -> tuple[float, float]:
 
 
 def timed_check(python: str, checker: str, instance: str | Path, solution: str | Path, *,
-                timeout: float = engine.CHECKER_TIMEOUT_S) -> dict:
+                timeout: float = engine.CHECKER_TIMEOUT_S, memory_mb: float | None = None) -> dict:
     """The published checker run as engine.check runs it, measured: {"status", "message", "objective",
-    "seconds", "peak_mb", "timed_out"}. Stopped after `timeout` seconds (status checker_error)."""
+    "seconds", "peak_mb", "timed_out", "memory_killed", "monitored"}. Stopped after `timeout` seconds and, with
+    `memory_mb`, past that resident memory (both: status checker_error, no verdict). peak_mb None: no reading."""
     with tempfile.TemporaryDirectory(prefix="fora-check-") as scratch:
         root = Path(scratch)
         (root / "in").mkdir()
@@ -749,11 +850,17 @@ def timed_check(python: str, checker: str, instance: str | Path, solution: str |
         command = [python, str(Path(checker).resolve()), "--instance_path", "in/instance.json",
                    "--solution_path", "in/solution.json", "--result_path", "out/result.json"]
         env = {"HOME": str(root), "LANG": "C.UTF-8", "PYTHONDONTWRITEBYTECODE": "1"}
-        run = engine.run_process(command, cwd=root, env=env, limit=max(1.0, float(timeout)), log=root / "log.txt")
-        out = {"seconds": round(run["seconds"], 3), "peak_mb": round(run["peak_mb"], 1), "timed_out": run["timed_out"],
-               "objective": None}
+        run = engine.run_process(command, cwd=root, env=env, limit=max(1.0, float(timeout)), log=root / "log.txt",
+                                 memory_mb=memory_mb)
+        out = {"seconds": round(run["seconds"], 3), "peak_mb": _rounded(run.get("peak_mb")),
+               "timed_out": run["timed_out"], "objective": None, "memory_killed": bool(run.get("memory_killed")),
+               "monitored": run.get("monitored")}
+        if run.get("memory_killed"):
+            return out | {"status": CHECKER_ERROR, "message": f"The checker was stopped past {memory_mb:.0f} MB of memory."}
         if run["timed_out"]:
             return out | {"status": CHECKER_ERROR, "message": f"The checker did not finish within {timeout:.0f} s."}
+        if run.get("signal"):  # killed from outside (no verdict): a defective test, never a rejection
+            return out | {"status": CHECKER_ERROR, "message": f"The checker was killed by signal {run['signal']}."}
         if run["code"] != 0:
             last = next((line.strip() for line in reversed(engine._tail(root / "log.txt").splitlines()) if line.strip()), "")
             return out | {"status": INFEASIBLE, "message": f"Checker exited with code {run['code']}"
@@ -775,16 +882,44 @@ def _check_witness(problem: Problem, ctx: Context, instance: Path, witness: Path
                    verifier, allowance: tuple[float, float] | None = None) -> tuple[dict | None, str | None, dict]:
     """(expected, problem, cost): the published checker (else `verifier`) must accept the witness, and the
     published checker must judge it within `allowance` (seconds, MB); cost = {"seconds", "peak_mb",
-    "too_costly"} of the checker's run (empty without a published checker)."""
+    "too_costly"} of the checker's run (empty without a published checker), plus "rechecked" (both readings) when
+    the check was expensive (expensive()) and ran twice, "unstable" when the two verdicts differ (a defective test),
+    and "memory": "unknown" when no memory reading could be taken (never read as 0)."""
     kept = out_dir / "witness" / f"{name}.json"
     _stash(witness, kept)
     cost: dict = {}
     if problem.checker:
         seconds, megabytes = allowance or checker_allowance(ctx)
-        # Stopped just past the allowance: a case above it is dropped anyway, so waiting longer tells nothing.
-        measured = timed_check(ctx.python, problem.checker, str(instance), kept, timeout=seconds + 1.0)
-        cost = {"seconds": measured["seconds"], "peak_mb": measured["peak_mb"],
-                "too_costly": measured["timed_out"] or measured["seconds"] > seconds or measured["peak_mb"] > megabytes}
+
+        def judge() -> tuple[dict, bool]:
+            # Stopped just past the allowance (time and memory): a case above it is dropped anyway, so waiting or
+            # growing longer tells nothing, and a runaway checker cannot exhaust the host.
+            run = timed_check(ctx.python, problem.checker, str(instance), kept, timeout=seconds + 1.0,
+                              memory_mb=megabytes + 1.0)
+            peak = run["peak_mb"]
+            over = run["timed_out"] or run["memory_killed"] or run["seconds"] > seconds or \
+                (peak is not None and peak > megabytes)
+            return run, over
+
+        measured, over = judge()
+        readings = [{"seconds": measured["seconds"], "peak_mb": measured["peak_mb"], "status": measured["status"]}]
+        if not over and expensive({"seconds": measured["seconds"], "peak_mb": measured["peak_mb"]}, (seconds, megabytes)):
+            again, over_again = judge()  # an unusually expensive (or unmeasured) check is confirmed once more
+            readings.append({"seconds": again["seconds"], "peak_mb": again["peak_mb"], "status": again["status"]})
+            if again["status"] != measured["status"] and not over_again:
+                cost = {"seconds": max(measured["seconds"], again["seconds"]),
+                        "peak_mb": _max_known(measured["peak_mb"], again["peak_mb"]), "too_costly": False,
+                        "unstable": f"{measured['status']} then {again['status']}", "rechecked": readings}
+                shutil.move(str(kept), str(_stashed(out_dir / "rejected" / f"{name}.witness.json")))
+                return None, None, cost
+            over = over or over_again
+            measured = dict(measured, seconds=max(measured["seconds"], again["seconds"]),
+                            peak_mb=_max_known(measured["peak_mb"], again["peak_mb"]))
+        cost = {"seconds": measured["seconds"], "peak_mb": measured["peak_mb"], "too_costly": over}
+        if len(readings) > 1:
+            cost["rechecked"] = readings
+        if measured["peak_mb"] is None:
+            cost["memory"] = "unknown"
         if cost["too_costly"]:
             shutil.move(str(kept), str(_stashed(out_dir / "rejected" / f"{name}.witness.json")))
             return None, None, cost
@@ -809,6 +944,102 @@ def _check_witness(problem: Problem, ctx: Context, instance: Path, witness: Path
     if cost:
         expected |= {"checker_seconds": cost["seconds"], "checker_mb": cost["peak_mb"]}
     return expected, None, cost
+
+
+def expensive(cost: dict, allowance: tuple[float, float]) -> bool:
+    """A witness check worth confirming: above RECHECK_SHARE of the allowance in time or memory, or of unknown
+    memory (a missing reading is never cheap). `cost` = {"seconds", "peak_mb"} (or a record's checker_seconds and
+    checker_mb)."""
+    seconds = cost.get("seconds", cost.get("checker_seconds"))
+    peak = cost.get("peak_mb", cost.get("checker_mb"))
+    if not isinstance(peak, (int, float)) or isinstance(peak, bool):
+        return True
+    if not isinstance(seconds, (int, float)) or isinstance(seconds, bool):
+        return True
+    return seconds > RECHECK_SHARE * allowance[0] or peak > RECHECK_SHARE * allowance[1]
+
+
+def _max_known(a, b):
+    known = [v for v in (a, b) if isinstance(v, (int, float))]
+    return max(known) if known else None
+
+
+def _rounded(value, digits: int = 1):
+    return round(float(value), digits) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
+def _mb(value) -> str:
+    return f"{value:.0f} MB" if isinstance(value, (int, float)) else "an unknown amount of memory"
+
+
+def _digest(code: str) -> str:
+    from fora.types import digest
+    return digest(code)
+
+
+# -------------------------------------------------------------------------------------- dimensions
+
+
+def dimensions(value) -> dict[str, dict]:
+    """The structural profile of an instance: for every collection path ("x[]" for list elements, "x{}" for the
+    entries of an id-keyed object, nested "a[].b[]"), how many collections sit there ("n") and their smallest,
+    largest and total lengths ("min", "max", "total"). Iterative: safe on deep or large instances."""
+    out: dict[str, dict] = {}
+    stack = [(value, "")]
+    while stack:
+        item, path = stack.pop()
+        if isinstance(item, list):
+            key = f"{path}[]"
+            children = item
+        elif isinstance(item, dict) and _is_map(item):
+            key = f"{path}{{}}"
+            children = list(item.values())
+        elif isinstance(item, dict):
+            stack.extend((v, f"{path}.{k}" if path else str(k)) for k, v in item.items() if isinstance(v, (list, dict)))
+            continue
+        else:
+            continue
+        row = out.setdefault(key, {"n": 0, "min": None, "max": 0, "total": 0})
+        row["n"] += 1
+        row["total"] += len(children)
+        row["max"] = max(row["max"], len(children))
+        row["min"] = len(children) if row["min"] is None else min(row["min"], len(children))
+        stack.extend((v, key) for v in children if isinstance(v, (list, dict)))
+    return out
+
+
+def shape(profile: dict[str, dict]) -> dict[str, int]:
+    """The instance's DIMENSIONS from its profile (dimensions()): the length of every collection that occurs once
+    (a top-level list or map) and the common length of every nested collection whose lengths are all equal (a matrix
+    width, a count per record). Nested collections of varying length (stops per route, items per bin) are
+    structure, not dimensions: indicators() reports them. At most MAX_DIMENSIONS paths, the largest first."""
+    dims = {}
+    for path, row in profile.items():
+        if row["n"] == 1 or (row["n"] > 1 and row["min"] == row["max"]):
+            dims[path] = int(row["max"])
+    return dict(sorted(dims.items(), key=lambda kv: (-kv[1], kv[0]))[:MAX_DIMENSIONS])
+
+
+def indicators(profile: dict[str, dict]) -> dict[str, float]:
+    """Mean length of the nested collections of varying length (density and workload indicators: options per
+    element, stops per route), by path."""
+    return {path: round(row["total"] / row["n"], 2) for path, row in sorted(profile.items())
+            if row["n"] > 1 and row["min"] != row["max"]}
+
+
+def case_shape(path: str | Path) -> dict[str, int] | None:
+    """shape(dimensions()) of an instance file; None when it cannot be read."""
+    try:
+        return shape(dimensions(json.loads(Path(path).read_text())))
+    except (OSError, ValueError, RecursionError):
+        return None
+
+
+def rejections(out_dir: Path) -> dict[str, dict]:
+    """The diagnostics of the draws generate() dropped in out_dir (rejected/records.json): name -> {"reason",
+    "seed", "levels", "knobs", "dims", "bytes", "witness_bytes", "witness_sha256", "checker_seconds", "checker_mb",
+    "generator", "generator_mb", ...}."""
+    return records(Path(out_dir) / "rejected")
 
 
 def _stashed(path: Path) -> Path:

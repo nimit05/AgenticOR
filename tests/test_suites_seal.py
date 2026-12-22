@@ -8,6 +8,10 @@
 2. Final suites (C5) get the generator-lineage and exposure checks validation suites get: a final case made by a
    generator (version or normalized fingerprint) that made training cases is a related training variant and is
    dropped, a final suite is not certified while exposure is unknown, and C5 holds when too few cases survive.
+3. Plan task 3: the scale ladder's cases, including those of the generator A6 revises for a missing tier (written
+   with its own generator.py under cases/scale/), are A6 training data: neither they, renamed copies, nor any case of
+   that generator or a cosmetic variant can enter a scored or final suite; a disclosed regression and its copies stay
+   out too. A5 covers the relevant scales with its own generators instead (its default suites reach size level 1).
 
 Offline, temporary folders only (the registry is a temporary folder too).
 
@@ -24,7 +28,8 @@ from pathlib import Path
 from unittest import mock
 
 from fora import coordinator, registry, suites
-from fora.types import STRESS, TRAIN, VALIDATION, Case, digest
+from fora.agents import a5_checker as a5
+from fora.types import ADV_VALIDATION, REGRESSION, STRESS, TRAIN, VALIDATION, Case, digest
 from tests.test_coord_flow import Harness
 from tests.test_registry_evidence import knap
 from tests.test_registry_submission import settings_at
@@ -344,6 +349,66 @@ class RecoveryTests(SealFixture):
                                 generator=self.generator("cos", GEN_A_COSMETIC))
         self.assertIn("related training variant", str(raised.exception))
         self.assertEqual(run_import(rebuild="again")["rebuilt"], {})  # readable: nothing to rebuild
+
+
+class ScaleLineageTests(SealFixture):
+    """Plan task 3: scale-ladder cases and disclosed regressions never reach a scored or final suite."""
+
+    def scale_case(self, generator: str, data: dict) -> Case:
+        """Worktree A's coordinator registers a scale case of the REVISED A6 generator, which sits in cases/scale/
+        beside its cases (record_datasets registers TRAIN with the generator found beside each case)."""
+        folder = Path(self.a.root) / "runs" / "toyknap" / "ra" / "cases" / "scale"
+        put(folder / "generator.py", text=generator)
+        path = put(folder / "scale-r1-k2-130050002.json", data)
+        case = Case("scale-r1-k2-130050002", str(path), 5, TRAIN, expected={"feasible": True})
+        self.assertEqual(suites.generator_version(case), digest(generator))
+        self.store_a.register([case], run="toyknap/ra")
+        return case
+
+    def test_scale_cases_and_their_revised_generator_stay_out_of_scored_and_final_suites(self):
+        data = knap(301, [3, 4, 5], [6, 7, 8])
+        self.scale_case(GEN_A, data)
+        for kind, label, code in ((VALIDATION, "same", GEN_A), (VALIDATION, "cosmetic", GEN_A_COSMETIC),
+                                  (suites.FINAL, "final", GEN_A_COSMETIC)):
+            with self.subTest(kind=kind, label=label), self.assertRaises(suites.EmptySuite) as raised:
+                cases = self.fresh(label) if kind == VALIDATION else self.stressed(label)
+                self.store_b.freeze(kind, cases, run="toyknap/rb", minimum=2,
+                                    generator=self.generator(label, code) | ({"role": "a5:stress"} if kind == suites.FINAL
+                                                                             else {}))
+            self.assertIn("related training variant", str(raised.exception))
+        # a renamed, key-reordered copy of the scale case is dropped as seen before; independent cases freeze
+        frozen = self.store_b.freeze(VALIDATION, [self.copy_of(data, "val-scale-copy"), *self.fresh("indep")],
+                                     run="toyknap/rb", minimum=3, generator=self.generator("indep", GEN_OTHER))
+        self.assertIn("seen before", frozen["dropped"]["val-scale-copy"])
+        self.assertIn("train", frozen["dropped"]["val-scale-copy"])
+        self.assertEqual(len(frozen["cases"]), 3)
+
+    def test_disclosed_regressions_stay_out_of_scored_and_final_suites(self):
+        data = knap(302, [2, 5, 7], [9, 4, 3])
+        folder = Path(self.a.root) / "runs" / "toyknap" / "ra" / "cases" / "regression"
+        path = put(folder / "reg-disclosed.json", data)
+        self.store_a.register([Case("reg-disclosed", str(path), 5, REGRESSION)], run="toyknap/ra")
+        for kind in (VALIDATION, ADV_VALIDATION, suites.FINAL):
+            with self.subTest(kind=kind):
+                target = STRESS if kind == suites.FINAL else kind
+                copy = replace(self.copy_of(data, f"{kind}-reg-copy"), kind=target)
+                others = [replace(c, kind=target) for c in self.fresh(f"{kind}-ok", 2)]
+                frozen = self.store_b.freeze(kind, [copy, *others], run="toyknap/rb", minimum=2,
+                                             generator=self.generator(f"{kind}-ok", GEN_OTHER))
+                self.assertIn("regression", frozen["dropped"][copy.name])
+                self.assertEqual(len(frozen["cases"]), 2)
+
+    def test_a5_covers_the_relevant_scales_with_its_own_generators(self):
+        """A5's ordinary and adversarial suites reach size level 1 (its own generator's SIZE_MAX, the statement's
+        largest realistic instance) by default, in fora.toml and in the module defaults alike, with as many cases as
+        before (the paired planner's comparison estimate counts them)."""
+        for kind in suites.SCORED_KINDS:
+            with self.subTest(kind=kind):
+                self.assertEqual(max(k["size"] for k in a5.SUITE_KNOBS[kind]), 1.0)
+                configured = coordinator.config.load().data[kind]
+                self.assertEqual(max(k["size"] for k in configured), 1.0)
+                self.assertEqual(len(configured), len(a5.SUITE_KNOBS[kind]))
+                self.assertEqual(len(configured), {VALIDATION: 4, ADV_VALIDATION: 3}[kind])
 
 
 class FinalSuiteTests(SealFixture):

@@ -138,19 +138,22 @@ train = [
   { size = 0.2,  density = 0.3, tightness = 0.95, hardness = 0.5, features = "none" },
 ]
 # validation: A5's ORDINARY validation suite (typical cases; A5's own generator, "sample, then construct"), one
-# case more than the minimum of 3, spanning sizes and structures. Never the searches.
+# case more than the minimum of 3, spanning sizes and structures up to the relevant scale (plan task 3: the last
+# entry, level 1 = A5's own SIZE_MAX, the statement's largest realistic instance). Never the searches. The paired
+# planner's comparison estimate counts these entries.
 validation = [
   { size = 0.0,  density = 0.5, tightness = 0.5, hardness = 0.3, features = "none" },
   { size = 0.15, density = 0.6, tightness = 0.6, hardness = 0.4, features = "all" },
-  { size = 0.3,  density = 0.4, tightness = 0.7, hardness = 0.5, features = "all" },
   { size = 0.45, density = 0.5, tightness = 0.6, hardness = 0.5, features = "none" },
+  { size = 1.0,  density = 0.4, tightness = 0.7, hardness = 0.5, features = "all" },
 ]
 # adversarial_validation: A5's ADVERSARIAL validation suite (difficult choices, tight constraints, every optional
-# field and constraint family active; A5's own generator, "several planted solutions and decoys"); minimum 2.
+# field and constraint family active; A5's own generator, "several planted solutions and decoys"); minimum 2. The
+# last entry covers the relevant scale (level 1) with A5's own lineage, never A6's scale ladder.
 adversarial_validation = [
   { size = 0.5, density = 0.8, tightness = 0.95, hardness = 0.9, features = "all" },
   { size = 0.3, density = 1.0, tightness = 1.0,  hardness = 1.0, features = "all" },
-  { size = 0.7, density = 0.6, tightness = 0.85, hardness = 0.8, features = "all" },
+  { size = 1.0, density = 0.6, tightness = 0.85, hardness = 0.8, features = "all" },
 ]
 # stress (A5's private generator): the sealed C2 set.  final_stress: a FRESH sealed set drawn for every C5
 # release check (new seeds; never C2's cases), with [data.suites] final_typical typical case(s) from A5's ordinary
@@ -168,19 +171,31 @@ tiny_cases = 4                   # A5 hand-checkable cases
 # witnessed TRAIN cases with every optional feature active must get a feasible, non-empty answer from every A2
 # build and repair; they also run at C1 and C2. 0: off (A6 runs in the improve phase only).
 gate = 2
-# Scale ladder (reviewer item P1-b; a6.scale_targets / scale_cases): with the gate on, A6's saved training generator
-# (no model call) adds TRAIN cases at representative sizes before A2's first build: the medium and large tiers of its
-# size axis (levels 0.5 and 1, level 1 = its SIZE_MAX, the statement's largest realistic instance) and the sizes of the
-# registry's regression cases of the key (explicit multiples of the largest public instance; at most scale_regression
-# of them: the largest and the median). TRAIN of A6's lineage: disjoint from and never drawn by A5's validation or final
-# generators. scale_gate: the largest witnessed scale case(s) joining A2's feasibility gate (0: the ladder is TRAIN only).
+# Scale ladder (reviewer item P1-b, plan task 3; a6.scale_targets / scale_cases): with the gate on, A6's saved training
+# generator adds TRAIN cases before A2's first build: the medium and large tiers of its size axis (levels 0.5 and 1,
+# level 1 = its SIZE_MAX, the statement's largest realistic instance) and the near-failure tiers: the DIMENSIONS (by
+# path, e.g. routes[] or arrivals[].counts[]) of the registry's regression cases of the key (at most scale_regression of
+# them: the most distant and the median). Bytes are diagnostics only, never a size multiplier. Each near-failure tier
+# is planned from bounded probes of the generator (its growth per dimension), then redrawn with adjusted dimensions
+# and new seeds until every dimension is within scale_tolerance of its target; a shape the generator cannot produce is
+# labelled MISSING (recorded in state.json "scale" gaps) and gets one new draw from a generator A6 revises to honour
+# knobs["dimensions"] (scale_revise calls of role a6:scale, written under cases/scale/ with its own lineage). TRAIN of
+# A6's lineage: disjoint from and never drawn by A5's validation or final generators. scale_gate: the witnessed scale
+# case(s) joining A2's feasibility gate, chosen by structure (an achieved near-failure shape first, then large,
+# extreme, medium; never an undersized survivor; 0: the ladder is TRAIN only).
 scale = true
 scale_regression = 2
 scale_gate = 1
+scale_draws = 3          # draws per tier (the first plus redraws with adjusted dimensions and new seeds)
+scale_minutes = 6.0      # wall clock of the probes and draws of one ladder (every tier still gets its first draw)
+scale_revise = 1         # a6:scale calls revising the generator for missing tiers (0: missing tiers stay missing)
+scale_tolerance = 1.5    # an achieved dimension is within this ratio of its target; beyond: undersized or extreme
+scale_extreme = 0.0      # > 1: one more tier at this size level beyond SIZE_MAX, labelled "extreme" (0: none)
 # Checker cost, a TEST-VALIDITY rule only (never a size rule): a generated case whose witness the published checker
 # cannot judge within this share of ITS OWN limits (the sandbox's 120 s checker timeout and 4 GB) cannot serve as a
 # measurement and is dropped (measured at generation, recorded per case; never shrunk or redrawn smaller). 1.0: as
-# permissive as the checker's real limits allow.
+# permissive as the checker's real limits allow. The check is stopped at the allowance (time and memory); one above
+# half of it, or of unknown memory, runs twice (the higher reading counts; differing verdicts: a defective test).
 checker_share = 1.0
 
 [data.suites]

@@ -1,12 +1,18 @@
 """A6 (adversarial instance generator), the knob contract of fora.instances, schema coverage and the sealed
 stress sets, on the toy knapsack fixture with scripted model replies (offline; generated code runs in the
-algorithm environment)."""
+algorithm environment).
+
+Plan task 3: A6's analysis describes the dimensions (by path, independence, coupling, realistic ranges) and the
+non-count indicators; contract 2 carries knobs["dimensions"] and DIMENSIONS; an expensive or unmeasured witness check
+runs twice (the higher reading counts, differing verdicts drop the case as a defective test), including the
+previously observed high-memory Nagy witness (live records only)."""
 
 import json
 import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from fora import coverage, docker_gate, engine, instances, llm
 from fora import problem as problems
@@ -272,6 +278,131 @@ class AnalysisAndBuildTest(Base):
         solution.write_text(json.dumps({"objective_value": 80.0, "chosen": [1, 2]}))
         close = RunResult("z", "adversarial", OK, "feasible", 80.0, 80.0, 1.0, 5, solution=str(solution))
         self.assertIsNone(a6.classify(self.problem, good, close, 0.1)["defeat"])  # within 10% of the witness
+
+
+NAGY_RECORD = (Path(__file__).resolve().parent.parent.parent / "AgenticOR-five" / "runs" / "nagy2015" / "20261222-025215"
+               / "opus-author" / "a5_private" / "suites" / "adversarial" / "draw-0" / "records.json")
+DIM_ANALYSIS = as_json({"features": [
+    {"id": "F1", "kind": "constraint_family", "text": "capacity binding: below the total weight", "required": True}],
+    "realistic_size": "thousands of items", "axes": {},
+    "dimensions": [{"path": "items[]", "text": "items", "independent": True, "coupled_with": [], "range": [4, 5000]},
+                   {"path": "", "text": "no path: dropped"}, "not a dict"],
+    "indicators": {"workload": "total weight against capacity", "slack": "capacity minus the witness's weight",
+                   "unknown": "dropped"}}) + "\n\n" + fenced(DETECTOR)
+
+
+def reading(status=OK, seconds=1.0, peak=50.0, objective=5.0):
+    return {"status": status, "message": "feasible" if status == OK else "Infeasible: x", "objective": objective,
+            "seconds": seconds, "peak_mb": peak, "timed_out": False, "memory_killed": False, "monitored": True}
+
+
+class DimensionAnalysisTest(Base):
+    def test_analysis_records_dimensions_and_indicators(self):
+        ctx = self.ctx({"a6:analysis": [DIM_ANALYSIS]})
+        spec = a6.analyse(self.problem, ctx, out_dir=self.tmp / "spec")
+        self.assertEqual(spec.dimensions, [{"path": "items[]", "text": "items", "independent": True,
+                                            "coupled_with": [], "range": [4, 5000]}])
+        self.assertEqual(spec.indicators, {"workload": "total weight against capacity",
+                                           "slack": "capacity minus the witness's weight"})
+        prompt = self.prompts("a6:analysis")[0]
+        self.assertIn("items[] (60)", prompt)  # the public instances' dimensions, by path
+        self.assertIn("INDEPENDENT", prompt)
+        self.assertIn("dimension items[]: items (independent, realistic range [4, 5000])", spec.guidance())
+        self.assertIn("- workload: total weight against capacity", spec.guidance())
+        saved = a6.load_spec(self.tmp / "spec")
+        self.assertEqual((saved.dimensions, saved.indicators), (spec.dimensions, spec.indicators))
+        old = self.tmp / "old"  # a spec written before plan task 3 still loads
+        old.mkdir()
+        (old / "spec.json").write_text(json.dumps({"features": [], "detector": "", "axes": {}}))
+        self.assertEqual((a6.load_spec(old).dimensions, a6.load_spec(old).indicators), ([], {}))
+
+    def test_the_knob_prompt_and_runner_carry_dimension_requests(self):
+        ctx = self.ctx({"a6": [fenced(KNOB_GEN)]})
+        instances.write_generator(self.problem, ctx, role="a6", purpose="training", knobs=True)
+        prompt = self.prompts("a6")[0]
+        self.assertIn('knobs.get("dimensions")', prompt)
+        self.assertIn("items[] (60)", prompt)
+        self.assertIn("DIMENSIONS", prompt)
+        honours = KNOB_GEN.replace('n = max(4, round(60 * knobs["size"]))',
+                                   'n = int((knobs.get("dimensions") or {}).get("items[]", max(4, round(60 * knobs["size"]))))')
+        honours = "DIMENSIONS = {'items[]': 'items'}\n" + honours
+        cases, found = instances.generate(self.problem, honours, ctx, kind=TRAIN, out_dir=self.tmp / "d", seed=3,
+                                          knobs=[{"size": 1.0, "dimensions": {"items[]": 77, "bad": "x"}}])
+        self.assertEqual(found, [])
+        record = instances.records(self.tmp / "d")[cases[0].name]
+        self.assertEqual(record["knobs"]["dimensions"], {"items[]": 77})
+        self.assertEqual(record["dims"], {"items[]": 77})
+        self.assertEqual(record["declared"], ["items[]"])
+        self.assertIn("dimensions={items[]: 77}", instances._show(instances._levels({"dimensions": {"items[]": 77}})))
+
+
+class WitnessRecheckTest(Base):
+    def check(self, *readings_):
+        ctx = self.ctx()
+        out = self.tmp / "w"
+        witness = self.tmp / "witness.json"
+        witness.write_text(json.dumps({"objective_value": 5.0, "chosen": [0]}))
+        found = iter(readings_)
+        with mock.patch.object(instances, "timed_check", side_effect=lambda *a, **k: next(found)) as timed:
+            result = instances._check_witness(self.problem, ctx, Path(self.problem.public[0].path), witness, out, "c",
+                                              None, (120.0, 4096.0))
+        return result, timed
+
+    def test_a_cheap_check_runs_once(self):
+        (expected, why, cost), timed = self.check(reading())
+        self.assertEqual(timed.call_count, 1)
+        self.assertTrue(expected["feasible"])
+        self.assertNotIn("rechecked", cost)
+        self.assertEqual(timed.call_args.kwargs["memory_mb"], 4097.0)  # the check is bounded by the allowance
+
+    def test_an_expensive_check_is_confirmed_and_the_higher_reading_counts(self):
+        (expected, why, cost), timed = self.check(reading(seconds=70.0, peak=900.0), reading(seconds=50.0, peak=2600.0))
+        self.assertEqual(timed.call_count, 2)
+        self.assertEqual((expected["checker_seconds"], expected["checker_mb"]), (70.0, 2600.0))
+        self.assertEqual(len(cost["rechecked"]), 2)
+
+    def test_an_unmeasured_check_is_rechecked_and_stays_unknown(self):
+        (expected, why, cost), timed = self.check(reading(peak=None), reading(peak=None))
+        self.assertEqual(timed.call_count, 2)
+        self.assertTrue(expected["feasible"])
+        self.assertIsNone(expected["checker_mb"])  # unknown, never 0
+        self.assertEqual(cost["memory"], "unknown")
+
+    def test_differing_verdicts_make_a_defective_test(self):
+        (expected, why, cost), _ = self.check(reading(seconds=80.0), reading(status="infeasible", seconds=80.0))
+        self.assertIsNone(expected)
+        self.assertEqual(cost["unstable"], "ok then infeasible")
+
+    def test_a_recheck_past_the_allowance_drops_the_case(self):
+        (expected, why, cost), _ = self.check(reading(seconds=100.0), reading(seconds=125.0))
+        self.assertIsNone(expected)
+        self.assertTrue(cost["too_costly"])
+
+    def test_generation_drops_an_unstable_witness_with_its_diagnostics(self):
+        ctx = self.ctx()
+        found = iter([reading(seconds=80.0, objective=None), reading(status="infeasible", seconds=80.0)])
+        with mock.patch.object(instances, "timed_check", side_effect=lambda *a, **k: next(found)):
+            cases, problems_ = instances.generate(self.problem, KNOB_GEN, ctx, kind=TRAIN, out_dir=self.tmp / "u",
+                                                  seed=4, knobs=[{"size": 0.0}])
+        self.assertEqual(cases, [])
+        self.assertTrue(any("defective test" in p for p in problems_))
+        dropped = instances.rejections(self.tmp / "u")[f"{TRAIN}-k0-4"]
+        self.assertIn("different verdicts", dropped["reason"])
+        self.assertEqual(len(dropped["rechecked"]), 2)
+        self.assertEqual(dropped["dims"], {"items[]": 60})
+
+    def test_the_rule_flags_expensive_and_unknown_costs_only(self):
+        allowance = (120.0, 4096.0)
+        self.assertFalse(instances.expensive({"checker_seconds": 0.04, "checker_mb": 19.4}, allowance))
+        self.assertTrue(instances.expensive({"checker_seconds": 61.0, "checker_mb": 19.4}, allowance))
+        self.assertTrue(instances.expensive({"checker_seconds": 1.0, "checker_mb": 2100.0}, allowance))
+        self.assertTrue(instances.expensive({"checker_seconds": 1.0, "checker_mb": None}, allowance))
+
+    @unittest.skipUnless(NAGY_RECORD.is_file(), "the live Nagy suite records are not available")
+    def test_the_previously_observed_high_memory_nagy_witness_is_rechecked(self):
+        record = json.loads(NAGY_RECORD.read_text())["hard-k0-90096621"]
+        self.assertGreater(record["checker_mb"], 2500)  # 2,850 MB of the checker's 4,096 MB on one witness
+        self.assertTrue(instances.expensive(record, instances.checker_allowance(self.ctx())))
 
 
 class FeasibilityUnknownTest(Base):

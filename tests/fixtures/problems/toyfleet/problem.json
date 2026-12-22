@@ -1,0 +1,10 @@
+{
+ "slug": "toyfleet",
+ "name": "Toy shuttle dispatch (test fixture: a demand matrix and a route list)",
+ "objective": "minimize",
+ "description": "Every passenger of every demand record must board one trip that stops at their destination. A trip uses one route and boards at most `capacity` passengers in total. Minimize the total cost of the trips.",
+ "instance_schema": "{\"capacity\": \"<int> passengers one trip can board\", \"demand\": [{\"time\": \"<int> release minute of a record\", \"counts\": [\"<int> passengers per destination (one entry per destination)\"]}], \"routes\": [{\"stops\": [\"<int> destination served\"], \"cost\": \"<int> cost of one trip on the route\"}]}",
+ "solution_schema": "{\"objective_value\": \"<float> total cost of the trips\", \"trips\": [{\"route\": \"<int> route index\", \"board\": [\"<int> passengers boarded per stop of the route\"]}]}",
+ "solution_json_schema": "{\"type\": \"object\", \"required\": [\"objective_value\", \"trips\"]}",
+ "checker": "checker/feasibility_check.py"
+}

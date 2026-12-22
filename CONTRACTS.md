@@ -221,15 +221,43 @@ the solver sees it. Solvers keep calling `separate(instance, point, r)` unchange
   `gate` witnessed TRAIN cases with every optional feature active run after the first public case at every A2
   build and repair. A feasibility failure there is A2's own defect with a witness (the case), repaired like a
   crash within `[budget] repairs`; the same cases run at C1 and C2.
-- **Scale ladder** (reviewer item P1-b; `a6.scale_targets`, `a6.scale_cases`, `_Run.scale_train`, `[data] scale`,
-  `scale_regression`, `scale_gate`): in the same baseline step, before A2's first build, A6's saved training generator
-  (no model call) adds TRAIN cases `scale-k<i>-<seed>` at representative sizes: the `medium` and `large` tiers of its
-  size axis (levels 0.5 and 1; level 1 is its SIZE_MAX, the statement's largest realistic instance) and the sizes of
-  the registry's regression cases of the key (`regression` tier: an explicit `"multiple"` of the largest public
-  instance in the knob levels, the largest and the median, by compact JSON bytes; only sizes are read, never content).
-  They are TRAIN of A6's lineage (recorded with their `tier` in `cases/train/records.json` and state.json `scale`,
-  checked disjoint, registered in the suite store), so validation and final suites stay independent. The largest
-  witnessed one joins the gate (`scale_gate`, default 1), and A2's gate prompt lists every gate case's size.
+- **Scale ladder** (reviewer item P1-b, plan task 3; `a6.scale_targets`, `a6.scale_cases`, `_Run.scale_train`,
+  `[data] scale`, `scale_regression`, `scale_gate`, `scale_draws`, `scale_minutes`, `scale_revise`, `scale_tolerance`,
+  `scale_extreme`): in the same baseline step, before A2's first build, A6's saved training generator adds TRAIN cases
+  `scale-k<i>-<seed>` matching the STRUCTURE of failures: the `medium` and `large` tiers of its size axis (levels 0.5
+  and 1; level 1 is its SIZE_MAX, the statement's largest realistic instance), an optional `extreme` level beyond it,
+  and `near-failure` tiers (legacy records: `regression`) whose targets are the DIMENSIONS of the registry's
+  regression cases of the key (`instances.shape`: the length of every top-level collection and the common length of
+  every uniform nested one, by path, e.g. `routes[]`, `arrivals[].counts[]`; restricted to the public paths and to the
+  independent ones A6's analysis names; the most distant from the public instances and the median). Bytes and the byte
+  ratio are recorded as diagnostics only and NEVER become a size multiplier. Each near-failure tier is planned from
+  bounded probes of the generator (multiples 1, 2, 4, ...; no probe predicted, with an allowance for accelerating
+  growth, past `a6.PROBE_BYTES`, a quarter of the answer limit or `PROBE_SECONDS`): its growth per dimension
+  (`a6.growth`, local log-log exponents, flagged nonlinear or accelerating) gives the multiple that best matches the
+  shape (`a6.plan_shape`); the draw asks for `knobs["dimensions"]` when the generator declares those paths in
+  `DIMENSIONS`, and is redrawn with adjusted dimensions and new seeds within `scale_draws` and `scale_minutes` until
+  every dimension is within `scale_tolerance` (`a6.shape_status`). A shape the size knob cannot reach is labelled
+  MISSING without drawing the overshoot, and a missing tier gets one NEW DRAW from a generator A6 revises to honour
+  `knobs["dimensions"]` (role `a6:scale`, `scale_revise` calls; it sees its generator, the probe table and the target
+  dimensions, never a failure's content), written with its own `generator.py` under `cases/scale/` (its own TRAIN
+  lineage). A small survivor never satisfies its tier: the closest valid draw is kept labelled `undersized`, an
+  overshooting one `extreme`, and the tier stays a gap. Only dimensions are read from the regression cases. The cases
+  are TRAIN of A6's lineage (records carry `tier`, `status`, `target`, `dims` and the generator version in
+  `cases/train/records.json` or `cases/scale/records.json`; `cases/scale/tiers.json` and state.json `scale` hold per
+  tier the target and achieved dimensions, seed, generator version, status, rejection reasons, probes, growth, ranges
+  and gaps; checked disjoint, registered in the suite store), so validation and final suites stay independent. The
+  gate takes `scale_gate` (default 1) witnessed scale cases by structure: an achieved near-failure shape first, then
+  large, extreme and medium, closest to its target (`_Run.choose_gate`); A2's gate prompt lists every gate case's size.
+- **Generation diagnostics and resources** (plan task 3; `fora.instances`, `fora.engine`): every generated case
+  records its dimensions, instance and witness bytes, the generator version (store prefix and full SHA-256) and the
+  generator's own memory; a dropped draw keeps its reason, seed, knobs, dimensions, bytes, witness bytes and digest and
+  checker cost in `rejected/records.json` (`instances.rejections`). The generator, the solver and the checker are
+  monitored separately: the checker runs under `fora/infra_checkrun.py` with its own limit (`engine.CHECKER_MEMORY_MB`)
+  and reports `RunResult.checker_seconds`/`checker_mb`; a checker stopped for memory gives no verdict (CHECKER_ERROR, a
+  defective test, never the solver's failure). A reading that could not be taken is unknown (`None`; a cap `ps` could
+  not watch is `monitored: False`), never 0. A witness check is stopped at its allowance, and one above
+  `instances.RECHECK_SHARE` of it or of unknown memory runs twice: the higher reading counts and differing verdicts drop
+  the case as a defective test.
 - **Blocking regression cases** (`[data.adversary] block`, default `"feasibility"`): an A6 defeat with a
   planted witness whose failure is a feasibility failure becomes a regression case. A candidate with a
   feasibility failure on any known-feasible regression case (A6 defeats, A5's reproduced witnesses with an
@@ -428,7 +456,7 @@ failure keeps the eligible incumbent.
 |---|---|---|---|
 | `public` | portal | everyone, via the evaluator | 0% |
 | `tiny` | A5 (with `expected`) | A5 designs; results shared as regression evidence | 0% |
-| `train` | A6 (`fora.agents.a6_adversary`, role `a6`): its train set, optional holdout, the scale ladder (`scale-*`, P1-b), kept adversarial defeats and their twins (repair tests) | A3 and A4 searches; A2's feasibility gate | 0% |
+| `train` | A6 (`fora.agents.a6_adversary`, role `a6`; `a6:scale` for a revised scale generator): its train set, optional holdout, the scale ladder (`scale-*`, P1-b and plan task 3, incl. `scale-r1-*` from the revised generator in `cases/scale/`), kept adversarial defeats and their twins (repair tests) | A3 and A4 searches; A2's feasibility gate | 0% |
 | `validation` | A5's ordinary generator (role `a5:validation`, "sample, then construct"), frozen in the suite store | coordinator and A5 only (the comparison), never the searches or an author | 70% |
 | `adversarial_validation` | A5's adversarial generator (role `a5:adversarial`, "several planted solutions and decoys"), frozen in the suite store | coordinator and A5 only | 30% |
 | `stress` | A5's private generator: the C2 set, and a fresh final suite per C5 (suite kind `final`) | A5 and the coordinator's gates only; never prompts, never shared memory | 0% |
