@@ -319,7 +319,7 @@ class Dispatch(unittest.TestCase):
         with flat_estimate(30.0):  # no control: 30 s x 2 nominees; with a 1 s window over a 0.6 s minimum
             summary, budget, launched, finalized = self.run_all(
                 "paired.compute_minutes=1.0167", "paired.final_minutes=0", "paired.dev_min_minutes=0.01",
-                "fallback.reserve_minutes=0", phase_s=1.5)
+                "paired.search_min_minutes=0", "fallback.reserve_minutes=0", phase_s=1.5)  # no protected window floor
         self.assertIsNone(budget["hold"])
         self.assertEqual(sorted((e["track"], e["phase"]) for e in launched), sorted((n, "baseline") for n in NAMES))
         exits = summary["problems"][0]["exit"]
@@ -331,7 +331,8 @@ class FinalizeFollowsThePlan(unittest.TestCase):
     deferred, never run, and carried forward in the registry (with spare time: AdmissionAtFinalize)."""
 
     def test_without_spare_time_only_the_planned_batch_runs_and_the_rest_is_carried_forward(self):
-        h = Paired(self)
+        # small protected windows (fora.track_lines): both lines of each track nominate, as the plan assumes
+        h = Paired(self, sets=["paired.search_min_minutes=1", "data.adversary.minutes=1"])
         old = [h.seed_incumbent(f"old{i}") for i in range(3)]  # each published, then superseded: three eligible
         h.seed_incumbent("inc")
         patches = finalize_with(h, 450.0)  # 100 s per contender: the four planned ones fit, a fifth does not
@@ -767,7 +768,8 @@ class AdmissionAtFinalize(unittest.TestCase):
         self.assertEqual((stored["deferred"], sorted(stored["compared"])), ([], sorted(old)))
 
     def test_admissions_stop_at_the_first_version_that_does_not_fit(self):
-        h = Paired(self)
+        # small protected windows (fora.track_lines): both lines of each track nominate, as the plan assumes
+        h = Paired(self, sets=["paired.search_min_minutes=1", "data.adversary.minutes=1"])
         [h.seed_incumbent(f"old{i}") for i in range(3)]
         h.seed_incumbent("inc")
         patches = finalize_with(h, 550.0)  # 100 s per contender: four planned + one admitted = 500 s; six do not fit

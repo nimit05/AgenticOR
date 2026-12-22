@@ -87,7 +87,7 @@ import sys
 import time
 from pathlib import Path
 
-from fora import config, engine, failures, registry, selection, suites
+from fora import config, engine, failures, registry, selection, suites, track_lines
 from fora import release as releases
 from fora.types import (ADV_VALIDATION, PASS, PUBLIC, REGRESSION, STRESS, TINY, VALIDATION, Budget, Candidate, Case,
                         Context, Kit)
@@ -937,7 +937,10 @@ def declare_budget(settings, problem, pin: dict, run_dir: Path, *, started: floa
     historical = rotation_order(rotation, historical)
     start = starting_points(settings, pin, view.get("suspended"))
     fallback_s = 0.0 if start["control"] else 60.0 * float(selection.section(settings, "fallback").get("reserve_minutes", 10))
-    dev_min_s = 60.0 * float(cfg.get("dev_min_minutes", DEV_MIN_MINUTES))
+    # the development minimum is never below the protected A3/A4 windows of the starting points (fora.track_lines:
+    # [paired] search_min_minutes x lines), so a plan that fits always leaves every line its guaranteed search window
+    dev_min_s = max(60.0 * float(cfg.get("dev_min_minutes", DEV_MIN_MINUTES)),
+                    track_lines.protected_minimum_s(cfg, start["lines"]))
     try:  # the problem's measured finalize steps (CALIBRATION_RULE); read-only
         calibration = calibrate(settings, problem, run_dir, key=key)
     except Exception as error:  # noqa: BLE001 - unreadable records: the pessimistic model, said so

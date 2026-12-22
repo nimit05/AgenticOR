@@ -49,8 +49,8 @@ THE RULE (declared in fora.toml [paired], in state "paired" "schedule" and in ev
    log says "schedule: line window", "schedule: fresh build bounded" and, when a search cannot start, why.
 
 Planner hook: protected_minimum_s(cfg, lines) is the least development window a track needs for the protected search
-windows of its starting points; fora.paired's budget planner (owned elsewhere) should keep [paired] dev_min_minutes at
-least this large (plus the lines' references and nomination reserves). Nothing in fora.paired calls it yet.
+windows of its starting points; fora.paired's budget planner keeps the development minimum at
+least this large (declare_budget: the larger of it and [paired] dev_min_minutes).
 """
 
 from __future__ import annotations
@@ -197,7 +197,7 @@ def protected_minimum_s(cfg: dict | None, lines) -> float:
     """PLANNER HOOK (fora.paired.plan_budget / declare_budget, owned elsewhere): the protected search windows of a
     track's starting points, [paired] search_min_minutes x the number of lines. A track window below this sum plus
     the lines' references and nomination reserves cannot give every line its protected window; the planner should
-    keep [paired] dev_min_minutes at least this large. Not called by fora.paired yet."""
+    keep [paired] dev_min_minutes at least this large: fora.paired.declare_budget takes the larger of the two."""
     return params(cfg)["search_min_s"] * len(list(lines))
 
 
