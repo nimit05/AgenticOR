@@ -4,6 +4,7 @@ Owner: A1A2 agent."""
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from fora import failures, feasibility
@@ -356,9 +357,41 @@ def repair_messages(problem: Problem, formulation: Formulation, method: Method, 
 FAILING_CASES = 4  # failing cases shown with their structure in a feasibility-repair prompt
 
 
+ATTEMPTS_SHOWN = 6  # earlier repairs of the line shown in a feasibility-repair prompt
+
+
+def _requirement_ids(formulation: Formulation, message: str) -> list[str]:
+    """The constraint requirements a checker message names: its id, or two or more of its distinctive words."""
+    words = {w for w in re.findall(r"[a-z]{4,}", (message or "").lower())}
+    out = []
+    for req in formulation.requirements:
+        if req.kind != "constraint":
+            continue
+        own = {w for w in re.findall(r"[a-z]{4,}", (req.text or "").lower())}
+        if re.search(rf"\b{re.escape(req.id)}\b", message or "") or len(words & own) >= 2:
+            out.append(req.id)
+    return out
+
+
+def attempts_text(attempts: list[dict]) -> str:
+    """The line's earlier repairs (plan task 4): per attempt, kept or not and why, what it fixed, broke and left
+    unmeasured, and its failing runs (compact failure details). Visible cases only (the coordinator's records)."""
+    lines = []
+    for row in list(attempts)[-ATTEMPTS_SHOWN:]:
+        head = (f"- attempt {row.get('attempt')} ({row.get('candidate') or 'no runnable candidate'}): "
+                + ("KEPT" if row.get("kept") else "not kept") + f": {clip(str(row.get('why') or ''), 200)}")
+        for key, label in (("fixed", "fixed"), ("broke", "broke"), ("unknown", "unmeasured")):
+            if row.get(key):
+                head += f"; {label} {', '.join(map(str, row[key][:6]))}"
+        lines.append(head)
+        lines += [f"    {clip(d, 300)}" for d in (row.get("details") or [])[:2]]
+    return "\n".join(lines)
+
+
 def feasibility_messages(problem: Problem, formulation: Formulation, method: Method, candidate: Candidate,
                          report: Report | None, failing: list[Case], stats: list[str], literature: str = "",
-                         gate=(), history: str = "", seed: str = "") -> list[dict]:
+                         gate=(), history: str = "", seed: str = "", attempts=(), attribution: dict | None = None
+                         ) -> list[dict]:
     """The feasibility-repair line (reviewer item P1-a): the strongest available solver (`seed` says where it came
     from) and the known-feasible cases it fails (blocking regression cases first, then any public, tiny or gate case it
     fails), each with its size and structure, the run's outcome and the published checker's message; the visible test
@@ -383,7 +416,11 @@ def feasibility_messages(problem: Problem, formulation: Formulation, method: Met
             klass = feasibility.classify(r, case, direction=problem.direction).get("class")
             head += (f"\nOutcome: {feasibility.describe(klass)} (status {r.status}, ran {r.seconds:.1f} s"
                      + (f", peak {r.peak_mb:.0f} MB" if isinstance(r.peak_mb, (int, float)) else "") + ")"
-                     + (f"\nChecker: {clip(r.message, 400)}" if r.message and r.status != "ok" else ""))
+                     + (f"\nChecker: {clip(r.message, 400)}" if r.message and r.status != "ok" else "")
+                     + f"\nRun: {failures.compact(failures.detail(r, case))}")
+            ids = _requirement_ids(formulation, r.message)
+            if ids:
+                head += f"\nConstraint requirements its checker message names: {', '.join(ids)}"
         try:
             head += "\nStructure:\n" + clip(problems.instance_stats(case.path), 1200)
         except (OSError, ValueError):
@@ -393,6 +430,14 @@ def feasibility_messages(problem: Problem, formulation: Formulation, method: Met
         lines.append(f"(and {len(failing) - FAILING_CASES} more failing case(s): "
                      + ", ".join(c.name for c in failing[FAILING_CASES:FAILING_CASES + 8]) + ")")
     parts.append("## Known-feasible cases this solver fails\n" + "\n\n".join(lines))
+    parts.append(f"## Constraint requirements to validate before an answer is kept\n{_constraint_ids(formulation)}")
+    if attribution and attribution.get("component"):
+        parts.append(f"## Where the failures come from (ablation)\nThe {attribution['component']}: "
+                     f"{clip(str(attribution.get('evidence') or ''), 400)}")
+    earlier = attempts_text(list(attempts))
+    if earlier:
+        parts.append("## Earlier repairs in this line (each was measured on every line case; a repair that breaks a "
+                     "passing public or tiny case, or leaves a case unmeasured, is never kept)\n" + earlier)
     evidence = report_text(report)
     if evidence:
         parts.append("## Test results of the current solver\n" + evidence)
@@ -404,8 +449,13 @@ def feasibility_messages(problem: Problem, formulation: Formulation, method: Met
                  "any public or tiny case it answers now. Keep the method, the input handling, the output format and "
                  "everything that works; change what these instances need at their size: a construction and repair "
                  "that reach a complete feasible answer first (contract point 4a), the time split that leaves it "
-                 "enough of the limit, and a last line that never returns an incomplete or unvalidated answer. Do not "
-                 "spend this reply on solution quality.\n\n" + REPLY)
+                 "enough of the limit, and a last line that never returns an incomplete or unvalidated answer. Set the "
+                 "recovery time aside BEFORE any optimization and scale it with the input. Validate every original "
+                 "constraint and recompute the objective from the decisions before an answer becomes the kept one. "
+                 "Never return an empty answer (no decisions) as a silent sentinel on an instance with demand: the "
+                 "framework counts it as a failure even when a checker accepts it; with no feasible answer found, "
+                 "return the best attempt, which is recorded as a failed attempt (a fallback designation never turns "
+                 "it into a passing case). Do not spend this reply on solution quality.\n\n" + REPLY)
     return [{"role": "system", "content": SYSTEM}, {"role": "user", "content": "\n\n".join(p for p in parts if p)}]
 
 

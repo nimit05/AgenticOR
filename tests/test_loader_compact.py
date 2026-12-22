@@ -26,11 +26,11 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from fora import config, coordinator, engine, registry
+from fora import config, coordinator, engine, registry, wrappers
 from fora import release as releases
 from fora.agents import a5_checker as a5
 from fora.types import PASS, REGRESSION, TOO_LARGE, Candidate, Case
-from tests.support import FIXTURES, algo_python, toy_problem
+from tests.support import FIXTURES, ROOT, algo_python, toy_problem
 from tests.test_coord_flow import formulation
 from tests.test_dispositions import tree
 from tests.test_paired import ASTRA, OPUS, Paired, tagged
@@ -136,6 +136,135 @@ class CompactLoaderTests(unittest.TestCase):
             self.assertIn("solution = solve(instance, int(args.time_limit), seed=7)", text)
             code, data = run_composed(self, text)
             self.assertEqual((code, json.loads(data)["objective_value"]), (0, 7))
+
+
+# Plan task 2: the earlier pipeline's composition (fora.wrappers "legacy-generate-cuts-1"): its generate_cuts hook, the
+# body (no trailing newline, as the archived files have it) and the starter toolkit's DATA_LOADER. The body calls the
+# hook, so a recovered source must keep it.
+LEGACY_BODY = '''import time
+
+
+def solve(instance, time_limit_s):
+    cuts = generate_cuts(instance)
+    chosen = [0, 2] if not cuts else []
+    return {"objective_value": 1.5, "chosen": chosen, "cuts": len(cuts)}'''
+LEGACY_MODULE = ("\n\n\n# EVOLVE-BLOCK-START\ndef generate_cuts(instance):\n    return [(\"x\", 1)]\n"
+                 "# EVOLVE-BLOCK-END")  # a later cut module overriding the default hook, as three archives carry one
+# The ten archived solvers of the live registry composed by the earlier pipeline (the only legacy-format bytes in the
+# registry, the saved runs and the submissions at review time, 22 December 2026): problem -> full SHA-256.
+LIVE_REGISTRY = ROOT.parent / "registry"
+TEN_LEGACY = {
+    "2791bcb348dff2247fb3180ac2f2c64aa532bdc8f7eec35540e3c26c4bba37fa": "barnhart2000",
+    "a16959bcc040267510bf93ed07e6c6cbf142d96dd165d0fc96e595685e9b8ee9": "bodur2017",
+    "f73c83f44ad5fcc619e18f51bb5fa5d7fd22eb17c23492902e996f984a89a348": "cordeau2006",
+    "5908e76f0e8b6e1b7339a39a444a6c17b1fc813b1a215af501d9f3d5c1ff2002": "fischetti1998",
+    "962ee86d5a775b8bbdd4b293a2fcf8380359e52b06e9d6de03d209cfff535487": "hoffman1993",
+    "b92a9c46c45609302b5599f3e6ce79189f31169e2bb62fb9bdbe10759e21f24a": "hoffman1993",
+    "25ffde5aab9b7d91ffa82b335d0fd558dcef5aa9333a1bfa1db1c2439a532155": "nagy2015",
+    "013e294bbeb17aa1a9a1fbd170235f5702fbfe56b37be1e5282d994dd94c1587": "stocksim2026",
+    "f3246e824cc76e873535835c51711829461042a1ee7837f66d6b6ee5d38a0b01": "stocksim2026",
+    "b4987960c8bdee896e40be919b0e3a7ccabd71da1f64b4c9cc7c5d8bcdcdae2b": "wang2019_lmts",
+}
+
+
+def legacy(body: str = LEGACY_BODY) -> str:
+    return wrappers.LEGACY_CUT_HOOK + body + wrappers.STARTER_DATA_LOADER
+
+
+class LegacyWrapperTests(unittest.TestCase):
+    """fora.wrappers: the versioned table of known wrapper formats, exact recomposition, refusals."""
+
+    def test_the_table_is_versioned_and_its_fixed_texts_are_frozen(self):
+        from frontieror.tools import DATA_LOADER  # the starter toolkit's loader: recognition reads it frozen
+
+        self.assertEqual(wrappers.STARTER_DATA_LOADER, DATA_LOADER)
+        table = wrappers.table()
+        self.assertEqual(table["version"], 1)
+        self.assertEqual([f["name"] for f in table["formats"]],
+                         ["fora-compact-1", "fora-legacy-2", "fora-legacy-1", "legacy-generate-cuts-1"])
+        digests = {f["name"]: f["digest"] for f in table["formats"]}
+        self.assertEqual(sha(wrappers.LEGACY_CUT_HOOK + "\0" + wrappers.STARTER_DATA_LOADER),
+                         digests["legacy-generate-cuts-1"])
+        self.assertEqual(len(set(digests.values())), 4)
+        self.assertEqual(wrappers.BY_NAME["legacy-generate-cuts-1"].hooks, ("generate_cuts",))
+
+    def test_a_legacy_file_is_recognized_and_recomposes_to_the_exact_bytes(self):
+        for body in (LEGACY_BODY, LEGACY_BODY + LEGACY_MODULE):
+            text = legacy(body)
+            found = wrappers.recognize(text.encode(), sha256=sha(text))
+            self.assertEqual((found["outcome"], found["format"], found["loader"]),
+                             ("recognized", "legacy-generate-cuts-1", None), found["why"])
+            self.assertEqual(found["body"], body)
+            self.assertEqual(found["recomposed_sha256"], sha(text))
+            self.assertEqual(wrappers.compose(found["format"], found["body"]), text)
+            # the editable source keeps the legacy hook (the body calls it); fora composes it under its own harness
+            self.assertEqual(found["source"], wrappers.LEGACY_CUT_HOOK + body)
+            self.assertEqual(coordinator.recovered_body(text), found["source"])
+            code, original = run_composed(self, text)
+            code2, recomposed = run_composed(self, engine.compose(found["source"]))
+            self.assertEqual((code, code2), (0, 0))
+            self.assertEqual(json.loads(recomposed), json.loads(original))  # the same answer, written compactly
+            self.assertEqual(json.loads(original)["cuts"], 1 if LEGACY_MODULE in body else 0)
+        for name in engine.LOADERS:  # fora's own formats through the same table
+            found = wrappers.recognize(engine.compose(BODY, loader=name))
+            self.assertEqual((found["format"], found["source"]), (f"fora-{engine.loader_version(name)}", BODY.rstrip()))
+
+    def test_a_changed_byte_a_wrong_hash_double_wrapping_and_ambiguity_are_refused(self):
+        text = legacy()
+        recorded = sha(text)
+        changed = text.replace("[0, 2]", "[0, 3]")
+        self.assertEqual(wrappers.recognize(changed, sha256=recorded)["outcome"], "mismatch")  # a changed byte
+        self.assertIsNone(wrappers.source_of(changed, sha256=recorded))
+        self.assertEqual(wrappers.recognize(text, sha256="0" * 64)["outcome"], "mismatch")
+        self.assertEqual(wrappers.recognize(text[:-2] + "\n")["outcome"], "unknown")  # a footer one byte off
+        self.assertEqual(wrappers.recognize(engine.DEFAULT_HOOKS + LEGACY_BODY + wrappers.STARTER_DATA_LOADER)["outcome"],
+                         "unknown")  # one format's header with another's footer
+        self.assertEqual(wrappers.recognize(legacy(text))["outcome"], "double-wrapped")
+        self.assertEqual(wrappers.recognize(legacy(wrappers.LEGACY_CUT_HOOK + LEGACY_BODY))["outcome"], "double-wrapped")
+        nested = engine.DEFAULT_HOOKS + text + "\n" + engine.LOADER  # fora's harness around a whole legacy file
+        self.assertEqual(wrappers.recognize(nested)["outcome"], "double-wrapped")
+        self.assertIsNone(coordinator.recovered_body(nested))
+        self.assertEqual(wrappers.recognize(legacy("\n  "))["outcome"], "empty")
+        twin = wrappers.Wrapper(name="twin", header=wrappers.LEGACY_CUT_HOOK, footer=wrappers.STARTER_DATA_LOADER,
+                                hooks=("generate_cuts",), origin="test")
+        with mock.patch.object(wrappers, "FORMATS", (*wrappers.FORMATS, twin)):
+            found = wrappers.recognize(text)
+        self.assertEqual((found["outcome"], found["matches"]), ("ambiguous", ["legacy-generate-cuts-1", "twin"]))
+        self.assertEqual(wrappers.recognize(b"\xff\xfe")["outcome"], "unreadable")
+
+    def test_a_too_large_legacy_record_is_reported_never_recomposed_by_the_loader_step(self):
+        r = Registry(self)
+        text = legacy()
+        registry.import_candidate(r.settings, r.key, text.encode(), provenance={"source": "an old submission"})
+        r.fail(sha(text), r.case("legacy"), TOO_LARGE)
+        rows = {row["sha256"]: row for row in registry.requalify_loader(r.settings, r.key)}
+        row = rows[sha(text)]
+        self.assertEqual((row["outcome"], row["source"]), ("not recoverable", "recovered body"))
+        self.assertIn("legacy-generate-cuts-1", row["why"])
+        self.assertIn(sha(text), registry.view(r.settings, r.key)["suspended"])  # untouched
+
+
+@unittest.skipUnless(all((LIVE_REGISTRY / slug).is_dir() for slug in set(TEN_LEGACY.values())),
+                     "the live registry snapshot is not beside this worktree")
+class LiveLegacyHashesTests(unittest.TestCase):
+    """Read only: every legacy-format record of the live registry is one of the ten, and each reproduces exactly."""
+
+    def test_the_ten_legacy_hashes_reproduce_exactly(self):
+        found = {}
+        for path in sorted(LIVE_REGISTRY.glob("*/*/records/*/solve.py")):
+            data = path.read_bytes()
+            rec = wrappers.recognize(data, sha256=path.parent.name)
+            self.assertEqual(rec["outcome"], "recognized", f"{path}: {rec['why']}")
+            if rec["format"] == "legacy-generate-cuts-1":
+                found[path.parent.name] = path.parts[-5]
+                self.assertEqual(wrappers.compose(rec["format"], rec["body"]).encode(), data)
+                self.assertEqual(hashlib.sha256(wrappers.compose(rec["format"], rec["body"]).encode()).hexdigest(),
+                                 path.parent.name)
+                self.assertEqual(coordinator.recovered_body(data.decode()), rec["source"])
+                changed = bytearray(data)
+                changed[len(wrappers.LEGACY_CUT_HOOK) + 10] ^= 1  # one byte of the body
+                self.assertEqual(wrappers.recognize(bytes(changed), sha256=path.parent.name)["outcome"], "mismatch")
+        self.assertEqual(found, TEN_LEGACY)
 
 
 class Registry:

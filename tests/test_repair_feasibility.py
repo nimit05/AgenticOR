@@ -251,6 +251,9 @@ class RepairLoopTest(unittest.TestCase):
         self.assertTrue(any("failure-driven repair unresolved" in u for u in state["unresolved"]))
         attempts = state["repairs"][0]["attempts"]
         self.assertGreaterEqual(len(attempts), 2)  # routed repeatedly until the same-failure limit / method switch
+        # plan task 4: the attempt a method switch leaves behind is recorded too, never lost with the switch
+        self.assertIn(["method switch"], [a["owners"] for a in attempts])
+        self.assertTrue(all(a["failing"] for a in attempts if a["owners"] == ["method switch"]))
 
     def test_quality_only_defeat_stays_non_blocking_evidence(self):
         h = self.setup(defeat="gap")

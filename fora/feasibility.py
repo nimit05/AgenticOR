@@ -5,7 +5,10 @@ A run's FAILURE CLASS refines the engine status with what the answer contains:
   empty        the solver answered, but its decisions are empty (every decision field empty, null, zero or
                false) or near-empty (fewer than NEAR_EMPTY of the decision entries of a known feasible
                solution of the same instance), and either the published checker rejected the answer or the
-               instance is known feasible and the answer scores below 1 - gap against that solution. This is
+               instance is known feasible and the answer scores below 1 - gap against that solution; or
+               (plan task 4) the decisions are EMPTY on a known-feasible case whose witness decides at least
+               one entry (positive demand), whatever a checker or a claimed objective says: a silent empty
+               sentinel (a minimization answer of objective 0 would otherwise score 2). This is
                the signature of a construction that failed and gave up; it is reported apart from
                "infeasible" because the fix is a feasibility-first construction, not a model correction.
   infeasible   the published checker rejects a non-empty answer
@@ -117,7 +120,9 @@ def classify(result, case=None, *, direction: str = "minimize", gap: float = DEF
         row["class"] = CHECKER_ERROR
     elif result.status == OK:
         poor = row["score"] is not None and row["score"] < 1 - gap
-        if (info["empty"] or info["near_empty"]) and poor:
+        if info["empty"] and witnessed and (info["reference"] or 0) >= 1:
+            row["class"] = EMPTY  # plan task 4: a silent empty sentinel where the witness decides something
+        elif (info["empty"] or info["near_empty"]) and poor:
             row["class"] = EMPTY
         elif poor:
             row["class"] = GAP

@@ -212,26 +212,38 @@ block = "feasibility"
 
 [repair]
 # Problems that keep failing (reviewer items P1-a, P1-c, P2; fora/coordinator.py, fora/lessons.py, fora/evidence.py).
-# Feasibility-repair line (P1-a). TRIGGER: the problem has no eligible incumbent (a paired track with a pinned
-# incumbent: never) and one known-feasible blocking regression case was failed by at least `defeated_by` DISTINCT
-# solver hashes (the registry's failed_by records, the fallback designation's unresolved failures, the failure history
-# of this and earlier runs). Checked before the first build of the baseline phase (the line is then the primary path
-# instead of fresh method cycling), when a method's same failure repeats on blocking cases (instead of its fresh
-# rebuild and the switch), and after each method. SEED: the strongest available solver, the registry's fallback
-# designation (inside a track only when its recorded authors are of the track's model family) or this run's best
-# candidate by the fallback criteria (public cases, blocking failures, Q). LINE: up to `attempts` A2 feasibility
-# repairs (role a2:feasibility) of the best so far, given the failing cases' sizes, outcomes, checker messages and the
-# failure history; a repair that breaks a public or tiny case is never kept; once every public, tiny, known-feasible
-# regression and gate case passes, the normal C2, freeze and release follow. At most `lines` lines per run.
+# Feasibility-repair line (P1-a). TRIGGER: the problem has no eligible incumbent (a paired track whose pinned
+# incumbent is CURRENTLY eligible: never; a pin suspended since launch no longer suppresses it, plan task 2) and one
+# known-feasible blocking regression case was failed by at least `defeated_by` DISTINCT solver hashes (the registry's
+# failed_by records, never the open sibling track's; the fallback designation's unresolved failures; the failure
+# history of this and earlier runs). Checked before the first build of the baseline phase (the line is then the
+# primary path instead of fresh method cycling), when a method's same failure repeats on blocking cases (instead of its
+# fresh rebuild and the switch), and after each method. SEED (plan task 2): the strongest COMPATIBLE solver among this
+# run's candidates and at most `seed_records` registry parents (the fallback designation, eligible records, then
+# failed and suspended versions and archives), each recoverable (its recorded candidate reproducing the exact bytes,
+# else a known wrapper format, fora.wrappers), inside a track only of the track's author family, measured as its exact
+# recorded bytes and ranked per input (public and tiny cases, distinct blockers, other failures, then quality); every
+# exclusion is recorded with its reason, and with none left method development goes on. LINE (plan task 4): up to `attempts` A2 feasibility
+# repairs (role a2:feasibility) of the best so far, given the failing cases' sizes, runs and checker messages, the
+# constraint ids, the line's earlier attempts, the ablation's attribution and the failure history. Each attempt is
+# compared PER INPUT: rows without a measurement (a checker error, a missing row, a host interruption) are measured
+# again up to `retries` times first and never count as progress (still unmeasured: the attempt is unresolved, routed to
+# the evaluator, the last measured parent stays); a repair that breaks a public or tiny case that passed is never kept;
+# otherwise fewer distinct confirmed blockers, then fewer remaining failures, win. Once every public, tiny,
+# known-feasible regression and gate case passes, the normal C2, freeze and release follow. At most `lines` per run.
 feasibility = true
 defeated_by = 2
 attempts = 4
 lines = 2
+seed_records = 4
+retries = 2
 # Failure history (P1-c): every candidate evaluated at C1, C2, the feasibility-repair line or a repair check adds an
 # entry (case, failure class, checker message, method, how it was made, what was tried) to <run>/failure-history.json;
 # a bounded summary goes into every A2 build, repair and construction prompt and into A1's formulation revisions, so a
 # method switch or a fresh build keeps what earlier attempts learned. A new run first copies the history of the
-# newest `history_runs` earlier runs of the same problem and registry key (never a sibling track of the same paired run).
+# newest `history_runs` earlier runs of the same problem and registry key (never a sibling track of the same paired run),
+# and at every phase start the registry's disclosed failed_by diagnostics of hashes without a history of their own
+# (archived and legacy solvers; plan task 2).
 history_runs = 6
 # Evidence reuse (P2; fora/evidence.py): a case result is reused only when the exact solver bytes, the input's bytes,
 # the time limit, the published checker's bytes and the interpreter are identical (keyed on hashes; never across

@@ -90,12 +90,13 @@ from dataclasses import replace
 from pathlib import Path
 
 from fora import (config, coverage, docker_gate, engine, evidence, evolve_store, fallback as fallbacks, feasibility,
-                  instances, lessons, plateau, registry, selection, suites, tracks)
+                  instances, lessons, lineage, plateau, registry, selection, suites, tracks)
 from fora import evidence as evidence_reuse  # the P2 evidence store, by a name no local `evidence` ranking dict shadows
 from fora import problem as problem_loader
 from fora import release as releases
 from fora import required as required_list
 from fora import track_lines
+from fora import wrappers
 from fora.agents import a1_formulation as a1
 from fora.agents import a2_programmer as a2
 from fora.agents import a3_evolution as a3
@@ -126,9 +127,10 @@ AUDIT_DEFAULT = "hold"  # [paired] audit: a confirmed defect in A5's tests holds
 # Feasibility-repair line (P1-a): feasibility turns it on; it starts when the problem has no eligible incumbent and one
 # known-feasible blocking regression case was failed by at least defeated_by DISTINCT solver hashes (the registry's
 # failed_by records, the fallback designation's unresolved failures, the failure history); attempts: A2 feasibility
-# repairs per line; lines: lines per run (each from a seed no earlier line used).
+# repairs per line; lines: lines per run (each from a seed no earlier line used); seed_records: registry parents
+# measured as seeds (plan task 2); retries: re-measurements of a line case without a measurement (plan task 4).
 REPAIR = {"history_runs": 6, "reuse_evidence": True, "reuse_reviews": True, "feasibility": True, "defeated_by": 2,
-          "attempts": 4, "lines": 2}
+          "attempts": 4, "lines": 2, "seed_records": 4, "retries": 2}
 HARDER = [{"size": 0.75, "density": 0.8, "tightness": 0.95, "hardness": 0.9, "features": "all"},
           {"size": 0.9, "density": 0.6, "tightness": 0.85, "hardness": 0.8, "features": "all"}]
 
@@ -337,7 +339,9 @@ class _Run:
         self._suite_store: suites.Store | None = None
         self.final_problem = ""  # why the last C5 final suite was rejected or is short (a hold reason)
         self.pin = self._load_pin()  # a paired run's pinned incumbent (fora.paired; {} otherwise)
-        self.exact: dict[str, str] = {}  # candidate id -> its exact released bytes (a historical version's C5)
+        self.exact: dict[str, str] = self._load_exact()  # candidate id -> its exact recorded bytes (a historical
+        # version's C5, a registry seed of the feasibility-repair line)
+        self.last_seed_search: dict = {}  # the line's last seed search: considered sources and every exclusion
         self.pinned_token: str | None = None  # publish only against this registry token (the comparison's token)
         self.release_token: str | None = None  # task 6: the token read before C5 ran anything (no comparison token)
         self.designation_seen: dict | None = None  # task 6: the registry view a fallback ranking started from
@@ -1076,14 +1080,29 @@ class _Run:
         if self.shared:
             settings = self.ctx.settings
             try:
+                found = self.designation_lineage(best, cand)
                 if registry.record(settings, self.key, best["sha256"]) is None:
                     info = {"candidate": best.get("candidate"), "origin": best.get("origin"),
                             "method": cand.method if cand else None, "parent": cand.parent if cand else None,
-                            "run": f"{self.p.slug}/{self.ctx.run_dir.name}", "phase": self.st.get("phase"),
+                            "run": self.run_key, "phase": self.st.get("phase"),
                             "why": f"fallback ({best['tier']}): {why}"}
+                    reviews = []
+                    if found.get("status") == "found":  # plan task 2: who made it, where, under which code
+                        authors = found["authors"]
+                        info |= {"run": found["source_run"], "track": found.get("track"), "phase": found.get("phase"),
+                                 "designated_in": self.run_key, "lineage": lineage.compact(found),
+                                 "provenance": lineage.provenance(found),
+                                 "authorship": registry._authorship(list(authors["models"]),
+                                                                    list(authors.get("sources") or []))}
+                        reviews = [Path(p) for p in found.get("review_files") or [] if Path(p).is_file()]
                     registry.save_record(settings, self.key, texts[best["name"]].encode(), info=info,
                                          evidence={"fallback.json": {"ranking": record["ranking"], "why": why}},
-                                         parent=self.parent_artifacts(cand) if cand else None, defects=best["unresolved"])
+                                         parent=self.parent_artifacts(cand) if cand else None, defects=best["unresolved"],
+                                         reviews=reviews)
+                else:  # an existing record: the lineage (and the authorship it establishes) as attachments
+                    lineage.attach(settings, self.key, best["sha256"], found, actor=self.actor)
+                if found.get("status") == "found":
+                    record["lineage"] = {k: found.get(k) for k in ("source_run", "track", "phase", "authors")}
                 seen = self.designation_seen or {}  # task 6: the token and designation serial the ranking saw
                 fallbacks.designate(settings, self.key, best, why=f"{why}: the best available solver (decision 3)"
                                     + (f"; {note}" if note else ""),
@@ -1110,6 +1129,17 @@ class _Run:
         self.remember("experiments", {"event": "fallback", "candidate": best.get("candidate"), "tier": best["tier"],
                                       "decision": "designated", "reason": why[:300]})
         return record
+
+    def designation_lineage(self, best: dict, cand: Candidate | None) -> dict:
+        """Plan task 2: the lineage of a designated solver (fora.lineage.lineage_of): the run folder that generated it
+        (a paired run's track, never the finalize or cross step that designates it), its phase and code revision, the
+        models that actually answered its author roles and its hash-bound reviews. {"status": "not found", ...} when no
+        run folder holds these exact bytes as that candidate (a registry record of an archive). Never raises."""
+        candidate = (cand.id if cand is not None else None) or best.get("candidate")
+        try:
+            return lineage.lineage_of(self.ctx.settings, self.p.slug, best["sha256"], candidate, hint=self.run_key)
+        except Exception as error:  # noqa: BLE001 - the designation itself must not fail on its lineage
+            return {"status": "not found", "why": f"lineage unreadable: {type(error).__name__}: {error}"}
 
     def parent_artifacts(self, cand: Candidate) -> dict:
         """The editable source of a released solver: its candidate record (solver body, A4 module, lineage) and
@@ -1344,8 +1374,10 @@ class _Run:
         """Run `cand` on `cases`; the report is saved as solutions/<id>/<label>.json. `reuse` (P2; C1, C2, the
         feasibility-repair line, repair checks): a case whose result for these exact bytes, input, time limit, checker
         and interpreter is already stored is not run again (fora.evidence); the saved report lists every reused row
-        and where it came from ("reused"). Never for C5, a comparison or a timing reference."""
-        source = engine.compose(cand.solver, cand.strengthening, seed=seed)
+        and where it came from ("reused"). Never for C5, a comparison or a timing reference. A candidate that stands
+        for exact recorded bytes (self.exact: a registry seed of the feasibility-repair line) runs those bytes."""
+        exact = self.exact.get(cand.id)
+        source = engine.seeded(exact, seed) if exact else engine.compose(cand.solver, cand.strengthening, seed=seed)
         keep = self.ctx.run_dir / "solutions" / cand.id / label
 
         def run(batch: list[Case]) -> Report:
@@ -1621,6 +1653,7 @@ class _Run:
         """Copy the failure history of the EARLIER runs of this problem and registry key into this run's history file
         (fora.lessons.import_earlier; once per run, at the first phase). A paired run's track excludes its paired run
         folder: the sibling track's history stays unread while the experiment runs. Never fatal."""
+        self.registry_history()
         try:
             if lessons.load(self.ctx.run_dir).get("earlier_from") is not None:
                 return
@@ -1637,6 +1670,48 @@ class _Run:
                            f"({len(read)} file(s)) carried into A1's revisions and A2's prompts")
         except Exception as error:  # noqa: BLE001 - the history is an aid
             self.ctx.log(f"history: {type(error).__name__}: {error}")
+
+    def registry_history(self) -> None:
+        """Plan task 2: the surviving DISCLOSED diagnostics of hashes without a failure history of their own (archived
+        and legacy solvers): one history entry per hash with a failed_by record on the registry's regression suite of
+        this key (the case, its input identity, the failure class of the captured detail or the case, the checker's
+        first line, else the recorded why), refreshed at every phase start (fora.lessons.set_registry: a restart never
+        duplicates them). A paired track never takes what its open sibling track recorded. Never fatal."""
+        try:
+            from fora import failures as details
+
+            settings = self.ctx.settings
+            paths = {c.name: c for c in registry.regression_suite(settings, self.key)["cases"]}
+            key_id = registry.key_id(self.key)
+            found: dict[str, dict] = {}
+            for row in registry.regression_rows(settings, self.key):
+                case = paths.get(row.get("name"))
+                digest_, size = self._input(case.path if case else None)
+                for failure in row.get("failed_by") or []:
+                    sha = failure.get("sha256")
+                    if not sha or self.sibling_record(failure.get("actor")):
+                        continue
+                    note = failure.get("detail") if isinstance(failure.get("detail"), dict) else {}
+                    checker = note.get("checker") if isinstance(note.get("checker"), dict) else {}
+                    message = checker.get("first_line") or str(failure.get("why") or "")
+                    info = (registry.record(settings, self.key, sha) or {}).get("info") or {}
+                    entry = found.setdefault(sha, {
+                        "time": float(failure.get("time") or 0.0), "run": "registry", "key_id": key_id,
+                        "stage": "registry", "label": "registry failed_by", "candidate": sha[:12], "sha256": sha,
+                        "method": info.get("method") or info.get("label") or "recorded solver", "how": "registry record",
+                        "origin": info.get("origin"), "failures": [], "cases": 0, "passed": 0, "failed": 0})
+                    entry["failures"].append({
+                        "case": row.get("name"), "kind": REGRESSION,
+                        "class": note.get("status") or (row.get("expected") or {}).get("class") or "failed",
+                        "blocking": feasibility.known_feasible(case), "known": feasibility.known_feasible(case),
+                        "message": details.first_line(message, lessons.MESSAGE), "input": digest_, "bytes": size,
+                        "limit": case.time_limit if case else row.get("time_limit")})
+            for entry in found.values():
+                entry["failures"] = entry["failures"][:lessons.MAX_FAILURES]
+                entry["cases"] = entry["failed"] = len(entry["failures"])
+            lessons.set_registry(self.ctx.run_dir, sorted(found.values(), key=lambda e: e["time"]))
+        except Exception as error:  # noqa: BLE001 - the history is an aid
+            self.ctx.log(f"history: registry diagnostics: {type(error).__name__}: {error}")
 
     def _input(self, path: str | None) -> tuple[str | None, int | None]:
         """(SHA-256 prefix of an input file's bytes, its size), memoized by path, size and modification time."""
@@ -2087,6 +2162,8 @@ class _Run:
                 if hit or repairs >= repair_limit:
                     why = "same failure repeated" if hit else f"{repairs} repairs used"
                     if rebuilds >= 1 or frozen:
+                        # plan task 4: the unresolved attempt is recorded even though a method switch follows
+                        self.note_attempt(repair, {"method switch"}, cand, review, report)
                         self.event("method", "switch", why=f"{why}; leaving {method.name}")
                         return frozen
                     rebuilds += 1
@@ -2136,20 +2213,21 @@ class _Run:
     def feasibility_trigger(self) -> dict | None:
         """The trigger rule of the feasibility-repair line. It holds when ALL of:
           1. [repair] feasibility is on and fewer than [repair] lines lines ran in this run;
-          2. the problem has no eligible incumbent (the registry's view of this key; a paired track with a pinned
-             incumbent never: its incumbent copy is its own starting point);
+          2. the problem has no eligible incumbent (the registry's view of this key; a paired track whose pinned
+             incumbent is CURRENTLY eligible never: its incumbent copy is its own starting point. Plan task 2: a pin
+             suspended since launch no longer suppresses the line, though the launch record still names it);
           3. a known-feasible blocking regression case of the kit (planted or verified witness: the registry's suite,
              A6 defeats, A5's reproduced witnesses) has been failed by at least [repair] defeated_by (2) DISTINCT solver
              hashes, counting, per input (SHA-256 of its bytes, whatever its name): the registry's failed_by records
-             (earlier runs, replays, qualifications), the active fallback designation's unresolved blocking failures,
-             and the failure history of this and earlier runs (fora.lessons: every candidate of every method, repair
-             and fresh build).
+             (earlier runs, replays, qualifications; never those the open sibling track of a paired run wrote), the
+             active fallback designation's unresolved blocking failures, and the failure history of this and earlier
+             runs (fora.lessons: every candidate of every method, repair and fresh build).
         Returns {"cases", "defeated_by" (case -> distinct hashes), "sources", "why"} or None."""
         if not self._flag("feasibility", True) or self.kit is None or self.reviewed is None:
             return None
         if len(self.st.get("feasibility_lines") or []) >= self._setting("lines", 2):
             return None
-        if self.paired_mode and self.pin.get("sha256"):
+        if self.paired_mode and self.pin.get("sha256") and self.pin_eligible():
             return None
         settings = self.ctx.settings
         try:
@@ -2178,7 +2256,8 @@ class _Run:
             for row in rows:
                 key = self._input(paths.get(row.get("name")))[0]
                 by_name[row.get("name")] = key
-                add(key, [f.get("sha256") for f in row.get("failed_by") or []], "registry failed_by")
+                add(key, [f.get("sha256") for f in row.get("failed_by") or [] if not self.sibling_record(f.get("actor"))],
+                    "registry failed_by")
             designated = registry.fallback(settings, self.key)
             if designated:
                 named = re.findall(r"reg-[0-9a-f]{12}", " ".join(map(str, designated.get("unresolved") or [])))
@@ -2198,6 +2277,34 @@ class _Run:
                f"{max(repeated.values())} distinct solver(s) (threshold {threshold}; {', '.join(used)})")
         return {"cases": sorted(repeated), "defeated_by": repeated, "sources": used, "why": why}
 
+    def sibling_record(self, actor: str | None) -> bool:
+        """Whether a registry record was written by the OPEN sibling track of this paired run (its actor or run key
+        lies under this paired run's folder and is not this track): a track never reads its sibling's history while
+        the experiment runs. False outside paired runs."""
+        if not self.paired_mode or not actor:
+            return False
+        mine = self.run_key
+        if "/" not in mine:
+            return False
+        text = str(actor)
+        text = text.split(" ", 1)[1] if text.startswith("coordinator ") else text
+        return text.startswith(mine.rsplit("/", 1)[0] + "/") and text != mine
+
+    def pin_eligible(self) -> bool:
+        """Plan task 2: whether the pinned incumbent is eligible NOW (the registry's current view: the incumbent or an
+        eligible hash, and suspended neither at its qualification nor since). The launch record keeps naming a pin
+        that a track or a check suspended later; only a currently eligible pin is the track's own starting point and
+        suppresses the feasibility-repair line. An unreadable registry: the pin as recorded (eligible)."""
+        sha = self.pin.get("sha256")
+        if not sha or self.pin.get("suspended"):
+            return False
+        try:
+            view = registry.view(self.ctx.settings, self.key)
+        except Exception:  # noqa: BLE001 - an unreadable registry proves nothing against the pin
+            return True
+        return sha not in (view.get("suspended") or {}) and (sha == view.get("incumbent")
+                                                              or sha in (view.get("eligible") or []))
+
     def line_ready(self, report: Report) -> bool:
         """develop()'s hand-over test: the report fails a blocking case and the trigger holds."""
         try:
@@ -2213,72 +2320,259 @@ class _Run:
                  *self.gate_cases()]
         return list({c.name: c for c in cases}.values())
 
-    def line_failures(self, report: Report) -> list[str]:
-        """The line's open failures: the blocking regression failures first, then every other failing case."""
-        blocking = self.blocking_failures(report)
-        rest = [r.case for r in report.results if not r.ok and r.case not in blocking]
-        return [*blocking, *rest]
+    PASSED, FAILED, UNKNOWN = "pass", "fail", "unknown"  # a line case's per-input outcome (plan task 4)
 
-    def line_score(self, report: Report, cases: list[Case]) -> tuple:
-        """Larger is better: no public case broken, then no tiny case, then fewer blocking failures, then fewer
-        failures in all. A repair that breaks what passed never replaces the line's best."""
+    def line_outcomes(self, report: Report, cases: list[Case]) -> dict[str, str]:
+        """Plan task 4: the outcome of every line case, per input: "unknown" when no row measured the solver (a missing
+        row, a checker error, a host interruption: selection.measured), "fail" when it did not answer feasibly (any
+        failed status, or on a known-feasible case a feasibility failure the checker let through: empty or near-empty
+        decisions, fora.feasibility.classify), else "pass" (a quality gap is no failure here)."""
+        rows = {r.case: r for r in report.results}
+        out = {}
+        for case in cases:
+            row = rows.get(case.name)
+            if row is None or not selection.measured(row):
+                out[case.name] = self.UNKNOWN
+                continue
+            klass = feasibility.classify(row, case, direction=self.p.direction)["class"]
+            bad = not row.ok or (feasibility.known_feasible(case) and feasibility.is_feasibility_failure(klass))
+            out[case.name] = self.FAILED if bad else self.PASSED
+        return out
+
+    def line_failures(self, report: Report, cases: list[Case] | None = None) -> list[str]:
+        """The line's open cases: every line case not measured as passing (a failure or no measurement), the
+        known-feasible blocking regression cases first."""
+        cases = list(cases) if cases is not None else self.line_cases()
+        out = self.line_outcomes(report, cases)
+        blocking = [c.name for c in cases if out[c.name] != self.PASSED and c.kind == REGRESSION
+                    and feasibility.known_feasible(c)]
+        return [*blocking, *[c.name for c in cases if out[c.name] != self.PASSED and c.name not in blocking]]
+
+    def line_rank(self, outcomes: dict[str, str], cases: list[Case]) -> tuple:
+        """Larger is better (plan task 4): fewer public and tiny cases not passing, then fewer DISTINCT confirmed
+        blockers (known-feasible regression cases not passing, counted once per input content), then fewer remaining
+        failures. An unknown outcome never counts as passing."""
         kinds = {c.name: c.kind for c in cases}
-        failed = {r.case for r in report.results if not r.ok}
-        return (-sum(1 for n in failed if kinds.get(n) == PUBLIC), -sum(1 for n in failed if kinds.get(n) == TINY),
-                -len(self.blocking_failures(report)), -len(failed))
+        index = {c.name: c for c in cases}
+        bad = [n for n in outcomes if outcomes[n] != self.PASSED]
+        guarded = [n for n in bad if kinds.get(n) in (PUBLIC, TINY)]
+        blocking = [n for n in bad if kinds.get(n) == REGRESSION and feasibility.known_feasible(index.get(n))]
+        distinct = {self._input(index[n].path)[0] or f"name:{n}" for n in blocking}
+        rest = [n for n in bad if n not in guarded and n not in blocking]
+        return (-len(guarded), -len(distinct), -len(rest))
 
-    def seed_allowed(self, sha: str) -> bool:
-        """A registry record may seed the line outside tracks; inside a track (paired or not) only when its recorded
-        authorship is known and of this track's author family, so a track never develops another model family's code
-        (the experiment's authorship and review independence)."""
+    def line_compare(self, before: dict[str, str], after: dict[str, str], cases: list[Case]) -> dict:
+        """Whether a repair replaces the line's best (plan task 4), per input: {"kept", "why", "fixed", "broke",
+        "unknown"}. Never kept while a line case is still unmeasured after the retries (a checker error is neither a
+        fix nor a failure: the last measured parent stays), nor when it breaks a public or tiny case that passed
+        (whatever the counts say); otherwise kept when line_rank improves."""
+        kinds = {c.name: c.kind for c in cases}
+        unknown = [n for n in after if after[n] == self.UNKNOWN]
+        fixed = [n for n in after if after[n] == self.PASSED and before.get(n) != self.PASSED]
+        broke = [n for n in after if after[n] == self.FAILED and before.get(n) == self.PASSED]
+        out = {"fixed": fixed, "broke": broke, "unknown": unknown, "kept": False}
+        if unknown:
+            return out | {"why": f"unresolved: {unknown[:6]} not measured after [repair] retries (a checker error, a "
+                                 "missing row or a host interruption): no progress; the last measured parent stays"}
+        guarded = [n for n in broke if kinds.get(n) in (PUBLIC, TINY)]
+        if guarded:
+            return out | {"why": f"breaks previously passing case(s) {guarded}" + (f" while fixing {fixed[:6]}"
+                                                                                   if fixed else "")}
+        if self.line_rank(after, cases) > self.line_rank(before, cases):
+            return out | {"kept": True, "why": f"fixes {fixed[:6]}" + (f", breaks {broke[:6]}" if broke else "")}
+        return out | {"why": "no fewer open cases" + (f": fixes {fixed[:6]} but breaks {broke[:6]}" if broke else "")}
+
+    def line_measure(self, cand: Candidate, cases: list[Case], label: str) -> Report:
+        """Plan task 4: the line's measurement of `cand` on `cases` (evidence reuse), then every case without a
+        measurement (a missing row, a checker error, a host interruption) run again, up to [repair] retries times
+        (never from stored evidence), BEFORE anything is compared; a measured row replaces an unknown one."""
+        report = self.evaluate(cand, cases, label, reuse=True)
+        for attempt in range(1, max(0, self._setting("retries", 2)) + 1):
+            out = self.line_outcomes(report, cases)
+            todo = [c for c in cases if out[c.name] == self.UNKNOWN]
+            if not todo:
+                break
+            again = {r.case: r for r in self.evaluate(cand, todo, f"{label}-retry{attempt}").results
+                     if selection.measured(r)}
+            rows = {r.case: r for r in report.results}
+            report = Report([r for r in (again.get(c.name) or rows.get(c.name) for c in cases) if r is not None])
+        return report
+
+    def line_details(self, report: Report, cases: list[Case]) -> list[str]:
+        """One compact line per open visible case (fora.failures: termination, elapsed, memory, sizes, the time to
+        the first validated answer, the checker's first line): what an attempt's record and A2's next prompt keep."""
+        from fora import failures as details
+
+        index = {c.name: c for c in cases}
+        shareable = self._shareable()
+        rows = {r.case: r for r in self.visible(report).results}
+        return [details.compact(details.detail(rows[n], index.get(n))) for n in self.line_failures(report, cases)
+                if n in rows and n in shareable][:8]
+
+    def line_attribution(self, cand: Candidate, report: Report, cases: list[Case]) -> dict:
+        """Plan task 4: which part of the seed its failures belong to, by ablation where one is possible: its A4 module
+        (the failures disappear without it) or its evolved code (the frozen baseline it came from passes them;
+        attribute()); else by what the failing runs show: no complete answer in time (empty, timeout, crash, memory,
+        no or invalid output: the construction) or a complete answer the checker rejects (the formulation or the
+        validation of a constraint). {"component", "owner", "classes", "evidence"}; {} when nothing fails."""
+        out = self.line_outcomes(report, cases)
+        failing = [c for c in cases if out[c.name] == self.FAILED]
+        if not failing:
+            return {}
+        rows = {r.case: r for r in report.results}
+        classes = Counter(feasibility.classify(rows[c.name], c, direction=self.p.direction)["class"] or rows[c.name].status
+                          for c in failing if c.name in rows)
+        found = {"classes": dict(classes)}
+        try:
+            owner, _start = self.attribute(cand, failing) if (cand.strengthening or "A3" in (cand.origin or "")) \
+                else ("A1/A2", cand)
+        except BudgetExceeded:
+            raise
+        except Exception as error:  # noqa: BLE001 - attribution is advice, never a gate
+            owner = "A1/A2"
+            found["ablation_error"] = f"{type(error).__name__}: {error}"
+        if owner == "A4":
+            return found | {"owner": "A4", "component": "mathematical component",
+                            "evidence": "the failures disappear without its A4 module (ablation)"}
+        if owner == "A3":
+            return found | {"owner": "A3", "component": "evolved code",
+                            "evidence": "the frozen baseline it evolved from passes these cases (ablation)"}
+        construction = sum(v for k, v in classes.items() if k in (feasibility.EMPTY, *feasibility.NO_ANSWER))
+        if construction >= sum(classes.values()) - construction:
+            return found | {"owner": "A2", "component": "construction",
+                            "evidence": "no complete, validated answer within the limit on most failing cases "
+                                        f"({dict(classes)})"}
+        return found | {"owner": "A1/A2", "component": "formulation or constraint validation",
+                        "evidence": f"complete answers the published checker rejects ({dict(classes)}): check the "
+                                    "constraint requirements its messages name"}
+
+    def seed_permission(self, sha: str) -> tuple[bool, str]:
+        """(allowed, why not) for a registry record as a seed of the line. Outside tracks any record may seed it;
+        inside a track (paired or not) only one whose recorded authorship (registry.authorship: the import's, the
+        designation's lineage, a backfilled attachment) is known and of this track's author family, so a track never
+        develops another model family's code (the experiment's authorship and review independence)."""
         if not self.track and not self.paired_mode:
-            return True
+            return True, ""
         try:
             found = registry.authorship(self.ctx.settings, self.key, sha)
-        except Exception:  # noqa: BLE001
-            return False
+        except Exception as error:  # noqa: BLE001
+            return False, f"its authorship cannot be read ({type(error).__name__})"
         mine = {config.family(m) for m in self._models("a2")}
         families = set(found.get("families") or [])
-        return found.get("status") == "known" and bool(families) and families <= mine
+        if found.get("status") != "known" or not families:
+            return False, "its authorship is unknown: a track never develops code of unestablished authorship"
+        if not families <= mine:
+            return False, (f"written by the {sorted(families)} family ({found.get('models')}); this track writes "
+                           f"{sorted(mine)}: another family's code is never developed here")
+        return True, ""
+
+    def seed_allowed(self, sha: str) -> bool:
+        return self.seed_permission(sha)[0]
+
+    def registry_parent(self, sha: str) -> dict:
+        """The editable source of a registry record as a repair parent (plan task 2): {"cand", "exact" (the recorded
+        bytes, kept when the source composes to other bytes under the current harness: an older loader or a foreign
+        wrapper), "format", "source", "why"}, "cand" None when nothing reproduces the exact bytes. Its recorded
+        parent/candidate.json counts only when it reproduces the recorded bytes with one of engine.LOADERS; else the
+        body recovered by the wrapper table (fora.wrappers.recognize, the exact byte sequence and SHA-256 reproduced);
+        else none (an unknown format: replay only, or A2's recorded migration)."""
+        settings = self.ctx.settings
+        try:
+            data = registry.solver_bytes(settings, self.key, sha)
+            text = data.decode()
+        except (OSError, UnicodeDecodeError, registry.Refused) as error:
+            return {"cand": None, "why": f"its bytes cannot be read: {type(error).__name__}: {error}"}
+        info = (registry.record(settings, self.key, sha) or {}).get("info") or {}
+        why = []
+        path = registry.record_dir(settings, self.key, sha) / "parent" / "candidate.json"
+        if path.is_file():
+            try:
+                cand = Candidate.from_dict(json.loads(path.read_text()))
+            except (OSError, ValueError, TypeError) as error:
+                cand = None
+                why.append(f"its recorded candidate is unreadable ({type(error).__name__})")
+            if cand is not None and engine.has_loader(cand.solver):
+                why.append("its recorded candidate already holds a loader")
+            elif cand is not None:
+                loader = next((n for n in engine.LOADERS
+                               if engine.compose(cand.solver, cand.strengthening, loader=n) == text), None)
+                if loader is not None:
+                    return {"cand": cand, "exact": None if loader == "current" else text, "source": "recorded candidate",
+                            "format": f"fora-{engine.loader_version(loader)}",
+                            "why": f"its recorded candidate reproduces the bytes with the {loader} loader"}
+                why.append("its recorded candidate reproduces the recorded bytes with none of the known loaders")
+        found = wrappers.recognize(data, sha256=sha)
+        if found["outcome"] != wrappers.RECOGNIZED:
+            return {"cand": None, "why": "; ".join([*why, found["why"]])}
+        cand = Candidate(solver=found["source"], origin=str(info.get("origin") or "A2"),
+                         method=str(info.get("method") or "historical version"), parent=sha[:12],
+                         notes=f"recovered mechanically from registry record {sha[:12]} ({found['format']}, wrapper "
+                               f"table v{found['table']}): its exact bytes are measured; a repair is a NEW candidate")
+        exact = None if engine.compose(cand.solver, cand.strengthening) == text else text
+        return {"cand": cand, "exact": exact, "source": "recovered body", "format": found["format"], "why": found["why"]}
 
     def registry_candidate(self, sha: str) -> Candidate | None:
-        """The editable source of a registry record: its parent/candidate.json, else the body recovered mechanically
-        from its exact bytes (recovered_body)."""
+        """The editable source of a registry record (registry_parent), None when nothing reproduces its bytes."""
+        return self.registry_parent(sha)["cand"]
+
+    def seed_records(self, used: set[str]) -> tuple[list[dict], list[dict]]:
+        """Plan task 2: the registry parents a line may start from, in the order they are considered: the key's
+        fallback designation, its eligible records (newest first), then every other record (failed and suspended
+        versions, for repair, and archived ones) by fewer recorded failures on the current suite. Each one must be
+        allowed here (seed_permission: the author-family rule inside tracks), not written by the open sibling track,
+        not used by an earlier line and recoverable (registry_parent); at most [repair] seed_records are taken.
+        Returns (items {"cand", "exact", "sha256", "source"}, excluded [{"sha256", "source", "why"}])."""
         settings = self.ctx.settings
-        folder = registry.record_dir(settings, self.key, sha)
         try:
-            return Candidate.from_dict(json.loads((folder / "parent" / "candidate.json").read_text()))
-        except (OSError, ValueError, TypeError):
-            pass
-        try:
+            view = registry.view(settings, self.key)
+            designated = registry.fallback(settings, self.key) or {}
+            shas = registry.records(settings, self.key)
+            eligible = [sha for sha, _ in registry.eligible(settings, self.key)]
+            failed = {sha: len(registry.failures(settings, self.key, sha)) for sha in shas}
+        except Exception as error:  # noqa: BLE001 - this run's candidates may still seed the line
+            return [], [{"sha256": None, "source": "registry", "why": f"the registry could not be read: "
+                                                                    f"{type(error).__name__}: {error}"}]
+        order = [s for s in dict.fromkeys([designated.get("sha256"), *eligible,
+                                           *sorted(shas, key=lambda s: failed.get(s, 0))]) if s and s in failed]
+        limit = max(0, self._setting("seed_records", 4))
+        items, excluded = [], []
+        for sha in order:
+            label = ("the registry's fallback designation" if sha == designated.get("sha256") else
+                     "an eligible record" if sha in eligible else "a suspended record" if sha in view["suspended"]
+                     else "a record with recorded failures" if failed.get(sha) else "a registry record")
             info = (registry.record(settings, self.key, sha) or {}).get("info") or {}
-            body = recovered_body(registry.solver_bytes(settings, self.key, sha).decode())
-        except Exception:  # noqa: BLE001
-            return None
-        if body is None:
-            return None
-        return Candidate(solver=body, origin=str(info.get("origin") or "A2"), method=str(info.get("method") or ""),
-                         parent=sha[:12], notes=f"recovered from registry record {sha[:12]}")
+            allowed, why = self.seed_permission(sha)
+            if sha in used:
+                why = "an earlier line started from it or ended with it"
+            elif self.sibling_record(info.get("run")):
+                why = f"made by the open sibling track ({info.get('run')})"
+            elif allowed and len(items) >= limit:
+                why = f"beyond the [repair] seed_records bound ({limit})"
+            elif allowed:
+                parent = self.registry_parent(sha)
+                if parent["cand"] is None:
+                    why = f"not recoverable: {parent['why']}"
+                else:
+                    tier = f", tier {designated.get('tier')}" if sha == designated.get("sha256") else ""
+                    items.append({"cand": parent["cand"], "exact": parent.get("exact"), "sha256": sha,
+                                  "source": f"{label} {sha[:12]} ({parent['format']}{tier})"})
+                    continue
+            excluded.append({"sha256": sha, "source": label, "why": why})
+        return items, excluded
 
     def feasibility_seed(self, trigger: dict, line: int) -> dict | None:
-        """The strongest available implementation: the registry's designated fallback (when allowed here, see
-        seed_allowed) and this run's runnable candidates (newest first, at most [fallback] contenders), measured on the
-        line's cases (evidence reuse: this run's C1/C2 results of the same bytes are not run again) and ranked by the
-        fallback criteria (fora.fallback.sort_key: public cases, then blocking failures, then Q), then fewer failing
-        cases. A seed an earlier line started from, or ended with, is not used again. Returns {"cand", "source",
-        "report", "ranking"} or None."""
+        """The strongest available COMPATIBLE implementation (plan task 2): this run's runnable candidates (newest first,
+        at most [fallback] contenders) and the registry's parents (seed_records: the designation, eligible records,
+        failed and suspended versions, each allowed here and recoverable, its exact recorded bytes measured), measured
+        on the line's cases (matched visible evidence; evidence reuse; unknown rows retried, line_measure) and ranked
+        by seed_rank (public and tiny cases, distinct confirmed blockers, remaining failures, then quality on the
+        cases passed, then the order considered). Deduplicated by exact bytes and by editable source; a seed an earlier line started from, or
+        ended with, is not used again; a track never takes its open sibling's records. Every exclusion is kept with
+        its reason (self.last_seed_search and the line record). Returns {"cand", "source", "sha256", "report",
+        "ranking", "excluded"} or None (then method development, i.e. a fresh construction, goes on)."""
         used = {x for entry in self.st.get("feasibility_lines") or []
                 for x in ((entry.get("seed") or {}).get("sha256"), entry.get("best_sha256")) if x}
         contenders: list[dict] = []
-        try:
-            designated = registry.fallback(self.ctx.settings, self.key)
-        except Exception:  # noqa: BLE001
-            designated = None
-        if designated and self.seed_allowed(designated["sha256"]):
-            cand = self.registry_candidate(designated["sha256"])
-            if cand is not None:
-                contenders.append({"cand": cand, "source": f"the registry's fallback designation "
-                                                            f"{designated['sha256'][:12]} ({designated.get('tier')})"})
         limit = max(1, int(self.fallback_settings.get("contenders", 4)))
         for entry in list(reversed(self.st.get("candidates") or []))[:limit]:
             try:
@@ -2286,46 +2580,108 @@ class _Run:
                                                                              f"{entry.get('id')}"})
             except (OSError, ValueError, KeyError, TypeError):
                 continue
-        seen, unique = set(), []
+        records, excluded = self.seed_records(used)
+        contenders += records
+        seen, ids, unique = {}, {}, []
         for item in contenders:
-            sha = self.exact_sha(item["cand"])
-            if sha in seen or sha in used:
-                continue
-            seen.add(sha)
-            unique.append(item | {"sha256": sha})
+            cand = item["cand"]
+            sha = item.get("sha256") or self.exact_sha(cand)
+            if sha in used:
+                excluded.append({"sha256": sha, "source": item["source"], "why": "an earlier line started from it or "
+                                                                               "ended with it"})
+            elif sha in seen:
+                excluded.append({"sha256": sha, "source": item["source"], "why": f"the same bytes as {seen[sha]}"})
+            elif cand.id in ids:
+                excluded.append({"sha256": sha, "source": item["source"],
+                                 "why": f"the same editable source as {ids[cand.id]} (only the fixed harness differs)"})
+            else:
+                seen[sha], ids[cand.id] = item["source"], item["source"]
+                unique.append(item | {"sha256": sha})
+        self.last_seed_search = {"time": _now(), "line": line, "considered": [i["source"] for i in unique],
+                                 "excluded": excluded}
         if not unique:
             return None
         cases = self.line_cases()
-        known = selection.required_feasible(cases)
         rows = []
-        for item in unique:
+        for order, item in enumerate(unique):
+            if item.get("exact"):  # measured as recorded: its evidence matches the registry's failure records
+                self.exact[item["cand"].id] = item["exact"]
             self.need("feasibility line seed", self.estimate(cases))
-            report = self.evaluate(item["cand"], cases, f"line{line}-seed", reuse=True)
-            row = fallbacks.row_of(item["cand"].id, [report], cases, direction=self.p.direction, known_feasible=known,
-                                   sha256=item["sha256"])
-            row["failed_total"] = sum(1 for r in report.results if not r.ok)
-            rows.append((row, item, report))
-        rows.sort(key=lambda t: (fallbacks.sort_key(t[0]), -t[0]["failed_total"]), reverse=True)
-        row, item, report = rows[0]
-        ranking = [{"candidate": r["name"], "sha256": r["sha256"], "source": i["source"], "public_failed": r["public_failed"],
-                    "blocking_count": r["blocking_count"], "failed": r["failed_total"]} for r, i, _rep in rows]
+            report = self.line_measure(item["cand"], cases, f"line{line}-seed")
+            rows.append((self.seed_rank(report, cases, order), item, report))
+        rows.sort(key=lambda t: t[0], reverse=True)
+        _rank, item, report = rows[0]
+        for _r, other, _rep in rows[1:]:  # only the seed keeps its recorded bytes
+            if other.get("exact") and other["cand"].id != item["cand"].id:
+                self.exact.pop(other["cand"].id, None)
+        if item.get("exact"):
+            self.keep_exact(item["cand"])
+        ranking = []
+        for _r, i, rep in rows:
+            out = self.line_outcomes(rep, cases)
+            ranking.append({"candidate": i["cand"].id, "sha256": i["sha256"], "source": i["source"],
+                            "public_failed": [c.name for c in cases if c.kind == PUBLIC and out[c.name] != self.PASSED],
+                            "blocking": -self.line_rank(out, cases)[1],
+                            "failed": sum(1 for v in out.values() if v != self.PASSED)})
         return {"cand": item["cand"], "source": item["source"], "sha256": item["sha256"], "report": report,
-                "ranking": ranking}
+                "ranking": ranking, "excluded": excluded}
+
+    def seed_rank(self, report: Report, cases: list[Case], order: int) -> tuple:
+        """A seed's rank on the matched line cases (plan task 2, on task 4's per-input evidence), larger is better:
+        line_rank (public and tiny cases not passing, distinct confirmed blockers, remaining failures; an unmeasured
+        case never counts as passing), then the mean official score against the known witnesses on the cases it passes
+        (quality, only between seeds that are equally feasible), then the order considered (this run's newest
+        candidates first, then the registry's parents in seed_records order). The line's own rule, independent of
+        fora.fallback's ranking."""
+        out = self.line_outcomes(report, cases)
+        rows = {r.case: r for r in report.results}
+        scores = [feasibility.classify(rows[c.name], c, direction=self.p.direction)["score"] for c in cases
+                  if out[c.name] == self.PASSED and c.name in rows]
+        scores = [s for s in scores if isinstance(s, (int, float))]
+        quality = sum(scores) / len(scores) if scores else -1.0
+        return (self.line_rank(out, cases), quality, -order)
+
+    def keep_exact(self, cand: Candidate) -> None:
+        """Remember that `cand` stands for exact recorded bytes (a registry seed): its solutions/<id>/solve.py holds them
+        and state.json "exact_bytes" names their SHA-256, so a later process (a resume, the next phase) measures and
+        releases the same bytes (_load_exact)."""
+        text = self.exact.get(cand.id)
+        if not text:
+            return
+        self.store(cand)
+        with self.lock:
+            self.st.setdefault("exact_bytes", {})[cand.id] = releases.sha256(text)
+        self.save()
+
+    def _load_exact(self) -> dict[str, str]:
+        """The exact bytes this run kept for its candidates (keep_exact), when their stored copy still hashes right."""
+        out = {}
+        for cid, sha in (self.st.get("exact_bytes") or {}).items():
+            try:
+                text = (self.ctx.run_dir / "solutions" / str(cid) / "solve.py").read_text()
+            except OSError:
+                continue
+            if releases.sha256(text) == sha:
+                out[str(cid)] = text
+        return out
 
     def line_method(self, cand: Candidate) -> Method:
         return next((m for m in (self.reviewed.methods if self.reviewed else []) if m.name == cand.method), None) or \
             Method(name=cand.method or "feasibility repair", family="", plan="", applies="", resources="",
                    reproducible="", experiment="", uses_mip=cand.uses_mip)
 
-    def feasibility_repair(self, cand: Candidate, report: Report, failing: list[str], seed: str) -> Candidate | None:
+    def feasibility_repair(self, cand: Candidate, report: Report, failing: list[str], seed: str, *,
+                           attempts: list[dict] = (), attribution: dict | None = None) -> Candidate | None:
         """One A2 feasibility repair (a2.repair_feasibility): the failing cases (visible kinds only) with their sizes,
-        outcomes and the checker's messages; the failure history rides in A2's prompt."""
+        outcomes and the checker's messages, the line's earlier attempts (what each fixed, broke or left unmeasured)
+        and the ablation's attribution; the failure history rides in A2's prompt."""
         index = {c.name: c for c in self.line_cases()}
         shareable = self._shareable()
         shown = [index[n] for n in failing if n in index and n in shareable]
         try:
             new = a2.repair_feasibility(self.p, self.reviewed, cand, self.ctx, self.visible(report), failing=shown,
-                                        gate=self.gate_cases(), seed=seed)
+                                        gate=self.gate_cases(), seed=seed, attempts=list(attempts),
+                                        attribution=attribution)
         except BudgetExceeded:
             raise
         except Exception as error:
@@ -2345,8 +2701,15 @@ class _Run:
         line = len(self.st.get("feasibility_lines") or []) + 1
         seed = self.feasibility_seed(trigger, line)
         if seed is None:
-            self.event("repair", "feasibility line: no seed", why=f"{when}: {trigger['why']}; no solver to start from "
-                       "yet (none of this run, no allowed registry record): method development first")
+            excluded = list(self.last_seed_search.get("excluded") or [])
+            reasons = "; ".join(f"{str(e.get('sha256') or '')[:12]} ({e.get('source')}): {e.get('why')}"
+                                for e in excluded[:8])
+            with self.lock:
+                self.st.setdefault("feasibility_seed_searches", []).append(
+                    {"time": _now(), "when": when, "trigger": trigger.get("why"), "excluded": excluded[:20]})
+            self.event("repair", "feasibility line: no seed", why=f"{when}: {trigger['why']}; no compatible solver to "
+                       "start from" + (f"; excluded: {reasons}" if reasons else " (none of this run, no registry "
+                                       "record)") + ": method development (a fresh construction) goes on")
             return False
         return self.feasibility_line(trigger, seed, when, line)
 
@@ -2354,50 +2717,74 @@ class _Run:
         """Reviewer item P1-a: a dedicated feasibility repair of a problem that keeps failing the same blocking cases,
         seeded from the strongest available implementation (feasibility_seed). Its only goal: the seed passes every
         line case (public, tiny, known-feasible regression, gate) without breaking a public or tiny case. Up to [repair]
-        attempts A2 feasibility repairs, each of the line's BEST candidate so far (line_score: a repair that breaks a
-        public or tiny case, or fails more blocking cases, never replaces it), given the failing cases' sizes, the
-        checker's messages and the failure history of earlier attempts. Deterministic evidence decides each step (no A5
-        call). Once the best passes every line case it goes through the normal C2 (develop from it: A5's review,
-        public, tiny, regression, stress and gate cases), freeze and release. Recorded in state.json
-        "feasibility_lines" and the failure history. True once a baseline is frozen."""
+        attempts A2 feasibility repairs, each of the line's BEST candidate so far, given the failing cases' sizes, the
+        checker's messages, the line's earlier attempts, the ablation's attribution and the failure history.
+        Plan task 4: every attempt is measured per input (line_measure: unknown rows retried first) and compared with
+        the best per input (line_compare: never kept while a case is unmeasured, nor when it breaks a public or tiny
+        case that passed; then distinct confirmed blockers, then remaining failures); every attempt is recorded with
+        its per-input outcomes, what it fixed and broke and why it was (not) kept, an unmeasured one is routed to the
+        evaluator ("infrastructure") and the attempt that fixed most without being kept is kept apart ("partial").
+        Deterministic evidence decides each step (no A5 call). Once the best passes every line case it goes through
+        the normal C2 (develop from it: A5's review, public, tiny, regression, stress and gate cases), freeze and
+        release. Recorded in state.json "feasibility_lines" and the failure history. True once a baseline is frozen."""
         cand, report = seed["cand"], seed["report"]
         cases = self.line_cases()
+        best_out = self.line_outcomes(report, cases)
+        attribution = self.line_attribution(cand, report, cases)
         entry = {"time": _now(), "line": line, "when": when, "trigger": trigger,
                  "seed": {"candidate": cand.id, "sha256": seed["sha256"], "source": seed["source"], "method": cand.method,
-                          "ranking": seed["ranking"][:6]},
-                 "cases": [c.name for c in cases], "attempts": [], "outcome": "running"}
+                          "ranking": seed["ranking"][:6], "excluded": list(seed.get("excluded") or [])[:20],
+                          "outcomes": best_out},
+                 "cases": [c.name for c in cases], "attribution": attribution, "attempts": [], "outcome": "running"}
         with self.lock:
             self.st.setdefault("feasibility_lines", []).append(entry)
         self.event("repair", "feasibility line", why=f"line {line} ({when}): {trigger['why']}; seed {cand.id} from "
-                   f"{seed['source']} fails {self.line_failures(report)[:6]}")
+                   f"{seed['source']} fails {self.line_failures(report, cases)[:6]}"
+                   + (f"; attributed to the {attribution['component']}" if attribution.get("component") else ""))
         self.made.setdefault(cand.id, self.made.get(cand.id) or "seed")
         self.learn(cand, report, stage="line", label=f"line{line}-seed")
         best, best_report = cand, report
         note = f"seed of feasibility-repair line {line}: {seed['source']}"
         for attempt in range(1, max(0, self._setting("attempts", 4)) + 1):
-            failing = self.line_failures(best_report)
+            failing = self.line_failures(best_report, cases)
             if not failing:
                 break
             if self.ctx.budget.left("a2") <= 0:
                 entry["stopped"] = "no A2 call left"
                 break
             new = self.feasibility_repair(best, best_report, failing, note if best is cand else
-                                          f"the best repair of feasibility-repair line {line} so far")
+                                          f"the best repair of feasibility-repair line {line} so far",
+                                          attempts=entry["attempts"], attribution=attribution)
             row = {"attempt": attempt, "parent": best.id, "failing_before": failing[:12]}
             if new is None:
-                entry["attempts"].append(row | {"candidate": None, "kept": False})
+                entry["attempts"].append(row | {"candidate": None, "kept": False,
+                                                "why": "A2 returned no runnable candidate"})
                 self.save()
                 continue
             self.need("feasibility line", self.estimate(cases))
-            report = self.evaluate(new, cases, f"line{line}-{attempt}", reuse=True)
+            report = self.line_measure(new, cases, f"line{line}-{attempt}")
             self.learn(new, report, stage="line", label=f"line{line}-{attempt}")
-            kept = self.line_score(report, cases) > self.line_score(best_report, cases)
-            entry["attempts"].append(row | {"candidate": new.id, "failing": self.line_failures(report)[:12],
-                                            "blocking": self.blocking_failures(report)[:12], "kept": kept})
-            if kept:
-                best, best_report = new, report
+            out = self.line_outcomes(report, cases)
+            verdict = self.line_compare(best_out, out, cases)
+            entry["attempts"].append(row | {"candidate": new.id, "sha256": self.exact_sha(new), "outcomes": out,
+                                            "failing": self.line_failures(report, cases)[:12],
+                                            "blocking": self.blocking_failures(report)[:12],
+                                            "details": self.line_details(report, cases)} | verdict)
+            if verdict["unknown"]:
+                rows = {r.case: r for r in report.results}
+                statuses = {n: (rows[n].status if n in rows else "missing") for n in verdict["unknown"]}
+                entry.setdefault("infrastructure", []).append({"attempt": attempt, "candidate": new.id,
+                                                               "cases": verdict["unknown"], "statuses": statuses})
+                self.event("evaluator", "infrastructure failure", why=f"line {line} attempt {attempt}: no measurement "
+                           f"of {verdict['unknown'][:6]} for {new.id} after [repair] retries ({statuses}): not the "
+                           f"solver's failure; the last measured parent {best.id} stays")
+            if verdict["kept"]:
+                best, best_report, best_out = new, report, out
+            elif verdict["fixed"] and len(verdict["fixed"]) > len((entry.get("partial") or {}).get("fixed") or []):
+                entry["partial"] = {"attempt": attempt, "candidate": new.id, "fixed": verdict["fixed"],
+                                    "broke": verdict["broke"], "unknown": verdict["unknown"], "why": verdict["why"]}
             self.save()
-        failing = self.line_failures(best_report)
+        failing = self.line_failures(best_report, cases)
         entry |= {"best": best.id, "best_sha256": self.exact_sha(best), "failing": failing[:12]}
         if failing:
             entry["outcome"] = "unresolved"
@@ -5896,17 +6283,13 @@ def archived_versions(settings, key: dict, exclude: set[str], *, prefix: str = "
 
 
 def recovered_body(text: str) -> str | None:
-    """The solver body of composed bytes without editable source (an archived submission): the fixed framework text
-    (engine.DEFAULT_HOOKS before it, one of engine.LOADERS after it) removed mechanically, accepted only when composing
-    it again reproduces the exact bytes. Nothing of the solver is edited; C5 still runs and publishes the exact bytes
-    (run.exact). None when the bytes are not a known composition."""
-    loader = engine.loader_of(text or "")
-    if loader is None or not text.startswith(engine.DEFAULT_HOOKS):
-        return None
-    body = text[len(engine.DEFAULT_HOOKS):len(text) - len(engine.LOADERS[loader])].rstrip()
-    if not body or engine.has_loader(body) or engine.compose(body, None, loader=loader) != text:
-        return None
-    return body
+    """The editable solver text of composed bytes without editable source (an archived submission): the fixed
+    framework text removed mechanically by the versioned wrapper table (fora.wrappers.recognize: fora's DEFAULT_HOOKS
+    and one of engine.LOADERS, or the earlier pipeline's generate_cuts hook and the starter toolkit's DATA_LOADER, whose
+    hook stays in the source), accepted only when exactly one known format frames the bytes, nothing is wrapped twice
+    and composing the body again reproduces the exact bytes. Nothing of the solver is edited; C5 still runs and
+    publishes the exact bytes (run.exact). None when the bytes are not a known composition."""
+    return wrappers.source_of(text or "")
 
 
 def historical_release(problem: Problem, settings, folder: Path, entry: dict, *, kit: Kit, formulation: Path | None,

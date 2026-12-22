@@ -73,6 +73,18 @@ helpers and optional keyword arguments.
   answer could exceed the 16 MiB limit (StockSim 14e906614129: 20,709,117 bytes spaced, 13,893,474 compact). A
   change of the loader text moves the replaced text into `engine.LEGACY_LOADERS` under a new name (old releases
   must reproduce byte for byte) and gives the new one a new `LOADER_VERSION`.
+- `fora.wrappers.recognize(text, sha256=)` (plan task 2): the ONE recognition of composed bytes, by a versioned table
+  of known wrapper formats (`wrappers.TABLE_VERSION`, `wrappers.FORMATS`): `fora-compact-1`, `fora-legacy-2`,
+  `fora-legacy-1` (engine.DEFAULT_HOOKS + body + one of engine.LOADERS) and `legacy-generate-cuts-1` (the earlier
+  pipeline's `def generate_cuts(instance): return []` hook + body + the starter toolkit's `frontieror.tools.DATA_LOADER`,
+  frozen byte for byte as `wrappers.STARTER_DATA_LOADER`). Outcome `recognized` only when exactly one entry frames the
+  bytes, the body is not itself wrapped (no `__main__` block, no known header or footer again) and recomposing it with
+  that entry reproduces the ENTIRE byte sequence and its SHA-256 (and the recorded one, when given); otherwise
+  `unknown` (replay only, or A2's recorded migration), `ambiguous`, `double-wrapped`, `empty`, `mismatch` (a changed
+  byte) or `unreadable`. `source` is the editable solver text for engine.compose: a fora body as is, a legacy body
+  WITH its header (it calls `generate_cuts`, which fora's hooks do not define); the original bytes stay what is
+  measured and released. `coordinator.recovered_body` delegates to it. A change of fixed text is a new entry and a new
+  `TABLE_VERSION`; recognition never changes eligibility, a suspension or a verdict.
 - `fora.registry.requalify_loader(settings, key, dry_run=)` (reviewer P0; `python -m fora.registry
   requalify-loader [SLUG ...] [--dry-run]`, and every paired run at its pin: `requalify_at_pin`, `[paired]
   requalify_loader`, default true; `pin.json` "requalified"): every recorded solver whose failure evidence on the
@@ -233,22 +245,40 @@ the solver sees it. Solvers keep calling `separate(instance, point, r)` unchange
   and becomes baseline and incumbent only after C2 and C5. Attempts are recorded in `state.json` `repairs`.
 - **Feasibility-repair line** (reviewer item P1-a; `_Run.feasibility_trigger`, `feasibility_seed`, `feasibility_line`,
   `a2.repair_feasibility`, `[repair] feasibility`, `defeated_by`, `attempts`, `lines`). Trigger rule: the problem has no
-  eligible incumbent in the registry (a paired track with a pinned incumbent: never) and one known-feasible blocking
+  eligible incumbent in the registry (a paired track whose pinned incumbent is CURRENTLY eligible: never; plan task 2:
+  a pin suspended since launch no longer suppresses it, `_Run.pin_eligible`) and one known-feasible blocking
   regression case of the kit was failed by at least `defeated_by` (2) DISTINCT solver hashes, counted per input
   (SHA-256 of its bytes): the registry rows' `failed_by`, the active fallback designation's unresolved blocking
   failures and the failure history (this and earlier runs). Where: before the first build of the baseline phase (the
   line is the primary path instead of fresh method cycling), inside `develop` when the same failure repeats on
   blocking cases (instead of the fresh rebuild and the method switch: the method is left for the line) and after each
-  method. Seed: the strongest available implementation, the registry's fallback designation (its editable
-  `parent/candidate.json`, else the body recovered from its bytes; inside a track only when its recorded authorship is
-  known and of the track's author family) and this run's newest runnable candidates (at most `[fallback] contenders`),
-  measured on the line's cases (every public case, the tiny cases, every known-feasible regression case and the gate;
-  never a sealed case) and ranked by `fallback.sort_key` (public, then blocking failures, then Q), then fewer failures;
-  a seed an earlier line started from or ended with is not used again. The line: up to `attempts` A2 feasibility
-  repairs (role `a2:feasibility`: the failing cases with size, structure, outcome and the checker's message, the test
-  results, the failure history; "the only goal") of the line's best so far; a repair replaces the best only when it
-  breaks no public or tiny case and fails fewer blocking (then fewer) cases; no A5 call until the best passes every line
-  case, then `develop(start=best)` runs the normal C2 (A5's review, stress cases), freeze and release. Recorded in
+  method. Seed (plan task 2): the strongest COMPATIBLE implementation, this run's newest runnable candidates (at most
+  `[fallback] contenders`) and the registry's parents (`_Run.seed_records`: the fallback designation, the eligible
+  records, then failed and suspended versions and archives by fewer recorded failures; at most `[repair] seed_records`
+  (4)), each recoverable (`_Run.registry_parent`: its `parent/candidate.json` only when it reproduces the recorded bytes
+  with one of engine.LOADERS, else `fora.wrappers.recognize`) and allowed (inside a track only when its recorded
+  authorship is known and of the track's author family, `seed_permission`; never a record of the open sibling track),
+  measured as its EXACT recorded bytes (`_Run.exact`, state.json `exact_bytes`) on the line's cases (every public case,
+  the tiny cases, every known-feasible regression case and the gate; never a sealed case) and ranked by
+  `_Run.seed_rank` (public and tiny cases, distinct confirmed blockers, remaining failures, then quality; never
+  fora.fallback's ranking); deduplicated by bytes and editable
+  source; a seed an earlier line started from or ended with is not used again. Every exclusion is kept with its reason
+  (`seed.excluded`; with no seed, state.json `feasibility_seed_searches` and the event, and method development goes
+  on). A suspended seed stays suspended; a repair is a NEW candidate. The line (plan task 4): up to `attempts` A2
+  feasibility repairs (role `a2:feasibility`: the failing cases with size, structure, the run's termination, elapsed
+  time, memory, output bytes, time to the first validated answer and the checker's message, the constraint requirement
+  ids, the line's earlier repairs, the ablation's attribution (`line_attribution`: A4 module, evolved code,
+  construction, or formulation and validation), the failure history; "the only goal") of the line's best so far. Each
+  attempt is measured per input (`line_outcomes`: pass, fail, unknown); unknown rows (a missing row, a checker error, a
+  host interruption) are measured again up to `[repair] retries` (2) times first (`line_measure`); a repair replaces
+  the best only when no line case is still unknown (else it is "unresolved", routed to the evaluator: event `evaluator`,
+  the line's `infrastructure`; the last measured parent stays), it breaks no public or tiny case that passed, and it
+  has fewer public/tiny failures, then fewer DISTINCT confirmed blockers (per input content), then fewer remaining
+  failures (`line_compare`, `line_rank`). Every attempt keeps its per-input outcomes, what it fixed and broke, its
+  failure details and why it was (not) kept; the attempt that fixed most without being kept is `partial`. An answer
+  with empty decisions on a known-feasible case whose witness decides something is a failure whatever a checker says
+  (`feasibility.classify`, a silent empty sentinel). No A5 call until the best passes every line case, then
+  `develop(start=best)` runs the normal C2 (A5's review, stress cases), freeze and release. Recorded in
   state.json `feasibility_lines` (trigger, seed and its ranking, attempts, outcome `frozen`, `not verified at C2` or
   `unresolved`) and the failure history (`line<n>-seed`, `line<n>-<k>`). An unresolved line leaves method development
   to continue (with the history). At most `lines` (2) per run.
@@ -261,7 +291,10 @@ the solver sees it. Solvers keep calling `separate(instance, point, r)` unchange
   with what was tried (A2's notes, the review's hypotheses). Only shareable names are recorded (never a sealed stress,
   validation or final case). At its first phase a run copies the entries of the newest `[repair] history_runs` earlier
   runs of the same problem and key into the file's `earlier` list (a paired run's track never reads its sibling
-  tracks). `lessons.section(run, "a2"|"a1")` renders a bounded summary (`lessons.CHARS`): the blocking cases that keep
+  tracks), and at every phase start the registry's disclosed `failed_by` diagnostics of hashes without a history
+  of their own (archived and legacy solvers) into its `registry` list (`_Run.registry_history`, plan task 2;
+  never what the open sibling track recorded).
+  `lessons.section(run, "a2"|"a1")` renders a bounded summary (`lessons.CHARS`): the blocking cases that keep
   failing (distinct solvers, methods, classes, the checker's message), then the newest attempts; it is part of every
   A2 build, repair, construction, migration and feasibility-repair prompt and of A1's revision prompt. A5 never gets it.
 - **Evidence reuse** (reviewer item P2; `fora/evidence.py`, `[repair] reuse_evidence`, `reuse_reviews`): a case
@@ -310,7 +343,15 @@ Docker, then fewest blocking feasibility failures, then Q on the validation suit
 coordinator keeps working until its deadline within `[fallback] reserve_minutes`: `a2.construct` (the simplest
 constraint-respecting feasible construction from the reviewed formulation, feasibility-first contract), repaired with
 the failing cases; (4) last resort: the best candidate anyway, tier `last-resort`. Suspended hashes take part in the
-fallback tier only. Every solver a designation compares is measured under identical conditions (the same public,
+fallback tier only. A designation saves the LINEAGE of its solver (plan task 2; `fora.lineage`, `_Run.designation_lineage`): the run folder
+that generated the candidate (a paired run's track, never the finalize or cross step that designates it; info `run`,
+`track`, `phase`, `designated_in`), the generating phase's code revision (info `provenance` generating_*: never a
+review status), the parent, the models that actually answered its author roles (the hash-bound review bindings,
+checked against the run's author calls; a mismatched binding establishes nothing; info `authorship`) and those
+hash-bound review records (copied into the record with their own verdicts); an existing record gets it as `lineage`
+and `authorship` attachments. `python -m fora.lineage backfill [SLUG ...] [--apply]` (a dry run unless --apply,
+idempotent, attachments only) does the same for records designated before. An authorship record never upgrades a
+verdict and never changes eligibility, a suspension or the token. Every solver a designation compares is measured under identical conditions (the same public,
 regression and validation cases, limits, retries and Docker replay of the leaders; `_Run.fallback_evidence` /
 `fallback_measure` / `fallback_ranking`): rows measured in different places are never mixed, so a decision's own
 ranking stands in only when it matches the pool (`_Run.reusable`: every member, the same bytes, one recorded
