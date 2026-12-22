@@ -424,11 +424,15 @@ class PairedAcceptanceTests(unittest.TestCase):
             self.assertEqual(state["clock"]["deadline_at"], budget["tracks_deadline"])
             lines = state["paired"]["lines"]
             first, second = lines["incumbent"]["budget"], lines["fresh"]["budget"]
+            # fora.track_lines: the usable incumbent line is primary and works first; the fresh line has its share
+            self.assertEqual((first["role"], second["role"]), ("primary", "secondary"))
+            self.assertEqual((first["share"], second["share"]), (0.7, 0.3))
+            self.assertEqual(state["paired"]["schedule"]["primary"], "incumbent")
             total = h.base.budget["evolution_iterations"]
-            self.assertEqual(first["iterations"]["a3"], total // 2)
-            self.assertEqual(second["iterations"]["a3"], total // 2)
+            self.assertEqual(second["iterations"]["a3"], int(0.3 * total))
+            self.assertEqual(first["iterations"]["a3"], total - int(0.3 * total))
             calls = h.base.budget["calls"]["a3"]
-            self.assertEqual(first["calls_share"]["a3"], calls // 2)  # half for the first line ...
+            self.assertEqual(first["calls_share"]["a3"], calls - int(0.3 * calls))  # the incumbent line's share ...
             # ... and the rest, with what the first line left unused, to the next
             self.assertEqual(second["calls_share"]["a3"], calls + first["reassigned"]["a3"] - first["calls_used"]["a3"])
             self.assertTrue(first["reassigned"].get("a3"))  # A4 not applicable: its share went to A3, recorded
@@ -440,7 +444,10 @@ class PairedAcceptanceTests(unittest.TestCase):
         self.assertIsNotNone(accounting["tracks_unused_s"])
 
     def test_time_short_reduces_the_shortlist_by_development_evidence_before_validation(self):
-        h = Paired(self, sets=["paired.compute_minutes=60", "paired.final_minutes=1", "paired.dev_min_minutes=30"])
+        # small protected windows and A6 loops: the fresh lines fit beside the primary incumbent lines (fora.track_lines),
+        # so every track nominates from both starting points and the declared rule has nominees to drop
+        h = Paired(self, sets=["paired.compute_minutes=60", "paired.final_minutes=1", "paired.dev_min_minutes=30",
+                               "paired.search_min_minutes=1", "data.adversary.minutes=1"])
         h.seed_incumbent("inc")
         h.values = {"inc-h": 10.5, "opus-author-m1-h": 12.0, "gpt-author-m1-h": 11.0}
 
@@ -456,6 +463,7 @@ class PairedAcceptanceTests(unittest.TestCase):
 
         with mock.patch.object(paired, "finalize", side_effect=late):
             record = h.run()
+        self.assertTrue(any(s["name"].endswith("/fresh") for s in record["shortlist"]))  # both starting points ran
         self.assertTrue(record["reductions"])
         self.assertIn("control", record["contenders"])  # the control is never dropped
         dropped = [r["dropped"] for r in record["reductions"]]
