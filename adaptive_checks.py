@@ -22,6 +22,8 @@ import crew
 import harness
 import probes
 import release
+import tournament
+from codex_budget import ASTRA, SOL
 from docker_replay import docker_runner
 from policy import Rejected, VerificationUnavailable, executable
 from release import checked_source
@@ -117,10 +119,14 @@ def smoke():
     tools = Tools(project, problem, runner, print)
     with (
         patch.dict(os.environ, ENV),
-        patch("harness.ask", side_effect=[*FIXTURES[:3], BROKEN, FIRST, BEST]),
+        patch(
+            "harness.ask", side_effect=[GENERATOR, *FIXTURES[:3], BROKEN, FIRST, BEST]
+        ),
         patch("harness.parent_for", side_effect=AssertionError),
     ):
-        harness.find_algorithm(problem, tools, BUDGET | {"seeds": 3})
+        harness.find_algorithm(
+            problem, tools, BUDGET | {"seeds": 3, "selection": "sealed"}
+        )
     (attempt,) = directory.rglob("attempt-0.json")
     event = json.loads(attempt.read_bytes())
     if "training" in event or not any(
@@ -177,7 +183,8 @@ class AdaptiveTests(unittest.TestCase):
         )
 
     def helper(self, folder, code, payload, image):
-        folder.mkdir(parents=True)
+        (folder / "algorithm").mkdir(parents=True)
+        (folder / "algorithm/solve.py").write_bytes(executable(code))
         if code == GENERATOR:
             probes.save(folder / "request.json", payload)
             n = payload["seed"] % 100000000 + 10
@@ -221,6 +228,266 @@ class AdaptiveTests(unittest.TestCase):
         self.assertIn('Use this approach: {"family": "constructive"', first)
         self.assertIn('Use this approach: {"family": "enumeration"', second)
         self.assertNotIn(FIRST, second)
+
+    def test_sealed_roles_order_and_inputs(self):
+        order = []
+
+        def record(algorithm, problem, instance, keep):
+            if instance.name == "synthetic-select-random":
+                order.append((algorithm / "solve.py").read_text().startswith(FIRST))
+            return self.run_candidate(algorithm, problem, instance, keep)
+
+        self.runner.run.side_effect = record
+        self.ask.side_effect = [GENERATOR, *FIXTURES]
+        with patch("probes.partition_format", side_effect=AssertionError):
+            self.assertEqual(self.generate(selection="sealed"), executable(BEST))
+        self.assertEqual(order, [True, False, False, True])
+        prompts = [call.args[1] for call in self.ask.call_args_list]
+        self.assertIn("independent validation inputs", prompts[0])
+        self.assertIn("mathematical formulation", prompts[1])
+        self.assertIn("Feasibility risks", prompts[2])
+        self.assertNotIn("Feasibility risks", prompts[3])
+        self.assertNotIn(PLAN["constraints"]["C1"], prompts[3])
+        for prompt in prompts:
+            self.assertNotIn(self.p.slug, prompt)
+            self.assertNotIn("synthetic-select", prompt)
+            self.assertNotIn("synthetic-blind", prompt)
+        self.assertEqual(self.cases.count("synthetic-blind-stress"), 1)
+        (record,) = self.root.rglob("validation.json")
+        manifest = json.loads(record.read_bytes())
+        self.assertEqual(len(manifest["exposures"]), 14)
+        self.assertEqual(len(manifest["cases"]), 5)
+        self.assertTrue((record.parent / "selection-started").exists())
+        for path in record.parent.glob("examiner-0/*/request.json"):
+            self.assertEqual(
+                set(json.loads(path.read_bytes())["profile"]),
+                {"size", "density", "tightness", "difficulty"},
+            )
+
+    def test_sealed_rejects_prior_exposure_before_proposals(self):
+        self.ask.side_effect = [GENERATOR, *FIXTURES] * 2
+        self.generate(selection="sealed")
+        with self.assertRaisesRegex(VerificationUnavailable, "Previously exposed"):
+            self.generate(selection="sealed")
+        self.assertEqual(self.ask.call_count, 10)
+        self.assertEqual(self.cases.count("synthetic-blind-stress"), 1)
+
+    def test_sealed_receipt_protects_selection_and_blind_results(self):
+        self.ask.side_effect = [GENERATOR, *FIXTURES]
+        self.generate(selection="sealed")
+        (record,) = self.root.rglob("validation.json")
+        for name in ("selection.json", "comparison.json", "blind.json"):
+            path = record.with_name(name)
+            data = path.read_bytes()
+            path.write_bytes(data + b" ")
+            with self.assertRaisesRegex(Rejected, "selection evidence changed"):
+                checked_source(self.project, self.p, self.image)
+            path.write_bytes(data)
+
+    def test_sealed_disagreement_stops_before_blind(self):
+        def disagree(folder, code, payload, image):
+            result = self.helper(folder, code, payload, image)
+            if "independent" in folder.parts and folder.name.startswith(
+                "synthetic-select-"
+            ):
+                result["violations"] = ["C1"]
+            return result
+
+        self.helpers.side_effect = disagree
+        self.ask.side_effect = [GENERATOR, *FIXTURES]
+        with self.assertRaisesRegex(VerificationUnavailable, "Independent check"):
+            self.generate(selection="sealed")
+        self.assertEqual(self.ask.call_count, 6)
+        self.assertNotIn("synthetic-blind-stress", self.cases)
+        self.assertFalse(self.tools.algorithm_folder.exists())
+
+    def test_sealed_supports_fixed_dimensions(self):
+        probes.save(self.p.instances[0].path, {"limits": [40, 41]})
+
+        def fixed(folder, code, payload, image):
+            result = self.helper(folder, code, payload, image)
+            n = result["instance"]["capacity"]
+            result["instance"] = {"limits": [n, n + 1]}
+            return result
+
+        self.helpers.side_effect = fixed
+        exam = probes.build_cases(
+            self.p, self.image, self.root / "exam", 40, ["C1"], GENERATOR, stage="exam"
+        )
+        self.assertEqual(len(exam["select"]), 5)
+        self.assertEqual(len(exam["blind"]), 2)
+
+    def test_sealed_queue_is_invariant_to_problem_identifiers(self):
+        root = Project(
+            self.root,
+            [],
+            {
+                "entry": "harness:find_algorithm",
+                "controller": "adaptive",
+                **BUDGET,
+                "selection": "sealed",
+            },
+        )
+        problems = [
+            replace(
+                self.p,
+                slug=f"unfamiliar-{i}",
+                objective="minimize" if i % 2 else "maximize",
+            )
+            for i in range(8)
+        ]
+        self.ask.side_effect = [
+            r
+            for p in problems
+            for r in [
+                GENERATOR,
+                json.dumps(PLAN | {"direction": p.objective}),
+                *FIXTURES[1:],
+            ]
+        ]
+        with (
+            patch.dict(os.environ, FRONTIEROR_MODEL_KEY="fixture-key"),
+            patch.object(benchmark, "download_data", return_value=problems),
+            patch.object(benchmark, "load_image", return_value=self.image),
+            patch.object(benchmark, "docker_runner", return_value=(self.runner, {})),
+            patch("probes.partition_format", side_effect=AssertionError),
+        ):
+            benchmark.benchmark(root)
+        (run,) = (root.runs_dir / "benchmarks").iterdir()
+        self.assertTrue(json.loads((run / "report.json").read_bytes())["passed"])
+        prompts = [call.args[1] for call in self.ask.call_args_list]
+        for i, p in enumerate(problems):
+            start = 6 * (i % 2)
+            self.assertEqual(prompts[i * 6 : i * 6 + 6], prompts[start : start + 6])
+            expected = FIRST if p.objective == "minimize" else BEST
+            self.assertEqual(
+                checked_source(Project(run, [], {}), p, self.image),
+                executable(expected),
+            )
+
+    def test_sealed_late_publication_change_blocks_overwrite(self):
+        def late(algorithm, problem, instance, keep):
+            result = self.run_candidate(algorithm, problem, instance, keep)
+            if "final" in keep.parts:
+                self.tools.algorithm_folder.mkdir(parents=True, exist_ok=True)
+                (self.tools.algorithm_folder / "solve.py").write_bytes(
+                    executable(FIRST)
+                )
+            return result
+
+        self.runner.run.side_effect = late
+        self.ask.side_effect = [GENERATOR, *FIXTURES]
+        with (
+            patch(
+                "harness.checked_candidate",
+                return_value=(executable(FIRST), self.root / "earlier"),
+            ),
+            self.assertRaisesRegex(Rejected, "before publication"),
+        ):
+            self.generate(selection="sealed")
+        self.assertEqual(
+            (self.tools.algorithm_folder / "solve.py").read_bytes(), executable(FIRST)
+        )
+
+    def test_sealed_incumbent_isolated_and_last_request_reserved(self):
+        self.generate()
+        receipt = self.tools.runs_dir / "verified.json"
+        original = receipt.read_bytes()
+        self.ask.side_effect = [
+            GENERATOR,
+            *FIXTURES[:3],
+            FIRST,
+            "bad source",
+            "# alternative\n" + BEST,
+        ]
+        with patch("harness.secrets.randbits", return_value=895):
+            self.generate(selection="sealed", iterations=1, repairs=1, max_calls=7)
+        prompts = [c.args[1] for c in self.ask.call_args_list[-7:]]
+        for prompt in prompts[:-1]:
+            self.assertNotIn(BEST, prompt)
+        self.assertIn(BEST, prompts[-1])
+        self.assertNotIn(FIRST, prompts[-1])
+        self.assertNotIn("Formulation:", prompts[-1])
+        self.assertEqual(receipt.read_bytes(), original)
+        (result,) = self.root.rglob("validation.json")
+        comparison = json.loads((result.parent / "comparison.json").read_bytes())
+        self.assertEqual(comparison["incumbent"], comparison["winner"])
+        self.assertEqual(len(comparison["metrics"]), 3)
+
+    def test_sealed_frozen_protocol_cannot_change_or_be_reused(self):
+        def tamper(algorithm, problem, instance, keep):
+            (record,) = self.root.rglob("validation.json")
+            probes.save(record, {})
+            return self.run_candidate(algorithm, problem, instance, keep)
+
+        self.runner.run.side_effect = tamper
+        self.ask.side_effect = [GENERATOR, *FIXTURES]
+        with self.assertRaisesRegex(VerificationUnavailable, "Frozen validation"):
+            self.generate(selection="sealed")
+        self.assertNotIn("synthetic-select-random", self.cases)
+        self.assertFalse(self.tools.algorithm_folder.exists())
+
+    def test_sealed_direction_noise_coverage_and_limits(self):
+        refs = {
+            k: {
+                "group": "ordinary" if k < 3 else "adversarial",
+                "objective": 100,
+                "limit": 10,
+            }
+            for k in range(5)
+        }
+
+        def row(value):
+            return {k: {"objective": value, "seconds": 9.5, "limit": 10} for k in refs}
+
+        for direction, sign in (("minimize", -1), ("maximize", 1)):
+
+            def compare(a, b, direction=direction):
+                return tournament.select(
+                    {"old": [row(100)] * 2, "new": [a, b]}, direction, refs, "old"
+                )
+
+            good = row(100 + sign * 5)
+            self.assertEqual(compare(good, good)[0], "new")
+            for first, second, reason in [
+                (row(100), good, "ordinary gain within noise"),
+                (row(100 + sign * 0.02),) * 2 + ("combined gain within noise",),
+                (good | {4: row(100 - sign * 8)[4]}, good, "case regression"),
+                (good | {4: dict(good[4], seconds=9.51)}, good, "runtime reserve"),
+                (row(100) | {4: good[4]},) * 2 + ("ordinary gain within noise",),
+            ]:
+                winner, metrics = compare(first, second)
+                self.assertEqual(winner, "old")
+                self.assertIn(reason, metrics["new"]["reasons"])
+            with self.assertRaises(VerificationUnavailable):
+                compare(good, good | {0: dict(good[0], limit=60)})
+            with self.assertRaises(VerificationUnavailable):
+                compare(good, {})
+        with self.assertRaises(VerificationUnavailable):
+            tournament.select({"old": [row(100)]}, "maximize", refs)
+        with self.assertRaises(VerificationUnavailable):
+            tournament.check_groups({k: refs[k] for k in range(4)})
+
+    def test_sealed_objectives_with_negative_and_zero_references(self):
+        refs = {
+            k: {
+                "group": "ordinary" if k < 3 else "adversarial",
+                "objective": -k,
+                "limit": 10,
+            }
+            for k in range(5)
+        }
+
+        def runs(delta):
+            return [
+                {k: {"objective": -k + delta, "seconds": 1, "limit": 10} for k in refs}
+            ] * 2
+
+        for direction, sign in (("minimize", -1), ("maximize", 1)):
+            winner, _ = tournament.select(
+                {"base": runs(0), "new": runs(sign)}, direction, refs, "base"
+            )
+            self.assertEqual(winner, "new")
 
     def test_requires_structural_plan_and_construction(self):
         for key in PLAN["feasibility"]:
@@ -280,6 +547,35 @@ class AdaptiveTests(unittest.TestCase):
                 signatures.add(signature)
         self.assertGreater(sizes["large-pairs"], 100000)
         self.assertGreater(sizes["rare-link"], 27000)
+
+    def test_construction_reports_interacting_bounds_without_decisions(self):
+        data, _ = crew.make_case(Random(1), 12, 5, 2)
+        base = data["base_constraints"]
+        base["D_matrix"]["rows"] = [[2, 1, 0, 3, 2], [0, 4, 1, 2, 0]]
+        base["lower_bounds_d1"] = [6, 5]
+        base["upper_bounds_d2"] = [6, 7.5]
+        probes.save(self.p.instances[0].path, data)
+        case = replace(self.p.instances[0], name="synthetic-train-adversarial")
+        problem = replace(self.p, solution_schema="selected_rotations variable_values")
+        study = adaptive.Study(problem, self.image, self.root, BUDGET, self.ask)
+        study.train_sizes = {case.name: probes.entry_count(data)}
+        error = InstanceResult(case.name, "crash", "", 9, 10, None)
+        (row,) = study.remember_failures([error], "construction", 0, "code", [case])
+        self.assertEqual(
+            row["base_constraints"],
+            {
+                "bounds": 2,
+                "min_upper_minus_lower": 0,
+                "max_upper_minus_lower": 2.5,
+                "columns_affecting_multiple_bounds": 2,
+                "max_bounds_per_column": 2,
+            },
+        )
+        self.assertIn("columns_affecting_multiple_bounds", study.failure_guidance())
+        self.assertNotIn("selected_rotations", study.failure_guidance())
+        self.assertIsNone(crew.base_summary(data | {"has_base_constraints": False}))
+        base["lower_bounds_d1"].pop()
+        self.assertIsNone(crew.base_summary(data))
 
     def test_only_small_development_inputs_get_a_short_deadline(self):
         def large(folder, code, payload, image):
@@ -628,9 +924,152 @@ class AdaptiveTests(unittest.TestCase):
             with self.assertRaisesRegex(Rejected, "unfinished"):
                 benchmark.benchmark(root, resume=run.name)
 
+    def interrupted_benchmark(self, sealed=False):
+        root = Project(
+            self.root,
+            [],
+            {
+                "entry": "harness:find_algorithm",
+                "controller": "adaptive",
+                **BUDGET,
+                **({"selection": "sealed"} if sealed else {}),
+                "repairs": 1,
+                "max_calls": 10,
+                "iterations": 3,
+            },
+        )
+        self.enterContext(patch.dict(os.environ, FRONTIEROR_MODEL_KEY="fixture-key"))
+        self.enterContext(
+            patch.object(
+                benchmark,
+                "download_data",
+                return_value=[self.p, replace(self.p, slug="other")],
+            )
+        )
+        self.enterContext(
+            patch.object(benchmark, "load_image", return_value=self.image)
+        )
+        self.enterContext(
+            patch.object(benchmark, "docker_runner", return_value=(self.runner, {}))
+        )
+        timeout = adaptive.ModelUnavailable("Model request failed with HTTP 408")
+        self.ask.side_effect = [
+            *([GENERATOR] if sealed else []),
+            *FIXTURES[:3],
+            timeout,
+            timeout,
+            timeout,
+            timeout,
+        ]
+        with self.assertRaises(adaptive.ModelUnavailable):
+            benchmark.benchmark(root)
+        (run,) = (root.runs_dir / "benchmarks").iterdir()
+        if not sealed:
+            with self.assertRaises(adaptive.ModelUnavailable):
+                benchmark.benchmark(root, resume=run.name)
+        self.assertEqual(self.ask.call_count, 6 if sealed else 7)
+        generation = run / "runs" / self.p.slug / "generation"
+        return root, run, min(generation.iterdir())
+
+    def test_sealed_timeout_replay_before_selection_only(self):
+        root, run, old = self.interrupted_benchmark(sealed=True)
+        self.ask.side_effect = [FIRST, BEST, "# third\n" + FIRST, "# fourth\n" + BEST]
+        benchmark.benchmark(root, resume=run.name, reuse_calibration=self.p.slug)
+        report = json.loads((run / "report.json").read_bytes())
+        new = old.parent / report["completed"][self.p.slug]["run"]
+        self.assertEqual(
+            (old / "validation.json").read_bytes(),
+            (new / "validation.json").read_bytes(),
+        )
+        self.assertTrue((new / "selection-started").exists())
+        self.assertEqual(self.ask.call_count, 10)
+
+    def test_timeout_replay_only_spends_remaining_calls_on_solvers(self):
+        root, run, old = self.interrupted_benchmark()
+        with self.assertRaises(adaptive.ProblemLimit):
+            benchmark.benchmark(root, resume=run.name)
+        self.ask.side_effect = [FIRST, BEST, FIRST]
+        with (
+            patch("harness.secrets.randbits", side_effect=AssertionError),
+            patch.dict(os.environ, FRONTIEROR_MODEL=SOL),
+        ):
+            benchmark.benchmark(root, resume=run.name, reuse_calibration=self.p.slug)
+        report = json.loads((run / "report.json").read_bytes())
+        self.assertFalse(report["passed"])
+        self.assertEqual(list(report["completed"]), [self.p.slug])
+        result = report["completed"][self.p.slug]
+        self.assertEqual(result["usage"], {"calls": 10, "cap": 10})
+        self.assertEqual(self.ask.call_count, 10)
+        self.assertEqual(self.checker.call_count, 44)
+        self.assertEqual(self.cases.count("synthetic-blind-stress"), 1)
+        new = old.parent / result["run"]
+        self.assertNotEqual(old, new)
+        self.assertEqual(
+            (old / "inputs.json").read_bytes(), (new / "inputs.json").read_bytes()
+        )
+        evidence = json.loads((new / "calibration-replay.json").read_bytes())
+        self.assertEqual(evidence["run"], old.name)
+        self.assertEqual(evidence["model"], ASTRA)
+        self.assertEqual(json.loads((new / "verified.json").read_bytes())["model"], SOL)
+        self.assertEqual(
+            [call.args[0] for call in self.ask.call_args_list[-3:]], [SOL] * 3
+        )
+        self.assertEqual(len(evidence["sha256"]), 6)
+        self.assertEqual(
+            json.loads((new / "usage.json").read_bytes()), {"calls": 3, "cap": 3}
+        )
+        with self.assertRaisesRegex(Rejected, "unfinished problem"):
+            benchmark.benchmark(root, resume=run.name, reuse_calibration=self.p.slug)
+
+    def test_timeout_replay_rejects_solver_response_or_account_stop(self):
+        root, run, old = self.interrupted_benchmark()
+        path = old / "attempt-0.json"
+        attempt = json.loads(path.read_bytes())
+        for change in ({"reply": FIRST}, {"request_error": "Model rate limit reached"}):
+            probes.save(path, attempt | change)
+            with self.assertRaises(VerificationUnavailable):
+                benchmark.benchmark(
+                    root, resume=run.name, reuse_calibration=self.p.slug
+                )
+        with self.assertRaises(Rejected):
+            benchmark.benchmark(
+                root, resume=run.name, reuse_calibration=self.p.slug, recover=True
+            )
+        self.assertEqual(self.ask.call_count, 7)
+
+    def test_timeout_replay_rejects_changed_prompt_or_staged_helper(self):
+        _, run, old = self.interrupted_benchmark()
+        settings = json.loads((run / "report.json").read_bytes())["settings"]
+        replay = benchmark.Calibration.interrupted(
+            old.parent, settings, ENV["FRONTIEROR_MODEL"], harness.reasoning_effort()
+        )
+        with self.assertRaisesRegex(VerificationUnavailable, "prompt changed"):
+            replay.reply("plan", "new planning instructions")
+        path = old / "generator-0"
+        prompt = json.loads((path / "prompt.json").read_bytes())["prompt"]
+        (path / "synthetic-train-tiny/algorithm/solve.py").write_text("changed")
+        with self.assertRaisesRegex(
+            VerificationUnavailable, "program missing or changed"
+        ):
+            replay.reply("generator", prompt)
+        self.assertEqual(self.ask.call_count, 7)
+
+    def test_timeout_replay_stops_before_request_on_calibration_drift(self):
+        root, run, old = self.interrupted_benchmark()
+        inputs = json.loads((old / "inputs.json").read_bytes())
+        inputs["synthetic-blind-stress"] = "changed"
+        probes.save(old / "inputs.json", inputs)
+        with self.assertRaises(VerificationUnavailable):
+            benchmark.benchmark(root, resume=run.name, reuse_calibration=self.p.slug)
+        self.assertEqual(self.ask.call_count, 7)
+        self.assertEqual(self.checker.call_count, 44)
+        self.assertFalse(self.cases)
+
     def test_budget_fails_before_docker(self):
         for options in [
             {"max_calls": 3},
+            {"selection": "sealed", "max_calls": 4},
+            {"selection": "invalid"},
             {"max_calls": True},
             {"patience": 0},
             {"controller": "bad"},

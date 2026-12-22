@@ -18,6 +18,31 @@ SPLITS = {
     "select": ("random", "adversarial", "stress"),
     "blind": ("boundary", "stress"),
 }
+EXAM = {
+    "select": ("random", "medium", "random-2", "adversarial", "stress"),
+    "blind": SPLITS["blind"],
+}
+VARIATION = """
+The request also has a profile with size, density, tightness and difficulty.
+Interpret them through the published constraints. Vary real dimensions, sparsity,
+slack and interactions independently when meaningful. Preserve the input schema
+and a provably feasible witness. Do not add metadata or seed fields to force uniqueness.
+For fixed dimensions, respect their limits and increase difficulty through the values
+and interactions instead. For variable dimensions, aim well above the requested floor.
+"""
+
+
+def profile(kind, rng):
+    hard = kind in {"boundary", "adversarial", "stress"}
+    return {
+        "size": {"tiny": "small", "medium": "medium", "stress": "large"}.get(
+            kind, rng.choice(["small", "medium", "large"])
+        ),
+        "density": rng.choice(["sparse", "typical", "dense"]),
+        "tightness": "tight" if hard else rng.choice(["loose", "typical", "tight"]),
+        "difficulty": "hard" if hard else "ordinary",
+    }
+
 
 GENERATOR = """
 Write a deterministic synthetic instance generator. Its solve argument is a request
@@ -176,10 +201,15 @@ def partition_format(problem):
     )
 
 
-def build_cases(problem, image, folder, seed, ids, reply):
+def build_cases(problem, image, folder, seed, ids, reply, *, stage="full"):
     code = model_source(reply)
     rng = Random(seed)
-    cases = {split: [] for split in SPLITS}
+    kinds_by_split = {
+        "full": SPLITS,
+        "train": {"train": SPLITS["train"]},
+        "exam": EXAM,
+    }[stage]
+    cases = {split: [] for split in kinds_by_split}
     names = {i.name for i in problem.instances}
     seen = set()
     width = 0
@@ -227,19 +257,30 @@ def build_cases(problem, image, folder, seed, ids, reply):
         cases[split].append(case)
 
     index = 0
-    for split, kinds in SPLITS.items():
-        for kind in kinds:
-            name = f"synthetic-{split}-{kind}"
+    for split, kinds in kinds_by_split.items():
+        for label in kinds:
+            name = f"synthetic-{split}-{label}"
+            kind = "random" if label == "random-2" else label
             if name in names:
                 raise Rejected("Synthetic name collides with a public case")
             minimum = 0
             if scalable and kind == "medium":
-                minimum = max(64, sizes["synthetic-train-tiny"] + 1)
+                minimum = max(64, sizes.get("synthetic-train-tiny", 0) + 1)
+                if stage != "full":
+                    minimum = min(minimum, width)
             if scalable and kind == "stress":
-                minimum = max(
-                    512,
-                    min(width, STRESS_TARGET_CAP),
-                    sizes["synthetic-train-medium"] + 1,
+                medium = sizes[
+                    "synthetic-select-medium"
+                    if stage == "exam"
+                    else "synthetic-train-medium"
+                ]
+                # Nested data can be a fixed-size record. Demand a size
+                # already demonstrated, then vary difficulty independently.
+                floor = min(width, STRESS_TARGET_CAP)
+                minimum = (
+                    max(512, floor, medium + 1)
+                    if stage == "full"
+                    else max(floor, medium)
                 )
             request = {
                 "seed": rng.getrandbits(63),
@@ -247,11 +288,13 @@ def build_cases(problem, image, folder, seed, ids, reply):
                 "target": ids[index % len(ids)],
                 "min_entries": minimum,
             }
+            if stage != "full":
+                request["profile"] = profile(kind, rng)
             index += 1
             directory = folder / name
             data = auxiliary(directory, code, request, image)
             register(split, name, request, data, directory)
-    if partition_format(problem):
+    if stage == "full" and partition_format(problem):
         from crew import labeled_solution, partition_probes
 
         for split, kind, (item, selected) in partition_probes(rng):
@@ -323,6 +366,7 @@ class Validator:
                     "witness": witness["objective_value"],
                 }
         save(folder / "calibration.json", evidence)
+        self.evidence = evidence
         return self
 
     def verify(self, folder, problem, report):

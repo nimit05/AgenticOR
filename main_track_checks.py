@@ -56,6 +56,42 @@ ACCOUNT = {
 
 
 class WeeklyBudgetTests(unittest.TestCase):
+    def test_sol_only_extension_is_bounded_and_does_not_roll_over(self):
+        self.clock.return_value = budget.DEC22_RESET - 3600
+        path = self.root / "codex-weekly.json"
+        saved = {
+            "account": "user",
+            "reset": budget.DEC22_RESET,
+            "start": 4,
+            "peak": 49,
+            "extra_points": 35,
+            "overlap": {"base": 22, "peak": 27},
+        }
+        path.write_text(json.dumps(saved))
+        self.meter.return_value = ("user", 27, budget.DEC27_RESET)
+        with self.assertRaises(budget.BudgetStop), budget.guard(self.url, budget.SOL):
+            self.fail("No extension yet")
+        for _ in range(2):
+            self.assertEqual(
+                budget._snapshot(extra_points=45), (49, 59, budget.DEC22_RESET)
+            )
+        self.assertEqual(json.loads(path.read_bytes()), saved | {"extra_points": 45})
+        with self.assertRaises(budget.BudgetStop), budget.guard(self.url):
+            self.fail("Astra cannot spend the Sol extension")
+        with self.assertRaises(budget.BudgetStop):
+            budget._snapshot(extra_points=55)
+        with budget.guard(self.url, budget.SOL):
+            self.meter.return_value = ("user", 37, budget.DEC27_RESET)
+        with (
+            self.assertRaisesRegex(budget.BudgetStop, "59%"),
+            budget.guard(self.url, budget.SOL),
+        ):
+            self.fail("Sol exceeded the limit")
+        self.clock.return_value = budget.DEC22_RESET + 1
+        with self.assertRaises(budget.BudgetStop), budget.guard(self.url, budget.SOL):
+            self.fail("Sol extension carried over")
+        self.assertEqual(budget._snapshot(), (37, 10, budget.DEC27_RESET))
+
     def test_december_ten_more_points_preserve_overshoot_and_expire(self):
         self.clock.return_value = budget.DEC22_RESET - 3600
         path = self.root / "codex-weekly.json"
@@ -1166,6 +1202,95 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(z.namelist(), ["test123/solve.py"])
             self.assertEqual(z.read("test123/solve.py"), path.read_bytes())
         upload.assert_not_called()
+
+    def test_release_audit_binds_solver_input_and_checker_to_exact_archive(self):
+        path = self.generate()
+        slug = self.problem.slug
+        (case,) = self.problem.instances
+        replay = self.root / "replay"
+        self.enterContext(patch.object(release.api, "me", return_value=ACCOUNT))
+        self.enterContext(
+            patch.object(release, "download_data", return_value=[self.problem])
+        )
+        self.enterContext(
+            patch.object(release, "load_problems", return_value=[self.problem])
+        )
+        self.enterContext(patch.object(release, "load_image", return_value=self.image))
+        self.enterContext(patch.object(release, "check_probe"))
+        env = {
+            "solver": {"ref": self.image.pull},
+            "checker": {"ref": self.image.checker_pull},
+        }
+        self.enterContext(
+            patch.object(release, "docker_runner", return_value=(self.runner, env))
+        )
+        release.prepare(self.project, False)
+        (archive,) = (self.project.runs_dir / "releases").glob("*/submission.zip")
+        source = path.read_bytes()
+        directory = replay / case.name / "runs" / slug / "candidate-1"
+        output = directory / case.name
+        output.mkdir(parents=True)
+        (directory / "algorithm").mkdir()
+        staged = directory / "algorithm/solve.py"
+        staged.write_bytes(source)
+        (output / "log.txt").touch()
+        (output / "solution.json").write_text('{"objective_value":2}')
+        (output / "result.json").write_text(
+            '{"feasible":true,"computed_objective_value":2}'
+        )
+        row = {
+            "status": "ok",
+            "error": None,
+            "checked": True,
+            "objective": 2,
+            "input_sha256": digest(case.path.read_bytes()),
+            "limit": 60,
+            "seconds": 1,
+            "log": str((output / "log.txt").relative_to(replay)),
+        }
+        report = {
+            "archive_sha256": digest(archive.read_bytes()),
+            "environment": env,
+            "passed": True,
+            "previous_failures": [],
+            "problems": {
+                slug: {
+                    "sha256": digest(source),
+                    "context": release.context_hash(self.problem, self.image),
+                    "public": {case.name: row},
+                    "stress": {},
+                }
+            },
+        }
+
+        def audit():
+            (replay / "report.json").write_text(json.dumps(report))
+            return release.audit_replay(self.project, archive.parent, replay)
+
+        # Timed solutions can have different objectives on the second run.
+        self.assertEqual(audit(), archive.read_bytes())
+        for change in (
+            {"seconds": 60},
+            {"checked": False},
+            {"input_sha256": "wrong"},
+            {"objective": 1},
+        ):
+            with (
+                self.subTest(change=change),
+                patch.dict(row, change),
+                self.assertRaises(Rejected),
+            ):
+                audit()
+        with patch.dict(report, archive_sha256="wrong"), self.assertRaises(Rejected):
+            audit()
+        with (
+            patch.dict(report["problems"][slug], public={}),
+            self.assertRaises(Rejected),
+        ):
+            audit()
+        staged.write_bytes(source + b" ")
+        with self.assertRaises(Rejected):
+            audit()
 
     def test_known_crash_blocks_release_before_docker(self):
         self.generate()

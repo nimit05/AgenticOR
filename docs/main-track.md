@@ -4,13 +4,14 @@
 
 ```mermaid
 flowchart LR
-    A[Published statement and schemas] --> B[Formulation and algorithm families]
-    B --> C[Synthetic cases and independent validator]
-    C --> D[Calibrate against published checker]
+    A[Published statement and schemas] --> V[Independent evaluation generator]
+    V --> B[Formulation and algorithm families]
+    B --> C[Training generator and independent validator]
+    C --> D[Calibrate and freeze cases]
     D --> E[Generate competing solvers]
     E --> F[Docker training checks]
     F -->|Repair, improve or explore| E
-    F --> G[Repeated selection]
+    F --> G[Two repeats on unseen cases]
     G --> H[Blind and final checks]
     H --> I[One solver per problem]
     I --> J[Review ZIP and exact Docker replay]
@@ -31,22 +32,24 @@ flowchart LR
 
 ## How a solver reaches review
 
-1. **Plan.** [Astra](../harness.py) receives the problem statement, optimization direction, data formats and time limits. The [controller](../adaptive.py) requires variables, constraints, at least three distinct named approaches and a feasibility analysis covering forced decisions, bottlenecks, construction and recovery. These checks cannot establish mathematical completeness.
-2. **Calibrate.** Separate Astra requests produce a deterministic case generator and a validator. Both use the same Docker sandbox and source policy as the candidates. The [probe runner](../probes.py) checks that each input is distinct and that the published checker accepts its witness and rejects a schema-valid negative example. The validator must independently classify both and reproduce the witness objective. Some published checkers need per-instance assets. If a new case cannot be checked, the job stops. A witness establishes feasibility only.
-3. **Search.** The first slots explore different designs. Later slots improve the strongest training score or try a new family when improvement stalls. Immediate repairs receive bounded diagnostics from multiple training failures. Later designs receive summaries of the stage, input size, time limit, failure category and affected approaches from `training-failures.json`. When two approaches have the same construction failure and no candidate has passed training, the next design focuses on feasibility alone. Only training measurements enter solver prompts. The optional [OpenEvolve sampler](../population.py) changes parent choice.
-4. **Select.** Test the first valid candidate, training leaders and any earlier verified solver twice. When training quality ties at the shortlist cutoff, include a representative of each additional tied approach before using runtime to break ties. Each repeat averages objective ratios with the correct optimization direction against the prior solver or first survivor. Prefer the better weaker repeat, then mean quality, worst case and runtime headroom. A prior solver wins a tie. Checker outages and independent-validator disagreements stop the run.
+1. **Generate evaluation inputs first.** In the configured `sealed` mode, the examiner receives the published specification, public size summaries and checker notes. It generates ordinary, adversarial and blind inputs before seeing any plan, solver or feedback. Problem identifiers are omitted from prompts. Each role uses a separate request to the metered controller. The roles share a model, so they can make correlated mistakes.
+2. **Plan and calibrate.** The [controller](../adaptive.py) requests a formulation, numbered constraints, feasibility risks, recovery strategies and at least three algorithm families. A second generator creates training cases. A separate validator derives the rules from the published specification and receives constraint labels and training output key examples. Every generated input needs a feasible witness and a schema-valid infeasible example. The published checker and the validator must agree on both and reproduce the witness objective. A witness establishes feasibility alone.
+3. **Search.** Explore fresh approaches and alternate changes to search methods and mathematical formulations. Use development measurements, including the best known feasible objective per training case, to improve the parent. When an incumbent is available and the budget permits, reserve a final proposal for an independent improvement to that source. It receives no fresh plan or training results. The optional [OpenEvolve sampler](../population.py) changes parent choice.
+4. **Select.** Compare the first feasible design, training leaders, distinct tied families, any accepted incumbent improvement and the existing incumbent. Each receives the same five cases and limits twice in reverse candidate order on the second pass. A failed challenger is ineligible. An incomplete comparison, failed incumbent or disagreement between validators stops replacement.
 5. **Verify.** Only the frozen winner sees blind cases. It must pass a fresh public replay, and the established Crew and Vehicle Routing regression suites still apply as additional checks. Keep raw prompts, responses, generated cases, validation results and receipts under private `runs/`. These records detect accidental drift.
 6. **Release.** The harness reconstructs each solver from its accepted reply, retests on current data and writes a review archive. Replay that exact ZIP on the Mac before any upload. Only standalone solvers go into the ZIP.
 
 | Split | Cases | Solver time limit |
 |---|---|---|
 | Training | Public cases plus tiny, random, boundary, medium, adversarial and stress cases | Public limits for public cases. Synthetic inputs use the shortest published limit, capped at 10 seconds below 15,000 scalar entries. |
-| Selection | Random, adversarial and stress cases, two repeats per finalist | Shortest published limit for the problem |
+| Selection | Two random and one medium ordinary case, one adversarial and one stress case | Shortest published limit for the problem |
 | Blind | Separate boundary and stress cases | Same limit as selection |
 
-The harness summarizes collection sizes across public inputs and includes the exact JSON output limit. It samples the first nested row for size estimates, so irregular inputs can have larger rows. For collection-based data the harness counts scalar values in generated instances. It requires the medium case to exceed the tiny case and every stress case to exceed the medium case. The stress floor is the largest public entry count clipped to 512–15,000. The counts in `case-sizes.json` measure input size. Review actual decision counts and constraint interactions separately.
+The [probe runner](../probes.py) varies size, density, tightness and difficulty. The minimum size uses the observed number of scalar entries. For stress inputs it requires at least the medium size and at least the largest public count capped at 15,000. A fixed-size schema can vary in difficulty without growing. Counts in `case-sizes.json` cannot establish that cases are representative. The previous paired protocol retains its original case generation for checkpoint compatibility.
 
-For the supported sparse partitioning format, the harness adds shuffled odd components with a single necessary connection, including a four-element connection, and a resource-constrained input. The largest training case exceeds 100,000 choices. Separate 24,000- and 46,000-choice inputs exercise resource constraints during selection and blind evaluation. These tests have independent witnesses and random seeds. The seven fixed Crew regression cases remain outside development.
+The [selection code](../tournament.py) records canonical JSON hashes per problem under `runs/validation/` and checks available historical runs. It rejects duplicates and previously exposed evaluation inputs. The manifest binds cases to calibrated objectives, time limits and weights. A new solver receipt includes hashes of the manifest, shortlist, measurements, comparison, winner and blind results. Rechecking the source verifies these hashes. Selection consumes the suite once, even on failure. The only calibration replay allowed is an interrupted job with no solver response and no selection. Exact hash checks cannot detect all equivalent encodings or near duplicates.
+
+For checker objective `v` and frozen witness objective `w`, local quality is `1 + sign × (v − w) / max(1, |w|)`, with positive sign for maximization and negative for minimization. Average within each group and combine with 70% ordinary and 30% adversarial weight. For each of ordinary and combined quality, the mean improvement over the incumbent must exceed 0.0002 and both solvers’ absolute repeat differences. A direction-aware matched objective ratio below 0.95 on any case vetoes replacement. Every timed solver check must leave at least 5% of its limit unused. With no incumbent, rank eligible candidates by mean combined quality, weaker repeat, ordinary mean and time headroom. These are local comparisons. The quality scale depends on the witness and two repeats give only a rough noise estimate.
 
 Generated solvers must define and call `construct_feasible` and `is_feasible`. A diagnostic loader calls the constructor directly in Docker on each synthetic training input and requires the solver's own check to return true. The published checker and calibrated validator must also accept the construction before the harness tests the full `solve` path. Only the standard starter loader is used to score and package the solver. These tests cannot prove feasibility on all unseen inputs. A failed finalist blocks promotion. The optional [recovery workflow](../README.md#recover-a-failed-finalist) starts an independent search with a new seed and rejects repeated evaluation inputs.
 
@@ -61,6 +64,10 @@ All generated programs run with the starter's Docker restrictions. The published
 When no candidate passes training, the controller remembers the design that reached the furthest stage and passed the most checks there. If two approaches fail on the same input at that stage, the next proposal can build on this partial design. The prompt asks for an independent fallback with its own time allowance and one shared feasibility check. The controller records the reference hash in the schedule. A failed proposal cannot enter selection. Its replacement must pass every check from the beginning.
 
 This idea comes from reviewing revision 3's use of a shared verified solution across several search methods. The workflow does not load historical solver code for this repair. It uses only proposals from the current search. Problem-specific stress fixtures remain separate from the solver design instructions.
+
+In the earlier paired protocol for the supported partitioning format, failed construction reports include how many columns affect several base constraints, the largest number of bounds affected by one column and the range of differences between upper and lower limits. The summary reads only the failed training input. It contains no witness choices.
+
+On 21 December, five Crew constructors across three approaches failed the same generated training case with 312 legs and 1,066 rotations. Of these rotations, 1,057 affect multiple base constraints, with up to eight per rotation. The 14 allowed ranges have widths from one to five. A Docker control kept the rotations, costs and 60-second budget unchanged and removed only the base constraints. All five archived constructors produced checked schedules in 0.45–0.51 seconds. Those schedules fell outside 12 or 14 of the original bounds. This isolates the difficulty on that input. The original failures still stand, and the control supplies no evidence about private cases.
 
 ### Why tied approaches reach selection
 

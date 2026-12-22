@@ -13,6 +13,8 @@ from frontieror.data import Image, Problem
 from frontieror.tools import DATA_LOADER
 
 import probes
+import tournament
+from calibration import Calibration
 from codex_budget import BudgetStop
 from policy import (
     FORBIDDEN,
@@ -341,8 +343,14 @@ class Study:
     request: Callable[[str], str]
     calls: int = 0
     recovery: str | None = None
+    calibration: Calibration | None = None
+    history: Path | None = None
     training_failures: dict = field(default_factory=dict)
     repair_seed: dict | None = None
+
+    @property
+    def sealed(self):
+        return self.settings.get("selection") == "sealed"
 
     def repair_reference(self):
         """Share a partial design only when independent methods hit the same input."""
@@ -376,6 +384,11 @@ class Study:
                 "passed": len(passed),
             }
         by_name = {c.name: c for c in cases}
+        partition = (
+            not self.sealed
+            and stage == "construction"
+            and probes.partition_format(self.problem)
+        )
         for result in failures:
             name = result.instance
             reason = diagnosis(
@@ -389,6 +402,12 @@ class Study:
                 "entries": self.train_sizes[name],
                 "collection_sizes": collection_sizes([by_name[name]]),
             }
+            if partition:
+                from crew import base_summary
+
+                summary = base_summary(json.loads(by_name[name].path.read_bytes()))
+                if summary:
+                    row["base_constraints"] = summary
             evidence.append(row)
             key = (stage, name, reason)
             pattern = self.training_failures.setdefault(
@@ -428,6 +447,13 @@ class Study:
         return self.request(prompt)
 
     def artifact(self, role, goal, validate):
+        if self.calibration:
+            reply = self.calibration.reply(role, goal)
+            path = self.folder / f"{role}-0"
+            path.mkdir()
+            probes.save(path / "prompt.json", {"prompt": goal})
+            probes.save(path / "response.json", {"reply": reply})
+            return validate(path, reply)
         prompt = goal
         for retry in range(self.settings["repairs"] + 1):
             path = self.folder / f"{role}-{retry}"
@@ -460,6 +486,34 @@ class Study:
     def prepare(self, spec, seed):
         self.failed_sources = set()
         prior_inputs = set()
+        if self.sealed:
+            # The examiner sees the published problem only, before any solver
+            # plan, development inputs, recovery feedback or incumbent code.
+            exam = self.artifact(
+                "examiner",
+                spec
+                + HELPER
+                + probes.GENERATOR.replace("a constraint ID", "a broad goal")
+                + probes.VARIATION
+                + "\nDesign independent validation inputs. Vary size, density, tightness "
+                "and difficulty with the seed. Generate diverse ordinary cases and "
+                "distinct bottlenecks on adversarial inputs. The target is a broad goal "
+                "chosen from 'ordinary variation', 'interaction of constraints' or "
+                "'rare feasible choices'. Support all three with any kind.",
+                lambda path, r: probes.build_cases(
+                    self.problem,
+                    self.image,
+                    path,
+                    seed ^ 0xA7DA1D09,
+                    [
+                        "ordinary variation",
+                        "interaction of constraints",
+                        "rare feasible choices",
+                    ],
+                    r,
+                    stage="exam",
+                ),
+            )
         if self.recovery:
             for previous in self.folder.parent.glob("[0-9]*"):
                 if previous == self.folder:
@@ -497,11 +551,22 @@ class Study:
         )
         cases = self.artifact(
             "generator",
-            context + HELPER + probes.GENERATOR,
+            context
+            + HELPER
+            + probes.GENERATOR
+            + (probes.VARIATION if self.sealed else ""),
             lambda path, r: probes.build_cases(
-                self.problem, self.image, path, seed, ids, r
+                self.problem,
+                self.image,
+                path,
+                seed,
+                ids,
+                r,
+                stage="train" if self.sealed else "full",
             ),
         )
+        if self.sealed:
+            cases.update(exam)
         if any(
             digest(i.path.read_bytes()) in prior_inputs
             for split in cases.values()
@@ -509,6 +574,15 @@ class Study:
         ):
             raise VerificationUnavailable("Recovery repeated a prior evaluation input")
         self.key_examples = output_key_examples(cases["train"][0])
+        if self.sealed:
+            context = (
+                spec + "\nDerive the rules independently from the published problem. "
+                "Check every constraint, including ones absent from this list. "
+                "Distinguish a required constraint from a common modeling assumption. "
+                "Consider minimal feasible answers, optional decisions and alternate "
+                "representations permitted by the statement. Use these reporting IDs: "
+                + json.dumps(ids)
+            )
         self.validator = self.artifact(
             "validator",
             context + self.key_examples + HELPER + probes.VALIDATOR,
@@ -525,7 +599,19 @@ class Study:
             for split in cases.values()
             for i in split
         }
+        if self.sealed:
+            self.manifest = tournament.freeze(
+                self.folder,
+                self.history or self.folder.parents[2],
+                self.problem.slug,
+                cases,
+                self.validator.evidence,
+                replay=self.calibration.job if self.calibration else None,
+            )
         probes.save(self.folder / "inputs.json", self.inputs)
+        if self.calibration:
+            evidence = self.calibration.verify(self.folder)
+            probes.save(self.folder / "calibration-replay.json", evidence)
         cases["construction"] = synthetic
         return cases
 
@@ -536,6 +622,23 @@ class Study:
     def design(self, base, index, parent, training):
         approaches = self.plan["approaches"]
         family = parent["family"] if parent else index % len(approaches)
+        if self.sealed:
+            base += (
+                "\nLeave at least 5% of each time limit unused including process startup, "
+                "imports and JSON output. Stop the search early enough to validate and serialize.\n"
+            )
+            if parent and parent.get("incumbent"):
+                # No fresh formulation, approach or training data in this branch.
+                goal = (
+                    base
+                    + FEASIBILITY
+                    + (
+                        "\nIndependently improve the verified incumbent. Preserve its valid construction "
+                        "and fallback paths. Target quality on larger instances. Use only the "
+                        "published specification and the incumbent below.\n"
+                    )
+                )
+                return family, goal, goal + parent["code"]
         goal = (
             base
             + self.key_examples
@@ -544,6 +647,13 @@ class Study:
             + "\nUse this approach: "
             + json.dumps(approaches[family])
         )
+        if self.sealed and parent:
+            goal += (
+                "\nImprove the search method while keeping the formulation fixed."
+                if index % 2 == 0
+                else "\nStrengthen bounds or the formulation while keeping the search method fixed. "
+                "Use only mathematically justified reductions that preserve feasible optima."
+            )
         goal += FEASIBILITY + self.failure_guidance()
         reference = self.repair_reference() if not training else None
         if reference or (
@@ -583,16 +693,40 @@ class Study:
         if not parent:
             return family, goal, goal
         goal += "\nImprove the parent. Target the weakest training cases and preserve feasibility and time headroom."
+        measures = training[parent["id"]]
+        if self.sealed:
+            # Compare only development objectives. Witnesses can be beaten.
+            best = min if self.problem.objective == "minimize" else max
+            measures = {
+                name: {
+                    **row,
+                    "entries": self.train_sizes[name],
+                    "best_feasible": best(
+                        [rows[name]["objective"] for rows in training.values()]
+                        + (
+                            [self.validator.evidence[name]["witness"]]
+                            if name in self.validator.evidence
+                            else []
+                        )
+                    ),
+                }
+                for name, row in measures.items()
+            }
+            goal += (
+                "\nCompare the parent to the best known feasible objective on each "
+                "training case. This is not an optimality bound. Explain differences "
+                "through instance structure, never individual case IDs or sizes."
+            )
         prompt = (
             goal
             + "\nTraining measurements: "
-            + json.dumps(training[parent["id"]])
+            + json.dumps(measures)
             + "\nParent:\n"
             + parent["code"]
         )
         return family, goal, prompt
 
-    def allocate(self, generate, population, sample):
+    def allocate(self, generate, population, sample, incumbent=None):
         """Try distinct plans, improve leaders, then explore on stalled progress."""
         fresh = stale = improvements = 0
         tries = {}
@@ -600,6 +734,33 @@ class Study:
         limit = self.settings["seeds"] + self.settings["iterations"]
         history = []
         for slot in range(limit):
+            if (
+                self.sealed
+                and incumbent
+                and slot
+                and (slot == limit - 1 or self.calls == self.settings["max_calls"] - 1)
+            ):
+                # Keep this branch last. No subsequent fresh design can learn
+                # anything from the incumbent, even via diagnostic summaries.
+                original, path = incumbent
+                code = model_source(json.loads(path.read_bytes())["reply"])
+                if executable(code) != original:
+                    raise VerificationUnavailable(
+                        "Incumbent changed before improvement"
+                    )
+                parent = {
+                    "id": digest(code.encode()),
+                    "code": code,
+                    "family": 0,
+                    "island": 0,
+                    "incumbent": True,
+                }
+                history.append(
+                    {"slot": slot, "action": "incumbent", "parent": parent["id"]}
+                )
+                probes.save(self.folder / "schedule.json", history)
+                generate(0, parent)
+                break
             parent = None
             if slot >= self.settings["seeds"] and population:
                 if self.settings["controller"] == "openevolve":
@@ -631,7 +792,7 @@ class Study:
                 step.update(action="repair", parent=reference["id"])
             history.append(step)
             probes.save(self.folder / "schedule.json", history)
-            generate(family, parent)
+            generate(improvements - 1 if self.sealed and parent else family, parent)
             if not population:
                 continue
             top = max(p["score"] for p in population.values())
@@ -640,8 +801,10 @@ class Study:
             else:
                 stale += 1
             step.update(best=best, stale=stale)
-            if stale >= self.settings["patience"] and fresh >= len(
-                self.plan["approaches"]
+            if (
+                not (self.sealed and incumbent)
+                and stale >= self.settings["patience"]
+                and fresh >= len(self.plan["approaches"])
             ):
                 step["stop"] = "no training improvement"
                 probes.save(self.folder / "schedule.json", history)
@@ -659,33 +822,61 @@ class Study:
             codes[digest(earlier.encode())] = earlier
         prior = next(iter(codes), None)
         codes.update(finalists)
+        if self.sealed:
+            if (
+                json.loads((self.folder / "validation.json").read_bytes())
+                != self.manifest
+            ):
+                raise VerificationUnavailable("Frozen validation changed")
+            try:
+                (self.folder / "selection-started").touch(exist_ok=False)
+            except FileExistsError as exc:
+                raise VerificationUnavailable(
+                    "Validation suite already consumed"
+                ) from exc
         probes.save(
             self.folder / "shortlist.json",
-            {"candidates": list(codes), "incumbent": prior, "mode": "paired"},
+            {
+                "candidates": list(codes),
+                "incumbent": prior,
+                "mode": "sealed" if self.sealed else "paired",
+            },
         )
-        results = {}
+        results = {k: [] for k in codes}
         rejected = {}
-        for key, code in codes.items():
-            try:
-                results[key] = [
-                    evaluate(code, "select", f"select-{key}-{repeat}")
-                    for repeat in range(2)
-                ]
-            except VerificationUnavailable:
-                raise
-            except Rejected as exc:
-                if key == prior:
+        for repeat in range(2):
+            for key in codes if repeat == 0 else reversed(codes):
+                if key in rejected:
+                    continue
+                try:
+                    results[key].append(
+                        evaluate(codes[key], "select", f"select-{key}-{repeat}")
+                    )
+                except VerificationUnavailable:
                     raise
-                rejected[key] = str(exc)
+                except Rejected as exc:
+                    if key == prior:
+                        raise VerificationUnavailable(
+                            "Incumbent failed selection"
+                        ) from exc
+                    rejected[key] = str(exc)
+                    del results[key]
         probes.save(self.folder / "selection.json", results)
         probes.save(self.folder / "selection-rejections.json", rejected)
         if not results and rejected:
             raise NoFinalist("No verified finalist passed paired selection")
-        winner, metrics = paired_winner(results, self.problem.objective, prior)
+        if self.sealed:
+            winner, metrics = tournament.select(
+                results, self.problem.objective, self.manifest["cases"], prior
+            )
+        else:
+            winner, metrics = paired_winner(results, self.problem.objective, prior)
         probes.save(
             self.folder / "comparison.json",
             {"incumbent": prior, "metrics": metrics, "winner": winner},
         )
+        if winner is None:
+            raise NoFinalist("No finalist left the required runtime reserve")
         return codes[winner]
 
 

@@ -7,6 +7,7 @@ from random import Random
 from frontieror.checks import is_objective
 from frontieror.data import Instance
 
+from codex_budget import MODELS
 from docker_replay import previous_failures, run_case
 from policy import Rejected, digest, executable, model_source, rank
 
@@ -31,7 +32,7 @@ def read_candidate(record, fingerprint, expected_file):
     event = json.loads(Path(record).read_bytes())
     code = model_source(event["reply"])
     if (
-        event["model"] != "gpt-6.3-astra"
+        event["model"] not in MODELS
         or event.get("context", fingerprint) != fingerprint
         or event["source_sha256"] != digest(code.encode())
         or event.get("file_sha256", expected_file) != expected_file

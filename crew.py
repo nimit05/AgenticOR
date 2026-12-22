@@ -1,12 +1,45 @@
 """Development cases and output consistency checks for airline crew scheduling."""
 
 import json
+import math
 from itertools import combinations
 from random import Random
 
 from frontieror.data import Instance
 
 from policy import Rejected
+
+
+def base_summary(data):
+    """Describe interacting bounds without exposing choices or witness values."""
+    if not isinstance(data, dict) or data.get("has_base_constraints") is not True:
+        return None
+    try:
+        base = data["base_constraints"]
+        rows = base["D_matrix"]["rows"]
+        widths = [
+            upper - lower
+            for lower, upper in zip(
+                base["lower_bounds_d1"], base["upper_bounds_d2"], strict=True
+            )
+        ]
+        if (
+            not widths
+            or len(widths) != len(rows)
+            or any(w < 0 or not math.isfinite(w) for w in widths)
+            or any(len(row) != len(data["cost_vector"]) for row in rows)
+        ):
+            return None
+        counts = [sum(x != 0 for x in col) for col in zip(*rows, strict=True)]
+        return {
+            "bounds": len(widths),
+            "min_upper_minus_lower": min(widths),
+            "max_upper_minus_lower": max(widths),
+            "columns_affecting_multiple_bounds": sum(n > 1 for n in counts),
+            "max_bounds_per_column": max(counts),
+        }
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
 
 
 def make_case(rng, legs, rotations, bases=0, singletons=False):

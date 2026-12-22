@@ -17,6 +17,9 @@ WEEK_MINUTES = 7 * 24 * 60
 # Charge the entire replacement reading to both windows until the old one ends.
 DEC22_RESET = 1797911787
 DEC27_RESET = 1798321976
+ASTRA = "gpt-6.3-astra"
+SOL = "gpt-6.2-sol"
+MODELS = frozenset({ASTRA, SOL})
 STATE_DIR = Path.home() / ".local" / "state" / "frontieror"
 
 
@@ -116,7 +119,7 @@ def _snapshot(*, initialize=False, extra_points=None):
                 base = overlap["base"]
                 if (
                     saved["start"] != 4
-                    or saved.get("extra_points") not in (10, 15, 25, 35)
+                    or saved.get("extra_points") not in (10, 15, 25, 35, 45)
                     or not 22 <= base <= saved["peak"] <= 100
                     or not 0 <= overlap["peak"] <= 100
                     or min(100, base + overlap["peak"]) != saved["peak"]
@@ -133,6 +136,7 @@ def _snapshot(*, initialize=False, extra_points=None):
                         or (extra == 10 and extra_points == 15 and 24 <= used < 29)
                         or (extra == 10 and extra_points == 25 and 24 <= used < 39)
                         or (extra == 25 and extra_points == 35 and used >= 39)
+                        or (extra == 35 and extra_points == 45 and 49 <= used < 59)
                     ):
                         raise BudgetStop("Outside approved December extension")
                 else:
@@ -176,9 +180,9 @@ def _snapshot(*, initialize=False, extra_points=None):
         cutoff = min(start + WEEKLY_POINTS + extra, 100)
         if overlap is not None:
             record["overlap"] = overlap
-            # The 39% and 49% authorizations expire at DEC22_RESET.
+            # The temporary December authorizations expire at DEC22_RESET.
             # Keep the full second-window peak against its normal 10% ceiling.
-            if extra not in (25, 35):
+            if extra not in (25, 35, 45):
                 cutoff = min(cutoff, overlap["base"] + WEEKLY_POINTS)
         with tempfile.NamedTemporaryFile(mode="w", dir=STATE_DIR, delete=False) as temp:
             json.dump(record, temp)
@@ -209,7 +213,7 @@ def _exclusive():
 
 
 @contextmanager
-def guard(url):
+def guard(url, model=ASTRA):
     """Serialize local CLIProxy requests across problems and meter both sides of each call."""
     configured = os.environ.get("CLIPROXY_BASE_URL", "").rstrip("/")
     if url.port != 8317 and not (
@@ -219,6 +223,12 @@ def guard(url):
         return
     with _exclusive():
         used, cutoff, reset = _snapshot()
+        if model == SOL:
+            if reset != DEC22_RESET or cutoff != 59 or used < 49:
+                raise BudgetStop("No active December Sol allowance")
+        elif reset == DEC22_RESET:
+            # The final ten points are reserved for Sol alone.
+            cutoff = min(cutoff, 49)
         if used >= cutoff:
             raise BudgetStop(
                 f"Weekly Codex budget reached ({used}% used, stop at {cutoff}%). "

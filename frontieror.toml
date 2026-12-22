@@ -5,6 +5,7 @@ requirements = []
 entry = "harness:find_algorithm"
 # "openevolve" uses the optional Python 3.12 sampler on the same generated cases.
 controller = "adaptive"
+selection = "sealed"
 seeds = 2
 iterations = 3
 repairs = 1

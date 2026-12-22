@@ -2,7 +2,7 @@
 
 [Main-track architecture and rules](docs/main-track.md)
 
-One [harness](harness.py) turns the statement and schemas for each problem into a plan, generated test cases, an independent validator and competing solvers. It uses metered GPT Astra for generation and the published Docker checker for feasibility. The default adaptive controller runs in the starter environment. OpenEvolve is optional. No command below uploads a submission.
+One [harness](harness.py) uses the statement, schemas and published checker for each problem. It requests a separate evaluation generator before planning, then a formulation, training generator, validator and competing solvers. These roles use isolated prompts on the same authorized model. It uses a metered model controller for generation and the published Docker checker for feasibility. The default adaptive controller runs in the starter environment. OpenEvolve is optional. No command below uploads a submission.
 
 ## Local setup and offline tests
 
@@ -46,6 +46,20 @@ starter/.venv/bin/python -B harness.py --replay runs/releases/<release-id>
 
 Replace the bracketed IDs with the numeric directory names. Resuming rechecks settings, environment, current data and completed solver receipts. It restarts an unfinished problem within its remaining request allowance. The last command reconstructs the exact ZIP in memory from reviewed responses without contacting Astra. Keep the response bundle private. Only the ZIP contains submission files.
 
+### Resume after solver request timeouts
+
+When the first solver requests all time out, a full benchmark can recheck the saved plan, generator and validator before spending the remaining calls on that problem. This option makes metered requests after calibration. Check the account allowance first.
+
+```sh
+sh mac-docker.sh --benchmark --resume <id> --reuse-calibration <slug>
+```
+
+Use this only if the first job accepted all preparation replies on their first try (four in sealed mode, three in older benchmarks) and received no solver reply. Later jobs may contain only timeouts on the first preparation request. An earlier benchmark resumes with its recorded selection protocol. The resume checks the current round data, environment and completed receipts, then repeats preparation with the original seed in a new directory. The prompts, staged helper programs, cases, witnesses, negative examples and calibration results must match. A mismatch stops the run before generation. The new job records the source run and prompt and response hashes in `calibration-replay.json`.
+
+All previous calls remain charged. There must be at least one remaining call. Only the named problem starts a search. Normal selection, blind and regression checks still apply. Other unfinished problems keep the benchmark incomplete. This option cannot be combined with recovery or used for a failed solver.
+
+The solver stage can use GPT-6.2 Sol with an eligible GPT-6.3 Astra calibration. The replay record identifies the original model. New proposals and the solver receipt identify the model that actually wrote them.
+
 ### Recover a failed finalist
 
 The default benchmark stops on a failed problem. Within an authorized account allowance, `--recover` permits one fresh search per problem after an unsuccessful candidate search or a failed blind or regression check. It can be used with `--all` or `--resume`. To pause after checking one problem, add `--until` and its slug.
@@ -79,6 +93,8 @@ Replays are local diagnostics. They consume no attempts and cannot show whether 
 2. For a new practice round, run `starter/.venv/bin/frontieror init` to refresh public data. Keep `FRONTIEROR_TOKEN` in the local ignored `.env` or the controller environment. Browser login replaces the account's previous token, including if an existing token is invalid. Skip the starter's OpenRouter prompt for this workflow.
 3. Load the authorized controller environment with `FRONTIEROR_MODEL=gpt-6.3-astra`, `FRONTIEROR_MODEL_URL=http://127.0.0.1:8317/v1/chat/completions` and the matching `FRONTIEROR_MODEL_KEY`. The benchmark also needs this environment. The meter checks the account before and after each request. Use only an authorized provider. The model receives the problem specification, parent programs and bounded training feedback.
 
+For the extension authorized on 21 December 2026, use `FRONTIEROR_MODEL=gpt-6.2-sol` on the same metered controller. Only Sol may use the interval from 49% to 59%. The extension is already applied and expires at 09:26 IST on 22 December. Check the persisted usage first. Overlapping usage stays charged after expiry.
+
 ```sh
 starter/.venv/bin/frontieror find-algorithms --docker fischetti1998
 starter/.venv/bin/frontieror test --docker fischetti1998
@@ -90,7 +106,9 @@ Omitting the slug in the first command starts jobs for every downloaded problem 
 
 The project has one generation entry point, `harness:find_algorithm`. Each problem has its own winner and generation receipt. A targeted `--force` search checks the existing source, accepted response and problem fingerprint before asking for new proposals. The [controller](adaptive.py) evaluates the existing solver and new finalists on the same generated selection cases twice. It uses the same runner and time limits for every candidate.
 
-Each repeat averages direction-aware objective ratios across the matched inputs. A challenger must match or beat the incumbent on both repeat averages and improve on at least one. Exact ties retain the incumbent. A missing result, failed checker or failed incumbent check stops replacement. Only the frozen winner proceeds to blind evaluation. The workflow preserves the old solver and its original receipt when it wins.
+The default [sealed comparison](tournament.py) freezes three ordinary and two adversarial inputs before solver generation. Training data guides search. Only the five unseen cases count toward replacement, with 70% of the weight on ordinary cases and 30% on adversarial cases. Two repeats run in opposite order. A challenger must improve both the ordinary and combined averages beyond measured variation, avoid a loss of more than 5% on any matched case and leave 5% of the time limit unused. Ties keep the incumbent and its receipt. A missing measurement, checker disagreement or failed incumbent check stops replacement. Only the winner sees the blind inputs.
+
+A fresh design receives no incumbent source. When an incumbent and enough requests are available, the last proposal improves that source separately. The harness checks for a concurrent replacement under a publication lock before saving. See [the evaluation protocol](docs/main-track.md#how-a-solver-reaches-review) for the scoring formula and limits of the evidence.
 
 For historical projects, `incumbents.restore` seeds an empty problem from the saved Astra response, original ZIP and a matching successful Docker replay. The archive, response and report stay under private `runs/` storage. The harness checks previous portal failures for that solver and records the evidence hashes. Fresh release checks still apply. A different problem fingerprint requires a fresh generation record.
 
@@ -102,9 +120,10 @@ The default `controller = "adaptive"` uses the same settings and prompts for eve
 
 | Setting | Effect |
 |---|---|
-| `max_calls` | Per-search request cap across planning, both helpers, proposals, retries and repairs. The optional recovery search has the same cap. The account meter can stop requests sooner. |
+| `selection` | `sealed` uses an independent evaluation generator and a single-use comparison. Earlier checkpoints keep the original paired protocol. |
+| `max_calls` | Per-search request cap across planning, helper generation, proposals, retries and repairs. A new sealed run requires at least five calls. The optional recovery search has the same cap. The account meter can stop requests sooner. |
 | `seeds` and `iterations` | Initial independent approaches followed by adaptive proposal slots. Failed designs leave later slots available for recovery. |
-| `patience` | Stop after this many consecutive slots without a training gain once the proposed families have been explored. |
+| `patience` | Stop after this many consecutive slots without a training gain once the proposed families have been explored. A scheduled incumbent branch still runs. |
 | `repairs` | Maximum additional attempts per artifact or proposal. |
 | `shortlist` | Training leaders to compare alongside the first feasible design. At a quality tie on the cutoff, also keep the fastest candidate from each unrepresented approach. |
 
@@ -133,6 +152,8 @@ starter/.venv/bin/python release.py
 ```
 
 Both commands use the authenticated read API, refresh public problems in temporary storage, check the round and quota, verify source history, reject known failed solvers and repeat all public tests and the Crew and Vehicle Routing regression tests in Docker. Missing problems block preparation by default. Only add `--acknowledge-missing` after reviewing the zero scores for omitted problems. A successful run writes `runs/releases/<id>/submission.zip` and `review.json`, including image IDs, measured limits and test results.
+
+After an exact ZIP replay, `release.audit_replay(root, release_folder, replay_folder)` checks both reports and the on-disk checker evidence. Pass the root project and the two directory paths. It returns the verified ZIP bytes without uploading. A timed solver can return different costs on each pass. The replayed solution must match its own checker result.
 
 Follow the [team review checklist](docs/main-track.md#human-review-before-any-upload). The upstream starter's direct submit command bypasses these checks. Review and retain the exact ZIP and select Python 3.14 with no extra packages. Preparing a ZIP consumes no submission quota.
 

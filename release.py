@@ -3,6 +3,7 @@
 import argparse
 import io
 import json
+import math
 import tempfile
 import time
 import zipfile
@@ -12,12 +13,20 @@ from pathlib import Path
 
 import httpx
 from frontieror.api import api
+from frontieror.checks import is_objective
 from frontieror.config import Project, load_env, load_project
 from frontieror.constants import DEFAULT_API_URL, IMAGE, MAX_ARCHIVE_BYTES
-from frontieror.data import download_data, load_image
+from frontieror.data import download_data, load_image, load_problems
 from frontieror.tools import Tools
 
-from docker_replay import docker_runner, previous_failures, regression_cases
+import tournament
+from docker_replay import (
+    archive_sources,
+    check_probe,
+    docker_runner,
+    previous_failures,
+    regression_cases,
+)
 from policy import (
     Rejected,
     context_hash,
@@ -89,6 +98,10 @@ def checked_candidate(project, problem, image):
         raise Rejected(
             f"{slug} changed since validation. Regenerate through the workflow."
         )
+    if "selection_evidence" in receipt and receipt[
+        "selection_evidence"
+    ] != tournament.evidence(records, receipt["source_sha256"]):
+        raise Rejected(f"{slug} selection evidence changed")
     for attempt in records.glob("attempt-*.json"):
         event = json.loads(attempt.read_bytes())
         if (
@@ -166,6 +179,109 @@ def replay_responses(folder):
     payload = build_archive(sources)
     if digest(payload) != review["sha256"]:
         raise Rejected("Reconstructed archive does not match review")
+    return payload
+
+
+def audit_case(replay, slug, case, source, before, after):
+    """Check the saved result against the replayed input, executable and checker."""
+    validate_slug(case.name)
+    directory = Path(case.name) / "runs" / slug / "candidate-1" / case.name
+    output = replay / directory
+    if (
+        after["status"] != "ok"
+        or after["checked"] is not True
+        or after["error"] is not None
+        or after["input_sha256"] != digest(case.path.read_bytes())
+        or after["log"] != str(directory / "log.txt")
+        or not (output / "log.txt").is_file()
+        or (output.parent / "algorithm/solve.py").read_bytes() != source
+    ):
+        raise Rejected(f"Replay evidence mismatch for {slug}/{case.name}")
+    for row in (before, after):
+        if (
+            row["limit"] != case.time_limit_s
+            or not is_objective(row["seconds"])
+            or not 0 <= row["seconds"] < case.time_limit_s
+            or not is_objective(row["objective"])
+        ):
+            raise Rejected(f"Invalid measurement for {slug}/{case.name}")
+    verdict = json.loads((output / "result.json").read_bytes())
+    solution = json.loads((output / "solution.json").read_bytes())
+    if verdict.get("feasible") is not True or not all(
+        is_objective(v)
+        and math.isclose(v, after["objective"], rel_tol=1e-9, abs_tol=1e-8)
+        for v in (
+            verdict.get("computed_objective_value"),
+            solution.get("objective_value"),
+        )
+    ):
+        raise Rejected(f"Checker evidence mismatch for {slug}/{case.name}")
+
+
+def audit_replay(root, folder, replay):
+    """Return only the original bytes of a complete release with matching Docker evidence."""
+    review = json.loads((folder / "review.json").read_bytes())
+    report = json.loads((replay / "report.json").read_bytes())
+    payload = (folder / "submission.zip").read_bytes()
+    if (
+        review["missing"] != []
+        or review["image"] != IMAGE
+        or report["passed"] is not True
+        or report["previous_failures"] != []
+        or report["archive_sha256"] != digest(payload)
+        or replay_responses(folder) != payload
+        or report["environment"] != review["environment"]
+    ):
+        raise Rejected("Incomplete release or mismatched Docker replay")
+    project = root
+    if review["benchmark"] is not None:
+        project, completed = benchmark_project(root, review["benchmark"])
+        if review["files"] != {slug: row["sha256"] for slug, row in completed.items()}:
+            raise Rejected("Benchmark selection changed")
+    snapshot = Project(replay, [], {})
+    problems = load_problems(snapshot)
+    image = load_image(snapshot)
+    env = report["environment"]
+    check_probe(env["solver"], "3.14", image.requirements_lock)
+    check_probe(env["checker"], "3.12")
+    sources = archive_sources(payload, problems)
+    if (
+        image.id != IMAGE
+        or env["solver"]["ref"] != image.pull
+        or env["checker"]["ref"] != image.checker_pull
+        or report["problems"].keys() != sources.keys()
+        or review["checks"].keys() != sources.keys()
+        or previous_failures(root.runs_dir, sources)
+    ):
+        raise Rejected("Inconsistent problem coverage, image or prior failure")
+    with tempfile.TemporaryDirectory() as scratch:
+        for problem in problems:
+            slug = problem.slug
+            row = report["problems"][slug]
+            source = sources[slug]
+            if (
+                row["sha256"] != digest(source)
+                or row["context"] != context_hash(problem, image)
+                or checked_source(project, problem, image) != source
+            ):
+                raise Rejected(f"Source or context changed for {slug}")
+            extra = regression_cases(Path(scratch), problem)
+            for group, cases, first in (
+                ("public", problem.instances, review["checks"][slug]),
+                ("stress", extra, review["stress"].get(slug, {})),
+            ):
+                names = {case.name for case in cases}
+                if first.keys() != names or row[group].keys() != names:
+                    raise Rejected(f"Incomplete {group} checks for {slug}")
+                for case in cases:
+                    audit_case(
+                        replay,
+                        slug,
+                        case,
+                        source,
+                        first[case.name],
+                        row[group][case.name],
+                    )
     return payload
 
 

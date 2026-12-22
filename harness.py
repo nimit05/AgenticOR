@@ -1,5 +1,6 @@
 """Competition entry point. No submission client and no pilot fallback."""
 
+import fcntl
 import json
 import os
 import secrets
@@ -14,6 +15,7 @@ from frontieror.config import Project
 from frontieror.data import Problem
 from frontieror.tools import Tools
 
+import tournament
 from adaptive import (
     SOURCE_RULES,
     ModelUnavailable,
@@ -26,7 +28,7 @@ from adaptive import (
     scale_notes,
     scoring_notes,
 )
-from codex_budget import BudgetStop, guard
+from codex_budget import MODELS, BudgetStop, guard
 from docker_replay import previous_failures, regression_cases
 from incumbents import choose, comparison_cases, measure
 from policy import (
@@ -73,12 +75,12 @@ def ask(model, prompt):
     url = os.environ.get("FRONTIEROR_MODEL_URL", "")
     parsed = urlsplit(url)
     if (
-        model != "gpt-6.3-astra"
+        model not in MODELS
         or parsed.hostname not in {"localhost", "127.0.0.1", "::1"}
         or parsed.port != 8317
     ):
         raise Rejected(
-            "Use GPT Astra through the metered controller on loopback port 8317"
+            "Use an approved model through the metered controller on loopback port 8317"
         )
     if (
         not parsed.hostname
@@ -97,7 +99,7 @@ def ask(model, prompt):
     payload = {"model": model, "messages": [{"role": "user", "content": prompt}]}
     payload["reasoning_effort"] = reasoning_effort()
     with (
-        guard(parsed),
+        guard(parsed, model),
         httpx.Client(
             timeout=httpx.Timeout(600, connect=15),
             trust_env=False,
@@ -279,19 +281,25 @@ Time limits in seconds {sorted({i.time_limit_s for i in problem.instances})}. Tw
 """
 
 
-def adaptive_specification(problem):
+def adaptive_specification(problem, *, anonymous=False):
+    if anonymous:
+        problem = replace(problem, slug="optimization")
     return (
         specification(problem) + scale_notes(problem) + scoring_notes(problem.checker)
     )
 
 
-def task(problem, *, extended=False, generic=False):
+def task(problem, *, extended=False, generic=False, anonymous=False):
     if not generic and problem.slug == "fischetti1998":
         from orienteering import task as route_task
 
         return route_task(problem, extended=extended)
     prompt = (
-        (adaptive_specification(problem) if generic else specification(problem))
+        (
+            adaptive_specification(problem, anonymous=anonymous)
+            if generic
+            else specification(problem)
+        )
         + f"""
 Design an original, general solver. Write complete Python 3.14 source with solve(instance, time_limit_s) returning a JSON-compatible
 dict including the exact numeric objective_value. A fixed loader handles the CLI and files.
@@ -465,13 +473,16 @@ def search(
 ):
     runner = tools._runner
     direction = problem.objective
-    extended = model == "gpt-6.3-astra"
-    base = task(problem, extended=extended, generic=study is not None)
+    extended = model in MODELS
+    sealed = bool(study and study.sealed)
+    base = task(problem, extended=extended, generic=study is not None, anonymous=sealed)
     attempts = 0
     population = {}
     training = {}
     seen = set()
-    seed = secrets.randbits(64)
+    seed = (
+        study.calibration.seed if study and study.calibration else secrets.randbits(64)
+    )
     write_json(
         folder / "job.json",
         {
@@ -482,7 +493,7 @@ def search(
         },
     )
     if study:
-        splits = study.prepare(adaptive_specification(problem), seed)
+        splits = study.prepare(adaptive_specification(problem, anonymous=sealed), seed)
     elif problem.slug == "fischetti1998":
         from orienteering import suites
 
@@ -531,6 +542,8 @@ def search(
         )
         if study:
             study.validator.verify(folder / label / "independent", subset, report)
+            if study.sealed and split != "select":
+                tournament.require_reserve(rows)
         return rows
 
     def generate(index_in_phase, parent=None):
@@ -551,6 +564,16 @@ def search(
             parent["id"] if parent else (reference["id"] if reference else None)
         )
         for repair in range(settings["repairs"] + 1):
+            if (
+                repair
+                and sealed
+                and incumbent
+                and not (parent and parent.get("incumbent"))
+                and study.calls == settings["max_calls"] - 1
+                and settings["seeds"] + settings["iterations"] > 1
+            ):
+                # Leave the final request available for the independent branch.
+                return
             index = attempts
             attempts += 1
             path = folder / f"attempt-{index}.json"
@@ -568,6 +591,8 @@ def search(
                 event["phase"] = (
                     "improve" if parent else ("repair" if reference else "explore")
                 )
+                if parent and parent.get("incumbent"):
+                    event["phase"] = "incumbent"
             try:
                 reply = study.ask(prompt) if study else request_proposal(model, prompt)
             except ModelUnavailable as error:
@@ -628,13 +653,15 @@ def search(
                 }
                 if study:
                     population[key]["family"] = family
+                    if event["phase"] == "incumbent":
+                        population[key]["incumbent_branch"] = True
                 return
             finally:
                 write_json(path, event)
 
     try:
         if study:
-            study.allocate(generate, population, parent_for)
+            study.allocate(generate, population, parent_for, incumbent)
         else:
             for i in range(settings["seeds"]):
                 generate(i)
@@ -672,6 +699,11 @@ def search(
             direction,
             settings["shortlist"],
             families={k: p["family"] for k, p in population.items()},
+        )
+        keys.extend(
+            k
+            for k, item in population.items()
+            if item.get("incumbent_branch") and k not in keys
         )
         try:
             code = study.select(
@@ -755,6 +787,7 @@ def find_algorithm(
     execution_image=None,
     history=None,
     recovery=None,
+    calibration=None,
 ) -> None:
     require_environment(problem, tools)
     model = os.environ.get("FRONTIEROR_MODEL", "").strip()
@@ -763,6 +796,8 @@ def find_algorithm(
     require_clean_text(model)
     settings = dict(settings)
     controller = settings.pop("controller", "adaptive")
+    if calibration and (controller == "legacy" or recovery):
+        raise Rejected("Calibration replay requires an interrupted adaptive search")
     if controller not in ("legacy", "adaptive", "openevolve"):
         raise Rejected("Unknown search controller")
     if controller == "legacy":
@@ -770,16 +805,20 @@ def find_algorithm(
     else:
         cap = settings.pop("max_calls", 10)
         patience = settings.pop("patience", 3)
+        selection = settings.pop("selection", "paired")
         if (
             "overrides" in settings
+            or selection not in ("paired", "sealed")
             or type(cap) is not int
-            or cap < 4
+            or cap < (1 if calibration else 4 + (selection == "sealed"))
             or type(patience) is not int
             or patience < 1
         ):
             raise Rejected("Invalid adaptive budget")
         settings = search_settings(problem.slug, settings)
         settings.update(controller=controller, max_calls=cap, patience=patience)
+        if selection == "sealed":
+            settings["selection"] = selection
     runner = tools._runner
     runner.setup()
     runner.setup_checker()
@@ -799,6 +838,8 @@ def find_algorithm(
             settings,
             lambda prompt: request_proposal(model, prompt),
             recovery=recovery,
+            calibration=calibration,
+            history=history or tools.project.runs_dir,
         )
     code = search(problem, tools, settings, folder, model, incumbent, study, history)
     failures = previous_failures(
@@ -815,6 +856,8 @@ def find_algorithm(
             report = test.test(code)
             try:
                 rows = verified_results(subset, report)
+                if study and study.sealed:
+                    tournament.require_reserve(rows)
             except VerificationUnavailable:
                 raise
             except Rejected as exc:
@@ -840,6 +883,8 @@ def find_algorithm(
             report = stage.test(code)
             retained = verified_results(problem, report)
             if study:
+                if study.sealed:
+                    tournament.require_reserve(retained)
                 study.validator.verify(
                     folder / "final" / "independent", problem, report
                 )
@@ -854,10 +899,23 @@ def find_algorithm(
         code,
         fingerprint,
         study.validator if study else None,
+        reserve=bool(study and study.sealed),
+        incumbent=incumbent,
     )
 
 
-def validate_and_save(problem, tools, model, folder, code, fingerprint, validator=None):
+def validate_and_save(
+    problem,
+    tools,
+    model,
+    folder,
+    code,
+    fingerprint,
+    validator=None,
+    *,
+    reserve=False,
+    incumbent=None,
+):
     """Test the selected model response again before publishing it locally."""
     require_environment(problem, tools)
     runner = tools._runner
@@ -867,6 +925,8 @@ def validate_and_save(problem, tools, model, folder, code, fingerprint, validato
     stage = Tools(Project(folder / "final", [], {}), problem, runner)
     report = stage.test(code)
     public = verified_results(problem, report)
+    if reserve:
+        tournament.require_reserve(public)
     if validator:
         validator.verify(folder / "final" / "independent", problem, report)
     saved = stage.save(code)
@@ -875,6 +935,20 @@ def validate_and_save(problem, tools, model, folder, code, fingerprint, validato
         problem, runner.image
     ):
         raise Rejected("Inputs or loader changed during validation")
+    # A concurrent search may have installed a solver during the final replay.
+    with (tools.runs_dir / ".publish.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        current = None
+        if (tools.algorithm_folder / "solve.py").exists():
+            current = checked_candidate(tools.project, problem, runner.image)
+        if current != incumbent:
+            raise Rejected("Incumbent changed before publication")
+        publish(
+            problem, tools, model, folder, code, fingerprint, public, saved, reserve
+        )
+
+
+def publish(problem, tools, model, folder, code, fingerprint, public, saved, sealed):
     destination = tools.algorithm_folder
     if destination.is_symlink() or destination.parent.is_symlink():
         raise Rejected("Unexpected link in algorithm directory")
@@ -893,9 +967,13 @@ def validate_and_save(problem, tools, model, folder, code, fingerprint, validato
         "context": fingerprint,
         "public": public,
         "source_sha256": digest(code.encode()),
-        "file_sha256": digest(source),
+        "file_sha256": digest(executable(code)),
         "run": folder.name,
     }
+    if sealed:
+        receipt["selection_evidence"] = tournament.evidence(
+            folder, receipt["source_sha256"]
+        )
     write_json(folder / "verified.json", receipt)
     # Publish atomically. Keep the audit trail outside the algorithm folder.
     file = destination / "solve.py"

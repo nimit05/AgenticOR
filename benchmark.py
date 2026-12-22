@@ -1,4 +1,4 @@
-"""Cold-start evaluation with metered Astra in an isolated project. Never uploads."""
+"""Cold-start evaluation with a metered controller in an isolated project. Never uploads."""
 
 import argparse
 import fcntl
@@ -15,6 +15,8 @@ from frontieror.tools import Tools
 
 import harness
 from adaptive import ProblemLimit
+from calibration import Calibration
+from codex_budget import MODELS
 from docker_replay import docker_runner, previous_failures
 from policy import Rejected, context_hash, digest
 from release import benchmark_folder, checked_source
@@ -35,7 +37,10 @@ def benchmark(
     recover=False,
     until=None,
     keep_going=False,
+    reuse_calibration=None,
 ):
+    if reuse_calibration and (resume is None or recover or until or keep_going):
+        raise Rejected("Use calibration replay with --resume alone")
     if (recover or until or keep_going) and (slug or pilot):
         raise Rejected(
             "Recovery, checkpoints and continued evaluation require a full benchmark"
@@ -46,10 +51,10 @@ def benchmark(
         raise Rejected("Choose one problem for the pilot")
     if root.requirements or api.base_url != DEFAULT_API_URL:
         raise Rejected("Expected the official API and no extra packages")
-    if os.environ.get("FRONTIEROR_MODEL") != "gpt-6.3-astra" or not os.environ.get(
+    if os.environ.get("FRONTIEROR_MODEL") not in MODELS or not os.environ.get(
         "FRONTIEROR_MODEL_KEY"
     ):
-        raise Rejected("Load the metered Astra controller environment")
+        raise Rejected("Load the metered controller environment")
     settings = dict(root.agent)
     if settings.pop("entry") != "harness:find_algorithm" or settings.get(
         "controller"
@@ -77,6 +82,7 @@ def benchmark(
             recover,
             until,
             keep_going,
+            reuse_calibration,
         )
 
 
@@ -168,7 +174,7 @@ def request_stopped(job, keep_going):
     )
 
 
-def generate(tools, p, settings, pinned, history, recover):
+def generate(tools, p, settings, pinned, history, recover, reuse_calibration=False):
     while True:
         cap, category = allowance(tools, settings)
         failure = previous_failure(tools)
@@ -191,10 +197,22 @@ def generate(tools, p, settings, pinned, history, recover):
             cap, category = allowance(tools, settings)
             print("Starting independent recovery", p.slug, category, flush=True)
         remaining = cap - used_calls(tools)
-        if remaining < 4:
+        minimum = 5 if settings.get("selection") == "sealed" else 4
+        if remaining < (1 if reuse_calibration else minimum):
             raise ProblemLimit(
                 "Insufficient remaining requests to restart this problem"
             )
+        calibration = None
+        if reuse_calibration:
+            if category or recover:
+                raise Rejected("Recovery requires a fresh calibration")
+            calibration = Calibration.interrupted(
+                tools.runs_dir / "generation",
+                settings,
+                os.environ["FRONTIEROR_MODEL"],
+                harness.reasoning_effort(),
+            )
+            print("Rechecking calibration", p.slug, calibration.job.name, flush=True)
         try:
             harness.find_algorithm(
                 p,
@@ -203,6 +221,7 @@ def generate(tools, p, settings, pinned, history, recover):
                 execution_image=pinned.image,
                 history=history,
                 recovery=category,
+                calibration=calibration,
             )
             return
         except harness.CandidateFailure as exc:
@@ -233,6 +252,7 @@ def run(
     recover=False,
     until=None,
     keep_going=False,
+    reuse_calibration=None,
 ):
     print("Benchmark", base, flush=True)
     project = Project(base, [], {})
@@ -241,6 +261,13 @@ def run(
         prior = json.loads(path.read_bytes())
         if prior.get("passed") is not False or prior.get("scope") != "all":
             raise Rejected("Resume only an unfinished full benchmark")
+        # Earlier checkpoints predate the new protocol. Never mix their cases
+        # or calibration evidence with a fresh sealed comparison.
+        if (
+            "selection" not in prior["settings"]
+            and settings.get("selection") == "sealed"
+        ):
+            settings = {k: v for k, v in settings.items() if k != "selection"}
     data = (
         Project(base / ("refresh-" + str(time.time_ns())), [], {})
         if resume
@@ -287,17 +314,35 @@ def run(
         <= set(summary["requested"]) - summary["completed"].keys()
     ):
         raise Rejected("Inconsistent failed problem records")
+    if reuse_calibration and (
+        reuse_calibration not in summary["requested"]
+        or reuse_calibration in summary["completed"]
+    ):
+        raise Rejected("Choose an unfinished problem for calibration replay")
+    if reuse_calibration:
+        # Verify every completed receipt before spending any remaining requests.
+        problems = sorted(problems, key=lambda p: p.slug == reuse_calibration)
     checkpoint(path, summary)
     for p in problems:
         tools = Tools(project, p, runner, print)
         completed = summary["completed"].get(p.slug)
         if completed is None:
+            if reuse_calibration and p.slug != reuse_calibration:
+                continue
             summary["active"] = p.slug
             checkpoint(path, summary)
             if tools.algorithm_folder.exists():
                 raise Rejected("Unrecorded algorithm in isolated benchmark")
             try:
-                generate(tools, p, settings, pinned, root.runs_dir, recover)
+                generate(
+                    tools,
+                    p,
+                    settings,
+                    pinned,
+                    root.runs_dir,
+                    recover,
+                    reuse_calibration=p.slug == reuse_calibration,
+                )
             except (harness.CandidateFailure, ProblemLimit) as exc:
                 summary["failed"][p.slug] = (
                     {"stage": exc.stage, "category": exc.category}
@@ -336,9 +381,14 @@ def run(
         if p.slug == until and len(summary["completed"]) < len(problems):
             print("Stopped at verified checkpoint", p.slug, flush=True)
             return
-        if request_stopped(job, keep_going):
+        if request_stopped(job, keep_going or bool(reuse_calibration)):
             raise Rejected("Request stop recorded. No additional problem will start.")
     summary.pop("active", None)
+    if reuse_calibration and len(summary["completed"]) < len(problems):
+        print(
+            "Stopped after calibration replay and search", reuse_calibration, flush=True
+        )
+        return
     if summary["failed"] or len(summary["completed"]) != len(problems):
         raise Rejected(
             "Benchmark incomplete. Unresolved problems: " + ", ".join(summary["failed"])
@@ -354,6 +404,11 @@ if __name__ == "__main__":
     selection.add_argument("--problem")
     selection.add_argument("--all", action="store_true")
     selection.add_argument("--resume", help="Unfinished full benchmark ID")
+    parser.add_argument(
+        "--reuse-calibration",
+        metavar="SLUG",
+        help="On resume, recheck saved helpers after timeouts before the first solver reply",
+    )
     parser.add_argument("--pilot", action="store_true")
     parser.add_argument(
         "--recover",
@@ -377,4 +432,5 @@ if __name__ == "__main__":
         recover=args.recover,
         until=args.until,
         keep_going=args.keep_going,
+        reuse_calibration=args.reuse_calibration,
     )
