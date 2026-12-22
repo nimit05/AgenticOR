@@ -232,11 +232,18 @@ Docker, then fewest blocking feasibility failures, then Q on the validation suit
 coordinator keeps working until its deadline within `[fallback] reserve_minutes`: `a2.construct` (the simplest
 constraint-respecting feasible construction from the reviewed formulation, feasibility-first contract), repaired with
 the failing cases; (4) last resort: the best candidate anyway, tier `last-resort`. Suspended hashes take part in the
-fallback tier only. `selection.head_to_head` returns outcome `fallback` (with its `fallback` ranking) instead of
-`unresolved` whenever a contender ran; `state.json` `status` is never `unresolved`. `fora.submission.build` gives
+fallback tier only. Every solver a designation compares is measured under identical conditions (the same public,
+regression and validation cases, limits, retries and Docker replay of the leaders; `_Run.fallback_evidence` /
+`fallback_measure` / `fallback_ranking`): rows measured in different places are never mixed, so a decision's own
+ranking stands in only when it covers the whole pool (`_Run.chain`), and a track's constructions run on the very cases
+its pool ran (`_Run.rescue`). `selection.head_to_head` returns outcome `fallback` (with its `fallback` ranking) instead
+of `unresolved` whenever a contender ran; `state.json` `status` is never `unresolved`. `fora.submission.build` gives
 every requested problem an entry (incumbent, else designation, else `fallback.rank_records`) and flags every
 non-incumbent entry; it refuses only changed, stale or tampered bytes, a problem with no recorded bytes at all, and
-required regression evidence that is neither verified against its seal nor genuinely empty.
+required regression evidence that is neither verified against its seal nor genuinely empty. An entry whose
+publication or designation `why` carries a `quality_regression` note (a paired run adopted it in place of a
+suspended incumbent that scores better on ordinary validation, `fora.paired` finalize 5b) is never refused: its row
+gets `quality_regression`, the manifest `quality_regressions` lists it and the build prints a `!!!` line.
 `fora.submission.verify` (issues 22 and 24) passes only a package with exactly one row and one staged solver per
 requested problem, matching its registered entries and its snapshot, whose registry state (key, generation,
 incumbent, fallback designation, required regression digest) has not moved since and whose required regression
@@ -315,7 +322,10 @@ runs/<slug>/<run id>/        a paired run (fora.paired): protocol.json (version 
                              pin.json, budget.json (read-only), pinned/ (the incumbent's
                              exact bytes, candidate and formulation), <track>/ (one coordinator run per track; reviews/AUDIT-<n>
                              is the audit of A5's tests), final/ (paired.json, the common comparison, C5 of the one winner;
-                             under a budget hold, issue 13: the hold record, state.json budget_hold and the guaranteed chain)
+                             under a budget hold, issue 13: the hold record, state.json budget_hold and the guaranteed chain;
+                             paired.json "reference": the suspended pinned incumbent measured as a non-competing reference,
+                             "decision.reference" / "decision.quality_regression": the winner's V and Q against it;
+                             "token": own, experiment (a verified track's suspension of the pin), foreign, regressions)
 <registry>/<slug>/<key id>/deferred.json   issue 13: the historical rotation (written under the key's lock, never an
                              eligibility change): {"version": 1, "problem", "key_id", "serial", "updated", "deferred":
                              [{"sha256", "reason", "run": "<slug>/<run id>", "time", "since", "serial", "first_serial"}],

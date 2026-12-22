@@ -54,9 +54,14 @@ one winner (fora.coordinator._Run.release).
    section 1; deduplicated by exact hash, suspended ones never; paired.json "historical"); the suites retire with the
    decision; C5 on the one winner (its track's A5, the model opposite its authors; a fresh final suite bound to it;
    Docker replay; the same C5 on the exact bytes when a historical version wins, _republish); publication through
-   the registry, atomic against the token pinned at run start. With no
-   eligible incumbent afterwards the guaranteed chain designates the best available solver (decision 3, paired.json
-   "fallback"). Unused and reassigned compute is recorded (paired.json "budget").
+   the registry, atomic against the token pinned at run start, advanced only by the experiment's own updates (the
+   comparison's suspension of a failing control and its archived settlements, and a verified track of this run that
+   suspended the pinned incumbent, whose witnesses the winner then faces in the gates or in C5). A pinned incumbent
+   suspended during the run is measured as a NON-COMPETING reference on the scored cases (step 5b): the winner's V and
+   Q against it are recorded, and a winner worse on ordinary validation is flagged quality_regression (registry note,
+   package build warning), never blocked. With no eligible incumbent afterwards the guaranteed chain designates the
+   best available solver (decision 3, paired.json "fallback"), every shortlisted solver measured under identical
+   conditions. Unused and reassigned compute is recorded (paired.json "budget").
 """
 
 from __future__ import annotations
@@ -80,6 +85,7 @@ RECORD = "paired.json"
 FINAL = "final"
 PINNED = "pinned"
 CONTROL = "control"
+REFERENCE = "reference"  # the pinned incumbent suspended during the run: measured, never a contender (finalize 5b)
 LINES = ("incumbent", "fresh")
 SHORT = {"opus-author": "O", "gpt-author": "G"}
 AUDIT_DEFAULT = "hold"  # [paired] audit (decision 1): a confirmed defect in A5's tests holds the nominees until corrected
@@ -849,11 +855,15 @@ def _dev_seconds(track_dir: Path, cand_id: str) -> float | None:
     return max(found) if found else None
 
 
-def _draw(problem, kit: Kit, tctx: Context, kind: str, state: dict) -> tuple[list[Case], dict]:
-    """A fresh draw from a track's A5 generator for `kind` (no model call: the generator was written before search)."""
+FALLBACK_DRAW = 200  # draw offset of the fallback ranking's fresh suites (the comparison's fresh draws use 100)
+
+
+def _draw(problem, kit: Kit, tctx: Context, kind: str, state: dict, *, offset: int = 100) -> tuple[list[Case], dict]:
+    """A fresh draw from a track's A5 generator for `kind` (no model call: the generator was written before search);
+    `offset` keeps the comparison's draws (100) and the fallback ranking's (FALLBACK_DRAW) apart."""
     from fora.agents import a5_checker as a5
 
-    draw = int(((state.get("suites") or {}).get("draws") or {}).get(kind, 0)) + 100
+    draw = int(((state.get("suites") or {}).get("draws") or {}).get(kind, 0)) + offset
     try:
         return a5.draw_suite(problem, kit, tctx, kind, draw=draw, write=False)
     except Exception as error:  # noqa: BLE001
@@ -936,6 +946,127 @@ def held_budget(problem, run_dir: Path, pin: dict, budget: dict, *, overrides: d
             record["fallback"] = {"error": f"{type(error).__name__}: {error}"}
         (folder / RECORD).write_text(json.dumps(record, indent=2, default=str))
     return record
+
+
+# ------------------------------------------------------------------------------------------- the experiment's own changes
+
+
+def experiment_actors(run_dir: Path, names: list[str], settings: dict, states: dict, pin: dict,
+                      suspended: dict) -> dict:
+    """Issue 08 inside ONE paired experiment: the registry actors of this run's tracks whose changes finalize counts as
+    the experiment's own (coordinator.own_update_token `experiment`). A track that finds the pinned bytes failing a
+    known-feasible blocking regression case suspends them in the shared registry (_Run.check_incumbent_line, or the
+    repair of an incumbent copy with the same bytes) and the witnesses join the key's regression suite. The common
+    comparison runs only after both tracks closed, so it already reads that state: the suspended control is dropped
+    and the witness is among the required regressions. Such a change is no reason for a new comparison (StockSim,
+    22 December: the Opus track's genuine suspension of 14e906614129 held the winner O/fresh before C5).
+
+    A track's change is VERIFIED when its actor is exactly this run's "coordinator <slug>/<run id>/<track>"
+    (coordinator.actor_of its folder), the pinned hash is suspended in the registry (`suspended`: the key's view) and
+    the track's own state.json records that suspension in the shared registry ("suspended", scope not track-local).
+    Only those actors are returned; own_update_token then accepts from them nothing but the suspension of the pinned
+    hash and its witnesses. Returns {"actors": [...], "tracks": {track: {"actor", "verified", "why"}}}."""
+    from fora import coordinator
+
+    sha = pin.get("sha256")
+    out: dict = {"actors": [], "tracks": {}}
+    for n in names:
+        actor = coordinator.actor_of(settings[n], Path(run_dir) / n)
+        noted = [e for e in (states.get(n) or {}).get("suspended") or []
+                 if e.get("sha256") == sha and e.get("scope") != "track"]
+        if not sha:
+            why = "no pinned incumbent"
+        elif sha not in (suspended or {}):
+            why = "the pinned incumbent is not suspended in the registry"
+        elif not noted:
+            why = "the track's state.json records no suspension of the pinned incumbent in the shared registry"
+        else:
+            why = f"the track's state.json records the suspension: {str(noted[-1].get('why'))[:200]}"
+            out["actors"].append(actor)
+        out["tracks"][n] = {"actor": actor, "verified": actor in out["actors"], "why": why}
+    return out
+
+
+def experiment_coverage(problem, settings, kits: list, required: tuple, rows: list[str], *, reserved: set[str],
+                        gated: set[str]) -> tuple[tuple, dict]:
+    """The regression rows the experiment's tracks added or noted with their suspension of the pinned incumbent
+    (own_update_token "experiment_regressions") against the evidence. `gated`: the case names the comparison ran; a
+    row it ran under its required-list id counts "in_comparison". The list C5 runs is refreshed from the registry with
+    the comparison's ids kept (coordinator.required_regressions(base=required)), so a row the gates never ran
+    ("c5_only") is still faced by the winner natively and in Docker before release. Returns (the required list for C5,
+    {"rows", "in_comparison", "c5_only", "missing", "problems"}); a row in "missing" (in neither list) holds the
+    release."""
+    from fora import coordinator
+    from fora import required as required_list
+
+    def ids(listed: tuple) -> dict[str, str]:  # registry row name -> the list's case id
+        out = {}
+        for entry in (listed[1] or {}).get("cases") or []:
+            for source in entry.get("sources") or []:
+                if str(source).startswith(f"{required_list.REGISTRY}:"):
+                    out[str(source).split(":", 1)[1]] = entry["id"]
+        return out
+
+    before = ids(required)
+    fresh = coordinator.required_regressions(problem, settings, kits, reserved=reserved, base=required)
+    now = ids(fresh)
+    ran = [r for r in rows if before.get(r) in gated]
+    return fresh, {"rows": list(rows), "in_comparison": ran, "c5_only": [r for r in rows if r not in ran and r in now],
+                   "missing": [r for r in rows if r not in now], "problems": list(fresh[1].get("problems") or [])}
+
+
+def reference_seconds(settings, problem, *, measured: float | None, scored: int, repeat_cases: int, regressions: int,
+                      policy, workers: int) -> dict:
+    """The non-competing reference (finalize 5b): seconds for its run on the scored cases (repeats and retries
+    included, final_need's cost model for one solver) and what the winner's C5 still needs after it (natively and in
+    Docker with every required regression, plus the review allowance). The reference runs only when both fit before
+    the deadline (beside the [fallback] reserve), so it never takes C5's time."""
+    limit = max(_limits(problem))
+    data = settings.data or {}
+    parts = comparison_seconds([per_case_seconds(limit, measured, factor=1.5)], cases=scored, repeat_cases=repeat_cases,
+                               policy=policy, workers=workers)
+    final = int((data.get("suites") or {}).get("final_min", 2)) + int((data.get("suites") or {}).get("final_typical", 1))
+    c5 = c5_seconds(settings, limit=limit, public=len(problem.public), final=final, regressions=regressions,
+                    workers=workers)
+    return {"reference_s": round(sum(parts.values()), 1), "c5_s": round(c5["native_s"] + c5["docker_s"] + REVIEW_S, 1)}
+
+
+def fallback_suites(problem, run, kits: dict, names: list[str], run_dir: Path, settings: dict, states: dict, *,
+                    python: str, deadline: float, workers: int, log=print) -> list[Case]:
+    """The scored cases of the final fallback ranking (decision 3; coordinator._Run.chain `validation`). The
+    comparison's suites retired with its decision and the final step has no A5 generator of its own, so each track's
+    A5 generator draws one fresh ordinary and one fresh adversarial suite (no model call: the generators were written
+    before search), frozen in the store like every suite (inputs never seen before in any role, verified witnesses
+    only). Every member of the pool then runs these same validation cases beside the same public and regression
+    cases. Called by the ranking only when its time check holds them; a track without a kit or a draw the store
+    rejects adds nothing (fewer scored cases, for every member alike)."""
+    out: list[Case] = []
+    taken: set[str] = set()
+    for n in names:
+        if kits.get(n) is None:
+            continue
+        tctx = Context(run_dir=Path(run_dir) / n, settings=settings[n], python=python, log=log, workers=workers,
+                       budget=Budget({"a5": 0}, deadline))
+        for kind in suites.SCORED_KINDS:
+            drawn, info = _draw(problem, kits[n], tctx, kind, states.get(n) or {}, offset=FALLBACK_DRAW)
+            members = run.freeze_suite(kind, drawn, info, purpose="the paired run's fallback ranking (decision 3)") \
+                if drawn else []
+            kept = [c for c in members if c.name not in taken]
+            taken |= {c.name for c in kept}
+            out += kept
+    return out
+
+
+def quality_note(name: str, against: dict, sha: str) -> str:
+    """The quality-regression note of a solver adopted in place of a suspended incumbent that scores better on ordinary
+    validation (selection.against_reference): carried into the registry's publication or fallback "why" (its marker
+    selection.QUALITY_REGRESSION is what fora.submission build looks for) and paired.json."""
+    gain, required = against["gain"], against["required"]
+    return (f"QUALITY REGRESSION ({selection.QUALITY_REGRESSION}): {name} is worse on ordinary validation than the "
+            f"suspended incumbent {sha[:12]}: V {against['V']:.6f} vs {against['reference_V']:.6f} (gain "
+            f"{gain['V']:+.6f}, beyond the required {required['V']:.6f}); Q {against['Q']:.6f} vs "
+            f"{against['reference_Q']:.6f} (gain {gain['Q']:+.6f}); adopted anyway, because the suspended incumbent "
+            "fails a blocking case")
 
 
 def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = None, log=print,
@@ -1178,7 +1309,8 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
     # Issue 07: the ONE required regression list (both kits and the registry's suite, by canonical content, unique
     # ids), resolved once here and passed as the same object to C5 (natively and in Docker) and to a rollback's recheck
     kit_list = [(n, kits[n]) for n in names if kits.get(n) is not None]
-    required = coordinator.required_regressions(problem, base, kit_list, reserved={c.name for c in gates})
+    reserved = {c.name for c in gates}  # kept: a refresh before C5 resolves the same ids (experiment_coverage)
+    required = coordinator.required_regressions(problem, base, kit_list, reserved=reserved)
     run.regression_kits, run.required_base = kit_list, required
     record["evidence"]["required_regressions"] = {k: required[1].get(k) for k in (
         "count", "digest", "inputs_digest", "problems", "registry", "cases")}
@@ -1262,6 +1394,56 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
     else:
         decision = {"outcome": selection.UNRESOLVED, "winner": None, "ranking": [], "rows": {}, "why": "no contender",
                     "suspend": None, "plan": plan, "runs": {}, "profiles": {}, "blockers": {}, "incumbent_failures": []}
+
+    # 5b. Measure before replacing: the pinned incumbent suspended during this run (at its pin qualification, by a
+    #     track, or by this very comparison) as a NON-COMPETING reference. The no-incumbent rule adopts the winner
+    #     without claiming an improvement, so without it nobody learns whether the replacement is worse on ordinary
+    #     instances than the solver it replaces (StockSim, 22 December: the replacement scored worse on the hidden
+    #     instances than the suspended solver, which failed only one very large adversarial case by writing an answer
+    #     over the 16 MiB limit). Its pinned bytes run on the decision's SCORED cases only (it is no gate subject),
+    #     under the decision's repeat schedule, seeds and retries, in a measurement of its own: the contenders'
+    #     attempts, gates and ranking are exactly those of the comparison, and the reference can never win or be
+    #     released. A control this comparison suspended was measured with the contenders: its profile is the reference.
+    #     Each contender's ordinary and combined scores are set against it (selection.against_reference: judge()'s
+    #     gain, noise and required margin); one worse on ordinary validation by more than that margin is FLAGGED
+    #     (quality_regression, carried into the registry's publication or fallback note and the package manifest),
+    #     never blocked: the suspended solver genuinely fails a blocking case.
+    ref_profile, reference, against, notes = None, None, {}, {}
+    adopting = decision.get("outcome") in (selection.FIRST, selection.FALLBACK) and bool(decision.get("profiles"))
+    if adopting and control is not None and decision.get("suspend") == CONTROL and CONTROL in decision["profiles"]:
+        ref_profile = decision["profiles"][CONTROL]
+        reference = {"name": CONTROL, "source": "the comparison's control, suspended by it: measured with the contenders",
+                     "suspended": f"failed {selection.alias(decision.get('incumbent_failures') or [], sealed)} here"}
+    elif adopting and control is None and pinned_ok and pin["sha256"] in view["suspended"]:
+        reference = {"name": REFERENCE, "suspended": (view["suspended"][pin["sha256"]] or {}).get("why"),
+                     "source": "the pinned bytes, measured apart on the comparison's scored cases (non-competing)"}
+        cost = reference_seconds(base, problem, measured=budget.get("incumbent_public_seconds"),
+                                 scored=len(plan["scored"]), repeat_cases=len(plan["repeat"]),
+                                 regressions=len(required[0]), policy=policy, workers=workers)
+        spare = deadline - time.time() - 60.0 * float(selection.section(base, "fallback").get("reserve_minutes", 10)) \
+            - cost["c5_s"]
+        reference["seconds"] = cost | {"spare_s": round(spare, 1)}
+        if spare < cost["reference_s"]:
+            reference["skipped"] = (f"insufficient time: the reference needs {cost['reference_s']:.0f} s and only "
+                                    f"{max(0.0, spare):.0f} s are left beside C5 and the fallback reserve")
+        else:
+            texts[REFERENCE] = Path(pin["path"]).read_text()
+            measured_ref = selection.reference_profile(REFERENCE, cases, measure, plan_=plan, direction=problem.direction,
+                                                       policy=policy, seeded=selection.takes_seed(texts[REFERENCE]),
+                                                       label="paired-reference")
+            ref_profile = measured_ref["profile"]
+            reference |= {"incomplete": selection.alias(sorted({c for _, c in measured_ref["incomplete"]}), sealed),
+                          "retried": len(measured_ref["retried"])}
+    if reference is not None:
+        reference |= {"sha256": pin["sha256"], "version": pin.get("version")}
+        if ref_profile is not None:
+            against = {n: selection.against_reference(decision["profiles"][n], ref_profile, policy, sealed)
+                       for n in contenders if n != CONTROL and n in decision["profiles"]}
+            notes = {releases.sha256(texts[n]): quality_note(n, a, pin["sha256"]) for n, a in against.items()
+                     if a[selection.QUALITY_REGRESSION]}
+            reference |= {k: ref_profile.get(k) for k in ("Q", "V", "A", "worst", "margin", "noise", "failures",
+                                                          "timeouts", "unmeasured")} | {"contenders": against}
+    record["reference"] = reference
     record["rotation"] = rotate_after(base, key, f"{problem.slug}/{run_dir.name}", historical, contenders,
                                       ran=bool(contenders) and not held, reductions=record["reductions"],
                                       unplanned=unplanned, decision=decision)  # issue 13: carried forward
@@ -1283,7 +1465,9 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
         extra={"run": f"{problem.slug}/{run_dir.name}", "experiment": pin["experiment"]["id"],
                "shortlist": [c for c in contenders if c != CONTROL and c not in historical],
                "historical": [historical[n]["sha256"] for n in contenders if n in historical],
-               "measured": [shas[n] for n in contenders if n in measured]})
+               "measured": [shas[n] for n in contenders if n in measured]}
+        | ({"reference": {k: (reference or {}).get(k) for k in ("sha256", "Q", "V", "A")} | {"competing": False}}
+           if ref_profile is not None else {}))
     run.sync_decisions()  # the suites retire with this decision (one comparison per suite)
     failing_scored = sorted({r.case for reps in (decision.get("observed") or decision.get("runs") or {}).values()
                              for rep in reps for r in rep.results
@@ -1305,13 +1489,19 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
     save()
 
     # 6. C5 on the one winner and publication through the registry, atomic against the comparison's token (issue 08):
-    #    the pin's token, carried through C5 into the publication. Our own suspension of the control is the one update
-    #    allowed in between, captured under the key's lock; any other change requires a new comparison.
+    #    the pin's token, carried through C5 into the publication. The experiment's OWN updates are the only ones
+    #    allowed in between, recognised under the key's lock: this comparison's suspension of the control and its
+    #    archived settlements, and a track of this run that suspended the pinned incumbent (verified against the
+    #    track's own state, experiment_actors) with its witnesses; the token after them is the one C5 publishes
+    #    against. Any other change requires a new comparison. The regression rows such a track added are faced by the
+    #    winner before release: in the comparison's gates when they ran there, else in C5's refreshed required list
+    #    (experiment_coverage; a row neither list holds keeps the release on hold).
     winner = decision.get("winner") if decision.get("outcome") in (selection.PROMOTE, selection.FIRST) else None
     if winner == CONTROL:
         winner = None
     release_record = None
     token = pin["token"]
+    required_c5 = required  # the comparison's required list, refreshed below when the tracks added rows (issue 07)
     if winner is not None and winner in archived and winner not in qualified_now:
         why = next((r["why"] for r in settled if r["name"] == winner), "not qualified")
         record["decision"] = {"released": None, "outcome": "hold", "winner": winner,
@@ -1319,27 +1509,43 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
                                      "cannot be published; the incumbent stays"}
         winner = None
     if winner is not None:
+        siblings = experiment_actors(run_dir, names, settings, states, pin, registry.view(base, key)["suspended"])
         token, record["token"] = coordinator.own_update_token(base, key, pin["token"], actor=run.actor,
                                                               sha=pin.get("sha256") or "",
-                                                              archived={historical[n]["sha256"] for n in archived})
+                                                              archived={historical[n]["sha256"] for n in archived},
+                                                              experiment=set(siblings["actors"]))
+        record["token"]["tracks"] = siblings["tracks"]
         if token is None:
             record["decision"] = {"released": None, "outcome": "hold", "winner": winner,
                                   "why": f"the registry changed since the comparison's pin ({pin['token']} -> "
                                          f"{record['token']['token']}: {'; '.join(record['token']['foreign'])[:400]}): a "
                                          "new comparison is required on fresh evidence; the incumbent stays"}
             winner = None
+        elif record["token"]["experiment_regressions"]:
+            required_c5, coverage = experiment_coverage(problem, base, kit_list, required,
+                                                        record["token"]["experiment_regressions"], reserved=reserved,
+                                                        gated={c.name for c in cases})
+            record["token"]["regressions"] = coverage
+            if coverage["missing"]:
+                record["decision"] = {"released": None, "outcome": "hold", "winner": winner,
+                                      "why": f"the regression case(s) {coverage['missing']} a track of this run added "
+                                             "with its suspension of the pinned incumbent are in neither the "
+                                             "comparison's gates nor C5's required list: the winner cannot face them "
+                                             f"before release ({'; '.join(coverage['problems'])[:300]})"}
+                winner = None
+    note = notes.get(shas[winner]) if winner is not None else None  # 5b: a quality regression, flagged, never blocked
     if winner is not None and winner in historical:  # an earlier eligible version won: re-published (rechecked)
         record["decision"] = _republish(problem, base, key, historical[winner], decision, pin, kits, python=python,
                                         workers=workers, folder=folder, log=log, overrides=paired_overrides, root=root,
                                         deadline=deadline, control=control, token=token,
-                                        decision_record=decision_record, required=required)
+                                        decision_record=decision_record, required=required_c5, note=note)
         record["release"] = record["decision"].get("c5")
         winner = None
     if winner is not None:
         entry = candidates[winner]
         release_record = _c5(problem, run_dir, folder, entry, decision, pin, kits, overrides=paired_overrides,
                              root=root, python=python, log=log, deadline=deadline, control=control, token=token,
-                             decision_record=decision_record, required=required)
+                             decision_record=decision_record, required=required_c5, note=note)
         record["release"] = release_record
         if release_record.get("passed") and release_record.get("published"):
             record["decision"] = {"released": winner, "candidate": entry["candidate"], "sha256": entry["sha256"],
@@ -1367,10 +1573,29 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
         record["decision"] = {"released": None, "outcome": outcome, "kept": pin.get("version") if control and
                               outcome in (selection.KEEP, selection.HOLD) and not decision.get("suspend") else None,
                               "why": why}
+    # 5b's evidence in the decision: the comparison winner's ordinary (V) and combined (Q) scores against the suspended
+    # incumbent, and the quality_regression flag with its numbers when it is worse on ordinary validation by more than
+    # the margin a promotion would have to clear (released or not: never a reason to block).
+    best = decision.get("winner")
+    if reference is not None and reference.get("skipped"):
+        record["decision"]["reference"] = {"sha256": pin["sha256"], "skipped": reference["skipped"]}
+    elif best in against:
+        shown = {k: against[best][k] for k in ("V", "Q", "A", "reference_V", "reference_Q", "reference_A", "gain",
+                                               "required", "noise")}
+        record["decision"]["reference"] = {"winner": best, "sha256": pin["sha256"], **shown}
+        if against[best][selection.QUALITY_REGRESSION]:
+            record["decision"][selection.QUALITY_REGRESSION] = {"winner": best, "against": pin["sha256"], **shown,
+                                                                "note": notes[shas[best]]}
 
     # 6b. Decision 3: never unresolved. When nothing is eligible now, the best available solver is designated as the
-    #     problem's fallback: the decision's own fallback ranking when it made one, else every contender, every
-    #     track's candidates and the registry's records, ranked by the fallback criteria (public, blocking, Q).
+    #     problem's fallback, every shortlisted solver compared under IDENTICAL conditions. The decision's own fallback
+    #     ranking covers only its contenders, while the pool also holds the tracks' designated fallbacks, incumbents,
+    #     baselines and candidates and the registry's records, so the chain measures the WHOLE pool together
+    #     (coordinator._Run.chain -> rank_pool): the same public cases, the same regression cases (the comparison's
+    #     required list: both kits and the registry's suite), the same fresh validation suites drawn from the tracks'
+    #     generators when the time left holds them (fallback_suites), the same limits, and the same Docker replay of
+    #     the leaders; rows from the comparison are never mixed with rows measured here. A contender 5b flagged
+    #     carries its quality_regression note into the designation when it is chosen.
     if registry.view(base, key)["incumbent"] is None:
         extra = [{"name": n, "sha256": releases.sha256(texts[n]), "text": texts[n],
                   "candidate": (candidates.get(n) or historical.get(n) or {}).get("candidate"),
@@ -1380,11 +1605,18 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
         pool = run.external_pool([run_dir / n for n in names], extra=extra)
         why = f"paired run {run_dir.name}: no eligible solver after the common comparison ({record['decision'].get('why')})"
         ranked = decision.get("fallback") if decision.get("outcome") == selection.FALLBACK else None
-        chosen = run.chain(pool, why[:600], ranked=ranked)
+        chosen = run.chain(pool, why[:600], ranked=ranked, notes=notes, validation=lambda: fallback_suites(
+            problem, run, kits, names, run_dir, settings, states, python=python, deadline=deadline, workers=workers,
+            log=log))
         record["fallback"] = {k: chosen.get(k) for k in ("tier", "sha256", "name", "source", "candidate", "unresolved",
                                                          "ranking", "why", "registry", "registry_error")}
         if chosen.get("tier"):
             record["decision"]["fallback"] = {"tier": chosen["tier"], "sha256": chosen["sha256"], "name": chosen["name"]}
+            flagged = next((n for n, a in against.items() if a[selection.QUALITY_REGRESSION]
+                            and shas.get(n) == chosen["sha256"]), None)
+            if flagged is not None:
+                record["fallback"][selection.QUALITY_REGRESSION] = record["decision"]["fallback"][
+                    selection.QUALITY_REGRESSION] = {"name": flagged, "note": notes[chosen["sha256"]]}
 
     # 7. The declared budget against what was used: calls per role and track, time, unused and reassigned compute.
     record["answered_final"] = answered_models(folder)
@@ -1397,7 +1629,8 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
 
 def _republish(problem, base, key: dict, entry: dict, decision: dict, pin: dict, kits: dict, *, python: str,
                workers: int, folder: Path, log, overrides: dict, root, deadline: float, control: dict | None,
-               token: str | None = None, decision_record: dict | None = None, required: tuple | None = None) -> dict:
+               token: str | None = None, decision_record: dict | None = None, required: tuple | None = None,
+               note: str | None = None) -> dict:
     """An earlier ELIGIBLE version won the common comparison (amendment section 1): a winner like any other
     (section 5). Its EXACT bytes go through C5 (coordinator.historical_release: all public cases, the ONE required
     regression list of both kits and the registry's suite, a fresh final suite bound to these bytes, natively and in
@@ -1405,7 +1638,7 @@ def _republish(problem, base, key: dict, entry: dict, decision: dict, pin: dict,
     track whose A5 is of the other family reviews; authorship that cannot be established, or no opposite reviewer in
     the pair, holds). It is re-published through the registry atomically against the comparison's `token` (the pin's,
     after our own suspension of a failing control). A C5 failure keeps the eligible incumbent; no runner-up is ranked
-    on the opened suite."""
+    on the opened suite. `note`: a quality_regression note (finalize 5b), carried into the publication's "why"."""
     from fora import coordinator, tracks
 
     token = pin["token"] if token is None else token
@@ -1431,7 +1664,8 @@ def _republish(problem, base, key: dict, entry: dict, decision: dict, pin: dict,
                        "no independent release review is possible in this pair; the incumbent stays"}
     n, rsettings = chosen
     rsettings.extra = dict(rsettings.extra, track=None)  # the coordinator's final step: the shared registry
-    why = f"{entry['name']}: {decision['outcome']} under the comparison rule: {decision.get('why')}"
+    why = f"{entry['name']}: {decision['outcome']} under the comparison rule: {decision.get('why')}" \
+        + (f"; {note}" if note else "")
     result = coordinator.historical_release(
         problem, rsettings, folder / "historical" / entry["sha256"][:12], entry, kit=kits[n], formulation=None,
         python=python, log=log, workers=workers, deadline=deadline, token=token,
@@ -1471,12 +1705,13 @@ def nominee_authors(track_dir: Path, entry: dict) -> list[str]:
 
 def _c5(problem, run_dir: Path, folder: Path, entry: dict, decision: dict, pin: dict, kits: dict, *, overrides: dict,
         root, python: str, log, deadline: float, control: dict | None, token: str | None = None,
-        decision_record: dict | None = None, required: tuple | None = None) -> dict:
+        decision_record: dict | None = None, required: tuple | None = None, note: str | None = None) -> dict:
     """C5 of the one frozen winner (fora.coordinator._Run.release) under its track's model map: the deterministic
     checks on the ONE required regression list (the registry's suite and BOTH tracks' kits), a fresh final suite bound
     to it, Docker replay; then the independent approval by its track's A5, the model opposite its authors (the
     authors recovered from its track); then publication against the comparison's `token` (issue 08: any registry
-    change since the comparison holds it). `decision_record` qualifies a first release (issue 10)."""
+    change since the comparison holds it). `decision_record` qualifies a first release (issue 10). `note`: a
+    quality_regression note (finalize 5b) appended to the "why" that becomes the publication's note in the registry."""
     from fora import coordinator, tracks
 
     n = entry["track"]
@@ -1520,7 +1755,8 @@ def _c5(problem, run_dir: Path, folder: Path, entry: dict, decision: dict, pin: 
                    log=log, budget=Budget({"a5": int(cfg.get("cross_calls", 6))}, max(deadline, time.time() + 600)))
     state = coordinator.load_state(folder) or coordinator.new_state(problem.slug, FINAL)
     state["phase"] = FINAL
-    why = f"{entry['name']}: {decision['outcome']} under the comparison rule: {decision.get('why')}"
+    why = f"{entry['name']}: {decision['outcome']} under the comparison rule: {decision.get('why')}" \
+        + (f"; {note}" if note else "")
     rrun = coordinator._Run(problem, rctx, state)
     state["incumbent"] = rrun.entry(cand, verified=True, released=False, checkpoint="paired", why=why, track=n,
                                     line=entry["line"], variant=entry["variant"])

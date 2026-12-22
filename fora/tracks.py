@@ -664,9 +664,10 @@ def cross(problem, run_dir: Path, *, python: str, sets: list[str] | None = None,
 
 def _ensure_solver(run, problem, base, record: dict, folders: list[Path], extra: list[dict], ranked) -> None:
     """Decision 3: the cross step never ends unresolved. With no eligible incumbent in the registry after it, the
-    best available solver (the head-to-head's own fallback ranking when it made one, else every contender, every
-    track's candidates and the registry's records, ranked by the fallback criteria) is designated as the problem's
-    fallback, flagged, with its unresolved failures (record "fallback")."""
+    best available solver is designated as the problem's fallback, flagged, with its unresolved failures (record
+    "fallback"): every contender, every track's candidates and the registry's records, all measured together on the
+    same cases and ranked by the fallback criteria (coordinator._Run.chain); the head-to-head's own fallback ranking
+    stands in only when it covers that whole pool."""
     from fora import registry
 
     if registry.view(base, registry.key_of(problem, base))["incumbent"] is not None:
