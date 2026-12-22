@@ -96,6 +96,7 @@ from fora import problem as problem_loader
 from fora import release as releases
 from fora import required as required_list
 from fora import track_lines
+from fora import wrappers
 from fora.agents import a1_formulation as a1
 from fora.agents import a2_programmer as a2
 from fora.agents import a3_evolution as a3
@@ -5717,17 +5718,13 @@ def archived_versions(settings, key: dict, exclude: set[str], *, prefix: str = "
 
 
 def recovered_body(text: str) -> str | None:
-    """The solver body of composed bytes without editable source (an archived submission): the fixed framework text
-    (engine.DEFAULT_HOOKS before it, one of engine.LOADERS after it) removed mechanically, accepted only when composing
-    it again reproduces the exact bytes. Nothing of the solver is edited; C5 still runs and publishes the exact bytes
-    (run.exact). None when the bytes are not a known composition."""
-    loader = engine.loader_of(text or "")
-    if loader is None or not text.startswith(engine.DEFAULT_HOOKS):
-        return None
-    body = text[len(engine.DEFAULT_HOOKS):len(text) - len(engine.LOADERS[loader])].rstrip()
-    if not body or engine.has_loader(body) or engine.compose(body, None, loader=loader) != text:
-        return None
-    return body
+    """The editable solver text of composed bytes without editable source (an archived submission): the fixed
+    framework text removed mechanically by the versioned wrapper table (fora.wrappers.recognize: fora's DEFAULT_HOOKS
+    and one of engine.LOADERS, or the earlier pipeline's generate_cuts hook and the starter toolkit's DATA_LOADER, whose
+    hook stays in the source), accepted only when exactly one known format frames the bytes, nothing is wrapped twice
+    and composing the body again reproduces the exact bytes. Nothing of the solver is edited; C5 still runs and
+    publishes the exact bytes (run.exact). None when the bytes are not a known composition."""
+    return wrappers.source_of(text or "")
 
 
 def historical_release(problem: Problem, settings, folder: Path, entry: dict, *, kit: Kit, formulation: Path | None,

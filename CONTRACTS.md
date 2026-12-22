@@ -73,6 +73,18 @@ helpers and optional keyword arguments.
   answer could exceed the 16 MiB limit (StockSim 14e906614129: 20,709,117 bytes spaced, 13,893,474 compact). A
   change of the loader text moves the replaced text into `engine.LEGACY_LOADERS` under a new name (old releases
   must reproduce byte for byte) and gives the new one a new `LOADER_VERSION`.
+- `fora.wrappers.recognize(text, sha256=)` (plan task 2): the ONE recognition of composed bytes, by a versioned table
+  of known wrapper formats (`wrappers.TABLE_VERSION`, `wrappers.FORMATS`): `fora-compact-1`, `fora-legacy-2`,
+  `fora-legacy-1` (engine.DEFAULT_HOOKS + body + one of engine.LOADERS) and `legacy-generate-cuts-1` (the earlier
+  pipeline's `def generate_cuts(instance): return []` hook + body + the starter toolkit's `frontieror.tools.DATA_LOADER`,
+  frozen byte for byte as `wrappers.STARTER_DATA_LOADER`). Outcome `recognized` only when exactly one entry frames the
+  bytes, the body is not itself wrapped (no `__main__` block, no known header or footer again) and recomposing it with
+  that entry reproduces the ENTIRE byte sequence and its SHA-256 (and the recorded one, when given); otherwise
+  `unknown` (replay only, or A2's recorded migration), `ambiguous`, `double-wrapped`, `empty`, `mismatch` (a changed
+  byte) or `unreadable`. `source` is the editable solver text for engine.compose: a fora body as is, a legacy body
+  WITH its header (it calls `generate_cuts`, which fora's hooks do not define); the original bytes stay what is
+  measured and released. `coordinator.recovered_body` delegates to it. A change of fixed text is a new entry and a new
+  `TABLE_VERSION`; recognition never changes eligibility, a suspension or a verdict.
 - `fora.registry.requalify_loader(settings, key, dry_run=)` (reviewer P0; `python -m fora.registry
   requalify-loader [SLUG ...] [--dry-run]`, and every paired run at its pin: `requalify_at_pin`, `[paired]
   requalify_loader`, default true; `pin.json` "requalified"): every recorded solver whose failure evidence on the

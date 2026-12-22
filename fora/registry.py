@@ -1501,8 +1501,18 @@ def _recomposition(settings, key: dict, sha: str) -> dict:
             else:
                 why.append("its recorded candidate reproduces the stored bytes with none of the known loaders")
     if cand is None:
+        from fora import wrappers
         from fora.coordinator import recovered_body
 
+        found = wrappers.recognize(text, sha256=sha)
+        if found["outcome"] == wrappers.RECOGNIZED and found["loader"] is None:
+            # a foreign wrapper (fora.wrappers, e.g. the earlier pipeline's generate_cuts hook and the toolkit's
+            # loader): its body is recoverable, but fora's compose would replace its fixed header as well, which is
+            # more than the loader-only recomposition below may change
+            why.append(f"its bytes are a recognized {found['format']} composition (wrapper table "
+                       f"v{found['table']}): recomposing it with the current loader would also replace its fixed "
+                       "header, which a loader-only recomposition never does")
+            return out | {"source": "recovered body", "why": "; ".join(why)}
         body = recovered_body(text)
         if body is not None:
             info = (record(settings, key, sha) or {}).get("info") or {}
