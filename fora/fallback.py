@@ -299,8 +299,10 @@ def rank_records(settings, key: dict) -> list[dict]:
     return rank(matched([record_row(settings, key, sha) for sha in registry.records(settings, key)], key["problem"]))
 
 
-def designate(settings, key: dict, row: dict, *, why: str, actor: str = "coordinator") -> dict:
-    """Make a ranked row the registry's fallback (its bytes must be recorded)."""
+def designate(settings, key: dict, row: dict, *, why: str, actor: str = "coordinator", expected: str | None = None,
+              serial: int | None = None) -> dict:
+    """Make a ranked row the registry's fallback (its bytes must be recorded). `expected`, `serial`: the registry token
+    and designation serial the ranking saw (registry.set_fallback; task 6: Conflict when either moved)."""
     from fora import registry
 
     return registry.set_fallback(settings, key, row["sha256"], tier=row.get("tier") or tier_of(row), why=why,
@@ -308,7 +310,7 @@ def designate(settings, key: dict, row: dict, *, why: str, actor: str = "coordin
                                  rank={k: row.get(k) for k in ("name", "fallback_rank", "public_native", "public_docker",
                                                                "public_failed", "blocking_count", "matched_failures",
                                                                "Q", "worst", "margin")},
-                                 actor=actor)
+                                 actor=actor, expected=expected, serial=serial)
 
 
 

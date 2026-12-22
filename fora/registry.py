@@ -307,6 +307,7 @@ def view(settings, key: dict) -> dict:
             "regression": _regression_count(folder),
             "known": (folder / ELIGIBILITY).is_file(),
             "fallback": designated.get("sha256") if designated.get("active", True) else None,
+            "fallback_serial": int(designated.get("serial", 0) or 0),  # task 6: what a designation write must still see
             "awaiting": sorted(s for s, c in cands.items() if c.get("status") == AWAITING),
             "qualified": sorted(s for s, c in cands.items() if c.get("status") == QUALIFIED)}
 
@@ -372,18 +373,36 @@ def fallback(settings, key: dict) -> dict | None:
 
 
 def set_fallback(settings, key: dict, sha: str, *, tier: str, why: str, unresolved: list | None = None,
-                 rank: dict | None = None, actor: str = "coordinator") -> dict:
+                 rank: dict | None = None, actor: str = "coordinator", expected: str | None = None,
+                 serial: int | None = None) -> dict:
     """Designate a recorded hash as the problem's fallback (decision 3: nothing is eligible, but something must
     always be submitted). Suspended hashes may be designated: suspension removes a hash from eligibility and
     ranking, the fallback tier only keeps a solver to submit. Refused when the hash has no record. Eligibility (and
-    so the comparison token) is unchanged."""
+    so the comparison token) is unchanged.
+
+    Task 6 (issue 08): a designation is a registry write like any other, checked under the key's lock. `expected`: the
+    registry token its ranking saw before it measured anything (view()["token"]); any eligibility change since (a
+    publication, an eligible solver, a regression case, a suspension) raises Conflict. `serial`: the designation serial
+    its ranking saw (view()["fallback_serial"]); a designation written meanwhile raises Conflict (a stale write is
+    refused, never merged). An eligible incumbent refuses every designation (Conflict): a designation never stands
+    beside one. The caller never retries against a newer token: it holds and a new ranking is required."""
     if tier not in FALLBACK_TIERS:
         raise ValueError(f"fallback tier must be one of {FALLBACK_TIERS}, got {tier!r}")
     folder = home(settings, key)
     with locked(settings, key):
         if record(settings, key, sha) is None:
             raise Refused(f"{key['problem']}: no record of {sha[:12]}: save_record first")
+        eligibility = _eligibility(folder)
+        if eligibility["incumbent"]:
+            raise Conflict(f"{key['problem']}: {eligibility['incumbent'][:12]} is the eligible incumbent: no fallback "
+                           f"designation of {sha[:12]} stands beside it")
+        if expected is not None and token(eligibility) != expected:
+            raise Conflict(f"{key['problem']}: the registry changed since the fallback ranking (now "
+                           f"{token(eligibility)}, the ranking saw {expected}): a new ranking is required")
         previous = _read_json(folder / FALLBACK, {}) or {}
+        if serial is not None and int(previous.get("serial", 0)) != int(serial):
+            raise Conflict(f"{key['problem']}: the fallback designation changed since the ranking (serial "
+                           f"{previous.get('serial', 0)}, the ranking saw {serial}): a stale designation is refused")
         data = {"sha256": sha, "tier": tier, "why": why, "unresolved": list(unresolved or []), "rank": rank or {},
                 "time": _now(), "actor": actor, "active": True, "serial": int(previous.get("serial", 0)) + 1,
                 "replaces": previous.get("sha256") if previous.get("active", True) else None}
