@@ -12,11 +12,16 @@ at least 1; default 4); a "multiple" in the levels is the multiplier itself (at 
 written (the generator's own time and the helper's memory are its only bounds). A module whose second parameter is
 not named knobs/params/spec gets that multiplier as a plain scale.
 
+A "dimensions" entry in the levels ({path: count}, plan task 3) is passed on as knobs["dimensions"]: the module sets
+those dimensions independently of the size knob, and declares the paths it honours in DIMENSIONS ({path: text}),
+reported per job as "dimensions" (None when the module declares none).
+
 For each job it writes <out_dir>/<name>.json (the instance), <name>.witness.json (when a witness is
 returned) and <name>.status.json ({"ok", "error", "seconds", "witness", "bytes", "deterministic", "knobs",
-"measures", "size_max"}) as soon as the job ends, so a timeout keeps the finished jobs. The first job is run
-twice to check that the output depends on the seed only. If the module itself fails to load,
-<out_dir>/_load.status.json holds the error.
+"measures", "size_max", "dimensions", "peak_mb"}) as soon as the job ends, so a timeout keeps the finished jobs.
+peak_mb is this process's resident high-water mark after the job (the generator's own memory, monitored apart from
+the solver's and the checker's; None when it cannot be read). The first job is run twice to check that the output
+depends on the seed only. If the module itself fails to load, <out_dir>/_load.status.json holds the error.
 """
 
 import json
@@ -74,7 +79,33 @@ def _knobs(job: dict, size_max: float) -> dict | None:
         knobs[axis] = round(min(1.0, max(0.0, float(levels.get(axis, 0.5)))), 4)
     features = levels.get("features", "all")
     knobs["features"] = features if isinstance(features, (str, list)) else "all"
+    dims = levels.get("dimensions")
+    if isinstance(dims, dict) and dims:
+        knobs["dimensions"] = {str(k): int(v) for k, v in dims.items()
+                               if isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 1}
     return knobs
+
+
+def _declared(namespace: dict):
+    """The dimension paths the module says it sets from knobs["dimensions"] (its DIMENSIONS), or None."""
+    value = namespace.get("DIMENSIONS")
+    if isinstance(value, dict):
+        return sorted(str(k)[:120] for k in value)[:64]
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return sorted(str(k)[:120] for k in value)[:64]
+    return None
+
+
+def _peak_mb():
+    """This process's resident high-water mark in MB (ru_maxrss: bytes on macOS, KiB elsewhere); None unreadable."""
+    try:
+        import resource
+        peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    except Exception:  # noqa: BLE001 - no reading is an unknown reading, never 0
+        return None
+    if not peak:
+        return None
+    return round(peak / (1024 * 1024) if sys.platform == "darwin" else peak / 1024, 1)
 
 
 def _takes_knobs(generate) -> bool:
@@ -125,10 +156,12 @@ def main(argv: list[str]) -> int:
         _write(os.path.join(out, "_load.status.json"), json.dumps({"ok": False, "error": _error(error, generator)}))
         return 0
     size_max = _size_max(namespace)
+    declared = _declared(namespace)
     for index, job in enumerate(jobs):
         knobs = _knobs(job, size_max)
         status = {"ok": False, "error": None, "seconds": None, "witness": False, "bytes": 0, "deterministic": None,
-                  "knobs": knobs, "measures": None, "size_max": size_max if knobs is not None else None}
+                  "knobs": knobs, "measures": None, "size_max": size_max if knobs is not None else None,
+                  "dimensions": declared, "peak_mb": None}
         start = time.monotonic()
         try:
             text, witness, measures = _run(generate, job, knobs)
@@ -145,6 +178,7 @@ def main(argv: list[str]) -> int:
         except BaseException as error:  # report every failure, including SystemExit and MemoryError
             status["seconds"] = round(time.monotonic() - start, 3)
             status["error"] = _error(error, generator)
+        status["peak_mb"] = _peak_mb()
         _write(os.path.join(out, job["name"] + ".status.json"), json.dumps(status))
         sys.stdout.flush()
     return 0

@@ -65,6 +65,8 @@ def time_budget(limit_s: float) -> float:
     limit = float(limit_s)
     return max(0.5 * limit, 0.9 * limit - 1.0)
 CHECKER_TIMEOUT_S = 120
+CHECKER_MEMORY_MB = 4096  # the checker container's memory: a checker past it gives no verdict (a defective test)
+CHECK_RUNNER = Path(__file__).resolve().parent / "infra_checkrun.py"  # runs the checker under its own memory watch
 LOG_TAIL = 4000
 MAX_VIOLATIONS, MAX_VIOLATION_CHARS = 20, 200
 HOST_SLEEP_S = 2.0  # wall-clock minus monotonic seconds over one run above this: the host slept during it
@@ -330,11 +332,15 @@ def run_process(command: list[str], *, cwd: Path, env: dict, limit: float, log: 
                 memory_mb: float | None = None) -> dict:
     """Run until exit or `limit` seconds (then kill the process group). Returns code, signal, seconds
     (monotonic), timed_out, peak_mb, slept (wall-clock minus monotonic seconds: > 0 when the host was
-    suspended during the run) and memory_killed.
+    suspended during the run), memory_killed and monitored.
     `memory_mb`: the group's resident memory is sampled every MEMORY_POLL_S and the group is killed past it
     (peak_mb then reports the sampled peak). Solver runs and framework helpers pass MEMORY_MB: on macOS nothing
     else stops a program that grows past the sandbox's 4 GB, and one such run can exhaust the host
-    (22 December 2026: both paired runs were killed when the machine ran out of memory)."""
+    (22 December 2026: both paired runs were killed when the machine ran out of memory).
+    monitored (plan task 3): None without `memory_mb`; True when the cap was watched (a sample was read, or the
+    run ended before the first sample was due); False when no sample could be read (`ps` unavailable): the cap was
+    NOT enforced live and the group's peak is unknown beyond the process's own. peak_mb is None when no reading at
+    all exists: a missing reading is unknown, never 0."""
     with log.open("wb") as out:
         start, wall = time.monotonic(), _wall()
         process = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=out,
@@ -350,13 +356,15 @@ def run_process(command: list[str], *, cwd: Path, env: dict, limit: float, log: 
 
         timer = threading.Timer(limit, kill)
         timer.start()
-        ended, over, sampled = threading.Event(), threading.Event(), [0.0]
+        ended, over, sampled, readings, attempts = threading.Event(), threading.Event(), [0.0], [0], [0]
 
         def watch():
             while not ended.wait(MEMORY_POLL_S):
+                attempts[0] += 1
                 mb = _group_rss_mb(process.pid)
                 if mb is None:
                     continue
+                readings[0] += 1
                 sampled[0] = max(sampled[0], mb)
                 if mb > memory_mb:
                     over.set()
@@ -384,9 +392,12 @@ def run_process(command: list[str], *, cwd: Path, env: dict, limit: float, log: 
     code = os.waitstatus_to_exitcode(status)
     if watcher:
         watcher.join(timeout=10)
+    peak = max(_peak_mb(rusage), sampled[0])
+    monitored = None if not memory_mb else (readings[0] > 0 or attempts[0] == 0)
     return {"code": code if code >= 0 else None, "signal": -code if code < 0 else None, "seconds": seconds,
             "timed_out": (timed_out.is_set() or seconds >= limit) and not over.is_set(),
-            "peak_mb": max(_peak_mb(rusage), sampled[0]), "slept": slept, "memory_killed": over.is_set()}
+            "peak_mb": peak if peak > 0 else None, "slept": slept, "memory_killed": over.is_set(),
+            "monitored": monitored}
 
 
 def candidate_env(python: str, slug: str, limit: int, home: Path) -> dict:
@@ -402,42 +413,68 @@ def candidate_env(python: str, slug: str, limit: int, home: Path) -> dict:
 def check(python: str, checker: str, instance: str, solution: Path) -> tuple[str, str, float | None]:
     """Run the published checker as the sandbox does. Returns (status, message, objective). A non-zero exit rejects
     the answer (INFEASIBLE, the sandbox's reading); a checker that gives no verdict (it timed out, was killed by a
-    signal, could not be started or is unavailable, or wrote no usable result) is CHECKER_ERROR: missing evidence,
-    never the solver's failure (fora.types.RunResult.measured)."""
+    signal or past its memory limit, could not be started or is unavailable, or wrote no usable result) is
+    CHECKER_ERROR: missing evidence, never the solver's failure (fora.types.RunResult.measured)."""
+    found = check_measured(python, checker, instance, solution)
+    return found["status"], found["message"], found["objective"]
+
+
+def check_measured(python: str, checker: str, instance: str, solution: Path) -> dict:
+    """check() with the checker's own resources (plan task 3: the checker is monitored apart from the solver):
+    {"status", "message", "objective", "seconds", "peak_mb"}. The checker runs under fora/infra_checkrun.py, which
+    stops it past CHECKER_MEMORY_MB (its container's limit) on every platform and reports its resident peak;
+    peak_mb None when no reading exists (unknown, never 0). A checker stopped for memory gives no verdict: a
+    defective test (CHECKER_ERROR), never the solver's failure."""
+    out = {"status": CHECKER_ERROR, "objective": None, "seconds": None, "peak_mb": None}
     if not Path(checker).is_file():
-        return CHECKER_ERROR, f"The published checker is unavailable ({checker}).", None
+        return out | {"message": f"The published checker is unavailable ({checker})."}
     with tempfile.TemporaryDirectory(prefix="fora-check-") as scratch:
         root = Path(scratch)
         (root / "in").mkdir()
         (root / "out").mkdir()
         shutil.copyfile(instance, root / "in" / "instance.json")
         shutil.copyfile(solution, root / "in" / "solution.json")
-        command = [python, str(Path(checker).resolve()), "--instance_path", "in/instance.json",
-                   "--solution_path", "in/solution.json", "--result_path", "out/result.json"]
+        usage = root / "usage.json"
+        command = [python, str(CHECK_RUNNER), str(CHECKER_MEMORY_MB), str(usage), str(Path(checker).resolve()),
+                   "--instance_path", "in/instance.json", "--solution_path", "in/solution.json",
+                   "--result_path", "out/result.json"]
+        start = time.monotonic()
         try:
             done = subprocess.run(command, cwd=root, capture_output=True, text=True, errors="replace",
                                   timeout=CHECKER_TIMEOUT_S,
                                   env={"HOME": str(root), "LANG": "C.UTF-8", "PYTHONDONTWRITEBYTECODE": "1"})
         except subprocess.TimeoutExpired:
-            return CHECKER_ERROR, f"The checker did not finish within {CHECKER_TIMEOUT_S} s.", None
+            return out | {"message": f"The checker did not finish within {CHECKER_TIMEOUT_S} s.",
+                          "seconds": round(time.monotonic() - start, 3)}
         except OSError as error:
-            return CHECKER_ERROR, f"The checker could not be started: {type(error).__name__}: {str(error)[:160]}", None
+            return out | {"message": f"The checker could not be started: {type(error).__name__}: {str(error)[:160]}"}
+        out["seconds"] = round(time.monotonic() - start, 3)
+        try:
+            used = json.loads(usage.read_text())
+        except (OSError, ValueError):
+            used = {}
+        peak = used.get("peak_mb")
+        out["peak_mb"] = round(float(peak), 1) if isinstance(peak, (int, float)) and peak > 0 else None
+        if used.get("memory_killed"):
+            return out | {"message": f"The checker was stopped past its {CHECKER_MEMORY_MB} MB memory limit (peak "
+                                     f"{out['peak_mb']} MB): no verdict, a defective test, not the solver's failure."}
         if done.returncode < 0:
-            return CHECKER_ERROR, f"The checker was killed by signal {-done.returncode}.", None
+            return out | {"message": f"The checker was killed by signal {-done.returncode}."}
         if done.returncode != 0:
             last = _last_line(done.stdout + done.stderr)
-            return INFEASIBLE, f"Checker exited with code {done.returncode}" + (f": {last[:200]}" if last else ""), None
+            return out | {"status": INFEASIBLE,
+                          "message": f"Checker exited with code {done.returncode}" + (f": {last[:200]}" if last else "")}
         try:
             result = json.loads((root / "out" / "result.json").read_text())
         except (OSError, ValueError):
-            return CHECKER_ERROR, "The checker wrote no readable result.", None
+            return out | {"message": "The checker wrote no readable result."}
     if not result.get("feasible"):
         violations = [str(v)[:MAX_VIOLATION_CHARS] for v in (result.get("violations") or [])][:MAX_VIOLATIONS]
-        return INFEASIBLE, "Infeasible: " + ("; ".join(violations) or "no violations listed"), None
+        return out | {"status": INFEASIBLE, "message": "Infeasible: " + ("; ".join(violations) or "no violations listed")}
     value = result.get("computed_objective_value")
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
-        return CHECKER_ERROR, "The checker returned no numeric objective.", None
-    return OK, "feasible", float(value)
+        return out | {"message": "The checker returned no numeric objective."}
+    return out | {"status": OK, "message": "feasible", "objective": float(value)}
 
 
 def run_case(program: Path, case: Case, *, slug: str, python: str, checker: str | None,
@@ -485,19 +522,21 @@ def _attempt(program: Path, case: Case, *, slug: str, python: str, checker: str 
                 kept = keep / f"{case.name}.json"
                 shutil.copyfile(output, kept)
         written = output.is_file()
+        peak = run.get("peak_mb")
         base = dict(case=case.name, kind=case.kind, seconds=round(run["seconds"], 3), limit=case.time_limit,
-                    solution=str(kept) if kept else None, log=tail, peak_mb=round(run["peak_mb"], 1),
+                    solution=str(kept) if kept else None, log=tail,
+                    peak_mb=round(peak, 1) if isinstance(peak, (int, float)) else None,
                     slept=round(run.get("slept", 0.0), 3), exit_code=run["code"], signal=run["signal"],
                     output_bytes=output.stat().st_size if written else None,
                     output_sha256=_file_digest(output) if written else None, first_feasible_s=_first_feasible(log))
 
-        def result(status, message, objective=None, claimed=None, checked=False):
+        def result(status, message, objective=None, claimed=None, checked=False, **checker):
             return RunResult(status=status, message=message, objective=objective, claimed=claimed,
-                             checked=checked, **base)
+                             checked=checked, **base, **checker)
 
         if run["timed_out"]:
             return result(TIMEOUT, f"Time limit exceeded ({case.time_limit} s)")
-        if run["peak_mb"] > MEMORY_MB:
+        if peak is not None and peak > MEMORY_MB:
             return result(MEMORY, f"Out of memory (limit {MEMORY_MB} MB, peak {run['peak_mb']:.0f} MB)")
         if run["signal"]:
             return result(CRASH, f"Killed by signal {run['signal']}" + (f": {_last_line(tail)[:200]}" if tail else ""))
@@ -520,8 +559,9 @@ def _attempt(program: Path, case: Case, *, slug: str, python: str, checker: str 
         claimed = float(claimed)
         if not checker:
             return result(OK, "no published checker: objective as reported", claimed, claimed)
-        status, message, objective = check(python, checker, case.path, output)
-        return result(status, message, objective, claimed, checked=True)
+        judged = check_measured(python, checker, case.path, output)
+        return result(judged["status"], judged["message"], judged["objective"], claimed, checked=True,
+                      checker_seconds=judged["seconds"], checker_mb=judged["peak_mb"])
 
 
 def evaluate(source: str, cases: Sequence[Case], *, slug: str, python: str, checker: str | None,
