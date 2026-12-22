@@ -1,7 +1,10 @@
 """fora.llm asks again with a higher output cap when a claude-* reply stops at the cap without the answer
 (22 December 2026 paired run: claude-opus-5-5 spent A2's whole 32000-token cap thinking and answered nothing,
 nine builds in a row on Bodur, five minutes each; others were cut mid-program and needed fix rounds)."""
+import shutil
+import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from fora import llm
@@ -30,6 +33,11 @@ class AsksAgainWithAHigherCap(unittest.TestCase):
         patch = mock.patch.object(llm.time, "sleep", side_effect=self.sleeps.append)
         patch.start()
         self.addCleanup(patch.stop)
+        folder = Path(tempfile.mkdtemp(prefix="fora-llm-cap-"))
+        self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+        ledger = mock.patch.object(llm, "LEDGER", folder / "usage.jsonl")  # never the real state/usage.jsonl
+        ledger.start()
+        self.addCleanup(ledger.stop)
 
     def chat(self, post, model="claude-opus-5-5", **kw):
         with mock.patch.object(llm, "_post", post):
@@ -74,10 +82,28 @@ class AsksAgainWithAHigherCap(unittest.TestCase):
             self.chat(post, max_tokens=500)
         self.assertEqual(post.caps, [500, 500, 500])
 
-    def test_other_models_are_not_capped(self):
+    def test_other_models_are_not_capped_but_a_cut_reply_is_never_whole(self):
         post = Post(("partial", CUT))
-        self.assertEqual(self.chat(post, model="gpt-6.3-astra", whole=True)[0], "partial")
+        self.assertEqual(self.chat(post, model="gpt-6.3-astra")[0], "partial")
         self.assertEqual(post.caps, [None])
+        post = Post(("partial", CUT), ("whole program", {"finish_reason": "stop"}))
+        self.assertEqual(self.chat(post, model="gpt-6.3-astra", whole=True)[0], "whole program")
+        self.assertEqual(post.caps, [None, None])
+        self.assertEqual(len(self.sleeps), 1)  # an ordinary retry: it used up an attempt
+
+    def test_a_reply_cut_at_the_ceiling_is_never_returned_to_a_whole_caller(self):
+        post = Post(*[("partial program", CUT)] * 4)
+        with self.assertRaises(llm.LLMError) as caught:
+            self.chat(post, whole=True, retries=1)
+        self.assertIn("the caller needs the whole reply", str(caught.exception))
+        self.assertEqual(post.caps, [32_000, 64_000, 128_000, 128_000])  # each try at the ceiling uses an attempt
+        post = Post(("partial", CUT), ("partial", CUT), ("partial", CUT), ("whole program", {"finish_reason": "stop"}))
+        self.assertEqual(self.chat(post, whole=True)[0], "whole program")
+
+    def test_a_reply_cut_at_the_ceiling_is_kept_for_other_callers(self):
+        post = Post(("", CUT), ("", CUT), ("partial", CUT))
+        self.assertEqual(self.chat(post)[0], "partial")
+        self.assertEqual(post.caps, [32_000, 64_000, 128_000])
 
     def test_the_cap_env_override_is_the_starting_cap(self):
         post = Post(("", CUT), ("code", {"finish_reason": "stop"}))

@@ -277,7 +277,8 @@ problems waiting for a slot keep their whole window.
 runs/<slug>/<run id>/
   state.json              the coordinator's state: incumbent, baseline, references, history of every decision
   log.txt                 the coordinator's log ([slug] prefixed); baseline.out / improve.out: process output
-  calls.jsonl             every model call (role, model, messages, reply, usage)
+  calls.jsonl             every model call (role, model, messages, reply, usage; or error, with the usage and
+                          "rejected" of a response that arrived but was not an answer; "truncated" if cut at the cap)
   formulation.json        the latest reviewed formulation
   literature/             A1's literature dossier: dossier.json, dossier.md, retrieval.json (records and checks)
   a1/ a2/                 A1's formulations and method sources, A2's candidates; feedback-C1-<n>.json (A5's report)
