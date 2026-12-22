@@ -3559,7 +3559,9 @@ class _Run:
             extra = max(0, int((self.ctx.settings.data or {}).get("scale_gate", 1))) if self.gate_size() else 0
         except (TypeError, ValueError):
             extra = 1
-        usable = [c for c in witnessed if scaled(c) and _scale_label(records.get(c.name)) in SCALE_PRIORITY]
+        # an undersized survivor never stands in for its tier; a scale-* case without a record (older runs) comes last
+        usable = [c for c in witnessed if scaled(c) and (_scale_label(records.get(c.name)) in SCALE_PRIORITY
+                                                         or _scale_label(records.get(c.name)) is None)]
         chosen += sorted(usable, key=rank)[:extra]
         self.st["gate"] = [c.name for c in chosen]
         self.event("gate", "feasibility gate", why=f"{len(chosen)} feature-rich witnessed TRAIN case(s) for A2 before "

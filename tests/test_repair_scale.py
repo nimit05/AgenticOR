@@ -333,6 +333,10 @@ class GateByStructureTest(unittest.TestCase):
         records["scale-k2-4"]["status"], records["scale-k3-5"]["status"] = "undersized", "extreme"
         coordinator._Run.choose_gate(run, train)
         self.assertEqual(run.st["gate"], ["train-k0-1", "scale-k1-3", "scale-k3-5"])  # large, then extreme
+        for name in ("scale-k0-2", "scale-k1-3", "scale-k3-5"):  # a scale-* case without a record (older runs) comes last
+            records.pop(name)
+        coordinator._Run.choose_gate(run, train)
+        self.assertEqual(run.st["gate"], ["train-k0-1", "scale-k3-5", "scale-k1-3"])  # by size; undersized ones stay out
 
 
 @unittest.skipUnless(WANG_PROBLEM.is_dir(), "the Wang problem data (data/problems) is not available")
