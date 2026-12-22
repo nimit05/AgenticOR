@@ -2,11 +2,20 @@
 OpenEvolve workers on Python 3.12). Owner: lead.
 
 Endpoint: FORA_LLM_BASE (default http://127.0.0.1:8317/v1); key: FORA_LLM_KEY (never written to files).
-Every call is appended to the run's calls.jsonl and to the shared usage ledger (state/usage.jsonl).
-Tests replace the network with set_responder().
+Every request is appended to the run's calls.jsonl; every response that arrived is also appended to the shared usage
+ledger (state/usage.jsonl). Tests replace the network with set_responder() (their calls stay out of the ledger).
 
 Every answered call records the model the endpoint says answered ("answered", from the reply's `model`), so a
 review binding can see an alias or a server-side fallback (fora.tracks.binding_models).
+
+Rejected responses: a response that arrived but is not an answer (an empty reply, one too large, one cut at the
+output cap when the caller needs it whole) is a failed call like any other: its row carries "error", and no
+"answered" or "reply", so counts of answered calls (rows without "error": fora.paired.answered_models and
+_calls_by_role, fora.tracks.models_used, fora.coordinator.role_models) leave it out. Its tokens were spent all the
+same, so the row (and its ledger row) also carries the response's "usage" and "rejected" (why); token totals
+(fora.run.usage, fora.tracks.usage_by_model) count them. A reply that stopped at an output cap (finish_reason
+"length") is marked "truncated": true, answered or rejected. (22 December 2026: 39 responses cut at the cap, 1,312,000
+completion tokens, were missing from the usage totals because their rows kept only the error.)
 
 Fallback: each model of a role's list is retried with backoff, then the next is tried. A 429 starts a
 per-process cool-down from its Retry-After (a cooling model goes last in later calls; a wait over
@@ -25,6 +34,10 @@ request can spend the whole cap thinking and answer nothing. A claude-* reply th
 is asked again at once with twice the cap (up to CLAUDE_MAX_TOKENS_CEILING, the model's limit), and the request
 timeout grows with the cap; never past the caller's deadline. This does not use up an attempt. (22 December 2026:
 A2's builds on Bodur and Cordeau answered nothing after 5 minutes at 32000 tokens, nine times in a row.)
+A reply cut where the cap cannot grow (at the ceiling, at a cap the caller set, or from a model whose cap is not ours:
+gpt-* replies carry the proxy's finish_reason too, though none said "length" in the December runs) is never returned
+to a `whole` caller: it is a rejected response that uses up an attempt, like an empty one. Any other caller gets a cut
+reply that has text, marked truncated.
 """
 
 from __future__ import annotations
@@ -148,7 +161,8 @@ def chat(role: str, messages: list[dict], *, models: list[str], record: Path | N
     `deadline` (epoch seconds): no attempt starts after it and each request's timeout ends at it (at least
     MIN_CALL_S), so a slow or hung endpoint cannot hold the caller past its budget.
     `whole`: a reply cut at the output cap is not an answer (code): a claude-* model is asked again with a higher
-    cap (see the module notes); an empty reply cut at the cap is asked again so for every caller."""
+    cap (see the module notes), and a reply cut where the cap cannot grow is never returned; an empty reply cut at
+    the cap is asked again so for every caller."""
     errors = []
     order = _order(list(models))
     for position, model in enumerate(order):
@@ -164,6 +178,7 @@ def chat(role: str, messages: list[dict], *, models: list[str], record: Path | N
             row = {"time": start, "role": role, "model": model, "messages": messages}
             if cap is not None:
                 row["max_tokens"] = cap
+            usage: dict | None = None  # set once a response arrived: kept even when the reply is rejected
             try:
                 if _responder is not None:  # a test responder may return (text, usage) to fake the answered id
                     text, usage = _responder(role, messages, model), {}
@@ -173,10 +188,16 @@ def chat(role: str, messages: list[dict], *, models: list[str], record: Path | N
                     text, usage = _post(model, messages, reasoning, limit,
                                         **(kw if cap is None else kw | {"max_tokens": cap}))
                 empty = not isinstance(text, str) or not text.strip()
-                if (empty or whole) and cap is not None and usage.get("finish_reason") == "length" \
-                        and cap < CLAUDE_MAX_TOKENS_CEILING:
-                    raise _CutAtCap(f"{'empty reply' if empty else 'reply cut'} at the {cap}-token output cap "
-                                    f"({usage.get('completion_tokens', '?')} tokens)")
+                if _cut(usage):
+                    at = cap or kw.get("max_tokens")
+                    where = (f"at the {at}-token output cap" if at else "at the model's output limit") + \
+                        f" ({usage.get('completion_tokens', '?')} tokens)"
+                    if (empty or whole) and cap is not None and cap < CLAUDE_MAX_TOKENS_CEILING:
+                        raise _CutAtCap(f"{'empty reply' if empty else 'reply cut'} {where}")
+                    if empty:
+                        raise LLMError(f"empty reply {where}")
+                    if whole:  # never hand on a cut program: a rejected response that uses up an attempt
+                        raise LLMError(f"reply cut {where}: the caller needs the whole reply")
                 if empty:
                     raise LLMError("empty reply")
                 if len(text.encode()) > MAX_REPLY_BYTES:
@@ -192,6 +213,9 @@ def chat(role: str, messages: list[dict], *, models: list[str], record: Path | N
                         error.close()
                 errors.append(f"{model}: {detail}")
                 row |= {"error": detail, "seconds": round(time.time() - start, 2)}
+                if usage is not None:  # a response arrived and was rejected: not an answer, but its tokens were spent
+                    row |= {"usage": usage, "rejected": str(error)[:300]} | ({"truncated": True} if _cut(usage) else {})
+                    _spent(row, record)
                 if record:
                     _append(record, row)
                 if isinstance(error, _CutAtCap):  # a different request, not a retry of the same one
@@ -226,13 +250,27 @@ def chat(role: str, messages: list[dict], *, models: list[str], record: Path | N
             _cooldown.pop(model, None)
             row |= {"reply": text, "usage": usage, "seconds": round(time.time() - start, 2),
                     "answered": str(usage.get("answered_model") or model)}
+            if _cut(usage):  # a caller that does not need the whole reply gets a cut one, marked
+                row["truncated"] = True
             if record:
                 _append(record, row)
-            if _responder is None:  # fake (test) calls stay out of the usage ledger
-                _append(LEDGER, {"time": start, "role": role, "model": model, "answered": row["answered"], "usage": usage,
-                                 "seconds": row["seconds"], "record": str(record) if record else None})
+            _spent(row, record)
             return text, model
     raise LLMError(f"{role}: no model answered: " + " | ".join(errors[-4:]))
+
+
+def _cut(usage: dict) -> bool:
+    """The reply stopped at an output cap (the endpoint's finish_reason "length"), whatever the model."""
+    return usage.get("finish_reason") == "length"
+
+
+def _spent(row: dict, record: Path | None) -> None:
+    """The usage ledger row of a response that arrived, answered or rejected (fake test calls stay out of it)."""
+    if _responder is not None:
+        return
+    _append(LEDGER, {"time": row["time"], "role": row["role"], "model": row["model"], "usage": row["usage"],
+                     "seconds": row["seconds"], "record": str(record) if record else None}
+            | {k: row[k] for k in ("answered", "rejected", "truncated") if k in row})
 
 
 _FENCE = re.compile(r"^[ \t]*```[ \t]*([A-Za-z0-9_+.-]*)[ \t]*\n(.*?)^[ \t]*```[ \t]*$", re.S | re.M)

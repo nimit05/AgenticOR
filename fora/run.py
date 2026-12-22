@@ -481,7 +481,8 @@ def unique_path(folder: Path, stem: str, suffix: str = ".json") -> Path:
 
 def usage(run_dir: Path) -> dict[str, dict]:
     """Model calls and tokens per role from every calls*.jsonl record of a run (the coordinator's and the
-    OpenEvolve workers'); duplicate rows are counted once."""
+    OpenEvolve workers'); duplicate rows are counted once. "calls" counts answers; a rejected response (a row with
+    "error" and "rejected", fora.llm) counts in "errors" and "rejected", and its tokens count with the others."""
     roles: dict[str, dict] = {}
     seen: set = set()
     for path in sorted(run_dir.rglob("calls*.jsonl")):
@@ -502,8 +503,11 @@ def usage(run_dir: Path) -> dict[str, dict]:
                                                 "total_tokens": 0})
                 if "error" in row:
                     entry["errors"] += 1
-                    continue
-                entry["calls"] += 1
+                    if "rejected" not in row:
+                        continue
+                    entry["rejected"] = entry.get("rejected", 0) + 1  # not an answer, but its tokens were spent
+                else:
+                    entry["calls"] += 1
                 for name, value in (row.get("usage") or {}).items():
                     if isinstance(value, (int, float)) and not isinstance(value, bool):
                         entry[name] = entry.get(name, 0) + value
