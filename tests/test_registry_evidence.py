@@ -528,7 +528,7 @@ class ReserveCountsArchivedOnce(unittest.TestCase):
         from fora import paired
         from tests.test_paired_protocol import six_solvers
 
-        h, shas = six_solvers(self)
+        h, shas = six_solvers(self, "paired.plan_historical=5")  # uncapped: every version the reserve may count
         key = registry.key_of(h.problem, h.base)
         archived = engine.compose(GREEDY + "\n# an earlier submission\n")
         for source in ("submission 1", "submission 2"):  # the same bytes in two archives

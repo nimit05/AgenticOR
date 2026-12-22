@@ -34,8 +34,9 @@ one winner (fora.coordinator._Run.release).
    the rule without such a step (budget.json "calibration": sources, per-contender seconds, factor). Issue 13: the
    plan (plan_budget) counts only what can run (each track's real starting points, an ELIGIBLE control: never a
    suspended pin), keeps the [fallback] reserve apart when there is no eligible control and protects [paired]
-   dev_min_minutes for the tracks: the historical batch is reduced first by a deterministic rotation (the rest deferred,
-   recorded in the registry's deferred.json and taken first next time), then the reserved nominee slots down to one per
+   dev_min_minutes for the tracks: the historical batch is at most [paired] plan_historical (default 1) versions, the
+   first of a deterministic rotation, and is reduced first (the rest deferred, recorded in the registry's deferred.json,
+   admitted at finalize from spare time or taken first next time), then the reserved nominee slots down to one per
    track; when even that cannot fit the budget HOLDS ("hold"): no track starts, the eligible incumbent stays, and with
    none the guaranteed chain designates a solver at finalize (held_budget). The tracks get the rest (budget.json
    "tracks_window_s") as an absolute deadline ([run] deadline_at); each track splits its window, A3/A4 iterations and
@@ -692,14 +693,18 @@ def calibrated_estimate(found: dict, calibration: dict | None) -> dict:
 
 
 DEV_MIN_MINUTES = 60.0  # [paired] dev_min_minutes: the tracks' window the plan protects (issue 13)
+PLAN_HISTORICAL = 1  # [paired] plan_historical: the historical versions the launch plan reserves for (rotation order);
+#                      every other one is admitted at finalize from spare time (ADMISSION_RULE) or carried forward
 DEFERRED = "deferred.json"  # <registry>/<slug>/<key id>/deferred.json: historical hashes left out, carried forward
 ROTATION = ("the registry's historical versions (eligible, qualified and archived ones awaiting qualification, each once) "
             "are taken least recently compared first: never compared before compared, the longest-deferred first among "
             "those never compared, ties in the registry's own listing order (registry.contenders: the most recently "
             "eligible first, then qualified, then awaiting archived ones, the earliest first; deferred.json in the key's "
             "registry folder keeps the comparison and "
-            "deferral serials); the first ones that fit join this run's comparison, the rest are deferred, recorded and "
-            "taken first by the next run")
+            "deferral serials); the launch plan reserves for the first ones, at most [paired] plan_historical "
+            "(default 1) and only while the tracks keep [paired] dev_min_minutes; the rest are deferred and recorded, "
+            "admitted at finalize in this same order while the time the tracks left suffices (the admission rule), "
+            "else taken first by the next run")
 
 
 def deferred_record(settings, key: dict) -> dict:
@@ -769,7 +774,9 @@ def note_rotation(settings, key: dict, *, run: str, compared=(), deferred: dict 
 DEFER_UNPLANNED = "not in this run's historical batch (the budget plan's rotation): never run here, taken first next time"
 ADMISSION_RULE = (
     "declared at launch (budget.json admission_rule; reviewer P0 of 22 December: a plan fixed before dispatch could "
-    "leave every historical version out while the comparison had hours to spare): at finalize, BEFORE any validation "
+    "leave every historical version out while the comparison had hours to spare). The launch plan reserves for at "
+    "most [paired] plan_historical historical versions (the rotation's first; the tracks get the rest of the time). "
+    "At finalize, BEFORE any validation "
     "case runs, when the planned shortlist fits the time left without any reduction, the unused nominee slots and the "
     "spare time go to the historical versions the plan deferred (eligible, qualified and archived ones awaiting "
     "qualification; never a suspended hash, a duplicate of a contender or one with a recorded failure). They are taken "
@@ -848,13 +855,17 @@ def starting_points(settings, pin: dict, suspended: dict | None = None) -> dict:
 
 
 def plan_budget(total: float, *, tracks: list[str], lines: list[str], control: int, historical: list[str],
-                estimate, final_s: float, dev_min_s: float, fallback_s: float) -> dict:
+                estimate, final_s: float, dev_min_s: float, fallback_s: float, cap: int | None = None) -> dict:
     """The plan fixed before dispatch (issue 13): the largest comparison whose reserve leaves both tracks at least
     `dev_min_s` (and a positive window), with `fallback_s` (the guaranteed chain's [fallback] reserve, when there is no
-    eligible control) kept apart. Reduced in this order: the historical batch (in `historical`'s rotation order, the
-    first ones kept), then the reserved nominee slots down to one per author track; the control is never dropped.
-    `estimate(contenders, historical)` -> final_estimate's dict, calibrated when the problem has measured finalize
-    steps (calibrated_estimate). Returns {"chosen": step or None, "steps": [...], "minimum": the smallest step}."""
+    eligible control) kept apart. The historical batch never exceeds `cap` ([paired] plan_historical; None: no cap):
+    the plan reserves only that guaranteed batch, the first ones of the rotation, so the rotation progresses even when
+    finalize has no time to spare, and every other deferred version waits for finalize's admission rule
+    (ADMISSION_RULE) and the time the tracks did not need. Reduced in this order: the historical batch (in
+    `historical`'s rotation order, the first ones kept), then the reserved nominee slots down to one per author
+    track; the control is never dropped. `estimate(contenders, historical)` -> final_estimate's dict, calibrated when
+    the problem has measured finalize steps (calibrated_estimate). Returns {"chosen": step or None, "steps": [...],
+    "minimum": the smallest step}."""
     steps: list[dict] = []
     full = len(tracks) * len(lines)
     floor = len(tracks)  # one nominee per author track: both tracks keep a place in the comparison
@@ -872,7 +883,8 @@ def plan_budget(total: float, *, tracks: list[str], lines: list[str], control: i
         steps.append(row)
         return row
 
-    sizes = [(full, k) for k in range(len(historical), -1, -1)] + [(n, 0) for n in range(full - 1, floor - 1, -1)]
+    top = len(historical) if cap is None else max(0, min(len(historical), int(cap)))
+    sizes = [(full, k) for k in range(top, -1, -1)] + [(n, 0) for n in range(full - 1, floor - 1, -1)]
     for nominees, batch in sizes:
         row = step(nominees, batch)
         if row["fits"]:
@@ -919,9 +931,10 @@ def declare_budget(settings, problem, pin: dict, run_dir: Path, *, started: floa
         return calibrated_estimate(final_estimate(settings, problem, contenders=contenders, measured=measured,
                                                   regressions=regressions, historical=batch), calibration)
 
+    cap = max(0, int(cfg.get("plan_historical", PLAN_HISTORICAL)))
     plan = plan_budget(total, tracks=names, lines=start["lines"], control=start["control"], historical=historical,
                        estimate=estimate, final_s=60.0 * float(cfg.get("final_minutes", 20)), dev_min_s=dev_min_s,
-                       fallback_s=fallback_s)
+                       fallback_s=fallback_s, cap=cap)
     chosen = plan["chosen"]
     run_key = f"{problem.slug}/{Path(run_dir).name}"
     hold = None
@@ -946,8 +959,10 @@ def declare_budget(settings, problem, pin: dict, run_dir: Path, *, started: floa
         batch = historical[:chosen["historical"]]
         reserve, window = chosen["reserve_s"], chosen["window_s"]
     left_out = {sha: ("the budget held: no comparison in this run" if hold else
-                      f"rotation: the plan admitted {len(batch)} of {len(historical)} historical version(s) to keep "
-                      f"{dev_min_s / 60:.0f} min of development") for sha in historical if sha not in batch}
+                      f"rotation: the plan reserved {len(batch)} of {len(historical)} historical version(s) (at most "
+                      f"{cap}, [paired] plan_historical, keeping {dev_min_s / 60:.0f} min of development); admissible "
+                      "at finalize from spare time (the admission rule), else taken first next run")
+                for sha in historical if sha not in batch}
     share = float(cfg.get("calls_per_track", 1.0))
     calls = {role: int(round(share * int(n))) for role, n in (settings.budget.get("calls") or {}).items()}
     contenders = used["nominees"] + used["control"] + len(batch)
@@ -974,11 +989,11 @@ def declare_budget(settings, problem, pin: dict, run_dir: Path, *, started: floa
                        "final_min_s": 60.0 * float(cfg.get("final_minutes", 20)),
                        "control": {"count": start["control"], "why": start["why"]}, "lines": start["lines"],
                        "nominee_lines": len(names) * len(start["lines"]), "historical": batch,
-                       "historical_available": len(historical), "rotation": ROTATION,
+                       "historical_available": len(historical), "historical_cap": cap, "rotation": ROTATION,
                        "deferred": [{"sha256": sha, "reason": why} for sha, why in left_out.items()],
                        "steps": [{k: v for k, v in row.items() if k != "estimate"} for row in plan["steps"]],
-                       "order": "historical versions first (rotation), then nominee slots down to one per author track; "
-                                "never the control"},
+                       "order": "at most plan_historical historical versions (rotation); reduced: historical versions "
+                                "first, then nominee slots down to one per author track; never the control"},
               "hold": hold,
               "protocol_digest": (_read(Path(run_dir) / PROTOCOL, {}) or {}).get("digest"),
               "estimate": used["estimate"], "incumbent_public_seconds": measured,

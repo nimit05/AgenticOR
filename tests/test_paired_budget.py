@@ -89,8 +89,8 @@ def minutes(seconds: float) -> float:
 class StockSimReplay(unittest.TestCase):
     """The acceptance test: the 200-minute StockSim plan with 5 to 10 contenders."""
 
-    def stocksim(self) -> tuple[Scratch, str, list[str]]:
-        s = Scratch(self)
+    def stocksim(self, *sets: str) -> tuple[Scratch, str, list[str]]:
+        s = Scratch(self, *sets)
         historical = [s.eligible(f"old{i}") for i in range(3)] + [s.archived(f"arch{i}") for i in range(2)]
         inc = s.incumbent("inc")
         return s, inc, historical
@@ -104,7 +104,7 @@ class StockSimReplay(unittest.TestCase):
         self.assertEqual(paired.final_estimate(s.settings, s.problem, contenders=10)["seconds"], 13061.2)
 
     def test_a_60_minute_minimum_admits_six_contenders_with_one_historical_solver(self):
-        s, inc, historical = self.stocksim()
+        s, inc, historical = self.stocksim("paired.plan_historical=5")  # no cap: the development minimum reduces
         budget = s.declare(s.pin(inc))
         self.assertIsNone(budget["hold"])
         self.assertEqual({k: budget["contenders"][k] for k in ("nominees", "control", "historical", "total")},
@@ -477,7 +477,7 @@ class CalibratedReserve(unittest.TestCase):
         self.assertTrue(budget["admission_rule"])  # declared at launch, with the rest of the plan
 
     def test_a_measured_finalize_step_calibrates_the_reserve_and_is_recorded(self):
-        s = Scratch(self)
+        s = Scratch(self, "paired.plan_historical=5")  # no cap here: every version the calibrated reserve can hold
         historical = [s.eligible(f"old{i}") for i in range(3)] + [s.archived(f"arch{i}") for i in range(2)]
         inc = s.incumbent()
         sibling(s, "R0", timed(s, comparison_s=700.0, case_runs=26, measured=2, setup_s=100.0))
@@ -497,6 +497,24 @@ class CalibratedReserve(unittest.TestCase):
         self.assertEqual(budget["estimate"]["pessimistic_s"], 13061.2)
         self.assertAlmostEqual(budget["tracks_window_s"], 12000.0 - 6680.0, places=0)
         self.assertEqual(budget["plan"]["steps"][0]["pessimistic_s"], 13061.2)
+
+    def test_the_default_plan_reserves_one_historical_version_and_gives_the_rest_to_the_tracks(self):
+        s = Scratch(self)  # [paired] plan_historical = 1
+        historical = [s.eligible(f"old{i}") for i in range(3)] + [s.archived(f"arch{i}") for i in range(2)]
+        inc = s.incumbent()
+        sibling(s, "R0", timed(s, comparison_s=700.0, case_runs=26, measured=2, setup_s=100.0))
+        budget = s.declare(s.pin(inc))
+        # Six contenders (4 nominees, the control, the rotation's first version): 1.5 x (100 + 6 x 350) + 980 + 300.
+        self.assertEqual((budget["contenders"]["total"], budget["contenders"]["historical"]), (6, 1))
+        self.assertEqual(budget["plan"]["historical_cap"], 1)
+        self.assertEqual([step["historical"] for step in budget["plan"]["steps"]], [1])  # never a larger batch
+        self.assertAlmostEqual(budget["reserve_s"], 4580.0, places=0)
+        self.assertAlmostEqual(budget["tracks_window_s"], 12000.0 - 4580.0, places=0)
+        deferred = [d["sha256"] for d in budget["plan"]["deferred"]]
+        self.assertEqual(sorted(budget["contenders"]["historical_hashes"] + deferred), sorted(historical))
+        for d in budget["plan"]["deferred"]:
+            self.assertIn("plan_historical", d["reason"])
+            self.assertIn("admissible at finalize", d["reason"])
 
     def test_an_older_record_counts_its_whole_final_step(self):
         s = Scratch(self)
@@ -727,6 +745,26 @@ class AdmissionAtFinalize(unittest.TestCase):
         self.assertEqual(sorted(record["rotation"]["compared"]), sorted(old))
         decision = [d for d in coordinator.load_state(h.run_dir / "final")["decisions"] if d["kind"] == "paired"][-1]
         self.assertEqual(sorted(decision["historical"]), sorted(old))
+
+    def test_the_launch_batch_is_capped_and_finalize_admits_the_rest_from_spare_time(self):
+        h = Paired(self)  # [paired] plan_historical = 1; the real cost model (no flat estimate): all three would fit
+        old = [h.seed_incumbent(f"old{i}") for i in range(3)]
+        h.seed_incumbent("inc")
+        record = h.run()
+        budget = json.loads((h.run_dir / "budget.json").read_text())
+        self.assertEqual((budget["contenders"]["historical"], budget["plan"]["historical_cap"]), (1, 1))
+        uncapped = paired.plan_budget(12000.0, tracks=list(NAMES), lines=budget["plan"]["lines"], control=1,
+                                      historical=old, estimate=lambda n, k: {"seconds": 10.0 * n}, final_s=1200.0,
+                                      dev_min_s=3600.0, fallback_s=0.0)
+        self.assertEqual(uncapped["chosen"]["historical"], 3)  # without the cap the plan would have reserved all three
+        deferred = [d["sha256"] for d in budget["plan"]["deferred"]]
+        self.assertEqual(len(deferred), 2)
+        check = record["time_check"]
+        self.assertEqual([a["sha256"] for a in check["admitted"]], deferred)  # finalize admits them, in rotation order
+        self.assertEqual(sorted(n for n in record["contenders"] if n.startswith("hist/")),
+                         sorted(f"hist/{sha[:12]}" for sha in old))
+        stored = paired.deferred_record(h.base, registry.key_of(h.problem, h.base))
+        self.assertEqual((stored["deferred"], sorted(stored["compared"])), ([], sorted(old)))
 
     def test_admissions_stop_at_the_first_version_that_does_not_fit(self):
         h = Paired(self)

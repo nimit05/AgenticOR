@@ -262,6 +262,10 @@ dev_min_minutes = 60       # issue 13: the tracks' development window the budget
                            # less than this, the budget HOLDS: no track starts (the guaranteed chain keeps a solver).
                            # At finalize, before validation opens, unused nominee slots and spare time go to the
                            # deferred historical versions in rotation order while each still fits (admission rule)
+plan_historical = 1        # the historical versions the launch plan reserves for (the rotation's first ones, still
+                           # subject to dev_min_minutes): the tracks get the time the others would have taken, and
+                           # finalize admits the rest from the spare time in rotation order (admission rule). At least
+                           # one keeps the rotation moving even when finalize has no time to spare; 0: none reserved
 nominate_minutes = 8       # reserved in each track for its development comparisons and nominee reviews
 calls_per_track = 1.0      # each track's model calls = this x [budget] calls (one declaration for the problem)
 migrate = true             # a legacy solve.py without editable source: A2 may migrate it into a new candidate
