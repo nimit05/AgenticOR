@@ -167,6 +167,10 @@ starter/.venv/bin/python -m fora.registry requalify-loader --dry-run            
 starter/.venv/bin/python -m fora.failures replay cordeau2006 --out /tmp/diag          # replay suspended bytes natively: failure
                                                                                      # details under --out only (read-only)
 starter/.venv/bin/python -m fora.fallback counts cordeau2006                         # distinct confirmed failures per record
+starter/.venv/bin/python -m fora.lineage backfill hoffman1993 stocksim2026          # plan task 2: who made each designated
+                                                                                     # record (run, track, phase, authors, bound
+                                                                                     # reviews); a DRY RUN unless --apply, which
+                                                                                     # only adds attachments (idempotent)
 starter/.venv/bin/python -m fora.fallback backfill-failures --runs runs --dry-run    # issue 21 migration (idempotent)
 starter/.venv/bin/python -m fora.registry dispositions --evidence ../AgenticOR-five* --record --dry-run  # one disposition per archived hash (issue 03)
 starter/.venv/bin/python -m fora.suites share state/suites --worktree NAME --runs runs   # share a store's exposure history

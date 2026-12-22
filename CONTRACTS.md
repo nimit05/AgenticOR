@@ -322,7 +322,15 @@ Docker, then fewest blocking feasibility failures, then Q on the validation suit
 coordinator keeps working until its deadline within `[fallback] reserve_minutes`: `a2.construct` (the simplest
 constraint-respecting feasible construction from the reviewed formulation, feasibility-first contract), repaired with
 the failing cases; (4) last resort: the best candidate anyway, tier `last-resort`. Suspended hashes take part in the
-fallback tier only. Every solver a designation compares is measured under identical conditions (the same public,
+fallback tier only. A designation saves the LINEAGE of its solver (plan task 2; `fora.lineage`, `_Run.designation_lineage`): the run folder
+that generated the candidate (a paired run's track, never the finalize or cross step that designates it; info `run`,
+`track`, `phase`, `designated_in`), the generating phase's code revision (info `provenance` generating_*: never a
+review status), the parent, the models that actually answered its author roles (the hash-bound review bindings,
+checked against the run's author calls; a mismatched binding establishes nothing; info `authorship`) and those
+hash-bound review records (copied into the record with their own verdicts); an existing record gets it as `lineage`
+and `authorship` attachments. `python -m fora.lineage backfill [SLUG ...] [--apply]` (a dry run unless --apply,
+idempotent, attachments only) does the same for records designated before. An authorship record never upgrades a
+verdict and never changes eligibility, a suspension or the token. Every solver a designation compares is measured under identical conditions (the same public,
 regression and validation cases, limits, retries and Docker replay of the leaders; `_Run.fallback_evidence` /
 `fallback_measure` / `fallback_ranking`): rows measured in different places are never mixed, so a decision's own
 ranking stands in only when it covers the whole pool (`_Run.chain`), and a track's constructions run on the very cases

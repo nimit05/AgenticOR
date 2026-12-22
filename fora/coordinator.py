@@ -90,7 +90,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from fora import (config, coverage, docker_gate, engine, evidence, evolve_store, fallback as fallbacks, feasibility,
-                  instances, lessons, plateau, registry, selection, suites, tracks)
+                  instances, lessons, lineage, plateau, registry, selection, suites, tracks)
 from fora import evidence as evidence_reuse  # the P2 evidence store, by a name no local `evidence` ranking dict shadows
 from fora import problem as problem_loader
 from fora import release as releases
@@ -924,14 +924,29 @@ class _Run:
         if self.shared:
             settings = self.ctx.settings
             try:
+                found = self.designation_lineage(best, cand)
                 if registry.record(settings, self.key, best["sha256"]) is None:
                     info = {"candidate": best.get("candidate"), "origin": best.get("origin"),
                             "method": cand.method if cand else None, "parent": cand.parent if cand else None,
-                            "run": f"{self.p.slug}/{self.ctx.run_dir.name}", "phase": self.st.get("phase"),
+                            "run": self.run_key, "phase": self.st.get("phase"),
                             "why": f"fallback ({best['tier']}): {why}"}
+                    reviews = []
+                    if found.get("status") == "found":  # plan task 2: who made it, where, under which code
+                        authors = found["authors"]
+                        info |= {"run": found["source_run"], "track": found.get("track"), "phase": found.get("phase"),
+                                 "designated_in": self.run_key, "lineage": lineage.compact(found),
+                                 "provenance": lineage.provenance(found),
+                                 "authorship": registry._authorship(list(authors["models"]),
+                                                                    list(authors.get("sources") or []))}
+                        reviews = [Path(p) for p in found.get("review_files") or [] if Path(p).is_file()]
                     registry.save_record(settings, self.key, texts[best["name"]].encode(), info=info,
                                          evidence={"fallback.json": {"ranking": record["ranking"], "why": why}},
-                                         parent=self.parent_artifacts(cand) if cand else None, defects=best["unresolved"])
+                                         parent=self.parent_artifacts(cand) if cand else None, defects=best["unresolved"],
+                                         reviews=reviews)
+                else:  # an existing record: the lineage (and the authorship it establishes) as attachments
+                    lineage.attach(settings, self.key, best["sha256"], found, actor=self.actor)
+                if found.get("status") == "found":
+                    record["lineage"] = {k: found.get(k) for k in ("source_run", "track", "phase", "authors")}
                 fallbacks.designate(settings, self.key, best, why=f"{why}: the best available solver (decision 3)"
                                     + (f"; {note}" if note else ""),
                                     actor=f"coordinator {self.p.slug}/{self.ctx.run_dir.name}")
@@ -946,6 +961,17 @@ class _Run:
         self.remember("experiments", {"event": "fallback", "candidate": best.get("candidate"), "tier": best["tier"],
                                       "decision": "designated", "reason": why[:300]})
         return record
+
+    def designation_lineage(self, best: dict, cand: Candidate | None) -> dict:
+        """Plan task 2: the lineage of a designated solver (fora.lineage.lineage_of): the run folder that generated it
+        (a paired run's track, never the finalize or cross step that designates it), its phase and code revision, the
+        models that actually answered its author roles and its hash-bound reviews. {"status": "not found", ...} when no
+        run folder holds these exact bytes as that candidate (a registry record of an archive). Never raises."""
+        candidate = (cand.id if cand is not None else None) or best.get("candidate")
+        try:
+            return lineage.lineage_of(self.ctx.settings, self.p.slug, best["sha256"], candidate, hint=self.run_key)
+        except Exception as error:  # noqa: BLE001 - the designation itself must not fail on its lineage
+            return {"status": "not found", "why": f"lineage unreadable: {type(error).__name__}: {error}"}
 
     def parent_artifacts(self, cand: Candidate) -> dict:
         """The editable source of a released solver: its candidate record (solver body, A4 module, lineage) and

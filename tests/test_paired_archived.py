@@ -18,8 +18,8 @@ from unittest import mock
 from fora import coordinator, engine, registry
 from fora import release as releases
 from fora.agents import a5_checker as a5
-from fora.types import OK, PASS, REGRESSION, Case
-from tests.support import make_ctx
+from fora.types import HOLD, OK, PASS, REGRESSION, REVISE, Candidate, Case
+from tests.support import ROOT, make_ctx
 from tests.test_coord_flow import Harness
 from tests.test_paired import ASTRA, OPUS, Paired, tagged
 from tests.test_release_path import bindings
@@ -150,6 +150,185 @@ class ArchivedInTheReleaseContest(unittest.TestCase):
         self.assertIn(sha, view["qualified"])
         self.assertNotIn(sha, view["eligible"])
         self.assertNotIn(view["incumbent"], (published, sha))  # the rebuild won and was published
+
+
+def designated_paired_run(test: unittest.TestCase) -> tuple[Paired, dict, dict, str]:
+    """A first paired run whose every nominee fails a known-feasible gate: the finalize designates the best available
+    solver (decision 3). Returns (fixture, record, the registry key, the designated hash)."""
+    h = Paired(test)
+    h.blocked = {"opus-author": {"o-tiny-a", "g-tiny-a"}, "gpt-author": {"o-tiny-a", "g-tiny-a"}}
+    record = h.run()
+    key = registry.key_of(h.problem, h.base)
+    sha = record["fallback"]["sha256"]
+    test.assertEqual(registry.fallback(h.base, key)["sha256"], sha)
+    return h, record, key, sha
+
+
+def track_run(h: Paired, track: str) -> coordinator._Run:
+    """A later run's track (a paired track of the same key) over the fixture's registry."""
+    ctx = make_ctx(None, tmp=h.tmp / "runs" / "toyknap" / "R2" / track, overrides={"run": {"track": track}})
+    ctx.settings.root = h.tmp
+    return coordinator._Run(h.problem, ctx)
+
+
+class DesignationLineage(unittest.TestCase):
+    """Plan task 2, bullet 2: a designation saves who made the bytes, where and under which code, with the hash-bound
+    reviews; records designated before are backfilled by attachments (dry run by default, idempotent). An authorship
+    record never upgrades a verdict, and nothing here changes eligibility."""
+
+    def test_a_paired_designation_records_the_source_track_phase_revision_authors_and_bound_reviews(self):
+        h, record, key, sha = designated_paired_run(self)
+        entry = registry.record(h.base, key, sha)
+        info = entry["info"]
+        track = info["lineage"]["track"]
+        self.assertIn(track, ("opus-author", "gpt-author"))
+        self.assertEqual(info["run"], f"toyknap/R1/{track}")  # never "toyknap/R1/final": the author is kept
+        self.assertEqual(info["lineage"]["paired_run"], "toyknap/R1")
+        self.assertIn(info["lineage"]["phase"], ("baseline", "improve"))
+        self.assertTrue(info["lineage"]["generation"]["code_digest"])
+        self.assertEqual(info["provenance"]["generating_run"], f"toyknap/R1/{track}")
+        self.assertNotIn("review_status", info["provenance"])  # a designation is no release approval
+        authors = [OPUS] if track == "opus-author" else [ASTRA]
+        self.assertEqual(info["authorship"]["models"], authors)
+        self.assertEqual(registry.authorship(h.base, key, sha)["status"], "known")
+        bound = [r for r in info["lineage"]["reviews"]]
+        self.assertTrue(bound and all(r["artifact_sha256"] == sha for r in bound))
+        self.assertTrue(set(entry["reviews"]) >= {r["binding"] for r in bound})  # the bound records were copied
+        self.assertEqual(coordinator.recorded_authors(h.base, key, sha)["models"], authors)
+        # the next run: the author's own track may repair it, the other track may not
+        mine, other = (track, "gpt-author" if track == "opus-author" else "opus-author")
+        self.assertTrue(track_run(h, mine).seed_allowed(sha))
+        self.assertFalse(track_run(h, other).seed_allowed(sha))
+
+    def old_style(self, h: Paired, key: dict, track: str) -> str:
+        """A designation recorded the way it was before lineage existed: the track's own candidate, recorded as made
+        in "<slug>/<run>/final" with no review and no authorship."""
+        folder = h.run_dir / track
+        for entry in reversed(h.state(track)["candidates"]):  # its newest candidate the registry holds no record of
+            cand = Candidate.from_dict(json.loads((folder / entry["path"]).read_text()))
+            text = (folder / "solutions" / cand.id / "solve.py").read_text()
+            if registry.record(h.base, key, releases.sha256(text)) is None:
+                break
+        else:
+            self.fail(f"every candidate of {track} is recorded already")
+        registry.save_record(h.base, key, text.encode(), info={"candidate": cand.id, "origin": cand.origin,
+                                                              "method": cand.method, "run": "toyknap/R1/final"},
+                             parent={"candidate.json": folder / entry["path"]})
+        return releases.sha256(text)
+
+    def test_the_backfill_is_a_dry_run_by_default_idempotent_and_upgrades_no_verdict(self):
+        from fora import lineage
+        from tests.test_dispositions import tree
+
+        h, _record, key, _sha = designated_paired_run(self)
+        old = self.old_style(h, key, "gpt-author")
+        registry.suspend(h.base, key, old, why="a confirmed failure (test)", actor="test")
+        self.assertEqual(registry.authorship(h.base, key, old)["status"], "unknown")
+        self.assertFalse(track_run(h, "gpt-author").seed_allowed(old))  # the lost author: refused everywhere
+        view0, before = registry.view(h.base, key), tree(registry.location(h.base))
+        rows = {r["sha256"]: r for r in lineage.backfill(h.base, ["toyknap"])}
+        self.assertEqual(tree(registry.location(h.base)), before)  # the dry run writes nothing
+        row = rows[old]
+        self.assertEqual((row["outcome"], row["attach"]), ("would attach", ["lineage", "authorship"]))
+        self.assertEqual(row["lineage"]["source_run"], "toyknap/R1/gpt-author")
+        self.assertEqual(row["lineage"]["authors"]["models"], [ASTRA])
+        rows = {r["sha256"]: r for r in lineage.backfill(h.base, ["toyknap"], apply=True)}
+        self.assertEqual(rows[old]["outcome"], "attached")
+        self.assertEqual(registry.authorship(h.base, key, old)["models"], [ASTRA])
+        self.assertTrue(track_run(h, "gpt-author").seed_allowed(old))
+        self.assertFalse(track_run(h, "opus-author").seed_allowed(old))
+        after = tree(registry.location(h.base))
+        again = {r["sha256"]: r for r in lineage.backfill(h.base, ["toyknap"], apply=True)}
+        self.assertEqual(again[old]["outcome"], "already recorded")
+        self.assertEqual(tree(registry.location(h.base)), after)  # repeated: no duplicate attachment
+        view = registry.view(h.base, key)
+        self.assertEqual({k: view[k] for k in ("generation", "token", "incumbent", "eligible", "suspended")},
+                         {k: view0[k] for k in ("generation", "token", "incumbent", "eligible", "suspended")})
+        self.assertIn(old, view["suspended"])  # never un-suspended
+        reviews = [r["decision"] for r in lineage.recorded(h.base, key, old)[-1]["reviews"]]
+        self.assertTrue(all(d in (PASS, REVISE, HOLD) for d in reviews))  # verdicts as recorded, nothing upgraded
+
+    def test_a_changed_byte_or_a_mismatched_author_binding_establishes_nothing(self):
+        from fora import lineage
+
+        h, _record, key, _sha = designated_paired_run(self)
+        old = self.old_style(h, key, "gpt-author")
+        info = registry.record(h.base, key, old)["info"]
+        # a changed byte: no run folder holds these bytes as that candidate
+        self.assertEqual(lineage.lineage_of(h.base, "toyknap", "0" * 64, info["candidate"])["status"], "not found")
+        # a binding bound to these bytes that names authors of another family than the run's author calls
+        reviews = h.run_dir / "gpt-author" / "reviews"
+        (reviews / "C9-1.binding.json").write_text(json.dumps({
+            "checkpoint": "C2", "decision": PASS, "subject": info["candidate"], "artifact_sha256": old,
+            "author_models_used": [OPUS], "reviewer_models_used": [ASTRA]}))
+        found = lineage.lineage_of(h.base, "toyknap", old, info["candidate"])
+        self.assertEqual(found["authors"]["status"], "unknown")
+        self.assertTrue(any("mismatched author binding" in r["why"] for r in found["rejected"]))
+        row = {r["sha256"]: r for r in lineage.backfill(h.base, ["toyknap"], apply=True)}[old]
+        self.assertEqual(row["attach"], ["lineage"])  # the lineage is kept, no authorship is invented
+        self.assertEqual(registry.authorship(h.base, key, old)["status"], "unknown")
+
+
+LIVE_RUNS = ROOT.parent / "AgenticOR-five" / "runs"
+LIVE_REGISTRY = ROOT.parent / "registry"
+DESIGNATED = {  # plan task 2: the two designations whose authors were lost ("<slug>/final"), and what the runs show
+    "hoffman1993": ("7264e2b0911e84fc58fdf16ebb575b16d8c26487e9009b601503487468378bfb",
+                    "hoffman1993/20261222-045407/gpt-author", [ASTRA], [("C1", REVISE)]),
+    "stocksim2026": ("ba44c6eddaac08633d4a763fa255c31a905be992926be3de1ac1348621e1ce89",
+                     "stocksim2026/20261222-045427/opus-author", [OPUS], [("C2", PASS)]),
+}
+
+
+@unittest.skipUnless(all((LIVE_REGISTRY / s).is_dir() and (LIVE_RUNS / s).is_dir() for s in DESIGNATED),
+                     "the live registry and runs snapshot are not beside this worktree")
+class LiveDesignationBackfill(unittest.TestCase):
+    """The Hoffman and StockSim designations, on a COPY of their registry keys (records, eligibility, designation;
+    the large regression folders are left out); the live runs are only read."""
+
+    def test_the_two_designations_recover_their_authors_in_a_copy_and_stay_as_they_were(self):
+        import os
+        import shutil
+        import tempfile
+        from pathlib import Path
+
+        from fora import config, lineage
+        from tests.test_dispositions import tree
+
+        tmp = Path(tempfile.mkdtemp(prefix="fora-lineage-live-"))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        copy = tmp / "registry"
+        for slug in DESIGNATED:
+            shutil.copytree(LIVE_REGISTRY / slug, copy / slug, ignore=shutil.ignore_patterns("regression", "exposure*"))
+        for path in copy.rglob("*"):  # records are made read-only; the copy must be writable to attach
+            path.chmod(path.stat().st_mode | 0o200)
+        with mock.patch.dict(os.environ, {registry.ENV_VAR: str(copy)}):
+            settings = config.load()
+            self.assertEqual(registry.location(settings), copy)
+            views = {s: registry.view(settings, registry.keys(settings, s)[0]) for s in DESIGNATED}
+            before = tree(copy)
+            rows = {r["sha256"]: r for r in lineage.backfill(settings, list(DESIGNATED))}
+            self.assertEqual(tree(copy), before)  # dry run
+            for slug, (sha, source, authors, reviews) in DESIGNATED.items():
+                row = rows[sha]
+                self.assertTrue(row["designated"])
+                self.assertEqual((row["outcome"], row["attach"]), ("would attach", ["lineage", "authorship"]))
+                self.assertEqual(row["lineage"]["source_run"], source)
+                self.assertEqual(row["lineage"]["authors"]["models"], authors)
+                self.assertEqual([(r["checkpoint"], r["decision"]) for r in row["lineage"]["reviews"]], reviews)
+            lineage.backfill(settings, list(DESIGNATED), apply=True)
+            after = tree(copy)
+            again = {r["sha256"]: r for r in lineage.backfill(settings, list(DESIGNATED), apply=True)}
+            self.assertEqual(tree(copy), after)  # idempotent: no duplicate
+            for slug, (sha, _source, authors, _reviews) in DESIGNATED.items():
+                key = registry.keys(settings, slug)[0]
+                self.assertEqual(again[sha]["outcome"], "already recorded")
+                self.assertEqual(registry.authorship(settings, key, sha)["models"], authors)
+                view = registry.view(settings, key)
+                self.assertEqual(view["suspended"], views[slug]["suspended"])  # suspended stay suspended
+                self.assertEqual((view["generation"], view["token"], view["eligible"], view["incumbent"]),
+                                 (views[slug]["generation"], views[slug]["token"], views[slug]["eligible"],
+                                  views[slug]["incumbent"]))
+                self.assertNotIn(sha, view["eligible"])  # a REVISE / C2-only verdict upgraded nothing
 
 
 if __name__ == "__main__":
