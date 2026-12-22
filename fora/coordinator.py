@@ -9,15 +9,27 @@ Baseline phase (secure a verified baseline for as many problems as possible firs
   1. In parallel: A1 formulates (consulting memory); A5 prepares its independent kit; A6 builds the TRAIN and
      VALIDATION datasets ([data] gate > 0). Up to `gate` witnessed TRAIN cases with every optional feature
      active form A2's feasibility gate (improvement 6): A2 must answer them feasibly before C1, and they run
-     at C1 and C2 as well.
+     at C1 and C2 as well. The scale ladder (P1-b, scale_train) adds TRAIN cases at representative sizes (the size
+     axis's medium and large tiers, the registry regression cases' sizes); the largest joins the gate.
   2. C0: A5 reviews the formulation; REVISE -> A1 revises (<= budget formulation_revisions).
   3. A2 builds the first runnable candidate for the top-ranked method.
   4. C1: run the first public case + A5's tiny cases; A5's first-run report goes to both A1 and A2.
      Model defect -> A1 revises, then A2 rebuilds; code defect -> A2 repairs; both -> model first.
   5. C2: all public, tiny, regression and stress cases, time and memory. PASS -> freeze the baseline as
      the incumbent. Disclosed stress failures become regression tests and are replaced (a5.disclose).
-     The same failure repeated (same_failure_limit) -> back to the reviewed model or the next method.
+     The same failure repeated (same_failure_limit) -> back to the reviewed model or the next method. Every
+     evaluated candidate adds an entry to the failure history (fora.lessons, P1-c): a fresh build, a method switch,
+     A1's revision and a later run of the same problem see what earlier attempts tried and how they failed.
+     Unchanged evidence is not produced twice (fora.evidence, P2): a case result of the exact same bytes, input,
+     limit and checker is reused at C1/C2 (and across a paired run's tracks and final step), and A5's previous REVISE
+     is reused for a candidate whose failures are identical.
   6. C5 release of the baseline (algorithms/<slug>/solve.py), so a verified solver exists early.
+  6a. Feasibility-repair line (P1-a; feasibility_trigger): with no eligible incumbent and a known-feasible blocking
+     regression case failed by [repair] defeated_by distinct solvers (registry failed_by, the fallback designation,
+     the failure history), the line runs before the first build, when a method's same failure repeats on blocking
+     cases (instead of its fresh rebuild) and after each method: A2 repairs the strongest available solver (the
+     registry's fallback designation or this run's best candidate by the fallback criteria) until every public,
+     tiny, known-feasible regression and gate case passes, then the normal C2, freeze and release.
 Improve phase:
   7. A6 (fora/agents/a6_adversary.py): feature analysis, TRAIN and VALIDATION cases from its knob-based
      generator (reused when the baseline phase made them), then the adversarial loop against the incumbent
@@ -77,8 +89,8 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 
-from fora import (config, coverage, docker_gate, engine, evolve_store, fallback as fallbacks, feasibility, instances,
-                  plateau, registry, selection, suites, tracks)
+from fora import (config, coverage, docker_gate, engine, evidence, evolve_store, fallback as fallbacks, feasibility,
+                  instances, lessons, plateau, registry, selection, suites, tracks)
 from fora import problem as problem_loader
 from fora import release as releases
 from fora import required as required_list
@@ -105,6 +117,17 @@ DECISION_ALLOWANCE_S = 600  # certification, integration and reviews after the s
 AUDIT_DEFAULT = "hold"  # [paired] audit: a confirmed defect in A5's tests holds the track's nominees until corrected
 # Knob levels of the harder TRAIN cases made after a flat A3 search (fora.toml [plateau] harder overrides). No size
 # cap (decision 4): a level may exceed 1 (beyond the generator's SIZE_MAX), and generators must honour any size.
+# [repair] (fora.toml): the failure history (reviewer item P1-c). history_runs: earlier run folders of the same
+# problem and registry key whose failure history a new run reads (0: this run's own history only).
+# Evidence reuse (P2): reuse_evidence reuses a stored case result of the exact same solver bytes, input bytes, time
+# limit, checker and interpreter (fora.evidence) at C1, C2, the repair checks and the guaranteed chain; reuse_reviews
+# reuses A5's previous C1/C2 REVISE for a candidate whose failures are identical to the reviewed one's.
+# Feasibility-repair line (P1-a): feasibility turns it on; it starts when the problem has no eligible incumbent and one
+# known-feasible blocking regression case was failed by at least defeated_by DISTINCT solver hashes (the registry's
+# failed_by records, the fallback designation's unresolved failures, the failure history); attempts: A2 feasibility
+# repairs per line; lines: lines per run (each from a seed no earlier line used).
+REPAIR = {"history_runs": 6, "reuse_evidence": True, "reuse_reviews": True, "feasibility": True, "defeated_by": 2,
+          "attempts": 4, "lines": 2}
 HARDER = [{"size": 0.75, "density": 0.8, "tightness": 0.95, "hardness": 0.9, "features": "all"},
           {"size": 0.9, "density": 0.6, "tightness": 0.85, "hardness": 0.8, "features": "all"}]
 
@@ -247,6 +270,11 @@ class _Run:
         self.author_models: list[str] | None = None
         self.qualification: dict | None = None
         self.origin: dict | None = None
+        # Failure history (P1-c): how each candidate of this process was made ("build", "rebuild", "repair",
+        # "revision", "construction", "feasibility repair"), and the inputs' SHA-256 prefixes and sizes by path.
+        self.made: dict[str, str] = {}
+        self._inputs: dict[tuple, tuple[str, int | None]] = {}
+        self._evidence: evidence.Store | None = None  # the problem's evidence store (P2), opened on first use
 
     # ----------------------------------------------------------------- records
 
@@ -674,8 +702,22 @@ class _Run:
         cases, sealed, plan, policy = evidence["cases"], evidence["sealed"], evidence["plan"], evidence["policy"]
 
         def measure(name: str, batch: list[Case], label: str, seed: int | None) -> Report:
-            report = engine.evaluate(texts[name], batch, slug=self.p.slug, python=self.ctx.python, checker=self.p.checker,
-                                     workers=self.ctx.workers, keep=self.ctx.run_dir / "fallback" / name / label)
+            # P2: the same bytes measured on the same inputs before (a track's C1/C2, the other track's chain, an
+            # earlier ranking) are not run again; the reused rows and their origin are written beside the outputs
+            keep = self.ctx.run_dir / "fallback" / name / label
+
+            def run(todo: list[Case]) -> Report:
+                return engine.evaluate(texts[name], todo, slug=self.p.slug, python=self.ctx.python,
+                                       checker=self.p.checker, workers=self.ctx.workers, keep=keep)
+
+            report, reused = evidence.evaluate(texts[name], batch, store=self.evidence_store(), run=run, keep=keep,
+                                               origin={"run": self.run_key, "candidate": name, "time": _now(),
+                                                       "label": f"fallback-{label}", "report": str(keep.relative_to(
+                                                           self.ctx.run_dir))})
+            if reused:
+                keep.mkdir(parents=True, exist_ok=True)
+                (keep / "reused.json").write_text(json.dumps(reused, indent=1, default=str))
+                self.ctx.log(f"fallback-{name}-{label}: {len(reused)} result(s) of the same bytes reused")
             self.exposed(batch, report, label=f"fallback-{name}-{label}", candidate=name)
             return report
 
@@ -843,6 +885,8 @@ class _Run:
                 else:  # the very cases every row ranked so far ran (the pool's validation suites included)
                     self.fallback_measure(evidence, [entry])
                 report = evidence["runs"][cand.id][0]  # A2 sees only its visible rows (construct: self.visible)
+                self.made.setdefault(cand.id, "construction")
+                self.learn(cand, report, stage="construction", label=f"construction-{attempts}")
                 self.ctx.save(f"solutions/{cand.id}/construction-{attempts}.json", report.to_dict())
                 texts[cand.id], cands[cand.id] = text, cand
                 ranked = self.fallback_docker(evidence)
@@ -1129,13 +1173,31 @@ class _Run:
 
     # ----------------------------------------------------------------- evaluation and reviews
 
-    def evaluate(self, cand: Candidate, cases: list[Case], label: str, seed: int | None = None) -> Report:
+    def evaluate(self, cand: Candidate, cases: list[Case], label: str, seed: int | None = None, *,
+                 reuse: bool = False) -> Report:
+        """Run `cand` on `cases`; the report is saved as solutions/<id>/<label>.json. `reuse` (P2; C1, C2, the
+        feasibility-repair line, repair checks): a case whose result for these exact bytes, input, time limit, checker
+        and interpreter is already stored is not run again (fora.evidence); the saved report lists every reused row
+        and where it came from ("reused"). Never for C5, a comparison or a timing reference."""
         source = engine.compose(cand.solver, cand.strengthening, seed=seed)
         keep = self.ctx.run_dir / "solutions" / cand.id / label
-        report = engine.evaluate(source, cases, slug=self.p.slug, python=self.ctx.python, checker=self.p.checker,
-                                 workers=self.ctx.workers, keep=keep)
-        self.ctx.save(f"solutions/{cand.id}/{label}.json", report.to_dict())
-        self.ctx.log(f"{label} {cand.id}: {report.feasible}/{len(report.results)} feasible")
+
+        def run(batch: list[Case]) -> Report:
+            return engine.evaluate(source, batch, slug=self.p.slug, python=self.ctx.python, checker=self.p.checker,
+                                   workers=self.ctx.workers, keep=keep)
+
+        store = self.evidence_store() if reuse else None
+        name = f"solutions/{cand.id}/{label}.json"
+        report, reused = evidence.evaluate(source, cases, store=store, run=run, keep=keep, origin={
+            "run": self.run_key, "candidate": cand.id, "label": label, "report": name, "time": _now()})
+        self.ctx.save(name, report.to_dict() | ({"reused": reused} if reused else {}))
+        self.ctx.log(f"{label} {cand.id}: {report.feasible}/{len(report.results)} feasible"
+                     + (f" ({len(reused)} result(s) of the same bytes reused)" if reused else ""))
+        if reused:
+            with self.lock:
+                self.st.setdefault("evidence_reused", []).append(
+                    {"time": _now(), "label": label, "candidate": cand.id, "cases": len(reused),
+                     "from": sorted({f"{v['from'].get('run')}:{v['from'].get('label')}" for v in reused.values()})[:5]})
         self.exposed(cases, report, label=label, candidate=cand.id)
         return report
 
@@ -1363,6 +1425,115 @@ class _Run:
                 "untested": review.untested, "evidence": shared.evidence,
             })
 
+    # ----------------------------------------------------------------- failure history (reviewer item P1-c)
+
+    @property
+    def repair_settings(self) -> dict:
+        """[repair] (fora.toml) over the defaults REPAIR."""
+        return dict(REPAIR) | selection.section(self.ctx.settings, "repair")
+
+    def _setting(self, name: str, default, cast=int):
+        try:
+            return cast(self.repair_settings.get(name, default))
+        except (TypeError, ValueError):
+            return default
+
+    def _flag(self, name: str, default: bool) -> bool:
+        value = self.repair_settings.get(name, default)
+        return value if isinstance(value, bool) else str(value).strip().lower() in ("1", "true", "yes", "on")
+
+    def evidence_store(self) -> evidence.Store | None:
+        """The problem's evidence store (fora.evidence, P2) when [repair] reuse_evidence is on, else None."""
+        if not self._flag("reuse_evidence", True):
+            return None
+        if self._evidence is None:
+            self._evidence = evidence.Store(evidence.folder_of(self.ctx.settings, self.p.slug), python=self.ctx.python,
+                                            checker=self.p.checker)
+        return self._evidence
+
+    def history_start(self) -> None:
+        """Copy the failure history of the EARLIER runs of this problem and registry key into this run's history file
+        (fora.lessons.import_earlier; once per run, at the first phase). A paired run's track excludes its paired run
+        folder: the sibling track's history stays unread while the experiment runs. Never fatal."""
+        try:
+            if lessons.load(self.ctx.run_dir).get("earlier_from") is not None:
+                return
+            try:
+                key_id = registry.key_id(self.key)
+            except Exception:  # noqa: BLE001 - no key: entries of any key are read
+                key_id = None
+            exclude = self.ctx.run_dir.parent if self.paired_mode else self.ctx.run_dir
+            read = lessons.import_earlier(self.ctx.run_dir, self.ctx.settings.runs_dir, self.p.slug, key_id=key_id,
+                                          runs=self._setting("history_runs", 6), exclude=exclude)
+            if read:
+                count = len(lessons.load(self.ctx.run_dir)["earlier"])
+                self.event("history", "earlier runs", why=f"{count} failure-history entries of earlier runs "
+                           f"({len(read)} file(s)) carried into A1's revisions and A2's prompts")
+        except Exception as error:  # noqa: BLE001 - the history is an aid
+            self.ctx.log(f"history: {type(error).__name__}: {error}")
+
+    def _input(self, path: str | None) -> tuple[str | None, int | None]:
+        """(SHA-256 prefix of an input file's bytes, its size), memoized by path, size and modification time."""
+        if not path:
+            return None, None
+        try:
+            stat = Path(path).stat()
+        except OSError:
+            return None, None
+        key = (str(path), stat.st_size, stat.st_mtime_ns)
+        if key not in self._inputs:
+            self._inputs[key] = (_sha(path) or None, stat.st_size)
+        return self._inputs[key]
+
+    def case_index(self) -> dict[str, Case]:
+        """Every development case by name: public, the kit's tiny, regression and stress cases, and TRAIN."""
+        kit = self.kit or Kit(invariants=[], verifier="", tiny=[], stress=[])
+        stored = [Case.from_dict(c) for c in (self.st.get("cases") or {}).get(TRAIN, [])]
+        return {c.name: c for c in (*self.p.public, *stored, *kit.stress, *kit.tiny, *kit.regression)}
+
+    def learn(self, cand: Candidate, report: Report, *, stage: str, label: str, review: Review | None = None) -> None:
+        """One failure-history entry (fora.lessons, P1-c): the candidate, its exact SHA-256, method, how it was made,
+        parent and formulation version, its VISIBLE failing cases (shareable names only: never a sealed case) with the
+        failure class, whether the case is a known-feasible blocking regression case, the checker's first message
+        line, the input's SHA-256 prefix and size, and what was tried (A2's notes, the review's diagnosis). Recorded
+        for passing candidates too (no failures), so a later reader sees what worked. Never fatal."""
+        try:
+            from fora import failures as details
+
+            shareable = self._shareable()
+            index = self.case_index()
+            blocking = set(self.blocking_failures(report))
+            visible = [r for r in self.visible(report).results if r.case in shareable]
+            failed = [r for r in visible if not r.ok]
+            rows = []
+            for r in failed[:lessons.MAX_FAILURES]:
+                case = index.get(r.case)
+                info = feasibility.classify(r, case, direction=self.p.direction)
+                digest_, size = self._input(case.path if case else None)
+                rows.append({"case": r.case, "kind": r.kind, "class": info["class"] or r.status,
+                             "blocking": r.case in blocking, "known": feasibility.known_feasible(case),
+                             "message": details.first_line(r.message, lessons.MESSAGE), "input": digest_,
+                             "bytes": size, "seconds": r.seconds, "limit": r.limit})
+            diagnosis = []
+            if review is not None:
+                diagnosis = [str(f.hypothesis)[:lessons.DIAGNOSIS] for f in review.findings
+                             if f.confirmed and f.hypothesis and f.owner in ("A1", "A2")][:3]
+            try:
+                key_id = registry.key_id(self.key)
+            except Exception:  # noqa: BLE001
+                key_id = None
+            entry = {"time": _now(), "run": self.run_key, "key_id": key_id, "stage": stage, "label": label,
+                     "candidate": cand.id, "sha256": self.exact_sha(cand), "method": cand.method,
+                     "origin": cand.origin, "parent": cand.parent, "how": self.made.get(cand.id),
+                     "formulation": cand.formulation_version or None, "cases": len(visible),
+                     "passed": len(visible) - len(failed), "failed": len(failed), "failures": rows,
+                     "decision": review.decision if review is not None else None,
+                     "tried": str(cand.notes or "")[:lessons.TRIED], "diagnosis": diagnosis}
+            with self.lock:
+                lessons.record(self.ctx.run_dir, entry)
+        except Exception as error:  # noqa: BLE001 - the history is an aid
+            self.ctx.log(f"history: {type(error).__name__}: {error}")
+
     # ----------------------------------------------------------------- baseline phase
 
     def begin(self, phase: str) -> None:
@@ -1374,6 +1545,7 @@ class _Run:
         if self.full is not None:
             self.st["clock"]["deadline"] = self.full
         self.event(phase, "start", why=f"{self.ctx.budget.remaining_s() / 60:.1f} min left")
+        self.history_start()
 
     def end(self) -> None:
         clock = self.st["clock"]
@@ -1496,8 +1668,12 @@ class _Run:
                        f"{len(formulation.methods)} methods")
             formulation, review = self.c0(formulation)
             self.set_reviewed(formulation, review)
-        # 3-6. Build, first run, baseline, release; next method on repeated failure.
+        # 3-6. Build, first run, baseline, release; next method on repeated failure. P1-a: a problem whose blocking
+        # cases keep defeating solvers starts with the feasibility-repair line (seeded from the strongest available
+        # solver) instead of fresh method cycling, and runs it again after a method that ends on those cases.
         self.fresh_build_boundary(before="A2")
+        if self.try_feasibility_line("before the first build"):
+            return
         tried = self.st["methods"]["tried"]
         method = self.next_method(tried)
         while method is not None:
@@ -1505,6 +1681,8 @@ class _Run:
             self.st["methods"]["current"] = method.name
             self.event("method", "start", why=f"{method.name} ({method.family})")
             if self.develop(method):
+                return
+            if self.try_feasibility_line(f"after {method.name}"):
                 return
             method = self.next_method(tried)
         held = f"; held candidates: {[h['id'] for h in self.st['held']]}" if self.st["held"] else ""
@@ -1567,7 +1745,10 @@ class _Run:
                 return m
         return method
 
-    def build(self, method: Method) -> Candidate | None:
+    def build(self, method: Method, *, how: str = "build") -> Candidate | None:
+        """A2 builds `method` from the reviewed formulation. `how` labels the candidate in the failure history
+        ("build"; "rebuild" for a fresh build after a repeated failure; "revision" after A1 corrected the model). A2's
+        prompt carries the failure history (fora.lessons, P1-c), so a fresh build keeps what earlier attempts learned."""
         try:
             cand = a2.build(self.p, self.reviewed, method, self.ctx, gate=self.gate_cases())
         except BudgetExceeded:
@@ -1576,10 +1757,11 @@ class _Run:
             self.event("A2", "build failed", why=f"{method.name}: {type(error).__name__}: {str(error)[:300]}")
             return None
         self.event("A2", "built", why=f"{cand.id} for {method.name}" + self._gate_note(cand))
+        self.made.setdefault(cand.id, how)
         self.note_candidate(cand, "build")
         return cand
 
-    def repair(self, cand: Candidate, review: Review, report: Report) -> Candidate | None:
+    def repair(self, cand: Candidate, review: Review, report: Report, *, how: str = "repair") -> Candidate | None:
         try:
             new = a2.repair(self.p, self.reviewed, cand, self.visible_review(review), self.ctx, self.visible(report),
                             gate=self.gate_cases())
@@ -1589,6 +1771,7 @@ class _Run:
             self.event("A2", "repair failed", why=f"{type(error).__name__}: {str(error)[:300]}")
             return None
         self.event("A2", "repaired", why=f"{cand.id} -> {new.id}" + self._gate_note(new))
+        self.made.setdefault(new.id, how)
         self.note_candidate(new, "repair")
         return new
 
@@ -1607,6 +1790,50 @@ class _Run:
             return tuple(sorted((r.case, _failure_class(r), re.sub(r"\d+", "#", r.message)[:48]) for r in rows))
         return tuple(sorted((f.owner, f.requirement or "", re.sub(r"\d+", "#", f.observation)[:48])
                             for f in review.findings if f.confirmed))
+
+    def review_memo(self, review: Review, report: Report) -> dict:
+        """What reuse_review compares a later review with: the reviewed candidate's case list and failure signature."""
+        return {"review": review, "record": self.last_record, "names": [r.case for r in report.results],
+                "signature": self.signature(report, review), "subject": review.subject}
+
+    def reuse_review(self, checkpoint: str, previous: dict | None, report: Report, cand: Candidate) -> Review | None:
+        """P2: A5's previous review at this checkpoint (same develop loop), reused instead of a new A5 call when the new
+        candidate's results fail EXACTLY as the reviewed one's did: the same cases in the same order, the same failing
+        cases with the same failure classes and checker messages (signature()), and the previous decision REVISE. A
+        reused review is only ever a REVISE (never an approval); it carries the previous findings and tells A2 that
+        its change left every failure as it was. Recorded as its own reviews/C<k>-<n>.json with a binding naming the
+        reused record ("reused_from"), the candidate's SHA-256 and the signature digest. [repair] reuse_reviews."""
+        if not previous or not self._flag("reuse_reviews", True) or previous["review"].decision != REVISE:
+            return None
+        if previous["names"] != [r.case for r in report.results] or report.all_ok():
+            return None
+        signature = self.signature(report, previous["review"])
+        if signature != previous["signature"]:
+            return None
+        old = previous["review"]
+        note = (f"A5's review {previous['record']} of {previous['subject']} is reused for {cand.id}: it fails exactly "
+                f"as {previous['subject']} did (the same cases, failure classes and checker messages), so the change "
+                "left every failure as it was. Change what the failing cases need.")
+        feedback = dict(old.feedback)
+        feedback["A2"] = note + ("\n" + feedback["A2"] if feedback.get("A2") else "")
+        review = replace(old, subject=cand.id, feedback=feedback,
+                         evidence=dict(old.evidence or {}) | {"reused_from": previous["record"]})
+        record = self._reserve(self.ctx.run_dir / "reviews", checkpoint)
+        self._counter(checkpoint)
+        name = str(record.relative_to(self.ctx.run_dir))
+        reused = {"from": previous["record"], "subject": previous["subject"],
+                  "signature": digest(json.dumps(signature, default=str)), "why": "identical failure signature"}
+        record.write_text(json.dumps(review.to_dict() | {"reused": reused}, indent=2, default=str))
+        binding = {"checkpoint": checkpoint, "record": name, "decision": review.decision, "subject": cand.id,
+                   "author": "A2", "reviewer": "A5", "reused_from": previous["record"], "reused": reused,
+                   "artifact_sha256": self.exact_sha(cand), "parent": cand.parent, "origin": cand.origin,
+                   "reviewer_models_used": [], "phase": self.st.get("phase"), "time": _now(),
+                   "formulation_version": self.reviewed.version if self.reviewed else None}
+        record.with_name(record.stem + ".binding.json").write_text(json.dumps(binding, indent=2))
+        self.last_record = name
+        self.event(checkpoint, "review reused", decision=review.decision, subject=cand.id, record=name,
+                   why=f"identical failures to {previous['subject']} ({previous['record']}): no new A5 call")
+        return review
 
     def develop(self, method: Method, *, start: Candidate | None = None, repair: str | None = None) -> bool:
         """Steps 3-6 for one method: build, C1, C2, freeze, release, with C1/C2 routing. True once a baseline
@@ -1631,14 +1858,18 @@ class _Run:
         repairs = revisions = rebuilds = 0
         seen: Counter = Counter()
         frozen = False
+        last: dict[str, dict] = {}  # checkpoint -> the previous review's failure signature (P2: review reuse)
         for _step in range(4 * (repair_limit + revision_limit + 3)):
             if stage == "C1":
                 cases = [self.p.public[0], *self.kit.tiny, *self.kit.regression, *gate]
                 self.need("C1", self.estimate(cases))
-                report = self.evaluate(cand, cases, f"C1-{self.st['counters'].get('C1', 0) + 1}")
-                review = self.review("C1", a5.review_first_run, self.p, self.kit, self.reviewed, cand, report, self.ctx,
-                                     cases=gate, subject=cand.id, author=cand.origin if repair else "A2", artifact=cand)
+                report = self.evaluate(cand, cases, f"C1-{self.st['counters'].get('C1', 0) + 1}", reuse=True)
+                review = self.reuse_review("C1", last.get("C1"), report, cand) or self.review(
+                    "C1", a5.review_first_run, self.p, self.kit, self.reviewed, cand, report, self.ctx,
+                    cases=gate, subject=cand.id, author=cand.origin if repair else "A2", artifact=cand)
                 review = self.enforce_blocking(review, report)
+                last["C1"] = self.review_memo(review, report)
+                self.learn(cand, report, stage="C1", label=f"C1-{self.st['counters'].get('C1', 0)}", review=review)
                 self.route_feedback(review, "C1")
                 if review.decision in (PASS, HOLD):
                     if review.decision == HOLD:
@@ -1648,10 +1879,13 @@ class _Run:
             else:
                 cases = [*self.p.public, *self.kit.tiny, *self.kit.regression, *self.kit.stress, *gate]
                 self.need("C2", self.estimate(cases))
-                report = self.evaluate(cand, cases, f"C2-{self.st['counters'].get('C2', 0) + 1}")
-                review = self.review("C2", a5.review_baseline, self.p, self.kit, self.reviewed, cand, report, self.ctx,
-                                     cases=gate, subject=cand.id, author=cand.origin if repair else "A2", artifact=cand)
+                report = self.evaluate(cand, cases, f"C2-{self.st['counters'].get('C2', 0) + 1}", reuse=True)
+                review = self.reuse_review("C2", last.get("C2"), report, cand) or self.review(
+                    "C2", a5.review_baseline, self.p, self.kit, self.reviewed, cand, report, self.ctx,
+                    cases=gate, subject=cand.id, author=cand.origin if repair else "A2", artifact=cand)
                 review = self.enforce_blocking(review, report)
+                last["C2"] = self.review_memo(review, report)
+                self.learn(cand, report, stage="C2", label=f"C2-{self.st['counters'].get('C2', 0)}", review=review)
                 disclosed = [n for n in (review.evidence.get("disclosed") or []) if isinstance(n, str)]
                 if disclosed:
                     self.disclose(disclosed)
@@ -1677,6 +1911,13 @@ class _Run:
             new = None
             while new is None:
                 hit = max(seen.values()) >= same_limit
+                if hit and repair is None and not frozen and self.line_ready(report):
+                    # P1-a: the repeated failure is on blocking cases that keep defeating solvers: no fresh build
+                    # of this method and no method switch first; the feasibility-repair line takes over
+                    self.event("method", "feasibility line", why=f"same failure repeated on blocking case(s) "
+                               f"{self.blocking_failures(report)[:6]}; leaving {method.name} for the feasibility-repair "
+                               "line instead of a fresh build")
+                    return frozen
                 if hit or repairs >= repair_limit:
                     why = "same failure repeated" if hit else f"{repairs} repairs used"
                     if rebuilds >= 1 or frozen:
@@ -1687,7 +1928,7 @@ class _Run:
                     seen.clear()
                     self.event("method", "back to the reviewed model", why=f"{why}; fresh build of {method.name} "
                                f"from formulation v{self.reviewed.version}")
-                    new = self.build(method)
+                    new = self.build(method, how="rebuild")
                     if new is None:
                         return frozen
                     stage = "C1"
@@ -1710,7 +1951,8 @@ class _Run:
                         method = self.same_method(method)
                         # both owners: A2 revises its implementation against the corrected model;
                         # model only: A2 builds afresh from it
-                        new = self.repair(cand, review, report) if "A2" in owners else self.build(method)
+                        new = self.repair(cand, review, report, how="revision") if "A2" in owners else \
+                            self.build(method, how="revision")
                         stage = "C1"
                         if new is None:
                             seen[("unrunnable",)] += same_limit  # escalate
@@ -1721,6 +1963,291 @@ class _Run:
                     seen[("unrunnable",)] += same_limit  # escalate
             cand = new
         self.event("method", "step limit", why=method.name)
+        return frozen
+
+    # ----------------------------------------------------------------- feasibility-repair line (reviewer item P1-a)
+
+    def feasibility_trigger(self) -> dict | None:
+        """The trigger rule of the feasibility-repair line. It holds when ALL of:
+          1. [repair] feasibility is on and fewer than [repair] lines lines ran in this run;
+          2. the problem has no eligible incumbent (the registry's view of this key; a paired track with a pinned
+             incumbent never: its incumbent copy is its own starting point);
+          3. a known-feasible blocking regression case of the kit (planted or verified witness: the registry's suite,
+             A6 defeats, A5's reproduced witnesses) has been failed by at least [repair] defeated_by (2) DISTINCT solver
+             hashes, counting, per input (SHA-256 of its bytes, whatever its name): the registry's failed_by records
+             (earlier runs, replays, qualifications), the active fallback designation's unresolved blocking failures,
+             and the failure history of this and earlier runs (fora.lessons: every candidate of every method, repair
+             and fresh build).
+        Returns {"cases", "defeated_by" (case -> distinct hashes), "sources", "why"} or None."""
+        if not self._flag("feasibility", True) or self.kit is None or self.reviewed is None:
+            return None
+        if len(self.st.get("feasibility_lines") or []) >= self._setting("lines", 2):
+            return None
+        if self.paired_mode and self.pin.get("sha256"):
+            return None
+        settings = self.ctx.settings
+        try:
+            if registry.view(settings, self.key).get("incumbent"):
+                return None
+        except Exception:  # noqa: BLE001 - an unreadable registry proves nothing about an incumbent
+            return None
+        blocking = [c for c in self.kit.regression if feasibility.known_feasible(c)]
+        if not blocking:
+            return None
+        ident = {c.name: self._input(c.path)[0] for c in blocking}
+        hashes: dict[str, set] = {}
+        sources: dict[str, set] = {}
+
+        def add(key: str | None, shas, source: str) -> None:
+            shas = {s for s in shas if s}
+            if key and shas:
+                hashes.setdefault(key, set()).update(shas)
+                sources.setdefault(key, set()).add(source)
+
+        try:
+            suite = registry.regression_suite(settings, self.key)
+            paths = {c.name: c.path for c in suite["cases"]}
+            rows = registry.regression_rows(settings, self.key)
+            by_name = {}
+            for row in rows:
+                key = self._input(paths.get(row.get("name")))[0]
+                by_name[row.get("name")] = key
+                add(key, [f.get("sha256") for f in row.get("failed_by") or []], "registry failed_by")
+            designated = registry.fallback(settings, self.key)
+            if designated:
+                named = re.findall(r"reg-[0-9a-f]{12}", " ".join(map(str, designated.get("unresolved") or [])))
+                for name in named:
+                    add(by_name.get(name), [designated.get("sha256")], "fallback designation")
+        except Exception as error:  # noqa: BLE001 - the history alone may still trigger
+            self.ctx.log(f"feasibility trigger: registry evidence unreadable: {type(error).__name__}: {error}")
+        for key, row in lessons.defeats(lessons.entries(self.ctx.run_dir)).items():
+            add(None if key.startswith("name:") else key, row["hashes"], "failure history")
+        threshold = max(1, self._setting("defeated_by", 2))
+        repeated = {c.name: len(hashes.get(ident[c.name], ())) for c in blocking
+                    if ident[c.name] and len(hashes.get(ident[c.name], ())) >= threshold}
+        if not repeated:
+            return None
+        used = sorted({s for c in repeated for s in sources.get(ident[c], ())})
+        why = (f"no eligible incumbent, and blocking case(s) {sorted(repeated)[:6]} defeated "
+               f"{max(repeated.values())} distinct solver(s) (threshold {threshold}; {', '.join(used)})")
+        return {"cases": sorted(repeated), "defeated_by": repeated, "sources": used, "why": why}
+
+    def line_ready(self, report: Report) -> bool:
+        """develop()'s hand-over test: the report fails a blocking case and the trigger holds."""
+        try:
+            return bool(self.blocking_failures(report)) and self.feasibility_trigger() is not None
+        except Exception:  # noqa: BLE001
+            return False
+
+    def line_cases(self) -> list[Case]:
+        """What the line must pass deterministically: every public case, A5's tiny cases, every known-feasible
+        regression case and the gate (the scale ladder's case included). Never a sealed case: C2 runs those."""
+        kit = self.kit or Kit(invariants=[], verifier="", tiny=[], stress=[])
+        cases = [*self.p.public, *kit.tiny, *[c for c in kit.regression if feasibility.known_feasible(c)],
+                 *self.gate_cases()]
+        return list({c.name: c for c in cases}.values())
+
+    def line_failures(self, report: Report) -> list[str]:
+        """The line's open failures: the blocking regression failures first, then every other failing case."""
+        blocking = self.blocking_failures(report)
+        rest = [r.case for r in report.results if not r.ok and r.case not in blocking]
+        return [*blocking, *rest]
+
+    def line_score(self, report: Report, cases: list[Case]) -> tuple:
+        """Larger is better: no public case broken, then no tiny case, then fewer blocking failures, then fewer
+        failures in all. A repair that breaks what passed never replaces the line's best."""
+        kinds = {c.name: c.kind for c in cases}
+        failed = {r.case for r in report.results if not r.ok}
+        return (-sum(1 for n in failed if kinds.get(n) == PUBLIC), -sum(1 for n in failed if kinds.get(n) == TINY),
+                -len(self.blocking_failures(report)), -len(failed))
+
+    def seed_allowed(self, sha: str) -> bool:
+        """A registry record may seed the line outside tracks; inside a track (paired or not) only when its recorded
+        authorship is known and of this track's author family, so a track never develops another model family's code
+        (the experiment's authorship and review independence)."""
+        if not self.track and not self.paired_mode:
+            return True
+        try:
+            found = registry.authorship(self.ctx.settings, self.key, sha)
+        except Exception:  # noqa: BLE001
+            return False
+        mine = {config.family(m) for m in self._models("a2")}
+        families = set(found.get("families") or [])
+        return found.get("status") == "known" and bool(families) and families <= mine
+
+    def registry_candidate(self, sha: str) -> Candidate | None:
+        """The editable source of a registry record: its parent/candidate.json, else the body recovered mechanically
+        from its exact bytes (recovered_body)."""
+        settings = self.ctx.settings
+        folder = registry.record_dir(settings, self.key, sha)
+        try:
+            return Candidate.from_dict(json.loads((folder / "parent" / "candidate.json").read_text()))
+        except (OSError, ValueError, TypeError):
+            pass
+        try:
+            info = (registry.record(settings, self.key, sha) or {}).get("info") or {}
+            body = recovered_body(registry.solver_bytes(settings, self.key, sha).decode())
+        except Exception:  # noqa: BLE001
+            return None
+        if body is None:
+            return None
+        return Candidate(solver=body, origin=str(info.get("origin") or "A2"), method=str(info.get("method") or ""),
+                         parent=sha[:12], notes=f"recovered from registry record {sha[:12]}")
+
+    def feasibility_seed(self, trigger: dict, line: int) -> dict | None:
+        """The strongest available implementation: the registry's designated fallback (when allowed here, see
+        seed_allowed) and this run's runnable candidates (newest first, at most [fallback] contenders), measured on the
+        line's cases (evidence reuse: this run's C1/C2 results of the same bytes are not run again) and ranked by the
+        fallback criteria (fora.fallback.sort_key: public cases, then blocking failures, then Q), then fewer failing
+        cases. A seed an earlier line started from, or ended with, is not used again. Returns {"cand", "source",
+        "report", "ranking"} or None."""
+        used = {x for entry in self.st.get("feasibility_lines") or []
+                for x in ((entry.get("seed") or {}).get("sha256"), entry.get("best_sha256")) if x}
+        contenders: list[dict] = []
+        try:
+            designated = registry.fallback(self.ctx.settings, self.key)
+        except Exception:  # noqa: BLE001
+            designated = None
+        if designated and self.seed_allowed(designated["sha256"]):
+            cand = self.registry_candidate(designated["sha256"])
+            if cand is not None:
+                contenders.append({"cand": cand, "source": f"the registry's fallback designation "
+                                                            f"{designated['sha256'][:12]} ({designated.get('tier')})"})
+        limit = max(1, int(self.fallback_settings.get("contenders", 4)))
+        for entry in list(reversed(self.st.get("candidates") or []))[:limit]:
+            try:
+                contenders.append({"cand": self.candidate(entry), "source": f"this run's {entry.get('source')} "
+                                                                             f"{entry.get('id')}"})
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+        seen, unique = set(), []
+        for item in contenders:
+            sha = self.exact_sha(item["cand"])
+            if sha in seen or sha in used:
+                continue
+            seen.add(sha)
+            unique.append(item | {"sha256": sha})
+        if not unique:
+            return None
+        cases = self.line_cases()
+        known = selection.required_feasible(cases)
+        rows = []
+        for item in unique:
+            self.need("feasibility line seed", self.estimate(cases))
+            report = self.evaluate(item["cand"], cases, f"line{line}-seed", reuse=True)
+            row = fallbacks.row_of(item["cand"].id, [report], cases, direction=self.p.direction, known_feasible=known,
+                                   sha256=item["sha256"])
+            row["failed_total"] = sum(1 for r in report.results if not r.ok)
+            rows.append((row, item, report))
+        rows.sort(key=lambda t: (fallbacks.sort_key(t[0]), -t[0]["failed_total"]), reverse=True)
+        row, item, report = rows[0]
+        ranking = [{"candidate": r["name"], "sha256": r["sha256"], "source": i["source"], "public_failed": r["public_failed"],
+                    "blocking_count": r["blocking_count"], "failed": r["failed_total"]} for r, i, _rep in rows]
+        return {"cand": item["cand"], "source": item["source"], "sha256": item["sha256"], "report": report,
+                "ranking": ranking}
+
+    def line_method(self, cand: Candidate) -> Method:
+        return next((m for m in (self.reviewed.methods if self.reviewed else []) if m.name == cand.method), None) or \
+            Method(name=cand.method or "feasibility repair", family="", plan="", applies="", resources="",
+                   reproducible="", experiment="", uses_mip=cand.uses_mip)
+
+    def feasibility_repair(self, cand: Candidate, report: Report, failing: list[str], seed: str) -> Candidate | None:
+        """One A2 feasibility repair (a2.repair_feasibility): the failing cases (visible kinds only) with their sizes,
+        outcomes and the checker's messages; the failure history rides in A2's prompt."""
+        index = {c.name: c for c in self.line_cases()}
+        shareable = self._shareable()
+        shown = [index[n] for n in failing if n in index and n in shareable]
+        try:
+            new = a2.repair_feasibility(self.p, self.reviewed, cand, self.ctx, self.visible(report), failing=shown,
+                                        gate=self.gate_cases(), seed=seed)
+        except BudgetExceeded:
+            raise
+        except Exception as error:
+            self.event("A2", "feasibility repair failed", why=f"{type(error).__name__}: {str(error)[:300]}")
+            return None
+        self.event("A2", "feasibility repair", why=f"{cand.id} -> {new.id}" + self._gate_note(new))
+        self.made.setdefault(new.id, "feasibility repair")
+        self.note_candidate(new, "feasibility repair")
+        return new
+
+    def try_feasibility_line(self, when: str) -> bool:
+        """Run the feasibility-repair line when its trigger holds (feasibility_trigger) and a seed exists. True once
+        a baseline is frozen."""
+        trigger = self.feasibility_trigger()
+        if trigger is None:
+            return False
+        line = len(self.st.get("feasibility_lines") or []) + 1
+        seed = self.feasibility_seed(trigger, line)
+        if seed is None:
+            self.event("repair", "feasibility line: no seed", why=f"{when}: {trigger['why']}; no solver to start from "
+                       "yet (none of this run, no allowed registry record): method development first")
+            return False
+        return self.feasibility_line(trigger, seed, when, line)
+
+    def feasibility_line(self, trigger: dict, seed: dict, when: str, line: int) -> bool:
+        """Reviewer item P1-a: a dedicated feasibility repair of a problem that keeps failing the same blocking cases,
+        seeded from the strongest available implementation (feasibility_seed). Its only goal: the seed passes every
+        line case (public, tiny, known-feasible regression, gate) without breaking a public or tiny case. Up to [repair]
+        attempts A2 feasibility repairs, each of the line's BEST candidate so far (line_score: a repair that breaks a
+        public or tiny case, or fails more blocking cases, never replaces it), given the failing cases' sizes, the
+        checker's messages and the failure history of earlier attempts. Deterministic evidence decides each step (no A5
+        call). Once the best passes every line case it goes through the normal C2 (develop from it: A5's review,
+        public, tiny, regression, stress and gate cases), freeze and release. Recorded in state.json
+        "feasibility_lines" and the failure history. True once a baseline is frozen."""
+        cand, report = seed["cand"], seed["report"]
+        cases = self.line_cases()
+        entry = {"time": _now(), "line": line, "when": when, "trigger": trigger,
+                 "seed": {"candidate": cand.id, "sha256": seed["sha256"], "source": seed["source"], "method": cand.method,
+                          "ranking": seed["ranking"][:6]},
+                 "cases": [c.name for c in cases], "attempts": [], "outcome": "running"}
+        with self.lock:
+            self.st.setdefault("feasibility_lines", []).append(entry)
+        self.event("repair", "feasibility line", why=f"line {line} ({when}): {trigger['why']}; seed {cand.id} from "
+                   f"{seed['source']} fails {self.line_failures(report)[:6]}")
+        self.made.setdefault(cand.id, self.made.get(cand.id) or "seed")
+        self.learn(cand, report, stage="line", label=f"line{line}-seed")
+        best, best_report = cand, report
+        note = f"seed of feasibility-repair line {line}: {seed['source']}"
+        for attempt in range(1, max(0, self._setting("attempts", 4)) + 1):
+            failing = self.line_failures(best_report)
+            if not failing:
+                break
+            if self.ctx.budget.left("a2") <= 0:
+                entry["stopped"] = "no A2 call left"
+                break
+            new = self.feasibility_repair(best, best_report, failing, note if best is cand else
+                                          f"the best repair of feasibility-repair line {line} so far")
+            row = {"attempt": attempt, "parent": best.id, "failing_before": failing[:12]}
+            if new is None:
+                entry["attempts"].append(row | {"candidate": None, "kept": False})
+                self.save()
+                continue
+            self.need("feasibility line", self.estimate(cases))
+            report = self.evaluate(new, cases, f"line{line}-{attempt}", reuse=True)
+            self.learn(new, report, stage="line", label=f"line{line}-{attempt}")
+            kept = self.line_score(report, cases) > self.line_score(best_report, cases)
+            entry["attempts"].append(row | {"candidate": new.id, "failing": self.line_failures(report)[:12],
+                                            "blocking": self.blocking_failures(report)[:12], "kept": kept})
+            if kept:
+                best, best_report = new, report
+            self.save()
+        failing = self.line_failures(best_report)
+        entry |= {"best": best.id, "best_sha256": self.exact_sha(best), "failing": failing[:12]}
+        if failing:
+            entry["outcome"] = "unresolved"
+            entry["finished"] = _now()
+            self.event("repair", "feasibility line unresolved", why=f"line {line}: best {best.id} still fails "
+                       f"{failing[:6]} after {len(entry['attempts'])} attempt(s); method development continues")
+            self.save()
+            return False
+        entry["outcome"] = "verifying"
+        self.event("repair", "feasibility line passed", why=f"line {line}: {best.id} passes every public, tiny, "
+                   f"known-feasible regression and gate case ({len(cases)}): C2 next")
+        self.save()
+        frozen = self.develop(self.line_method(best), start=best)
+        entry["outcome"] = "frozen" if frozen else "not verified at C2"
+        entry["finished"] = _now()
+        self.save()
         return frozen
 
     def disclose(self, names: list[str], pool: list[Case] | None = None) -> None:
@@ -2708,14 +3235,52 @@ class _Run:
 
     def _a6_datasets(self) -> dict | None:
         """Baseline step 1 (thread): A6's analysis, generator and TRAIN without an incumbent, so A2's feasibility
-        gate has feature-rich witnessed cases before C1. Never fatal."""
+        gate has feature-rich witnessed cases before C1, then the scale ladder (scale_train, P1-b). Never fatal."""
         try:
-            return a6.build(self.p, self.ctx, out_dir=self.ctx.run_dir / "cases", seed=self._a6_seed(), incumbent=None)
+            built = a6.build(self.p, self.ctx, out_dir=self.ctx.run_dir / "cases", seed=self._a6_seed(), incumbent=None)
         except BudgetExceeded as error:
             self.event("cases", "A6 skipped", why=f"baseline datasets: {error}")
+            return None
         except Exception as error:
             self.event("cases", "A6 failed", why=f"baseline datasets: {type(error).__name__}: {str(error)[:300]}")
-        return None
+            return None
+        return self.scale_train(built)
+
+    def scale_train(self, built: dict) -> dict:
+        """Reviewer item P1-b: before A2 builds, TRAIN must reach the problem's real sizes, not only the small cases of
+        [data] train. A6's saved training generator (no model call) adds the scale ladder (a6.scale_targets): the
+        medium and large tiers of its own size axis (level 1 = its SIZE_MAX, the statement's largest realistic
+        instance) and the sizes of the registry's regression cases of this key (the large, tight instances earlier
+        solvers failed; only their sizes are read). The cases are TRAIN of A6's lineage: recorded, checked disjoint
+        from every other dataset and registered in the suite store like the rest of TRAIN, so A5's validation and
+        final generators never draw them. [data] scale = false turns it off; [data] scale_regression bounds the
+        regression tiers (default 2). The largest witnessed one joins A2's feasibility gate (choose_gate, [data]
+        scale_gate). Never fatal."""
+        data = self.ctx.settings.data or {}
+        if built is None or data.get("scale", True) is False:
+            return built
+        try:
+            try:
+                references = registry.regression_cases(self.ctx.settings, self.key)
+            except Exception:  # noqa: BLE001 - no registry evidence: the size-axis tiers only
+                references = []
+            targets = a6.scale_targets(self.p, references, regression_tiers=int(data.get("scale_regression", 2)))
+            cases, problems = a6.scale_cases(self.p, self.ctx, out_dir=self.ctx.run_dir / "cases",
+                                             seed=self._a6_seed(), targets=targets)
+        except Exception as error:  # noqa: BLE001 - BudgetExceeded too: the small TRAIN cases stay usable
+            self.event("cases", "scale ladder failed", why=f"{type(error).__name__}: {str(error)[:300]}")
+            return built
+        built = dict(built)
+        built["train"] = [*built.get("train", []), *cases]
+        tiers = {c.name: (instances.records(self.ctx.run_dir / "cases" / "train").get(c.name) or {}).get("tier")
+                 for c in cases}
+        with self.lock:
+            self.st["scale"] = {"targets": [{"tier": t["tier"], "levels": t["levels"], "why": t["why"]} for t in targets],
+                                "cases": tiers, "problems": [str(x)[:300] for x in problems[:5]]}
+        sizes = ", ".join(f"{c.name} ({tiers.get(c.name)}, {Path(c.path).stat().st_size // 1024} KB)" for c in cases)
+        self.event("cases", "scale ladder", why=f"{len(cases)}/{len(targets)} representative TRAIN case(s) before A2 "
+                   f"builds: {sizes or 'none'}" + (f"; problems: {problems[:2]}" if problems else ""))
+        return built
 
     def record_datasets(self, train: list[Case], adversarial: dict) -> list[Case]:
         """Drop cases repeating another dataset (name or content), record TRAIN in state.json and in the suite store
@@ -2932,7 +3497,9 @@ class _Run:
 
     def choose_gate(self, train: list[Case]) -> None:
         """A2's feasibility gate: up to [data] gate witnessed TRAIN cases, those with every optional feature
-        active first (A6's records), then the smallest (they run at every A2 attempt, C1 and C2)."""
+        active first (A6's records), then the smallest (they run at every A2 attempt, C1 and C2). P1-b: then up to
+        [data] scale_gate (default 1) witnessed scale-ladder cases, the largest first, so every A2 build and repair
+        meets the representative size before review."""
         records = instances.records(self.ctx.run_dir / "cases" / "train")
 
         def rich(case: Case) -> bool:
@@ -2945,8 +3512,16 @@ class _Run:
             except OSError:
                 return 1 << 62
 
+        def scaled(case: Case) -> bool:
+            return bool((records.get(case.name) or {}).get("tier")) or case.name.startswith("scale-")
+
         witnessed = [c for c in train if feasibility.known_feasible(c)]
-        chosen = sorted(witnessed, key=lambda c: (not rich(c), size(c)))[:self.gate_size()]
+        chosen = sorted([c for c in witnessed if not scaled(c)], key=lambda c: (not rich(c), size(c)))[:self.gate_size()]
+        try:
+            extra = max(0, int((self.ctx.settings.data or {}).get("scale_gate", 1))) if self.gate_size() else 0
+        except (TypeError, ValueError):
+            extra = 1
+        chosen += sorted([c for c in witnessed if scaled(c)], key=size, reverse=True)[:extra]
         self.st["gate"] = [c.name for c in chosen]
         self.event("gate", "feasibility gate", why=f"{len(chosen)} feature-rich witnessed TRAIN case(s) for A2 before "
                    f"C1: {self.st['gate']}" if chosen else "no witnessed TRAIN case: A2 builds without the gate")
@@ -3067,13 +3642,13 @@ class _Run:
         C2 review attributes. Returns (owner, the candidate the repair loop starts from)."""
         if incumbent.strengthening:
             plain = replace(incumbent, strengthening=None, origin="A2", parent=incumbent.id, metrics={})
-            report = self.evaluate(plain, failing, "repair-ablation-a4")
+            report = self.evaluate(plain, failing, "repair-ablation-a4", reuse=True)
             if not self.blocking_failures(report) and report.all_ok():
                 return "A4", plain
         base = self.st.get("baseline") or {}
         if "A3" in (incumbent.origin or "") and base.get("id") and base["id"] != incumbent.id:
             baseline = self.candidate(base)
-            report = self.evaluate(baseline, failing, "repair-ablation-a3")
+            report = self.evaluate(baseline, failing, "repair-ablation-a3", reuse=True)
             if not self.blocking_failures(report) and report.all_ok():
                 return "A3", baseline
         return "A1/A2", incumbent
@@ -3089,7 +3664,8 @@ class _Run:
         if not cases:
             return incumbent
         self.need("repair check", self.estimate(cases))
-        report = self.evaluate(incumbent, cases, "repair-check")
+        report = self.evaluate(incumbent, cases, "repair-check", reuse=True)
+        self.learn(incumbent, report, stage="repair-check", label="repair-check")
         failing_names = self.blocking_failures(report)
         if not failing_names:
             self.event("repair", "nothing to repair", why=f"incumbent {incumbent.id} passes {len(cases)} regression case(s)")

@@ -162,6 +162,15 @@ tiny_cases = 4                   # A5 hand-checkable cases
 # witnessed TRAIN cases with every optional feature active must get a feasible, non-empty answer from every A2
 # build and repair; they also run at C1 and C2. 0: off (A6 runs in the improve phase only).
 gate = 2
+# Scale ladder (reviewer item P1-b; a6.scale_targets / scale_cases): with the gate on, A6's saved training generator
+# (no model call) adds TRAIN cases at representative sizes before A2's first build: the medium and large tiers of its
+# size axis (levels 0.5 and 1, level 1 = its SIZE_MAX, the statement's largest realistic instance) and the sizes of the
+# registry's regression cases of the key (explicit multiples of the largest public instance; at most scale_regression
+# of them: the largest and the median). TRAIN of A6's lineage: disjoint from and never drawn by A5's validation or final
+# generators. scale_gate: the largest witnessed scale case(s) joining A2's feasibility gate (0: the ladder is TRAIN only).
+scale = true
+scale_regression = 2
+scale_gate = 1
 # Checker cost, a TEST-VALIDITY rule only (never a size rule): a generated case whose witness the published checker
 # cannot judge within this share of ITS OWN limits (the sandbox's 120 s checker timeout and 4 GB) cannot serve as a
 # measurement and is dropped (measured at generation, recorded per case; never shrunk or redrawn smaller). 1.0: as
@@ -194,6 +203,40 @@ twins = true         # a fresh twin of each kept defeat (TRAIN, repair test)
 #   "all":         gap defeats too (they never block: only a feasibility failure on a regression case does).
 #   "none":        defeats stay TRAIN evidence only.
 block = "feasibility"
+
+[repair]
+# Problems that keep failing (reviewer items P1-a, P1-c, P2; fora/coordinator.py, fora/lessons.py, fora/evidence.py).
+# Feasibility-repair line (P1-a). TRIGGER: the problem has no eligible incumbent (a paired track with a pinned
+# incumbent: never) and one known-feasible blocking regression case was failed by at least `defeated_by` DISTINCT
+# solver hashes (the registry's failed_by records, the fallback designation's unresolved failures, the failure history
+# of this and earlier runs). Checked before the first build of the baseline phase (the line is then the primary path
+# instead of fresh method cycling), when a method's same failure repeats on blocking cases (instead of its fresh
+# rebuild and the switch), and after each method. SEED: the strongest available solver, the registry's fallback
+# designation (inside a track only when its recorded authors are of the track's model family) or this run's best
+# candidate by the fallback criteria (public cases, blocking failures, Q). LINE: up to `attempts` A2 feasibility
+# repairs (role a2:feasibility) of the best so far, given the failing cases' sizes, outcomes, checker messages and the
+# failure history; a repair that breaks a public or tiny case is never kept; once every public, tiny, known-feasible
+# regression and gate case passes, the normal C2, freeze and release follow. At most `lines` lines per run.
+feasibility = true
+defeated_by = 2
+attempts = 4
+lines = 2
+# Failure history (P1-c): every candidate evaluated at C1, C2, the feasibility-repair line or a repair check adds an
+# entry (case, failure class, checker message, method, how it was made, what was tried) to <run>/failure-history.json;
+# a bounded summary goes into every A2 build, repair and construction prompt and into A1's formulation revisions, so a
+# method switch or a fresh build keeps what earlier attempts learned. A new run first copies the history of the
+# newest `history_runs` earlier runs of the same problem and registry key (never a sibling track of the same paired run).
+history_runs = 6
+# Evidence reuse (P2; fora/evidence.py): a case result is reused only when the exact solver bytes, the input's bytes,
+# the time limit, the published checker's bytes and the interpreter are identical (keyed on hashes; never across
+# different solver bytes). Stored in runs/<slug>/_evidence/, shared by the problem's runs, a paired run's tracks and its
+# final step; ok/infeasible (with the kept output), crash, no_output, invalid_json and too_large only (a timeout, a
+# memory kill, a host sleep or a checker error is measured again). Used at C1, C2, the repair checks, the feasibility-
+# repair line and the guaranteed chain; never at C5 or in a comparison. Every reused row is listed in the saved report.
+reuse_evidence = true
+# A5's previous C1/C2 REVISE is reused (recorded as its own review with "reused_from") when a repaired candidate fails
+# exactly as the reviewed one did (same cases, failure classes and checker messages): no new A5 call.
+reuse_reviews = true
 
 [run]
 concurrency = 4      # problems at once (each case run uses 2 threads; 11 cores here)

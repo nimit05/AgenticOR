@@ -23,6 +23,7 @@ import re
 from typing import Any, Callable
 
 from fora import dossier as dossiers
+from fora import lessons
 from fora.agents import a1_literature as literature_stage
 from fora.agents import a1_prompts as prompts
 from fora.agents.a1_literature import paper_hint
@@ -454,7 +455,8 @@ def revise(problem: Problem, formulation: Formulation, review: Review, ctx: Cont
                 f"Responses to review {review.checkpoint} (v{formulation.version} -> v{version}):\n" + "\n".join(lines)
         return revised
 
-    messages = prompts.revision_messages(problem, formulation, review, findings, feedback)
+    messages = prompts.revision_messages(problem, formulation, review, findings, feedback,
+                                         history=lessons.section(ctx.run_dir, "a1"))
     revised = _ask_json(ctx, "a1:revise", messages, parse)
     ctx.save(f"a1/formulation-v{version}.json", revised.to_dict())
     _remember(problem, revised, ctx)

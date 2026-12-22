@@ -209,6 +209,15 @@ the solver sees it. Solvers keep calling `separate(instance, point, r)` unchange
   `gate` witnessed TRAIN cases with every optional feature active run after the first public case at every A2
   build and repair. A feasibility failure there is A2's own defect with a witness (the case), repaired like a
   crash within `[budget] repairs`; the same cases run at C1 and C2.
+- **Scale ladder** (reviewer item P1-b; `a6.scale_targets`, `a6.scale_cases`, `_Run.scale_train`, `[data] scale`,
+  `scale_regression`, `scale_gate`): in the same baseline step, before A2's first build, A6's saved training generator
+  (no model call) adds TRAIN cases `scale-k<i>-<seed>` at representative sizes: the `medium` and `large` tiers of its
+  size axis (levels 0.5 and 1; level 1 is its SIZE_MAX, the statement's largest realistic instance) and the sizes of
+  the registry's regression cases of the key (`regression` tier: an explicit `"multiple"` of the largest public
+  instance in the knob levels, the largest and the median, by compact JSON bytes; only sizes are read, never content).
+  They are TRAIN of A6's lineage (recorded with their `tier` in `cases/train/records.json` and state.json `scale`,
+  checked disjoint, registered in the suite store), so validation and final suites stay independent. The largest
+  witnessed one joins the gate (`scale_gate`, default 1), and A2's gate prompt lists every gate case's size.
 - **Blocking regression cases** (`[data.adversary] block`, default `"feasibility"`): an A6 defeat with a
   planted witness whose failure is a feasibility failure becomes a regression case. A candidate with a
   feasibility failure on any known-feasible regression case (A6 defeats, A5's reproduced witnesses with an
@@ -222,6 +231,55 @@ the solver sees it. Solvers keep calling `separate(instance, point, r)` unchange
   else A1/A2 as A5's C2 review attributes) and the C1/C2 loop runs in repair mode (same_failure_limit, back to
   the model, then `[budget] repair_switches` other methods). A repaired candidate reruns every regression case
   and becomes baseline and incumbent only after C2 and C5. Attempts are recorded in `state.json` `repairs`.
+- **Feasibility-repair line** (reviewer item P1-a; `_Run.feasibility_trigger`, `feasibility_seed`, `feasibility_line`,
+  `a2.repair_feasibility`, `[repair] feasibility`, `defeated_by`, `attempts`, `lines`). Trigger rule: the problem has no
+  eligible incumbent in the registry (a paired track with a pinned incumbent: never) and one known-feasible blocking
+  regression case of the kit was failed by at least `defeated_by` (2) DISTINCT solver hashes, counted per input
+  (SHA-256 of its bytes): the registry rows' `failed_by`, the active fallback designation's unresolved blocking
+  failures and the failure history (this and earlier runs). Where: before the first build of the baseline phase (the
+  line is the primary path instead of fresh method cycling), inside `develop` when the same failure repeats on
+  blocking cases (instead of the fresh rebuild and the method switch: the method is left for the line) and after each
+  method. Seed: the strongest available implementation, the registry's fallback designation (its editable
+  `parent/candidate.json`, else the body recovered from its bytes; inside a track only when its recorded authorship is
+  known and of the track's author family) and this run's newest runnable candidates (at most `[fallback] contenders`),
+  measured on the line's cases (every public case, the tiny cases, every known-feasible regression case and the gate;
+  never a sealed case) and ranked by `fallback.sort_key` (public, then blocking failures, then Q), then fewer failures;
+  a seed an earlier line started from or ended with is not used again. The line: up to `attempts` A2 feasibility
+  repairs (role `a2:feasibility`: the failing cases with size, structure, outcome and the checker's message, the test
+  results, the failure history; "the only goal") of the line's best so far; a repair replaces the best only when it
+  breaks no public or tiny case and fails fewer blocking (then fewer) cases; no A5 call until the best passes every line
+  case, then `develop(start=best)` runs the normal C2 (A5's review, stress cases), freeze and release. Recorded in
+  state.json `feasibility_lines` (trigger, seed and its ranking, attempts, outcome `frozen`, `not verified at C2` or
+  `unresolved`) and the failure history (`line<n>-seed`, `line<n>-<k>`). An unresolved line leaves method development
+  to continue (with the history). At most `lines` (2) per run.
+- **Failure history** (reviewer item P1-c; `fora/lessons.py`, `_Run.learn`): every candidate evaluated at C1, C2,
+  the feasibility-repair line or a failure-driven repair check adds one entry to `<run>/failure-history.json`: run,
+  registry key id, stage and label, candidate id and the SHA-256 of its composed bytes, method, how it was made
+  (`build`, `rebuild` (a fresh build from the reviewed model), `repair`, `revision`, `construction`, `feasibility
+  repair`), parent, formulation version, and its visible failing cases (name, kind, failure class, `blocking` (a
+  known-feasible regression case), the checker's first line, the input's SHA-256 prefix and size, seconds and limit)
+  with what was tried (A2's notes, the review's hypotheses). Only shareable names are recorded (never a sealed stress,
+  validation or final case). At its first phase a run copies the entries of the newest `[repair] history_runs` earlier
+  runs of the same problem and key into the file's `earlier` list (a paired run's track never reads its sibling
+  tracks). `lessons.section(run, "a2"|"a1")` renders a bounded summary (`lessons.CHARS`): the blocking cases that keep
+  failing (distinct solvers, methods, classes, the checker's message), then the newest attempts; it is part of every
+  A2 build, repair, construction, migration and feasibility-repair prompt and of A1's revision prompt. A5 never gets it.
+- **Evidence reuse** (reviewer item P2; `fora/evidence.py`, `[repair] reuse_evidence`, `reuse_reviews`): a case
+  result is reused only when the composed solver's bytes, the input's bytes, the time limit, the published checker's
+  bytes and the interpreter are identical (one key over their hashes; the case's name does not matter; never across
+  different solver bytes). The store is `runs/<slug>/_evidence/<key[:2]>/<key>.json` (written once), shared by the
+  problem's runs, a paired run's tracks and its final step. Only `ok`/`infeasible` with the kept output still present,
+  `crash`, `no_output`, `invalid_json` and `too_large` are stored; a timeout, a memory kill, a host sleep or a checker
+  error is measured again. `_Run.evaluate(..., reuse=True)` is used at C1, C2, the repair check and its ablations, the
+  feasibility-repair line and the guaranteed chain's constructions, and the fallback ranking's measurements reuse too;
+  C5, comparisons, screens and timing references never do. Every reused row is listed in the saved report
+  (`"reused": {case: {"from": {run, candidate, label, report, time}, "key"}}`; the fallback ranking writes
+  `fallback/<name>/<label>/reused.json`), its kept output and log are copied into the new folder, and state.json
+  `evidence_reused` counts them. A5's previous REVISE at C1/C2 (same develop loop) is reused instead of a new A5 call
+  when the next candidate fails EXACTLY as the reviewed one (same case list, failing cases, failure classes and checker
+  messages: `_Run.signature`); the reused review is written as its own `reviews/C<k>-<n>.json` (with `"reused"`) and
+  binding (`reused_from`, the candidate's SHA-256, the signature digest), only ever as a REVISE, and A2's feedback says
+  its change left every failure as it was.
 - **Failure details** (issues 04, 19, 20; `fora/failures.py`): every engine run records the solver's termination
   apart from the published checker's outcome: `RunResult.exit_code`, `signal`, `seconds`/`limit`, `peak_mb`,
   `slept` (host sleep: never a failure), `output_bytes` and `output_sha256` of the exact solution file (kept under
@@ -306,7 +364,7 @@ failure keeps the eligible incumbent.
 |---|---|---|---|
 | `public` | portal | everyone, via the evaluator | 0% |
 | `tiny` | A5 (with `expected`) | A5 designs; results shared as regression evidence | 0% |
-| `train` | A6 (`fora.agents.a6_adversary`, role `a6`): its train set, optional holdout, kept adversarial defeats and their twins (repair tests) | A3 and A4 searches; A2's feasibility gate | 0% |
+| `train` | A6 (`fora.agents.a6_adversary`, role `a6`): its train set, optional holdout, the scale ladder (`scale-*`, P1-b), kept adversarial defeats and their twins (repair tests) | A3 and A4 searches; A2's feasibility gate | 0% |
 | `validation` | A5's ordinary generator (role `a5:validation`, "sample, then construct"), frozen in the suite store | coordinator and A5 only (the comparison), never the searches or an author | 70% |
 | `adversarial_validation` | A5's adversarial generator (role `a5:adversarial`, "several planted solutions and decoys"), frozen in the suite store | coordinator and A5 only | 30% |
 | `stress` | A5's private generator: the C2 set, and a fresh final suite per C5 (suite kind `final`) | A5 and the coordinator's gates only; never prompts, never shared memory | 0% |
@@ -344,7 +402,8 @@ Only `validation` (70%) and `adversarial_validation` (30%) cases are scored, aga
 ```
 runs/<slug>/<run id>/        state.json, calls.jsonl, literature/ (dossier), a1/, a2/, a5_private/, reviews/C<k>-<n>.json,
                              cases/, solutions/<candidate id>/, evolution/, research/, comparison.json,
-                             release/ (solve.py, docker.json, release.json)
+                             release/ (solve.py, docker.json, release.json), failure-history.json (P1-c: this
+                             run's entries and the earlier runs' copied at its first phase)
 runs/<slug>/<run id>/        a paired run (fora.paired): protocol.json (version 2, its digest in budget.json; issue 14),
                              pin.json, budget.json (read-only), pinned/ (the incumbent's
                              exact bytes, candidate and formulation), <track>/ (one coordinator run per track; reviews/AUDIT-<n>
@@ -359,6 +418,7 @@ runs/<slug>/<run id>/        a paired run (fora.paired): protocol.json (version 
                              "compared": {"<sha256>": {"run", "time", "serial"}}}; deferred hashes are taken first next run;
                              only a hash the comparison actually measured is stamped "compared" (a comparison that
                              held before measuring it defers it with the reason)
+runs/<slug>/_evidence/       P2: reusable case results keyed on (solver bytes, input bytes, limit, checker, interpreter)
 algorithms/<slug>/solve.py   the released solver (composed source)
 state/memory/*.jsonl         shared research memory; state/memory_private/ (A5); state/usage.jsonl (tokens)
 state/literature/            literature HTTP cache, pacing files, reusable dossiers

@@ -14,7 +14,8 @@ and is recorded in Candidate.metrics["gate"]. A candidate that still fails the g
 fallback (C1 then runs the same cases and A5 routes the failure).
 
 Model calls (all charged to role "a2"): a2:build (first version), a2:repair (answer to A5), a2:fix (A2's
-own follow-up after a reply that could not run), a2:migrate (a legacy release without editable source, paired runs). A reply is one ```python block (the whole solver) and one
+own follow-up after a reply that could not run), a2:migrate (a legacy release without editable source, paired runs),
+a2:feasibility (the feasibility-repair line of a problem that keeps failing the same blocking cases, P1-a). A reply is one ```python block (the whole solver) and one
 ```json block {"mapping": {requirement id: component}, "notes": str}. Generated code is only extracted
 and checked, never edited. integrate() makes no model call.
 """
@@ -25,7 +26,7 @@ import dataclasses
 import json
 from pathlib import Path
 
-from fora import dossier, engine, feasibility, safety
+from fora import dossier, engine, feasibility, lessons, safety
 from fora.agents import a2_prompts as prompts
 from fora.agents import a2_static as static
 from fora.agents.a1_text import code_block, json_block, public_stats
@@ -269,7 +270,8 @@ def build(problem: Problem, formulation: Formulation, method: Method, ctx: Conte
     .mapping requirement -> component, .uses_mip, .exports_model, .formulation_version, .metrics["gate"].
     Saves a2/candidate-<id>.json."""
     messages = prompts.build_messages(problem, formulation, method, public_stats(problem),
-                                      dossier.section(ctx.run_dir, "a2", method=method), gate=gate)
+                                      dossier.section(ctx.run_dir, "a2", method=method), gate=gate,
+                                      history=lessons.section(ctx.run_dir, "a2"))
     return _develop(problem, formulation, method, ctx, messages, role="a2:build", origin="A2",
                     needs_mip=method.uses_mip, gate=list(gate))
 
@@ -281,11 +283,29 @@ def repair(problem: Problem, formulation: Formulation, candidate: Candidate, rev
     candidate.id), checked on `gate` like build()."""
     method = _method_of(formulation, candidate)
     messages = prompts.repair_messages(problem, formulation, method, candidate, review, report, public_stats(problem),
-                                       dossier.section(ctx.run_dir, "a2", method=method), gate=gate)
+                                       dossier.section(ctx.run_dir, "a2", method=method), gate=gate,
+                                       history=lessons.section(ctx.run_dir, "a2"))
     return _develop(problem, formulation, method, ctx, messages, role="a2:repair",
                     origin=candidate.origin if candidate.strengthening else "A2", parent=candidate.id,
                     strengthening=candidate.strengthening, previous=candidate.solver, needs_mip=method.uses_mip,
                     gate=list(gate))
+
+
+def repair_feasibility(problem: Problem, formulation: Formulation, candidate: Candidate, ctx: Context,
+                       report: Report | None = None, *, failing: list[Case] | tuple = (), gate: list[Case] | tuple = (),
+                       seed: str = "") -> Candidate:
+    """The feasibility-repair line (reviewer item P1-a; role a2:feasibility, charged to a2): make the strongest
+    available solver answer the known-feasible cases it fails (`failing`: blocking regression cases first, each shown
+    with its size, structure, outcome and the checker's message) without breaking what passes; the prompt carries the
+    failure history of earlier attempts (fora.lessons). No review is needed to ask: the failures are deterministic
+    evidence. Returns a new runnable candidate (parent = candidate.id, origin "A2"), checked on `gate` like build()."""
+    method = _method_of(formulation, candidate)
+    messages = prompts.feasibility_messages(problem, formulation, method, candidate, report, list(failing),
+                                            public_stats(problem), dossier.section(ctx.run_dir, "a2", method=method),
+                                            gate=gate, history=lessons.section(ctx.run_dir, "a2"), seed=seed)
+    return _develop(problem, formulation, method, ctx, messages, role="a2:feasibility", origin="A2",
+                    parent=candidate.id, strengthening=candidate.strengthening, previous=candidate.solver,
+                    needs_mip=method.uses_mip, gate=list(gate))
 
 
 def migrate(problem: Problem, formulation: Formulation, legacy: str, sha256: str, ctx: Context, *,
@@ -297,7 +317,8 @@ def migrate(problem: Problem, formulation: Formulation, legacy: str, sha256: str
     method = method or Method(name="incumbent (migrated)", family="", rank=0, plan="Keep the legacy program's algorithm.",
                               applies="", resources="", reproducible="", experiment="")
     messages = prompts.migration_messages(problem, formulation, method, legacy, sha256, public_stats(problem),
-                                          dossier.section(ctx.run_dir, "a2", method=method), gate=gate)
+                                          dossier.section(ctx.run_dir, "a2", method=method), gate=gate,
+                                          history=lessons.section(ctx.run_dir, "a2"))
     return _develop(problem, formulation, method, ctx, messages, role="a2:migrate", origin="A2 (migration)",
                     parent=sha256[:12], previous=legacy, needs_mip=method.uses_mip, gate=list(gate))
 
@@ -311,7 +332,8 @@ def construct(problem: Problem, formulation: Formulation, ctx: Context, *, repor
     method = prompts.CONSTRUCTION_METHOD
     messages = prompts.construction_messages(problem, formulation, public_stats(problem),
                                              dossier.section(ctx.run_dir, "a2", method=method), gate=gate, report=report,
-                                             previous=previous.solver if previous is not None else None)
+                                             previous=previous.solver if previous is not None else None,
+                                             history=lessons.section(ctx.run_dir, "a2"))
     return _develop(problem, formulation, method, ctx, messages, role="a2:construct", origin="A2 (construction)",
                     parent=previous.id if previous is not None else None, needs_mip=False, gate=list(gate))
 

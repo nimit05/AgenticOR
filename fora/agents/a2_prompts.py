@@ -205,11 +205,23 @@ def contract(method: Method) -> str:
 GATE_CHARS = 2500
 
 
+def _kb(path: str) -> str:
+    try:
+        size = Path(path).stat().st_size
+    except OSError:
+        return "size unknown"
+    return f"{size // 1024} KB" if size < 10 * 2**20 else f"{size / 2**20:.1f} MB"
+
+
 def gate_text(gate: list[Case] | tuple = ()) -> str:
     """Structure of the feature-rich generated training instances the build must answer feasibly (A6's TRAIN
-    cases with every optional feature active; never validation or held-out cases)."""
+    cases with every optional feature active; never validation or held-out cases). The scale ladder's case
+    (scale-*, reviewer item P1-b) is shown too, with every gate case's size: the solver meets the real instance
+    sizes in its own build loop, not first at review."""
+    cases = list(gate)
+    picked = cases[:2] + [c for c in cases[2:] if c.name.startswith("scale-")][:1]
     shown = []
-    for case in list(gate)[:2]:
+    for case in picked:
         try:
             text = problems.instance_stats(case.path)
         except (OSError, ValueError):
@@ -217,9 +229,14 @@ def gate_text(gate: list[Case] | tuple = ()) -> str:
         shown.append(f"Instance {case.name} (time limit {case.time_limit} s):\n{clip(text, GATE_CHARS)}")
     if not shown:
         return ""
+    sizes = "Sizes of every gate instance: " + ", ".join(f"{c.name} ({_kb(c.path)})" for c in cases) + "."
+    if any(c.name.startswith("scale-") for c in cases):
+        sizes += (" The scale-* instance has a representative REAL size (the statement's realistic range and the "
+                  "large instances earlier solvers failed): reach a complete feasible answer at that size within the "
+                  "time limit, before any improvement.")
     return ("## Feature-rich training instances (structure only; your solver must answer them feasibly before review)\n"
             "Generated from the statement with every optional constraint family and field active; a feasible "
-            "solution of each is known. Hidden instances can look like these.\n\n" + "\n\n".join(shown))
+            "solution of each is known. Hidden instances can look like these.\n" + sizes + "\n\n" + "\n\n".join(shown))
 
 
 def _constraint_ids(formulation: Formulation) -> str:
@@ -228,14 +245,17 @@ def _constraint_ids(formulation: Formulation) -> str:
 
 
 def _context(problem: Problem, formulation: Formulation, method: Method, stats: list[str],
-             literature: str = "", gate=()) -> list[str]:
+             literature: str = "", gate=(), history: str = "") -> list[str]:
+    """The shared prompt context. `history`: the failure history section (fora.lessons.section; reviewer item P1-c),
+    placed last so that it sits right before the current solver and the task: what earlier attempts (other methods,
+    fresh builds, earlier runs) tried and how they failed."""
     return [_spec(problem, stats), gate_text(gate), "## Reviewed formulation\n" + formulation.text(),
-            method_text(method), literature_text(literature), contract(method), _checker(problem)]
+            method_text(method), literature_text(literature), contract(method), _checker(problem), history]
 
 
 def build_messages(problem: Problem, formulation: Formulation, method: Method, stats: list[str],
-                   literature: str = "", gate=()) -> list[dict]:
-    parts = _context(problem, formulation, method, stats, literature, gate)
+                   literature: str = "", gate=(), history: str = "") -> list[dict]:
+    parts = _context(problem, formulation, method, stats, literature, gate, history)
     parts.append("## Task\nImplement the method above as a complete solver that follows the contract. Feasibility "
                  f"first (point 4a): the first phase must reach a solution that satisfies {_constraint_ids(formulation)} "
                  "on every instance that has one, optional constraint families included, with a repair or "
@@ -257,12 +277,13 @@ CONSTRUCTION_METHOD = Method(
 
 
 def construction_messages(problem: Problem, formulation: Formulation, stats: list[str], literature: str = "",
-                          gate=(), report: Report | None = None, previous: str | None = None) -> list[dict]:
+                          gate=(), report: Report | None = None, previous: str | None = None,
+                          history: str = "") -> list[dict]:
     """The guaranteed chain's construction (decision 3): no solver passes the public cases yet, so A2 writes the
     simplest constraint-respecting feasible construction from the reviewed formulation (feasibility-first contract).
     `report`/`previous`: the last construction and its failing public results (a repair)."""
     method = CONSTRUCTION_METHOD
-    parts = _context(problem, formulation, method, stats, literature, gate)
+    parts = _context(problem, formulation, method, stats, literature, gate, history)
     if previous:
         parts.append("## Your previous construction\n```python\n" + previous.rstrip() + "\n```")
     evidence = report_text(report)
@@ -306,8 +327,8 @@ def report_text(report: Report | None, findings=None) -> str:
 
 def repair_messages(problem: Problem, formulation: Formulation, method: Method, candidate: Candidate,
                     review: Review, report: Report | None, stats: list[str], literature: str = "",
-                    gate=()) -> list[dict]:
-    parts = _context(problem, formulation, method, stats, literature, gate)
+                    gate=(), history: str = "") -> list[dict]:
+    parts = _context(problem, formulation, method, stats, literature, gate, history)
     parts.append("## Current solver (candidate " + candidate.id + ")\n```python\n" + candidate.solver.rstrip()
                  + "\n```\nIts requirement mapping: " + (str(candidate.mapping) if candidate.mapping else "(none)"))
     lines = []
@@ -332,11 +353,67 @@ def repair_messages(problem: Problem, formulation: Formulation, method: Method, 
     return [{"role": "system", "content": SYSTEM}, {"role": "user", "content": "\n\n".join(p for p in parts if p)}]
 
 
+FAILING_CASES = 4  # failing cases shown with their structure in a feasibility-repair prompt
+
+
+def feasibility_messages(problem: Problem, formulation: Formulation, method: Method, candidate: Candidate,
+                         report: Report | None, failing: list[Case], stats: list[str], literature: str = "",
+                         gate=(), history: str = "", seed: str = "") -> list[dict]:
+    """The feasibility-repair line (reviewer item P1-a): the strongest available solver (`seed` says where it came
+    from) and the known-feasible cases it fails (blocking regression cases first, then any public, tiny or gate case it
+    fails), each with its size and structure, the run's outcome and the published checker's message; the visible test
+    results with log tails; the failure history of earlier attempts. The ONLY goal: a feasible answer on those cases in
+    time, without breaking what passes."""
+    parts = _context(problem, formulation, method, stats, literature, gate, history)
+    parts.append(f"## Current solver (candidate {candidate.id}{'; ' + seed if seed else ''})\n```python\n"
+                 + candidate.solver.rstrip() + "\n```\nIts requirement mapping: "
+                 + (str(candidate.mapping) if candidate.mapping else "(none)"))
+    rows = {r.case: r for r in (report.results if report else [])}
+    lines = []
+    for case in failing[:FAILING_CASES]:
+        r = rows.get(case.name)
+        target = feasibility.witness_objective(case.expected)
+        try:
+            size = Path(case.path).stat().st_size
+        except OSError:
+            size = 0
+        head = (f"### {case.name} ({case.kind}, {size // 1024} KB, time limit {case.time_limit} s"
+                + (f"; a feasible solution with objective {target:.10g} is known" if target is not None else "") + ")")
+        if r is not None:
+            klass = feasibility.classify(r, case, direction=problem.direction).get("class")
+            head += (f"\nOutcome: {feasibility.describe(klass)} (status {r.status}, ran {r.seconds:.1f} s"
+                     + (f", peak {r.peak_mb:.0f} MB" if isinstance(r.peak_mb, (int, float)) else "") + ")"
+                     + (f"\nChecker: {clip(r.message, 400)}" if r.message and r.status != "ok" else ""))
+        try:
+            head += "\nStructure:\n" + clip(problems.instance_stats(case.path), 1200)
+        except (OSError, ValueError):
+            pass
+        lines.append(head)
+    if len(failing) > FAILING_CASES:
+        lines.append(f"(and {len(failing) - FAILING_CASES} more failing case(s): "
+                     + ", ".join(c.name for c in failing[FAILING_CASES:FAILING_CASES + 8]) + ")")
+    parts.append("## Known-feasible cases this solver fails\n" + "\n\n".join(lines))
+    evidence = report_text(report)
+    if evidence:
+        parts.append("## Test results of the current solver\n" + evidence)
+    parts.append("## Task: feasibility repair\nThis solver is the strongest available implementation of this problem, "
+                 "but it fails the known-feasible cases above: each has a feasible solution (planted by the generator "
+                 "and accepted by the published checker), so an empty, infeasible, late or missing answer there scores "
+                 "0, and earlier methods and fresh builds failed them too (see the failure history). Your ONLY goal in "
+                 "this reply: make the solver answer these cases feasibly within their time limits, without breaking "
+                 "any public or tiny case it answers now. Keep the method, the input handling, the output format and "
+                 "everything that works; change what these instances need at their size: a construction and repair "
+                 "that reach a complete feasible answer first (contract point 4a), the time split that leaves it "
+                 "enough of the limit, and a last line that never returns an incomplete or unvalidated answer. Do not "
+                 "spend this reply on solution quality.\n\n" + REPLY)
+    return [{"role": "system", "content": SYSTEM}, {"role": "user", "content": "\n\n".join(p for p in parts if p)}]
+
+
 def migration_messages(problem: Problem, formulation: Formulation, method: Method, legacy: str, sha256: str,
-                       stats: list[str], literature: str = "", gate=()) -> list[dict]:
+                       stats: list[str], literature: str = "", gate=(), history: str = "") -> list[dict]:
     """A2 migrates a legacy released solve.py (no editable source on record) into a solver body under the current
     contract: the same algorithm, without the fixed hooks and loader the harness appends itself."""
-    parts = _context(problem, formulation, method, stats, literature, gate)
+    parts = _context(problem, formulation, method, stats, literature, gate, history)
     parts.append(f"## Legacy released program (sha256 {sha256[:12]}; no editable source was kept)\n```python\n"
                  + legacy.rstrip() + "\n```")
     parts.append("## Task\nMigrate this program into a solver that follows the contract. Keep its algorithm and "

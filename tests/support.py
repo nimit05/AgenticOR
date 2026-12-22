@@ -27,10 +27,17 @@ def toy_problem():
     return problem.load(FIXTURES / "problems" / "toyknap")
 
 
+# Evidence and review reuse (fora.evidence, [repair] reuse_*) are off in tests unless a test turns them on: the
+# coordinator harness's fake engine decides outcomes by case NAME, while reuse keys on content and bytes.
+REUSE_OFF = {"reuse_evidence": False, "reuse_reviews": False}
+
+
 def make_ctx(responder=None, *, calls=None, tmp: Path | None = None, overrides: dict | None = None) -> Context:
     """A Context on a temporary run folder with a fake model (llm.set_responder) and no literature search."""
     run_dir = Path(tmp or tempfile.mkdtemp(prefix="fora-test-"))
-    settings = config.load(overrides={"run": {"literature": False, "docker": False}} | (overrides or {}))
+    repair = REUSE_OFF | dict((overrides or {}).get("repair") or {})
+    settings = config.load(overrides={"run": {"literature": False, "docker": False}} | (overrides or {})
+                           | {"repair": repair})
     llm.set_responder(responder)
     budget = Budget(calls if calls is not None else {r: 100 for r in config.ROLES})
     return Context(run_dir=run_dir, settings=settings, python=algo_python(), budget=budget, log=lambda m: None)
