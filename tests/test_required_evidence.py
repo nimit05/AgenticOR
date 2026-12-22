@@ -424,6 +424,107 @@ class FrozenListTests(unittest.TestCase):
         self.assertTrue(self.recheck()["ok"])
 
 
+class DuplicateInputTests(unittest.TestCase):
+    """Task 6 (bullet 2): identical inputs under different names keep every source, the strongest verified expectation
+    and the stricter limit; a limit shortened after freezing holds; same-name, different-content collisions are
+    resolved once; contradictory evidence holds for investigation; a verified empty list is not a lost one."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="fora-duplicates-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.settings = config.load()
+        self.settings.root = self.tmp
+        self.problem = toy_problem()
+        self.reserved = {c.name for c in self.problem.public}
+
+    def build(self, *kits, base=None) -> tuple:
+        return coordinator.required_regressions(self.problem, self.settings,
+                                                [(f"kit{i}", Kit([], "", [], [], list(k))) for i, k in enumerate(kits)],
+                                                reserved=self.reserved, base=base)
+
+    def plain(self, name: str, data: dict, limit: int, **expected) -> Case:
+        path = self.tmp / "plain" / f"{name}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data))
+        return Case(name, str(path), limit, REGRESSION, expected=expected or None)
+
+    def test_identical_inputs_keep_every_source_the_strongest_expectation_and_the_stricter_limit(self):
+        data = instance(self.problem, 5)
+        loose = self.plain("dup-loose", data, 10)  # no expectation, a 10 s limit
+        unwitnessed = self.plain("dup-feasible", dict(reversed(list(data.items()))), 8, feasible=True)
+        strong = replace(witnessed(self.tmp / "w", "dup-witnessed", data), time_limit=3)
+        cases, record = self.build([loose], [unwitnessed, strong])
+        self.assertEqual(len(cases), 1)
+        entry, case = record["cases"][0], cases[0]
+        self.assertEqual((case.name, entry["sources"]), ("dup-loose", ["kit0:dup-loose", "kit1:dup-feasible",
+                                                                       "kit1:dup-witnessed"]))
+        self.assertEqual((case.expected["feasible"], case.expected["witness"]), (True, strong.expected["witness"]))
+        self.assertEqual((case.time_limit, entry["time_limit"], entry["witness"]),
+                         (3, 3, required._file_sha(strong.expected["witness"])))
+        self.assertEqual(record["problems"], [])
+        self.assertEqual(required.verify(cases, record), [])
+
+    def test_a_duplicates_limit_shortened_after_freezing_holds(self):
+        restored(self.settings, self.problem, self.tmp / "material", 1)
+        row = registry.regression_rows(self.settings, registry.key_of(self.problem, self.settings))[0]
+        kit = witnessed(self.tmp / "kit", "kit-dup", json.loads(Path(row["path"]).read_text()))  # the registry's input
+        frozen = self.build([kit])
+        self.assertEqual((frozen[1]["count"], frozen[1]["problems"]), (1, []))
+        self.assertEqual(frozen[0][0].time_limit, 5)
+        index = registry.home(self.settings, registry.key_of(self.problem, self.settings)) / "regression" / "cases.json"
+        rows = json.loads(index.read_text())
+        rows[0]["time_limit"] = 2  # the registry now requires the same input within 2 s
+        index.write_text(json.dumps(rows))
+        self.assertEqual(registry.regression_evidence(self.settings, registry.key_of(self.problem, self.settings))["state"],
+                         "verified")  # the seal binds inputs and witnesses, not limits: only the frozen list sees it
+        _, record = self.build(base=frozen)
+        self.assertTrue(any("requires 2 s, stricter than the frozen list's 5 s" in p for p in record["problems"]),
+                        record["problems"])
+        ran = []
+        with mock.patch.object(engine, "evaluate", side_effect=lambda source, cases, **kw: ran.append(cases)):
+            check = releases.recheck(self.settings, self.problem.slug, self.problem, algo_python(), SOLVER,
+                                     required=frozen)
+        self.assertFalse(check["ok"])
+        self.assertTrue(any("stricter" in p for p in check["held"]), check["held"])
+        self.assertEqual(ran, [])
+        fresh, record = self.build([kit])  # a list built now takes the stricter limit
+        self.assertEqual((fresh[0].time_limit, record["problems"]), (2, []))
+
+    def test_same_name_different_content_is_resolved_once(self):
+        first = self.plain("clash", instance(self.problem, 1), 5)
+        second = self.plain("clash-2", instance(self.problem, 2), 5)
+        second = replace(second, name="clash")
+        frozen = self.build([first], [second])
+        self.assertEqual([c.name for c in frozen[0]], ["clash", f"clash~{frozen[1]['cases'][1]['content'][:8]}"])
+        again = self.build([second], [first], base=frozen)  # the other order later: the same ids, nothing appended
+        self.assertEqual(([c.name for c in again[0]], again[1]["problems"]), ([c.name for c in frozen[0]], []))
+        self.assertEqual(again[1]["seal"], frozen[1]["seal"])
+
+    def test_contradictory_evidence_holds_for_investigation(self):
+        data = instance(self.problem, 9)
+        feasible = witnessed(self.tmp / "w", "says-feasible", data)
+        infeasible = self.plain("says-infeasible", data, 5, feasible=False)
+        _, record = self.build([feasible], [infeasible])
+        self.assertTrue(any("contradictory evidence" in p and "held for investigation" in p for p in record["problems"]),
+                        record["problems"])
+
+    def test_a_verified_empty_list_is_not_a_lost_one(self):
+        empty = self.build()
+        self.assertEqual((empty[0], empty[1]["count"], empty[1]["problems"], empty[1]["registry"]["state"]),
+                         ((), 0, [], "empty"))
+        self.assertEqual(self.build(base=empty)[1]["problems"], [])  # explicitly empty, and verifiably so
+        kit = witnessed(self.tmp / "kit", "kept", instance(self.problem, 4))
+        frozen = self.build([kit])
+        for what, record in {"its entries lost": dict(frozen[1], cases=[]),
+                             "its record lost": {},
+                             "its count lost": {k: v for k, v in frozen[1].items() if k != "count"}}.items():
+            with self.subTest(what):
+                _, rebuilt = self.build(base=(frozen[0], record))
+                self.assertTrue(any("frozen required list" in p for p in rebuilt["problems"]), rebuilt["problems"])
+        _, rebuilt = self.build(base=((), {}))
+        self.assertTrue(any("is lost" in p for p in rebuilt["problems"]), rebuilt["problems"])
+
+
 class PairedRequiredListTests(unittest.TestCase):
     """Issue 07 (b): the paired run's comparison, C5 (natively and in Docker) and its automatic rollback execute the
     same required inputs: a case unique to each track, a registry-only case, one input under two names and one name

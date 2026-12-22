@@ -7,14 +7,18 @@ that list ONCE, keyed by CANONICAL input content (fora.suites.hashes: key order,
 ignored):
 
   - an identical input under another name runs once, keeping the strongest expectation (a known-feasible one with
-    its witness); every source is kept on the entry;
+    its witness) and the STRICTER time limit of its sources; every source is kept on the entry. Sources that
+    contradict each other (one expects a feasible answer, another records the input as infeasible) are listed in
+    record["problems"]: held for investigation, never resolved by picking one;
   - every case gets a unique id: a name already taken by other content (or a reserved name, e.g. a public case) is
     suffixed with its content hash, so two same-name cases with different content both run;
   - `base`: an earlier list (cases, record) whose ids and order are kept as they are, so name collisions are resolved
     once and the same object can pass from the comparison through C5 (natively and in Docker) to a rollback's
     recheck; only inputs it does not hold yet (e.g. witnesses the registry gained since) are appended. Every base
     case is REHASHED against what was frozen (drift): an input, witness, expectation, checker version or limit that
-    changed since, or a witness or input that is gone, is a problem;
+    changed since, a witness or input that is gone, an entry list that no longer matches the cases (a lost or
+    damaged record is never read as an empty list), or a source that now demands a stricter limit than the frozen
+    one is a problem;
   - required evidence that is unavailable (a registry index that is corrupt, truncated, removed or without its
     independent seal, a row whose input or witness is gone, a kit case whose input cannot be read) is listed in
     record["problems"]: the caller HOLDS (qualification, C5, rollback).
@@ -140,10 +144,18 @@ def build(problem, settings, kits, *, reserved=(), base: tuple | None = None) ->
     entries: list[dict] = []
     index: dict[str, int] = {}  # canonical content -> position in out
     taken = set(reserved)
+    held = 0  # the first `held` entries are the base's: frozen, never re-limited silently
     if base is not None:  # resolved once: the earlier ids, contents and sources stay as they were
         cases, record = base
         cases, record = tuple(cases or ()), dict(record or {})
         listed = [e for e in record.get("cases") or [] if isinstance(e, dict)]
+        if "cases" not in record or "count" not in record:  # lost: never read as a verified empty list
+            problems.append(f"the frozen required list's record is lost (no {'cases' if 'cases' not in record else 'count'}"
+                            f"): {len(cases)} case(s) cannot be checked against it")
+        elif len(listed) != len(cases) or int(record.get("count", len(cases))) != len(cases):
+            problems.append(f"the frozen required list is damaged: {len(cases)} case(s), {len(listed)} recorded "
+                            f"entr{'y' if len(listed) == 1 else 'ies'}, count {record.get('count')} (a lost list is "
+                            "never read as an empty one)")
         if record.get("seal") is not None and record["seal"] != seal(listed):
             problems.append("the frozen required list does not match its own seal (its record was edited)")
         for case, entry in zip(cases, listed):
@@ -156,6 +168,7 @@ def build(problem, settings, kits, *, reserved=(), base: tuple | None = None) ->
             kept = {k: entry[k] for k in FROZEN if k in entry} if "input" in entry else frozen(case)
             entries.append({"id": case.name, "content": entry["content"], "sources": list(entry.get("sources") or []),
                             **kept})
+        held = len(out)
         problems += [p for p in record.get("problems") or [] if p not in problems]
     for label, kit in kits:
         rows += [(str(label), c) for c in (kit.regression if kit is not None else [])]
@@ -184,8 +197,19 @@ def build(problem, settings, kits, *, reserved=(), base: tuple | None = None) ->
             k = index[content]
             if tag not in entries[k]["sources"]:
                 entries[k]["sources"].append(tag)
-            if feasibility.known_feasible(case) and not feasibility.known_feasible(out[k]):
-                out[k] = replace(out[k], expected=expected)  # the stronger expectation of the same input
+            known = (out[k].expected or {}).get("feasible")
+            if {known, expected.get("feasible")} == {True, False}:  # held for investigation, never resolved here
+                problems.append(f"required regression {out[k].name}: contradictory evidence for one input: "
+                                f"{entries[k]['sources']} disagree on whether it is feasible; held for investigation")
+            if feasibility.known_feasible(case) and (not feasibility.known_feasible(out[k]) or (
+                    witness and not (out[k].expected or {}).get("witness"))):
+                out[k] = replace(out[k], expected=expected)  # the stronger expectation: known feasible, witnessed
+            if int(case.time_limit) < int(out[k].time_limit):  # the stricter applicable limit
+                if k < held:
+                    problems.append(f"required regression {out[k].name}: {tag} requires {int(case.time_limit)} s, "
+                                    f"stricter than the frozen list's {int(out[k].time_limit)} s: rebuild the list")
+                else:
+                    out[k] = replace(out[k], time_limit=int(case.time_limit))
             entries[k] |= frozen(out[k])
             continue
         name, n = case.name, 1
