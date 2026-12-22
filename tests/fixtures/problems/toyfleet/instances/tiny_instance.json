@@ -1,0 +1,1 @@
+{"capacity": 3, "demand": [{"time": 0, "counts": [1, 0]}, {"time": 2, "counts": [0, 2]}], "routes": [{"stops": [0], "cost": 4}, {"stops": [1], "cost": 5}, {"stops": [0, 1], "cost": 7}]}

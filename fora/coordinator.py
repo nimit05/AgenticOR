@@ -77,6 +77,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import sys
@@ -3248,40 +3249,68 @@ class _Run:
         return self.scale_train(built)
 
     def scale_train(self, built: dict) -> dict:
-        """Reviewer item P1-b: before A2 builds, TRAIN must reach the problem's real sizes, not only the small cases of
-        [data] train. A6's saved training generator (no model call) adds the scale ladder (a6.scale_targets): the
-        medium and large tiers of its own size axis (level 1 = its SIZE_MAX, the statement's largest realistic
-        instance) and the sizes of the registry's regression cases of this key (the large, tight instances earlier
-        solvers failed; only their sizes are read). The cases are TRAIN of A6's lineage: recorded, checked disjoint
-        from every other dataset and registered in the suite store like the rest of TRAIN, so A5's validation and
-        final generators never draw them. [data] scale = false turns it off; [data] scale_regression bounds the
-        regression tiers (default 2). The largest witnessed one joins A2's feasibility gate (choose_gate, [data]
-        scale_gate). Never fatal."""
+        """Reviewer item P1-b and plan task 3: before A2 builds, TRAIN must reach the problem's real sizes and the
+        STRUCTURE of its failures, not only the small cases of [data] train. A6's saved training generator adds the
+        scale ladder (a6.scale_targets, a6.scale_cases): the medium and large tiers of its own size axis (level 1 =
+        its SIZE_MAX, the statement's largest realistic instance), the dimensions (by path, never the bytes) of the
+        registry's regression cases of this key ("near-failure": the instances earlier solvers failed; only their
+        dimensions are read) and, with [data] scale_extreme > 1, a separately labelled extreme tier. Each dimension
+        target is planned from bounded probes of the generator and redrawn within [data] scale_draws/scale_minutes;
+        a shape the generator cannot produce is labelled MISSING and gets one new draw from a generator A6 revises
+        ([data] scale_revise, role a6:scale). The cases are TRAIN of A6's lineage (the revised generator's cases with
+        their own generator.py): recorded, checked disjoint from every other dataset and registered in the suite store
+        like the rest of TRAIN, so A5's validation and final generators never draw them. state.json "scale" records
+        per tier the target and achieved dimensions, seed, generator version, status and rejection reasons, and the
+        gaps. [data] scale = false turns it off; [data] scale_regression bounds the near-failure tiers (default 2).
+        The gate takes the best witnessed scale case by structure (choose_gate, [data] scale_gate). Never fatal."""
         data = self.ctx.settings.data or {}
         if built is None or data.get("scale", True) is False:
             return built
+        cases_dir = self.ctx.run_dir / "cases"
         try:
             try:
                 references = registry.regression_cases(self.ctx.settings, self.key)
             except Exception:  # noqa: BLE001 - no registry evidence: the size-axis tiers only
                 references = []
-            targets = a6.scale_targets(self.p, references, regression_tiers=int(data.get("scale_regression", 2)))
-            cases, problems = a6.scale_cases(self.p, self.ctx, out_dir=self.ctx.run_dir / "cases",
-                                             seed=self._a6_seed(), targets=targets)
+            spec = built.get("spec") if isinstance(built.get("spec"), a6.Spec) else a6.load_spec(cases_dir / "a6")
+            settings = a6.scale_settings(self.ctx)
+            targets = a6.scale_targets(self.p, references, regression_tiers=int(data.get("scale_regression", 2)),
+                                       spec=spec, extreme=settings["extreme"])
+            cases, problems = a6.scale_cases(self.p, self.ctx, out_dir=cases_dir, seed=self._a6_seed(), targets=targets)
         except Exception as error:  # noqa: BLE001 - BudgetExceeded too: the small TRAIN cases stay usable
             self.event("cases", "scale ladder failed", why=f"{type(error).__name__}: {str(error)[:300]}")
             return built
         built = dict(built)
         built["train"] = [*built.get("train", []), *cases]
-        tiers = {c.name: (instances.records(self.ctx.run_dir / "cases" / "train").get(c.name) or {}).get("tier")
-                 for c in cases}
+        records = self.scale_records()
+        report = a6.scale_report(cases_dir)
+        labels = {c.name: _scale_label(records.get(c.name)) for c in cases}
+        tiers = [{k: row.get(k) for k in ("tier", "target", "status", "case_name", "actual", "seed", "generator",
+                                          "bytes", "witness_bytes", "bytes_ratio", "missing", "revised")}
+                 | {"rejections": [a.get("rejected") for a in row.get("attempts") or [] if a.get("rejected")][:4]}
+                 for row in report.get("tiers") or []]
+        gaps = [f"{g['tier']} {g.get('target')}: {str(g.get('why'))[:200]}" for g in report.get("gaps") or []]
         with self.lock:
-            self.st["scale"] = {"targets": [{"tier": t["tier"], "levels": t["levels"], "why": t["why"]} for t in targets],
-                                "cases": tiers, "problems": [str(x)[:300] for x in problems[:5]]}
-        sizes = ", ".join(f"{c.name} ({tiers.get(c.name)}, {Path(c.path).stat().st_size // 1024} KB)" for c in cases)
-        self.event("cases", "scale ladder", why=f"{len(cases)}/{len(targets)} representative TRAIN case(s) before A2 "
-                   f"builds: {sizes or 'none'}" + (f"; problems: {problems[:2]}" if problems else ""))
+            self.st["scale"] = {"targets": [{k: t.get(k) for k in ("tier", "levels", "why", "dimensions", "bytes",
+                                                                    "bytes_ratio", "reference") if k in t}
+                                            for t in targets],
+                                "cases": labels, "tiers": tiers, "gaps": gaps,
+                                "ranges": a6.scale_ranges(self.p, references, spec),
+                                "growth": {k: v for k, v in (report.get("growth") or {}).items()
+                                           if k in ("bytes", "witness_bytes") or v.get("nonlinear") or v.get("accelerating")},
+                                "revision": {k: (report.get("revision") or {}).get(k) for k in ("calls", "adopted", "generator", "why")}
+                                if report.get("revision") else None,
+                                "problems": [str(x)[:300] for x in problems[:5]]}
+        sizes = ", ".join(f"{c.name} ({labels.get(c.name)}, {Path(c.path).stat().st_size // 1024} KB)" for c in cases)
+        self.event("cases", "scale ladder", why=f"{len(cases)} TRAIN case(s) for {len(targets)} tier(s) before A2 "
+                   f"builds: {sizes or 'none'}" + (f"; MISSING tiers: {gaps[:3]}" if gaps else "")
+                   + (f"; problems: {problems[:2]}" if problems else ""))
         return built
+
+    def scale_records(self) -> dict[str, dict]:
+        """Generation records of the scale ladder's cases: A6's training folder and the revised scale generator's."""
+        cases_dir = self.ctx.run_dir / "cases"
+        return instances.records(cases_dir / "train") | instances.records(cases_dir / "scale")
 
     def record_datasets(self, train: list[Case], adversarial: dict) -> list[Case]:
         """Drop cases repeating another dataset (name or content), record TRAIN in state.json and in the suite store
@@ -3498,10 +3527,12 @@ class _Run:
 
     def choose_gate(self, train: list[Case]) -> None:
         """A2's feasibility gate: up to [data] gate witnessed TRAIN cases, those with every optional feature
-        active first (A6's records), then the smallest (they run at every A2 attempt, C1 and C2). P1-b: then up to
-        [data] scale_gate (default 1) witnessed scale-ladder cases, the largest first, so every A2 build and repair
-        meets the representative size before review."""
-        records = instances.records(self.ctx.run_dir / "cases" / "train")
+        active first (A6's records), then the smallest (they run at every A2 attempt, C1 and C2). P1-b and plan task 3:
+        then up to [data] scale_gate (default 1) witnessed scale-ladder cases chosen by STRUCTURE: a tier whose target
+        the case achieved, the disclosed failures' shape (near-failure) first, then large, extreme and medium, the
+        closest to its target shape, then the largest. A case labelled undersized never stands in for its tier (a
+        small survivor cannot satisfy a large tier); an overshooting one counts only as extreme."""
+        records = self.scale_records()
 
         def rich(case: Case) -> bool:
             levels = (records.get(case.name) or {}).get("levels") or {}
@@ -3516,13 +3547,20 @@ class _Run:
         def scaled(case: Case) -> bool:
             return bool((records.get(case.name) or {}).get("tier")) or case.name.startswith("scale-")
 
+        def rank(case: Case) -> tuple:
+            record = records.get(case.name) or {}
+            label = _scale_label(record)
+            priority = SCALE_PRIORITY.get(label, len(SCALE_PRIORITY))
+            return (priority, _shape_error(record), -size(case))
+
         witnessed = [c for c in train if feasibility.known_feasible(c)]
         chosen = sorted([c for c in witnessed if not scaled(c)], key=lambda c: (not rich(c), size(c)))[:self.gate_size()]
         try:
             extra = max(0, int((self.ctx.settings.data or {}).get("scale_gate", 1))) if self.gate_size() else 0
         except (TypeError, ValueError):
             extra = 1
-        chosen += sorted([c for c in witnessed if scaled(c)], key=size, reverse=True)[:extra]
+        usable = [c for c in witnessed if scaled(c) and _scale_label(records.get(c.name)) in SCALE_PRIORITY]
+        chosen += sorted(usable, key=rank)[:extra]
         self.st["gate"] = [c.name for c in chosen]
         self.event("gate", "feasibility gate", why=f"{len(chosen)} feature-rich witnessed TRAIN case(s) for A2 before "
                    f"C1: {self.st['gate']}" if chosen else "no witnessed TRAIN case: A2 builds without the gate")
@@ -5652,6 +5690,30 @@ def _dataset(made_by: str, purpose: str, cases: list[Case]) -> dict:
     return {"made_by": made_by, "purpose": purpose, "cases": [c.name for c in cases],
             "sha256": {c.name: _sha(c.path) for c in cases},
             "witnessed": sum(1 for c in cases if (c.expected or {}).get("feasible") is True)}
+
+
+SCALE_PRIORITY = {a6.NEAR_FAILURE: 0, "large": 1, a6.EXTREME: 2, "medium": 3}  # gate order of the scale labels
+
+
+def _scale_label(record: dict | None) -> str | None:
+    """What a scale case stands for: its tier when it achieved it ("near-failure", "large", "medium", "extreme"; a
+    legacy "regression" record counts as near-failure and a record without a status as achieved), "extreme" when it
+    overshot its target, "<tier> (undersized)" when it fell short (it never stands in for the tier); None for a case
+    of no tier."""
+    tier = a6.tier_of(record)
+    if not tier:
+        return None
+    status = (record or {}).get("status") or "achieved"
+    if status == "achieved":
+        return tier
+    return a6.EXTREME if status == a6.EXTREME else f"{tier} ({status})"
+
+
+def _shape_error(record: dict) -> float:
+    """The worst ratio between a scale case's achieved and target dimensions (1 = exact; 0 without a target shape)."""
+    target, actual = (record or {}).get("target") or {}, (record or {}).get("dims") or {}
+    ratios = [actual.get(p, 0) / n for p, n in target.items() if isinstance(n, (int, float)) and n > 0 and p != "size"]
+    return max((max(r, 1 / r) if r > 0 else math.inf for r in ratios), default=0.0)
 
 
 def _disjoint(cases: list[Case], others: list[Case]) -> tuple[list[Case], list[str]]:
