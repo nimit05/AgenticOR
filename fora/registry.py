@@ -30,7 +30,9 @@ SHA-256:
                                                            eligible hashes, suspended hashes (with reasons)
     <registry>/<slug>/<key id>/fallback.json               MUTABLE, under the key's lock: the FALLBACK designation
                                                            (decision 3): the best available solver when nothing is
-                                                           eligible, with its tier and unresolved failures
+                                                           eligible, with its tier, unresolved failures, ranked row
+                                                           ("rank") and per-case evidence ("evidence", plan task 5;
+                                                           also in the record's "fallback" attachment)
     <registry>/<slug>/<key id>/history.jsonl               every publish / eligible / suspend / rollback event
     <registry>/<slug>/<key id>/regression/                 witnesses of confirmed failures (cases.json + files):
                                                            every rollback target is rechecked against them. One
@@ -365,18 +367,21 @@ def _save_eligibility(folder: Path, data: dict, key: dict) -> None:
 
 
 def fallback(settings, key: dict) -> dict | None:
-    """The key's active FALLBACK designation ({"sha256", "tier", "why", "unresolved", "rank", "time", "actor",
-    "serial"}), or None."""
+    """The key's active FALLBACK designation ({"sha256", "tier", "why", "unresolved", "rank", "evidence", "time",
+    "actor", "serial"}; "evidence" only in designations written since plan task 5), or None."""
     data = _read_json(home(settings, key) / FALLBACK, None)
     return data if isinstance(data, dict) and data.get("active", True) and data.get("sha256") else None
 
 
 def set_fallback(settings, key: dict, sha: str, *, tier: str, why: str, unresolved: list | None = None,
-                 rank: dict | None = None, actor: str = "coordinator") -> dict:
+                 rank: dict | None = None, actor: str = "coordinator", evidence: dict | None = None) -> dict:
     """Designate a recorded hash as the problem's fallback (decision 3: nothing is eligible, but something must
     always be submitted). Suspended hashes may be designated: suspension removes a hash from eligibility and
     ranking, the fallback tier only keeps a solver to submit. Refused when the hash has no record. Eligibility (and
-    so the comparison token) is unchanged."""
+    so the comparison token) is unchanged. `evidence` (plan task 5; fora.fallback.designation_record): the ranking's
+    per-case results of these bytes (native public results, Docker status, every required input's outcome, sealed
+    counts, unknowns, the pool's accounting), kept in the designation and in its "fallback" attachment, where
+    fora.fallback.record_row reads it back."""
     if tier not in FALLBACK_TIERS:
         raise ValueError(f"fallback tier must be one of {FALLBACK_TIERS}, got {tier!r}")
     folder = home(settings, key)
@@ -387,12 +392,15 @@ def set_fallback(settings, key: dict, sha: str, *, tier: str, why: str, unresolv
         data = {"sha256": sha, "tier": tier, "why": why, "unresolved": list(unresolved or []), "rank": rank or {},
                 "time": _now(), "actor": actor, "active": True, "serial": int(previous.get("serial", 0)) + 1,
                 "replaces": previous.get("sha256") if previous.get("active", True) else None}
+        if evidence is not None:
+            data["evidence"] = evidence
         if not (folder / "key.json").is_file():
             _write_json(folder / "key.json", key | {"key_id": key_id(key)})
         _write_json(folder / FALLBACK, data)
         _history(folder, "fallback", sha=sha, tier=tier, why=why, unresolved=len(data["unresolved"]), actor=actor,
                  replaces=data["replaces"])
-    attach(settings, key, sha, "fallback", {k: data[k] for k in ("tier", "why", "unresolved", "rank", "actor")})
+    attach(settings, key, sha, "fallback", {k: data[k] for k in ("tier", "why", "unresolved", "rank", "actor",
+                                                                 "evidence") if k in data})
     return data
 
 

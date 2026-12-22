@@ -4,20 +4,28 @@ missing from a submission package. Standard library only. Generic: nothing here 
 The chain, in order (docs/ARCHITECTURE.md, "Always a solver"):
 
   1. Normal: the registry's eligible incumbent, or the winner of a comparison that passed C5 and was published.
-  2. Nothing eligible: the best AVAILABLE solver, ranked by these criteria in order (rank()):
-       1. passes every public case, natively and in Docker (Docker unknown ranks below a Docker pass, above a
-          failure; among solvers failing a public case, fewer failed public cases first);
-       2. fewest blocking feasibility failures (known-feasible cases: witnessed, regression, the registry's
-          regression suite), counted once per solver hash, checker version and canonical input (issue 21: a failure
-          replayed twice or recorded under another name counts once; a suspension, a record defect or a case without
-          a recorded outcome is disclosed, never counted; records measured on different cases rank first by their
-          failures on the cases measured for all of them, and a matched replay is preferred);
+  2. Nothing eligible: the best AVAILABLE solver, ranked by these criteria in order (rank(), sort_key()), always on
+     MATCHED evidence (plan task 5: every row of one ranking measured on the same cases, limits and retries; a missing
+     measurement is retried under the same conditions, disclosed, never a failure and never an advantage):
+       1. passes every public case, natively and in Docker (Docker unknown ranks below a Docker pass, above a Docker
+          failure); among the others, fewest public cases NOT shown to pass natively (failed or unmeasured), then the
+          complete one first;
+       2. fewest required cases NOT shown to pass (known-feasible cases: public-independent witnesses, regression,
+          the registry's regression suite, the scored validation cases): distinct confirmed blocking failures plus
+          required inputs without a measured outcome, counted once per solver hash, checker version and canonical
+          input (issue 21: a failure replayed twice or recorded under another name counts once; a suspension, a
+          record defect, a duplicate alias or a missing result adds no failure); at the same count the complete row
+          first, so a solver never gains by losing its worst observation; then the failures on the cases measured for
+          every ranked row (a matched replay is preferred);
        3. score Q on the ordinary-validation and adversarial-validation suites (0.70 V + 0.30 A, as fora.selection),
-          then the worst scored case and the runtime margin.
+          then the worst scored case and the runtime margin, compared ONLY between rows with the identical, complete
+          and sufficiently populated scored set (else the quality claim is withheld: "quality_withheld");
+       4. a deterministic final tie break: the full SHA-256.
      It is designated in the registry (fora.registry.set_fallback) with tier "fallback" when it passes every public
-     case (natively, and not failing in Docker), with its unresolved failures listed, and flagged in the manifest of
-     every package that carries it. Suspended hashes take part: suspension removes a hash from eligibility and from
-     normal ranking; the fallback tier only makes sure something is always submitted.
+     case (natively, and not failing in Docker), with its unresolved failures listed, its ranked row ("rank") and its
+     per-case evidence ("evidence", designation_record), and flagged in the manifest of every package that carries it.
+     Suspended hashes take part: suspension removes a hash from eligibility and from normal ranking; the fallback tier
+     only makes sure something is always submitted.
   3. No solver exists, or none passes the public cases: the coordinator keeps working until its deadline, within a
      reserved window ([fallback] reserve_minutes): an earlier eligible release (rechecked rollback), A2's simple
      constraint-respecting feasible construction from the reviewed formulation (a2.construct, feasibility-first
@@ -27,6 +35,8 @@ The chain, in order (docs/ARCHITECTURE.md, "Always a solver"):
 
 The submission builder (fora.submission) follows the same chain from the registry's records alone: incumbent, else
 the designation, else rank_records() over every record of the problem (any key), and flags every non-incumbent entry.
+A record's row (record_row) reconciles what the registry kept: its C5 evidence, its failure records, its replay and
+qualification attachments and the per-case evidence every designation of it persisted (designation_evidence).
 
 CLI (issue 21; the registry is $FORA_REGISTRY, else fora.toml [registry] path, else ../registry):
     python -m fora.fallback counts [SLUG ...]          read only: per record the distinct failures, suspension,
@@ -42,6 +52,12 @@ from fora.types import PUBLIC, REGRESSION, Case, Report
 
 FALLBACK, LAST_RESORT = "fallback", "last-resort"
 TIERS = (FALLBACK, LAST_RESORT)
+PASS, FAIL, UNMEASURED = "pass", "fail", "unmeasured"  # one case's outcome over every attempt of one row
+EVIDENCE_VERSION = 1  # the format of a designation's per-case evidence (designation_record)
+# The ranked row's fields a designation keeps ("rank"; fora.registry.set_fallback): the package manifest copies them.
+RANK_FIELDS = ("name", "fallback_rank", "public_native", "public_docker", "docker_note", "public_failed",
+               "public_unmeasured", "blocking", "blocking_count", "matched_failures", "unknown", "required_unmeasured",
+               "incomplete", "Q", "V", "A", "worst", "margin", "quality_withheld")
 
 
 def _measured(row) -> bool:
@@ -50,35 +66,102 @@ def _measured(row) -> bool:
     return selection.measured(row)
 
 
+def _outcome(rows) -> str:
+    """One case's outcome over every attempt of one row: a measured failure stays a failure whatever a retry showed
+    (issue 05); no measured attempt at all is UNMEASURED (host sleep, an unavailable runner, a checker error)."""
+    taken = [r for r in rows if _measured(r)]
+    if not taken:
+        return UNMEASURED
+    return PASS if all(r.ok for r in taken) else FAIL
+
+
+def _merge(*outcomes: str) -> str:
+    """Outcomes of one input from several aliases or records: any failure fails; else any pass passes."""
+    return FAIL if FAIL in outcomes else PASS if PASS in outcomes else UNMEASURED
+
+
 def row_of(name: str, runs: list[Report], cases: list[Case], *, direction: str, profile: dict | None = None,
            known_feasible: set[str] = frozenset(), sealed: set[str] = frozenset(), docker: bool | None = None,
-           sha256: str | None = None) -> dict:
-    """One contender's fallback evidence from measured runs on `cases` (any kinds). `docker`: True when its public
-    cases passed in the official image, False when one failed there, None when not replayed."""
+           sha256: str | None = None, minimum: dict | None = None) -> dict:
+    """One contender's fallback evidence from measured runs on `cases` (any kinds; `runs`: every attempt, so a retry
+    never erases a measured failure). `docker`: True when its public cases passed in the official image, False when
+    one failed there, None when not replayed. `minimum`: {"ordinary": n, "adversarial": m}, the scored cases a quality
+    claim needs (the configured [selection] minimums); fewer: insufficient evidence, Q withheld.
+
+    Plan task 5 (matched evidence): "unknown" counts the required inputs (known feasible, not public; once per canonical
+    input) without a measured outcome, "required_unmeasured" names them and "incomplete" names every case of the
+    ranking without one (sealed names become a count): disclosed, ranked as not shown to pass (sort_key), never a
+    failure. Q, V, A, the worst case and the margin are withheld ("quality_withheld") unless every scored case of the
+    plan was measured completely. "outcomes" (every non-public, non-sealed case: input, outcome, statuses),
+    "sealed_outcomes" (counts) and "public_results" are the per-case evidence a designation persists."""
     from fora import selection
 
+    sealed = set(sealed)
     by_case = selection.rows_by_case(runs)
     meta = {c.name: c for c in cases}
+    outcome = {n: _outcome(by_case.get(n, [])) for n in meta}
     public = [c.name for c in cases if c.kind == PUBLIC]
-    failed_public = sorted(n for n in public if any(_measured(r) and not r.ok for r in by_case.get(n, [])))
-    unmeasured_public = sorted(n for n in public if n not in failed_public
-                               and not any(_measured(r) for r in by_case.get(n, [])))
-    required = (selection.required_feasible(cases) | set(known_feasible)) - set(public)
+    failed_public = sorted(n for n in public if outcome[n] == FAIL)
+    unmeasured_public = sorted(n for n in public if outcome[n] == UNMEASURED)
+    required = {n for n in (selection.required_feasible(cases) | set(known_feasible)) if n in meta} - set(public)
     blocking = set(selection.feasibility_failures(runs, cases, known_feasible=required, direction=direction))
     blocking |= {n for n, rows in by_case.items() if n in required and any(_measured(r) and not r.ok for r in rows)}
+    for n in blocking:  # an accepted answer with empty decisions far below a known witness fails too (fora.feasibility)
+        outcome[n] = FAIL
+    groups: dict[tuple, list[str]] = {}  # issue 21: one input, however many names it was measured under
+    for n in sorted(required):
+        groups.setdefault(_input_identity(meta[n], n), []).append(n)
+    state = {ident: _merge(*(outcome[n] for n in names)) for ident, names in groups.items()}
+    unknown = sorted(names[0] for ident, names in groups.items() if state[ident] == UNMEASURED)
     blocking = sorted(blocking)
-    inputs = {n: _input_identity(meta.get(n), n) for n in blocking}  # issue 21: one failure per distinct input
     profile = profile or {}
+    quality = {k: profile.get(k) for k in ("V", "A", "worst", "margin")} | {
+        "Q": profile.get("Q") if profile.get("weights_applied") else None}
+    withheld = _withheld(profile, minimum, sealed)
+    if withheld:
+        quality = dict.fromkeys(quality)
     out = {"name": name, "sha256": sha256, "public": len(public), "public_native": bool(public) and not failed_public
            and not unmeasured_public, "public_docker": docker, "public_failed": failed_public,
-           "public_unmeasured": unmeasured_public, "blocking": selection.alias(blocking, set(sealed)),
-           "blocking_count": len(set(inputs.values())),
-           "blocking_regression": len({inputs[n] for n in blocking if (meta.get(n) and meta[n].kind == REGRESSION)}),
-           "Q": profile.get("Q") if profile.get("weights_applied") else None, "V": profile.get("V"),
-           "A": profile.get("A"), "worst": profile.get("worst"), "margin": profile.get("margin")}
+           "public_unmeasured": unmeasured_public, "public_results": {n: outcome[n] for n in public},
+           "blocking": selection.alias(blocking, sealed),
+           "blocking_count": sum(1 for s in state.values() if s == FAIL),
+           "blocking_regression": len({ident for ident, names in groups.items() if state[ident] == FAIL
+                                       and any(meta[n].kind == REGRESSION for n in names)}),
+           "unknown": len(unknown), "required_unmeasured": selection.alias(unknown, sealed),
+           "incomplete": selection.alias(sorted(n for n in meta if outcome[n] == UNMEASURED), sealed),
+           "outcomes": [{"case": n, "kind": meta[n].kind, "required": n in required,
+                         "input": _identity_text(_input_identity(meta[n], n)) if n in required else None,
+                         "outcome": outcome[n], "statuses": sorted({str(r.status) for r in by_case.get(n, [])})}
+                        for n in sorted(meta) if n not in sealed and meta[n].kind != PUBLIC],
+           "sealed_outcomes": {"cases": sum(1 for n in meta if n in sealed),
+                               "fail": sum(1 for n in meta if n in sealed and outcome[n] == FAIL),
+                               "unmeasured": sum(1 for n in meta if n in sealed and outcome[n] == UNMEASURED)},
+           **quality, "quality_withheld": withheld}
     out["tier"] = tier_of(out)
     out["unresolved"] = unresolved(out)
     return out
+
+
+def _withheld(profile: dict, minimum: dict | None, sealed: set[str]) -> str | None:
+    """Why the comparative quality claim of a profile is withheld (None: comparable): a scored case of the plan
+    without a complete measurement (matched attempts, every round), or fewer scored cases than `minimum`."""
+    from fora import selection
+
+    per_case = profile.get("per_case") or {}
+    if not per_case:
+        return None  # no scored case at all: nothing to compare, nothing claimed
+    missing = sorted(n for n, e in per_case.items() if "score" not in e or e.get("unmeasured"))
+    if missing:
+        return (f"incomplete scored evidence: no complete measurement of {selection.alias(missing, sealed)} after the "
+                "retries; the comparative quality claim is withheld (never a mean over fewer cases)")
+    counts = {g: sum(1 for e in per_case.values() if e.get("group") == g)
+              for g in (selection.ORDINARY, selection.ADVERSARIAL)}
+    need = {g: int((minimum or {}).get(g) or 0) for g in counts}
+    if any(counts[g] < need[g] for g in counts):
+        return (f"insufficient evidence: {counts[selection.ORDINARY]} ordinary and {counts[selection.ADVERSARIAL]} "
+                f"adversarial scored case(s), at least {need[selection.ORDINARY]} and {need[selection.ADVERSARIAL]} "
+                "required for a quality comparison")
+    return None
 
 
 def _input_identity(case: Case | None, name: str) -> tuple[str, str]:
@@ -90,31 +173,58 @@ def _input_identity(case: Case | None, name: str) -> tuple[str, str]:
     return ("input", found[0]) if found else ("name", name)
 
 
+def _identity_text(ident: tuple[str, str]) -> str | None:
+    """The canonical input hash a designation persists (None when the case was identified by its name only)."""
+    return ident[1] if ident[0] == "input" else None
+
+
 def tier_of(row: dict) -> str:
     """"fallback" when every public case passes natively and Docker did not fail them; else "last-resort"."""
     return FALLBACK if row.get("public_native") and row.get("public_docker") is not False else LAST_RESORT
 
 
+def _count(value) -> int:
+    return len(value) if isinstance(value, (list, tuple, set, dict)) else int(value or 0)
+
+
+def unknown_of(row: dict) -> int:
+    """Required inputs without a measured outcome: "unknown", else the length of "required_unmeasured" or (records
+    before plan task 5) "regression_unmeasured"."""
+    if isinstance(row.get("unknown"), int) and not isinstance(row.get("unknown"), bool):
+        return int(row["unknown"])
+    return _count(row.get("required_unmeasured") or row.get("regression_unmeasured"))
+
+
 def sort_key(row: dict) -> tuple:
-    """Larger is better: criterion 1 (public natively and in Docker), 2 (fewest blocking failures: first the distinct
-    failures on the cases measured for every ranked row ("matched_failures", rank_records; rows measured in one run
-    are matched by construction), then all distinct failures, then fewer regression cases without a recorded
-    outcome), 3 (Q, worst case, margin)."""
+    """Larger is better (module docstring, criteria 1-3; rank() adds the deterministic SHA-256 tie break).
+
+    Criterion 1: public natively and in Docker; then the public cases not shown to pass natively (failed or
+    unmeasured), fewest first, the complete row first at the same count. Criterion 2: the required cases not shown to
+    pass (distinct blocking failures plus required inputs without a measured outcome), fewest first, the complete row
+    first at the same count, then the distinct failures on the cases measured for every ranked row
+    ("matched_failures"; rank_records). A missing observation therefore never ranks above the failure it might have
+    been: a solver never benefits from dropping its worst observation. Criterion 3: Q, worst case, margin, only for a
+    row whose quality claim stands (complete, identical, sufficiently populated scored set; see "quality_withheld")."""
     native = bool(row.get("public_native"))
     docker = row.get("public_docker")
     public = 2 if native and docker is True else 1 if native and docker is None else 0
-    q = row.get("Q")
+    public_failed, public_unknown = _count(row.get("public_failed")), _count(row.get("public_unmeasured"))
     blocking = int(row.get("blocking_count") or 0)
+    unknown = unknown_of(row)
     matched = row.get("matched_failures")
-    return (public, -len(row.get("public_failed") or []), -(blocking if matched is None else int(matched)), -blocking,
-            -len(row.get("regression_unmeasured") or []),
-            float(q) if isinstance(q, (int, float)) else -1.0, float(row.get("worst") or 0.0),
-            float(row.get("margin") or 0.0))
+    q = row.get("Q")
+    compared = isinstance(q, (int, float)) and not isinstance(q, bool) and not row.get("quality_withheld")
+    return (public, -(public_failed + public_unknown), -public_unknown, -(blocking + unknown), -unknown,
+            -(blocking if matched is None else int(matched)),
+            1 if compared else 0, float(q) if compared else 0.0,
+            float(row.get("worst") or 0.0) if compared else 0.0, float(row.get("margin") or 0.0) if compared else 0.0)
 
 
 def rank(rows: list[dict]) -> list[dict]:
-    """Rows best first, each with its "tier", "unresolved" failures and "fallback_rank" (1 = chosen)."""
-    ordered = sorted(rows, key=sort_key, reverse=True)
+    """Rows best first (sort_key; equal keys by full SHA-256, then name: the deterministic final tie break), each with
+    its "tier", "unresolved" failures and "fallback_rank" (1 = chosen)."""
+    ordered = sorted(rows, key=lambda r: (str(r.get("sha256") or ""), str(r.get("name") or "")))
+    ordered = sorted(ordered, key=sort_key, reverse=True)  # stable: equal keys keep the SHA-256 order
     out = []
     for k, row in enumerate(ordered, 1):
         row = dict(row)
@@ -126,7 +236,7 @@ def rank(rows: list[dict]) -> list[dict]:
 
 
 def unresolved(row: dict) -> list[str]:
-    """The failures a fallback carries, for the registry and the manifest."""
+    """The failures and gaps a fallback carries, for the registry and the manifest."""
     out = []
     if row.get("public_failed"):
         out.append(f"fails public case(s) {row['public_failed']}")
@@ -135,9 +245,17 @@ def unresolved(row: dict) -> list[str]:
     if row.get("public_docker") is False:
         out.append("fails a public case in the official Docker image")
     elif row.get("public_docker") is None:
-        out.append("no Docker replay of its public cases")
+        out.append("no Docker replay of its public cases" + (f" ({row['docker_note']})" if row.get("docker_note")
+                                                               else ""))
     if row.get("blocking_count"):
         out.append(f"{row['blocking_count']} blocking feasibility failure(s): {row.get('blocking')}")
+    listed = set(row.get("regression_unmeasured") or [])
+    missing = [n for n in row.get("required_unmeasured") or [] if n not in listed]
+    if missing:  # plan task 5: disclosed, never counted as a failure, ranked as not shown to pass
+        out.append(f"{len(missing)} required case(s) without a measured outcome after the retries (not counted as "
+                   f"failures): {missing}")
+    if row.get("quality_withheld"):
+        out.append(f"quality not compared: {row['quality_withheld']}")
     if row.get("suspended"):  # disclosed, never counted as a failure (issue 21)
         out.append(f"suspended: {row['suspended']}")
     for item in row.get("defects") or []:
@@ -150,13 +268,32 @@ def unresolved(row: dict) -> list[str]:
     return out
 
 
+def evidence_signature(cases: list[Case], settings: dict) -> str:
+    """The identity of one measurement (plan task 5: a ranking is reused only on matched evidence): every case's
+    name, kind, time limit and canonical input, and the measurement `settings` (the policy's retries and repeats,
+    rounds, seeds, protocol). Rows of one ranking share it; rows measured differently never do."""
+    import hashlib
+    import json
+
+    from fora import suites
+
+    listed = []
+    for c in cases:
+        found = suites.hashes(c.path) if c.path else None
+        listed.append([c.name, c.kind, int(c.time_limit), found[0] if found else None])
+    return hashlib.sha256(json.dumps({"cases": listed, "settings": settings}, sort_keys=True,
+                                     default=str).encode()).hexdigest()
+
+
 def from_decision(decision: dict, cases: list[Case], *, direction: str, known_feasible: set[str] = frozenset(),
-                  sealed: set[str] = frozenset(), shas: dict[str, str] | None = None) -> list[dict]:
+                  sealed: set[str] = frozenset(), shas: dict[str, str] | None = None,
+                  signature: str | None = None) -> list[dict]:
     """The fallback ranking of a fora.selection.head_to_head decision's contenders (every one that ran, a suspended
-    incumbent included)."""
+    incumbent included). `signature`: the decision's evidence_signature, kept on every row (fora.coordinator chain
+    reuses the ranking only when every pool member carries the same one)."""
     runs, profiles = decision.get("runs") or {}, decision.get("profiles") or {}
     rows = [row_of(n, runs[n], cases, direction=direction, profile=profiles.get(n), known_feasible=known_feasible,
-                   sealed=sealed, sha256=(shas or {}).get(n)) for n in runs]
+                   sealed=sealed, sha256=(shas or {}).get(n)) | {"evidence_signature": signature} for n in runs]
     return rank(rows)
 
 
@@ -185,13 +322,16 @@ def distinct_failures(found: list[dict]) -> list[dict]:
                                           "cases": []})
         if f.get("case") and f["case"] not in group["cases"]:
             group["cases"].append(f["case"])
+        if f.get("source") and not group.get("source"):
+            group["source"] = f["source"]
     return sorted(groups.values(), key=lambda g: (str(g["name"]), str(g["canonical"]), str(g["checker"])))
 
 
 def _failure_text(failure: dict) -> str:
     other = [c for c in failure.get("cases") or [] if c != failure.get("name")]
-    return (f"failed restored regression case {failure.get('name')}"
-            + (f" (recorded as {', '.join(map(str, other))})" if other else ""))[:200]
+    lead = {"designation": "failed required case", "sealed": "failed"}.get(failure.get("source"),
+                                                                         "failed restored regression case")
+    return (f"{lead} {failure.get('name')}" + (f" (recorded as {', '.join(map(str, other))})" if other else ""))[:200]
 
 
 def _defect_text(defect) -> str:
@@ -235,16 +375,105 @@ def _regression_outcomes(folder, sha: str, rows: list[dict], found: list[dict]) 
     return seen
 
 
+def designation_record(row: dict, *, checker: str | None, extra: dict | None = None) -> dict:
+    """The per-case evidence a designation persists for its hash (plan task 5; fora.registry.set_fallback(evidence=)):
+    the actual native public results and Docker status, every non-public, non-sealed case's input, outcome and
+    statuses, the sealed cases as counts, the distinct blockers, the unknowns, the incomplete cases, the quality (or
+    why it was withheld) and the measurement's evidence_signature. `extra`: the caller's ranking context (the pool's
+    accounting, the ranking's size). record_row reads it back (designation_evidence)."""
+    import time
+
+    return {"version": EVIDENCE_VERSION, "sha256": row.get("sha256"), "checker": checker, "time": round(time.time(), 3),
+            "signature": row.get("evidence_signature"),
+            "public": dict(row.get("public_results") or {}),
+            "docker": {"status": row.get("public_docker"), "note": row.get("docker_note")},
+            "cases": [dict(c) for c in row.get("outcomes") or []],
+            "sealed": dict(row.get("sealed_outcomes") or {"cases": 0, "fail": 0, "unmeasured": 0}),
+            "blocking": list(row.get("blocking") or []), "blocking_count": int(row.get("blocking_count") or 0),
+            "unknown": unknown_of(row), "required_unmeasured": list(row.get("required_unmeasured") or []),
+            "incomplete": list(row.get("incomplete") or []),
+            "quality": {k: row.get(k) for k in ("Q", "V", "A", "worst", "margin")}
+            | {"withheld": row.get("quality_withheld")}} | (extra or {})
+
+
+def designation_evidence(settings, key: dict, sha: str) -> list[dict]:
+    """Every per-case evidence a designation of these bytes persisted under this key (designation_record), oldest
+    first: the record's "fallback" attachments and the active designation. Only evidence of these bytes judged by the
+    key's checker matches."""
+    from fora import registry
+
+    found: list[dict] = []
+    for path in sorted((registry.record_dir(settings, key, sha) / "attachments").glob("*-fallback.json")):
+        evidence = _json(path).get("evidence")
+        if isinstance(evidence, dict) and evidence not in found:
+            found.append(evidence)
+    current = registry.fallback(settings, key) or {}
+    if current.get("sha256") == sha and isinstance(current.get("evidence"), dict) and current["evidence"] not in found:
+        found.append(current["evidence"])
+    found = [e for e in found if e.get("sha256") in (None, sha) and e.get("checker") in (None, key.get("checker"))]
+    return sorted(found, key=lambda e: float(e.get("time") or 0.0))
+
+
+def _reconcile(settings, key: dict, rows: list[dict], found: list[dict], measured: set[str],
+               evidence: list[dict]) -> tuple[dict, list[dict]]:
+    """The inputs a record has (or lacks) an outcome on: every current regression row (its canonical input) and every
+    required input a designation's evidence measured, merged (a failure anywhere stays one); plus the failures that
+    evidence adds to the failure records (fora.registry.failures). Returns ({identity: {"name", "outcome", "row"}},
+    failures). The sealed cases of a designation's ranking become numbered inputs of that ranking (never named)."""
+    from fora import registry
+
+    home = registry.home(settings, key)
+    failed = {f.get("name") for f in found}
+    ident = {r["name"]: registry._row_identity(home, r) for r in rows if r.get("name")}
+    alias: dict[str, str] = {}
+    for row in rows:
+        for name in (row.get("name"), row.get("source"), *(row.get("aliases") or [])):
+            if name and row.get("name"):
+                alias.setdefault(str(name), row["name"])
+    by_input = {i: n for n, i in ident.items()}
+    inputs = {ident[n]: {"name": n, "row": True,
+                         "outcome": FAIL if n in failed else PASS if n in measured else UNMEASURED} for n in ident}
+    extra: list[dict] = []
+    for evidence in evidence:
+        checker = evidence.get("checker") or key.get("checker")
+        for case in evidence.get("cases") or []:
+            if not isinstance(case, dict) or not case.get("required") or not case.get("case"):
+                continue
+            name = by_input.get(case.get("input")) or alias.get(str(case["case"]))
+            identity = ident[name] if name else (case.get("input") or f"name:{case['case']}")
+            entry = inputs.setdefault(identity, {"name": name or str(case["case"]), "row": bool(name),
+                                                 "outcome": UNMEASURED})
+            entry["outcome"] = _merge(entry["outcome"], str(case.get("outcome") or UNMEASURED))
+            if case.get("outcome") == FAIL:
+                extra.append({"name": entry["name"], "case": case["case"], "canonical": identity, "checker": checker,
+                              "source": "row" if name else "designation"})
+        sealed = evidence.get("sealed") or {}
+        tag = evidence.get("signature") or evidence.get("time")
+        fails, gaps = int(sealed.get("fail") or 0), int(sealed.get("unmeasured") or 0)
+        for k in range(int(sealed.get("cases") or 0)):
+            outcome = FAIL if k < fails else UNMEASURED if k < fails + gaps else PASS
+            identity = f"sealed:{tag}:{k}"
+            inputs[identity] = {"name": "a sealed case", "row": False, "outcome": outcome}
+            if outcome == FAIL:
+                extra.append({"name": "a sealed case", "case": identity, "canonical": identity, "checker": checker,
+                              "source": "sealed"})
+    return inputs, extra
+
+
 def record_row(settings, key: dict, sha: str) -> dict:
     """A recorded hash's fallback evidence from what the registry kept (no run): its C5 record's public results and
-    Docker status, its distinct recorded failures, its recorded defects and attachments (suspension, post-release
-    checks, replays), the selection scores.
+    Docker status, else the public results and Docker status its designations persisted; its distinct recorded
+    failures; its recorded defects and attachments (suspension, post-release checks, replays); the per-case evidence
+    of every designation of these bytes (plan task 5: a reread reproduces the designation's public status, distinct
+    blockers and unknowns; an input stays unknown only where nothing measured it).
 
-    Issue 21: "blocking_count" is the number of DISTINCT confirmed failures of these bytes on the key's CURRENT
-    regression rows (one per checker version and canonical input, however often or under whatever name it was
-    recorded); "blocking" one line per failure, "failures" the identities. Tracked apart and never counted:
-    "suspended" (the suspension's reason, or None), "defects" (record.json defects), "regression_measured" /
-    "regression_unmeasured" (current regression rows with / without a recorded outcome for these bytes)."""
+    Issue 21: "blocking_count" is the number of DISTINCT confirmed failures of these bytes (one per checker version
+    and canonical input, however often or under whatever name it was recorded) on the key's CURRENT regression rows
+    and on the required inputs its designations measured; "blocking" one line per failure, "failures" the
+    identities. Tracked apart and never counted: "suspended" (the suspension's reason, or None), "defects"
+    (record.json defects), "regression_measured" / "regression_unmeasured" (current regression rows with / without a
+    recorded outcome for these bytes); "unknown" counts every input without one. Recorded selection scores come from
+    different comparisons: kept as "recorded_scores", never compared (Q withheld)."""
     from fora import registry
 
     entry = registry.record(settings, key, sha) or {}
@@ -253,24 +482,49 @@ def record_row(settings, key: dict, sha: str) -> dict:
     docker = (c5.get("docker") or {}).get("status") or _json(folder / "evidence" / "docker.json").get("status")
     public = c5.get("public") if isinstance(c5.get("public"), dict) else {}
     failed = sorted(n for n, v in public.items() if not isinstance(v, (int, float)) or isinstance(v, bool))
+    unmeasured_public = [] if public else ["(no recorded public run)"]
+    evidence = designation_evidence(settings, key, sha)
+    docker_status = True if docker == "pass" else False if docker in ("fail", "failed", "block") else None
+    docker_note = None
+    if not public and any(e.get("public") for e in evidence):  # the designations' own public runs
+        merged: dict[str, str] = {}
+        for e in evidence:
+            for name, outcome in (e.get("public") or {}).items():
+                merged[name] = _merge(merged.get(name, UNMEASURED), str(outcome))
+        public = merged
+        failed = sorted(n for n, v in merged.items() if v == FAIL)
+        unmeasured_public = sorted(n for n, v in merged.items() if v == UNMEASURED)
+    if docker_status is None and evidence:
+        statuses = [(e.get("docker") or {}).get("status") for e in evidence]
+        docker_status = False if False in statuses else True if True in statuses else None
+        docker_note = next((str((e.get("docker") or {}).get("note")) for e in reversed(evidence)
+                            if (e.get("docker") or {}).get("note")), None) if docker_status is None else None
     view = registry.view(settings, key)
     rows = registry.regression_rows(settings, key)
     found = registry.failures(settings, key, sha)
-    distinct = distinct_failures(found)
     measured = _regression_outcomes(folder, sha, rows, found)
+    inputs, extra = _reconcile(settings, key, rows, found, measured, evidence)
+    distinct = distinct_failures(found + extra)
     suspended = view["suspended"].get(sha) if sha in view["suspended"] else None
     scores = ((entry.get("info") or {}).get("scores") or {}).get("selection") or {}
-    row = {"name": sha[:12], "sha256": sha, "public": len(public), "public_native": bool(public) and not failed,
-           "public_docker": True if docker == "pass" else False if docker in ("fail", "failed", "block") else None,
-           "public_failed": failed, "public_unmeasured": [] if public else ["(no recorded public run)"],
+    regression = {v["name"]: v["outcome"] for v in inputs.values() if v["row"]}
+    row = {"name": sha[:12], "sha256": sha, "public": len(public),
+           "public_native": bool(public) and not failed and not unmeasured_public,
+           "public_docker": docker_status, "docker_note": docker_note,
+           "public_failed": failed, "public_unmeasured": unmeasured_public,
            "blocking": [_failure_text(f) for f in distinct], "blocking_count": len(distinct), "failures": distinct,
            "suspended": (str((suspended or {}).get("why") or "no reason recorded") if sha in view["suspended"]
                          else None),
            "defects": [_defect_text(d) for d in entry.get("defects") or []],
-           "regression_measured": sorted(r["name"] for r in rows if r.get("name") in measured),
-           "regression_unmeasured": sorted(r["name"] for r in rows if r.get("name") and r["name"] not in measured),
-           "Q": scores.get("Q") if isinstance(scores, dict) else None,
-           "worst": (scores or {}).get("worst"), "margin": (scores or {}).get("margin"),
+           "regression_measured": sorted(n for n, v in regression.items() if v != UNMEASURED),
+           "regression_unmeasured": sorted(n for n, v in regression.items() if v == UNMEASURED),
+           "inputs": inputs, "unknown": sum(1 for v in inputs.values() if v["outcome"] == UNMEASURED),
+           "required_unmeasured": sorted({v["name"] for v in inputs.values() if v["outcome"] == UNMEASURED}),
+           "designations": len(evidence),
+           "Q": None, "worst": None, "margin": None,
+           "recorded_scores": {k: scores.get(k) for k in ("Q", "worst", "margin")} if isinstance(scores, dict) else {},
+           "quality_withheld": "recorded scores come from different comparisons (different scored sets): not compared"
+           if isinstance(scores, dict) and scores.get("Q") is not None else None,
            "notes": ["ranked from recorded evidence only (no fresh run)"]}
     row["tier"] = tier_of(row)
     row["unresolved"] = unresolved(row)
@@ -278,18 +532,29 @@ def record_row(settings, key: dict, sha: str) -> dict:
 
 
 def matched(rows: list[dict], slug: str = "SLUG") -> list[dict]:
-    """Prefer a matched replay when records cover different tests (issue 21): when the rows' measured regression
-    sets differ, each row's "matched_failures" counts only its distinct failures on the cases measured for EVERY
-    row, and every row notes that a matched replay is preferred; otherwise "matched_failures" = "blocking_count"."""
-    sets = [frozenset(r.get("regression_measured") or []) for r in rows]
+    """Records compared on matched evidence (issue 21, plan task 5). The comparison set is every input ANY ranked
+    record has an outcome on (its "inputs": current regression rows, the inputs its designations measured): a record
+    without an outcome on one of them has it "unknown" (ranked as not shown to pass, never a failure), so a record
+    never ranks above another by having been measured on fewer cases. When the measured sets differ, each row's
+    "matched_failures" counts only its distinct failures on the inputs measured for EVERY row, and every row notes
+    that a matched replay is preferred; otherwise "matched_failures" = "blocking_count"."""
+    if not rows:
+        return []
+    names = {i: v["name"] for r in rows for i, v in (r.get("inputs") or {}).items()}
+    universe = set(names)
+    sets = [frozenset(i for i, v in (r.get("inputs") or {}).items() if v["outcome"] != UNMEASURED) for r in rows]
+    out = []
+    for row, mine in zip(rows, sets):
+        missing = sorted(universe - mine)
+        out.append(row | {"unknown": len(missing), "required_unmeasured": sorted({names[i] for i in missing})})
     if len(set(sets)) <= 1:
-        return [r | {"matched_failures": int(r.get("blocking_count") or 0)} for r in rows]
+        return [r | {"matched_failures": int(r.get("blocking_count") or 0)} for r in out]
     common = frozenset.intersection(*sets)
-    note = (f"the records cover different test sets ({len(common)} regression case(s) measured for every ranked "
-            f"solver; ranked first by the failures on those): a matched replay (`python -m fora.failures replay {slug} "
-            "--out DIR`, the coordinator's fallback ranking) is preferred")
-    return [r | {"matched_failures": sum(1 for f in r.get("failures") or [] if f.get("name") in common),
-                 "notes": [*(r.get("notes") or []), note]} for r in rows]
+    note = (f"the records cover different test sets ({len(common)} input(s) measured for every ranked solver; an "
+            "input another record measured counts as not shown to pass): a matched replay (`python -m fora.failures "
+            f"replay {slug} --out DIR`, the coordinator's fallback ranking) is preferred")
+    return [r | {"matched_failures": sum(1 for f in r.get("failures") or [] if f.get("canonical") in common),
+                 "notes": [*(r.get("notes") or []), note]} for r in out]
 
 
 def rank_records(settings, key: dict) -> list[dict]:
@@ -299,15 +564,17 @@ def rank_records(settings, key: dict) -> list[dict]:
     return rank(matched([record_row(settings, key, sha) for sha in registry.records(settings, key)], key["problem"]))
 
 
-def designate(settings, key: dict, row: dict, *, why: str, actor: str = "coordinator") -> dict:
-    """Make a ranked row the registry's fallback (its bytes must be recorded)."""
+def designate(settings, key: dict, row: dict, *, why: str, actor: str = "coordinator",
+              evidence: dict | None = None) -> dict:
+    """Make a ranked row the registry's fallback (its bytes must be recorded): its tier, unresolved failures, its
+    ranked row ("rank": RANK_FIELDS) and its per-case evidence (`evidence`, else designation_record(row))."""
     from fora import registry
 
     return registry.set_fallback(settings, key, row["sha256"], tier=row.get("tier") or tier_of(row), why=why,
                                  unresolved=list(row.get("unresolved") or unresolved(row)),
-                                 rank={k: row.get(k) for k in ("name", "fallback_rank", "public_native", "public_docker",
-                                                               "public_failed", "blocking_count", "matched_failures",
-                                                               "Q", "worst", "margin")},
+                                 rank={k: row.get(k) for k in RANK_FIELDS},
+                                 evidence=evidence if evidence is not None
+                                 else designation_record(row, checker=key.get("checker")),
                                  actor=actor)
 
 
@@ -440,8 +707,8 @@ def counts(settings, key: dict) -> dict:
     for row in rank_records(settings, key):
         sha = row["sha256"]
         out.append({k: row.get(k) for k in ("sha256", "name", "fallback_rank", "tier", "blocking_count",
-                                            "matched_failures", "blocking", "suspended", "defects",
-                                            "regression_measured", "regression_unmeasured")}
+                                            "matched_failures", "unknown", "blocking", "suspended", "defects",
+                                            "regression_measured", "regression_unmeasured", "designations")}
                    | {"old_recorded_blockers": _old_count(registry.record(settings, key, sha) or {},
                                                           registry.failures(settings, key, sha),
                                                           sha in view["suspended"])})

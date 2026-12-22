@@ -7,13 +7,18 @@
 06: a confirmed feasibility failure of the incumbent is processed even when the decision holds.
 16: every comparison reports per-group scores, the largest contributing case family, repeat variability and the
     result with that family removed.
+Plan task 5: the fallback ranking compares the pool on matched evidence (a missing measurement never wins by averaging
+    fewer cases; no solver benefits from dropping its worst observation; quality only on complete, sufficiently
+    populated scored sets; a deterministic tie break), and a suspended reference needs the same completeness.
 """
 
+import itertools
 import unittest
+from dataclasses import replace
 
-from fora import coordinator, selection
-from fora.types import (ADV_VALIDATION, CHECKER_ERROR, CRASH, HOST_SLEPT, OK, PUBLIC, REGRESSION, TINY, TRAIN,
-                        VALIDATION, Case, Report, RunResult)
+from fora import coordinator, fallback, selection
+from fora.types import (ADV_VALIDATION, CHECKER_ERROR, CRASH, HOST_SLEPT, INFEASIBLE, OK, PUBLIC, REGRESSION, TINY,
+                        TRAIN, VALIDATION, Case, Report, RunResult)
 from tests.test_select_flow import SelectFlowBase
 
 REF = 100.0  # every scored case's checker-verified witness objective (maximization)
@@ -394,6 +399,136 @@ class ComparisonJsonReport(SelectFlowBase):
         self.assertIn(name, report["groups"])
         self.assertIn("largest_family", entry)
         self.assertIn("without_largest_family", entry)
+
+
+# ------------------------------------------------------------- plan task 5: the fallback pool on matched evidence
+
+FALLBACK_CASES = [Case("public-1", "", 10, PUBLIC), witnessed("v1"), witnessed("v2"), witnessed("v3"),
+                  witnessed("a1", ADV_VALIDATION), witnessed("a2", ADV_VALIDATION),
+                  Case("regression-1", "", 10, REGRESSION, expected={"feasible": True})]
+
+
+def fallback_ranking(table: dict, *, cases=None, minimum: dict | None = None, shas: dict | None = None,
+                     sealed=frozenset(), runner: Scripted | None = None) -> list[dict]:
+    """The coordinator's fallback ranking (_Run.fallback_measure, fallback_ranking) on scripted runs: ONE common
+    measurement of every contender on the same cases, limits and retries (no repeats), a profile on the plan with the
+    minimum counts lifted, fora.fallback.row_of per contender, fora.fallback.rank over all of them."""
+    cases = cases or FALLBACK_CASES
+    policy = replace(selection.Policy(), min_ordinary=0, min_adversarial=0)
+    plan = selection.plan(cases, policy)
+    found = selection.measure(list(table), cases, [], runner or Scripted(table), rounds=0, retries=policy.retries,
+                              label="fallback")
+    known = selection.required_feasible(cases)
+    extra = {} if minimum is None else {"minimum": minimum}
+    rows = [fallback.row_of(n, found["observed"][n], cases, direction="maximize", known_feasible=known,
+                            sealed=set(sealed), sha256=(shas or {}).get(n, f"{n}-sha256"), **extra,
+                            profile=selection.profile(found["runs"][n], cases, plan, "maximize", policy,
+                                                      observed=found["observed"][n]))
+            for n in table]
+    return fallback.rank(rows)
+
+
+class FallbackMatchedEvidence(unittest.TestCase):
+    """Plan task 5: the fallback pool is compared on matched evidence. Before: profile() averaged each validation group
+    over the cases a contender happened to have measured, so ordinary ratios [missing, 1.3, 1.3] (V 1.3, Q 1.21)
+    outranked [0.5, 1.4, 1.4] (V 1.1, Q 1.07) with adversarial means of 1.0: the solver won by dropping its worst
+    observation. A missing measurement is now retried under the same conditions, disclosed, never a failure, and never
+    an advantage."""
+
+    def test_a_missing_ordinary_case_never_wins_by_averaging_two(self):
+        table = {"complete": {"v1": 50.0, "v2": 140.0, "v3": 140.0},
+                 "partial": {"v1": HOST_SLEPT, "v2": 130.0, "v3": 130.0}}
+        runner = Scripted(table)
+        ranked = fallback_ranking(table, runner=runner)
+        by = {r["name"]: r for r in ranked}
+        self.assertEqual([r["name"] for r in ranked], ["complete", "partial"])
+        self.assertEqual((by["complete"]["V"], by["complete"]["A"], by["complete"]["Q"]), (1.1, 1.0, 1.07))
+        self.assertIsNone(by["partial"]["Q"])  # the comparative quality claim is withheld, never a V over two cases
+        self.assertIn("v1", by["partial"]["quality_withheld"])
+        self.assertEqual(by["partial"]["incomplete"], ["v1"])
+        self.assertEqual(by["complete"]["incomplete"], [])
+        self.assertEqual((by["partial"]["blocking_count"], by["partial"]["unknown"]), (0, 1))  # no invented failure
+        self.assertTrue(any("v1" in u and "without a measured outcome" in u for u in by["partial"]["unresolved"]))
+        # retried under the same conditions: every contender reran the missing case, nothing else
+        self.assertEqual(sorted((n, cases) for n, cases, label in runner.calls if label == "fallback-retry-1"),
+                         [("complete", ("v1",)), ("partial", ("v1",))])
+        # sealed names never leave: the disclosure counts them
+        sealed = {"v1", "v2", "v3", "a1", "a2"}
+        ranked = fallback_ranking(table, sealed=sealed)
+        self.assertEqual([r["name"] for r in ranked], ["complete", "partial"])
+        self.assertEqual(ranked[1]["incomplete"], ["1 sealed case(s)"])
+        self.assertFalse(any(n in str(ranked[1]["unresolved"]) for n in sealed))
+
+    def test_a_missing_required_regression_never_wins(self):
+        table = {"complete": {"v1": 100.0, "v2": 100.0, "v3": 100.0},
+                 "partial": {"regression-1": HOST_SLEPT, "v1": 130.0, "v2": 130.0, "v3": 130.0}}
+        ranked = fallback_ranking(table)
+        self.assertEqual([r["name"] for r in ranked], ["complete", "partial"])
+        partial = ranked[1]
+        self.assertEqual((partial["blocking_count"], partial["unknown"]), (0, 1))
+        self.assertEqual(partial["required_unmeasured"], ["regression-1"])
+        self.assertEqual(partial["incomplete"], ["regression-1"])
+        self.assertEqual(partial["Q"], 1.21)  # its scored set is complete: shown, but matched feasibility ranks first
+        self.assertTrue(any("regression-1" in u for u in partial["unresolved"]))
+
+    def test_a_solver_never_benefits_from_dropping_its_worst_observation(self):
+        rival = {"v1": 100.0, "v2": 100.0, "v3": 100.0}
+
+        def place(ranked: list[dict]) -> int:
+            return [r["name"] for r in ranked].index("solver")
+
+        for case in ("public-1", "v1", "a1", "regression-1"):
+            for worst in (50.0, INFEASIBLE, CRASH):
+                kept = place(fallback_ranking({"rival": rival, "solver": {"v2": 130.0, "v3": 130.0, case: worst}}))
+                dropped = place(fallback_ranking({"rival": rival, "solver": {"v2": 130.0, "v3": 130.0,
+                                                                             case: HOST_SLEPT}}))
+                self.assertGreaterEqual(dropped, kept, f"{case}: {worst}")
+
+    def test_identical_evidence_breaks_ties_deterministically(self):
+        shas = {"a": "3" * 64, "b": "1" * 64, "c": "2" * 64}
+        orders = {tuple(r["name"] for r in fallback_ranking({n: {} for n in perm}, shas=shas))
+                  for perm in itertools.permutations("abc")}
+        self.assertEqual(orders, {("b", "c", "a")})  # by full SHA-256, whatever order the pool came in
+
+    def test_quality_is_compared_only_on_a_sufficiently_populated_scored_set(self):
+        cases = [Case("public-1", "", 10, PUBLIC), witnessed("v1"), witnessed("a1", ADV_VALIDATION)]
+        policy = selection.Policy()
+        ranked = fallback_ranking({"high": {"v1": 150.0}, "low": {"v1": 100.0}}, cases=cases,
+                                  minimum={"ordinary": policy.min_ordinary, "adversarial": policy.min_adversarial},
+                                  shas={"high": "2" * 64, "low": "1" * 64})
+        self.assertEqual([r["Q"] for r in ranked], [None, None])
+        self.assertTrue(all("insufficient evidence" in r["quality_withheld"] for r in ranked))
+        self.assertEqual([r["name"] for r in ranked], ["low", "high"])  # the deterministic tie break, no quality claim
+
+
+class SuspendedReferenceCompleteness(unittest.TestCase):
+    """Plan task 5: a non-competing suspended reference needs the same complete scored set as the contender it is
+    set against. Before: against_reference averaged the reference over the cases it measured, so a reference missing
+    its weakest ordinary case flagged a quality regression on unequal denominators."""
+
+    def test_a_partial_reference_reports_insufficient_evidence_and_warns_of_nothing(self):
+        decision = compare({"challenger": {}}, incumbent=None)
+        self.assertEqual(decision["outcome"], selection.FIRST)
+        policy = selection.Policy()
+
+        def reference(values: dict, sealed=frozenset()) -> dict:
+            found = selection.reference_profile("reference", CASES, Scripted({"reference": values}),
+                                                plan_=decision["plan"], direction="maximize", policy=policy)
+            return found | {"against": selection.against_reference(decision["profiles"]["challenger"],
+                                                                   found["profile"], policy, set(sealed))}
+
+        partial = reference({"v1": HOST_SLEPT, "v2": 130.0, "v3": 130.0})
+        self.assertTrue(partial["incomplete"])
+        against = partial["against"]
+        self.assertFalse(against[selection.QUALITY_REGRESSION])  # V 1.3 over two cases is no evidence
+        self.assertEqual(against["evidence"], "insufficient evidence")
+        self.assertEqual(against["missing"], {"contender": [], "reference": ["v1"]})
+        self.assertIsNone(against["gain"])
+        sealed = reference({"v1": HOST_SLEPT, "v2": 130.0, "v3": 130.0}, sealed={"v1", "v2", "v3"})["against"]
+        self.assertEqual(sealed["missing"]["reference"], ["1 sealed case(s)"])
+        complete = reference({"v1": 130.0, "v2": 130.0, "v3": 130.0})["against"]
+        self.assertEqual(complete["evidence"], "complete")
+        self.assertTrue(complete[selection.QUALITY_REGRESSION])  # a valid warning on identical, complete sets
 
 
 if __name__ == "__main__":

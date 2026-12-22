@@ -38,9 +38,9 @@ Order of a decision (head_to_head):
   6. No eligible incumbent: contenders passing every gate rank against the fixed references; the best goes to C5
      without claiming an improvement. None qualifies: FALLBACK (decision 3, never "unresolved"): every contender
      that ran (a suspended incumbent too) is ranked by the fallback criteria (fora.fallback: passes every public
-     case, then fewest blocking feasibility failures, then Q) and the best is the "winner" the caller designates as
-     the problem's fallback (never eligible, flagged). UNRESOLVED remains only for "no contender ran at all": the
-     caller then runs the rest of the guaranteed chain (the coordinator's rescue).
+     case, then fewest required cases not shown to pass, then Q on matched scored sets; plan task 5) and the best is
+     the "winner" the caller designates as the problem's fallback (never eligible, flagged). UNRESOLVED remains only
+     for "no contender ran at all": the caller then runs the rest of the guaranteed chain (the coordinator's rescue).
 
 The pilot numbers (weights, thresholds, minimum counts, repeats) come from fora.toml [selection], are fixed per
 experiment and are recorded in every decision (Policy.record()).
@@ -663,20 +663,58 @@ def reference_profile(name: str, cases: list[Case], run: Callable, *, plan_: dic
             "incomplete": found["incomplete"], "retried": found["retried"]}
 
 
+INSUFFICIENT = "insufficient evidence"  # a quality comparison on scored sets that differ or are incomplete
+
+
+def scored_gaps(prof: dict) -> list[str]:
+    """The scored cases of a profile without a complete measurement: no measured matched attempt, or a round of the
+    repeat schedule left unmeasured after the retries."""
+    return sorted(n for n, e in (prof.get("per_case") or {}).items() if "score" not in e or e.get("unmeasured"))
+
+
+def matched_sets(mine: dict, theirs: dict) -> dict:
+    """Whether two profiles can be compared on quality (plan task 5): the identical scored set (the same cases, hence
+    the same references; the decision's plan already holds below its minimum counts) and each case measured
+    completely by both under the same repeat schedule (the same number of measured runs). Returns {"complete": bool,
+    "missing": {"contender": [...], "reference": [...]}, "why": str}."""
+    a, b = mine.get("per_case") or {}, theirs.get("per_case") or {}
+    missing = {"contender": sorted(set(scored_gaps(mine)) | (set(b) - set(a))),
+               "reference": sorted(set(scored_gaps(theirs)) | (set(a) - set(b)))}
+    schedule = sorted(n for n in set(a) & set(b) if n not in missing["contender"] and n not in missing["reference"]
+                      and a[n].get("runs") != b[n].get("runs"))
+    why = "; ".join([*(f"no complete measurement of {len(v)} scored case(s) by the {k}"
+                       for k, v in missing.items() if v),
+                     *([f"different repeat schedules on {len(schedule)} case(s)"] if schedule else [])])
+    return {"complete": not why, "missing": missing, "why": why}
+
+
 def against_reference(challenger: dict, reference: dict, policy: Policy, sealed: set[str] = frozenset()) -> dict:
     """A contender's scores against a NON-COMPETING reference measured on the same scored cases (fora.paired: the
     pinned incumbent suspended during the run, which can never win, be released or gate anyone). The gain, noise and
     required margins are judge()'s, computed exactly as for an eligible incumbent, but nothing here ranks, gates or
     accepts: the result is evidence only. Returns {"V", "Q", "A", "reference_V", "reference_Q", "reference_A", "gain",
-    "required", "noise", QUALITY_REGRESSION}: the flag is True when the contender is worse on ORDINARY validation by
-    more than the margin a promotion would have to clear (ordinary gain < -required, i.e. the reference's V exceeds
-    the contender's by more than max(min_gain, ordinary noise))."""
+    "required", "noise", QUALITY_REGRESSION, "evidence", "missing"}: the flag is True when the contender is worse on
+    ORDINARY validation by more than the margin a promotion would have to clear (ordinary gain < -required, i.e. the
+    reference's V exceeds the contender's by more than max(min_gain, ordinary noise)).
+
+    Plan task 5: the reference needs the same completeness as a contender. When the two scored sets differ, or a case
+    lacks a complete measurement on either side after the retries (or the repeat schedules differ), nothing is
+    compared: "evidence" is INSUFFICIENT, "missing" names the cases each side lacks (sealed names as a count), the
+    gains are None and no quality warning is raised (never one built on unequal denominators). Else "evidence" is
+    "complete"."""
+    check = matched_sets(challenger, reference)
+    missing = {k: alias(v, set(sealed)) for k, v in check["missing"].items()}
+    if not check["complete"]:
+        return {"V": challenger.get("V"), "Q": challenger.get("Q"), "A": challenger.get("A"), "reference_V": None,
+                "reference_Q": None, "reference_A": None, "gain": None, "required": None, "noise": None,
+                QUALITY_REGRESSION: False, "evidence": INSUFFICIENT, "missing": missing, "why": check["why"]}
     verdict = judge(dict(challenger, blockers=[]), reference, policy, sealed)
     gain, required = verdict["gain"], verdict["required"]
     worse = gain["V"] is not None and -gain["V"] > required["V"]
     return {"V": challenger.get("V"), "Q": challenger.get("Q"), "A": challenger.get("A"),
             "reference_V": reference.get("V"), "reference_Q": reference.get("Q"), "reference_A": reference.get("A"),
-            "gain": gain, "required": required, "noise": verdict["noise"], QUALITY_REGRESSION: bool(worse)}
+            "gain": gain, "required": required, "noise": verdict["noise"], QUALITY_REGRESSION: bool(worse),
+            "evidence": "complete", "missing": missing}
 
 
 def order(rows: list[dict], policy: Policy) -> list[dict]:
@@ -982,8 +1020,14 @@ def head_to_head(names: list[str], cases: list[Case], run: Callable, *, incumben
     if decision["outcome"] == UNRESOLVED and runs:  # decision 3: never unresolved while a contender ran
         from fora import fallback
 
+        # plan task 5: the rows carry the identity of this one measurement (cases, limits, policy, rounds, seeds), so a
+        # caller reuses them only for a pool that holds exactly these contenders (fora.coordinator chain)
+        signature = fallback.evidence_signature(cases, {"policy": policy.record(), "rounds": rounds,
+                                                        "seeded": sorted(n for n, s in (seeded or {}).items() if s),
+                                                        "label": label})
         ranked = [r for r in fallback.from_decision({"runs": observed, "profiles": profiles}, cases,
-                                                    direction=direction, known_feasible=required, sealed=set(sealed))]
+                                                    direction=direction, known_feasible=required, sealed=set(sealed),
+                                                    signature=signature)]
         best = ranked[0]
         decision = decision | {"outcome": FALLBACK, "winner": best["name"], "fallback": ranked,
                                "why": f"{decision['why']}; FALLBACK: {best['name']} ({best['tier']}: "
