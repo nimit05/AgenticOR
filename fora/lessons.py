@@ -22,6 +22,13 @@ problem and registry key (`<runs>/<slug>/*/failure-history.json` and the tracks'
 A track of a paired run never reads its sibling tracks of the same paired run (the experiment's tracks stay
 independent while they run); it reads earlier runs only.
 
+Disclosed registry diagnostics (plan task 2): hashes that never had a fora failure history of their own (archived and
+legacy solvers, the earlier pipeline's submissions) still left disclosed evidence in the shared registry: their
+failed_by records on its regression suite (case, failure class, the checker's first line or the recorded why). The
+coordinator turns them into entries (how "registry record") kept in the file's "registry" list (set_registry: replaced
+as a whole at every phase start, so a restart refreshes them and never duplicates one); a paired track never takes the
+records its open sibling track wrote.
+
 Who reads it: section(run_dir, consumer) renders a bounded summary (CHARS characters at most) for A2's build, repair,
 construction and feasibility-repair prompts and for A1's formulation revisions; the coordinator's feasibility trigger
 (P1-a) counts the distinct solver hashes that failed each blocking case (defeats()).
@@ -78,14 +85,31 @@ def load(run_dir: Path | str) -> dict:
     data.setdefault("version", VERSION)
     data.setdefault("entries", [])
     data.setdefault("earlier", [])
+    data.setdefault("registry", [])
     return data
 
 
 def entries(run_dir: Path | str, *, earlier: bool = True) -> list[dict]:
-    """This run's entries (oldest first), preceded by the earlier runs' when `earlier`."""
+    """This run's entries (oldest first), preceded by the registry's disclosed diagnostics and the earlier runs'
+    entries when `earlier`."""
     data = load(run_dir)
     own = [e for e in data["entries"] if isinstance(e, dict)]
-    return ([e for e in data["earlier"] if isinstance(e, dict)] + own) if earlier else own
+    before = [e for e in [*data["registry"], *data["earlier"]] if isinstance(e, dict)]
+    return (before + own) if earlier else own
+
+
+def set_registry(run_dir: Path | str, items: list[dict]) -> int:
+    """Replace the file's "registry" list (the disclosed registry diagnostics, module docstring); idempotent. Returns
+    the number kept. Never raises."""
+    try:
+        data = load(run_dir)
+        rows = [dict(e) for e in items if isinstance(e, dict)][-MAX_EARLIER:]
+        if data.get("registry") != rows:
+            data["registry"] = rows
+            _write(path_of(run_dir), data)
+        return len(rows)
+    except Exception:  # noqa: BLE001
+        return 0
 
 
 def record(run_dir: Path | str, entry: dict) -> None:
@@ -217,7 +241,8 @@ def summary(items: list[dict], *, consumer: str = "a2", chars: int = CHARS, run:
                          + (f"; checker: \"{_clip(row['message'], 160)}\"" if row.get("message") else ""))
     lines.append("Attempts, newest first:")
     for entry in list(reversed(failing))[:ATTEMPTS_SHOWN]:
-        where = "" if run is None or entry.get("run") == run else f" [earlier run {entry.get('run')}]"
+        where = "" if run is None or entry.get("run") == run else (
+            " [registry record]" if entry.get("how") == "registry record" else f" [earlier run {entry.get('run')}]")
         made = entry.get("how") or "candidate"
         parent = f" of {entry['parent']}" if entry.get("parent") and made in ("repair", "feasibility repair", "revision") else ""
         failed = ", ".join(f"{f.get('case')} [{f.get('class')}]" for f in (entry.get("failures") or [])[:5])
@@ -229,6 +254,10 @@ def summary(items: list[dict], *, consumer: str = "a2", chars: int = CHARS, run:
                 + (f" and {more} more" if more > 0 else ""))
         if entry.get("tried"):
             text += f"; tried: {_clip(entry['tried'], 220)}"
+        elif entry.get("how") == "registry record":  # no notes of its own: its recorded checker line
+            said = next((f.get("message") for f in entry.get("failures") or [] if f.get("message")), "")
+            if said:
+                text += f"; checker: \"{_clip(said, 160)}\""
         diagnosis = [d for d in entry.get("diagnosis") or [] if d][:1]
         if diagnosis:
             text += f"; diagnosis: {_clip(diagnosis[0], 220)}"
@@ -254,7 +283,7 @@ def section(run_dir: Path | str, consumer: str = "a2", *, chars: int = CHARS) ->
         return ""
     try:
         data = load(run_dir)
-        items = [e for e in [*data["earlier"], *data["entries"]] if isinstance(e, dict)]
+        items = [e for e in [*data["registry"], *data["earlier"], *data["entries"]] if isinstance(e, dict)]
         own_run = next((e.get("run") for e in reversed(data["entries"]) if isinstance(e, dict) and e.get("run")), None)
         body = summary(items, consumer=consumer, chars=chars - 80, run=own_run)
     except Exception:  # noqa: BLE001

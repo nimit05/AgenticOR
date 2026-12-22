@@ -13,8 +13,9 @@ import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from unittest import mock
 
-from fora import coordinator, lessons, llm
+from fora import coordinator, lessons, llm, registry
 from fora.agents import a1_formulation as a1
 from fora.agents import a2_programmer as a2
 from fora.types import INFEASIBLE, OK, REGRESSION, REVISE, Case, Finding, Review
@@ -151,6 +152,46 @@ class CoordinatorHistoryTest(unittest.TestCase):
         self.assertTrue(earlier)
         self.assertEqual({e["run"] for e in earlier}, {"toyknap/r1"})
         self.assertTrue(any(e["event"] == "earlier runs" for e in run.st["history"]))
+
+
+class RegistryDiagnosticsTest(unittest.TestCase):
+    """Plan task 2, bullet 4: the surviving DISCLOSED diagnostics of hashes that never had a failure history of their
+    own (archived and legacy solvers, earlier pipelines): the registry's failed_by records on its regression suite
+    join the history; a paired track never reads what its open sibling track recorded; restarts never duplicate."""
+
+    def test_legacy_failures_join_the_history_the_sibling_stays_unread_and_restarts_add_no_duplicate(self):
+        h = Harness(self, overrides={"data": {"gate": 0}, "repair": {"feasibility": False}})
+        settings = h.ctx.settings
+        key = registry.key_of(h.problem, settings)
+        case = Case("reg-hard", h.variant("reg-hard"), 5, REGRESSION, expected=h.witnessed("reg-hard"))
+        legacy, sibling, older = "e" * 64, "f" * 64, "9" * 64
+        note = {"status": "infeasible", "checker": {"outcome": "infeasible",
+                                                    "first_line": "Infeasible: request 7 delivered before its pickup"}}
+        registry.add_regressions(settings, key, [case.to_dict() | {"failure": note}], failed_by=legacy,
+                                 why="native replay with the published checker", actor="replay")
+        registry.add_regressions(settings, key, [case], failed_by=older, why="restored: Infeasible: leg 4 uncovered",
+                                 actor="coordinator toyknap/P0/gpt-author")  # an earlier paired run: readable
+        registry.add_regressions(settings, key, [case], failed_by=sibling, why="sibling's own repair check",
+                                 actor="coordinator toyknap/P1/gpt-author")  # this paired run's other track
+        folder = h.tmp / "runs" / "toyknap" / "P1" / "opus-author"
+        ctx = make_ctx(None, tmp=folder, overrides={"repair": {"feasibility": False}})
+        ctx.settings.root = h.tmp
+        with mock.patch.object(coordinator._Run, "paired_mode", new_callable=mock.PropertyMock, return_value=True):
+            run = coordinator._Run(h.problem, ctx)
+            run.history_start()
+            rows = [e for e in lessons.entries(folder) if e.get("how") == "registry record"]
+            self.assertEqual({e["sha256"] for e in rows}, {legacy, older})  # never the open sibling's records
+            mine = next(e for e in rows if e["sha256"] == legacy)
+            failure = mine["failures"][0]
+            self.assertEqual((failure["class"], failure["blocking"]), ("infeasible", True))
+            self.assertEqual(failure["input"], run._input(case.path)[0])  # the same identity the trigger counts
+            text = lessons.section(folder, "a2")
+            self.assertIn("request 7 delivered before its pickup", text)
+            self.assertIn("failed by 2 distinct solver(s)", text)
+            self.assertNotIn("sibling's own repair check", json.dumps(lessons.load(folder)))
+            again = coordinator._Run(h.problem, ctx)  # a restart (a new process per phase) refreshes, never duplicates
+            again.history_start()
+            self.assertEqual(len([e for e in lessons.entries(folder) if e.get("how") == "registry record"]), 2)
 
 
 if __name__ == "__main__":

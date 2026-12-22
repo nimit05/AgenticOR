@@ -293,16 +293,19 @@ def repair(problem: Problem, formulation: Formulation, candidate: Candidate, rev
 
 def repair_feasibility(problem: Problem, formulation: Formulation, candidate: Candidate, ctx: Context,
                        report: Report | None = None, *, failing: list[Case] | tuple = (), gate: list[Case] | tuple = (),
-                       seed: str = "") -> Candidate:
+                       seed: str = "", attempts: list[dict] | tuple = (), attribution: dict | None = None) -> Candidate:
     """The feasibility-repair line (reviewer item P1-a; role a2:feasibility, charged to a2): make the strongest
     available solver answer the known-feasible cases it fails (`failing`: blocking regression cases first, each shown
     with its size, structure, outcome and the checker's message) without breaking what passes; the prompt carries the
     failure history of earlier attempts (fora.lessons). No review is needed to ask: the failures are deterministic
-    evidence. Returns a new runnable candidate (parent = candidate.id, origin "A2"), checked on `gate` like build()."""
+    evidence. Plan task 4: `attempts`, the line's earlier repairs (what each fixed, broke or left unmeasured, and
+    why it was or was not kept), and `attribution`, the ablation's verdict on the failing component, go into the
+    prompt too. Returns a new runnable candidate (parent = candidate.id, origin "A2"), checked on `gate` like build()."""
     method = _method_of(formulation, candidate)
     messages = prompts.feasibility_messages(problem, formulation, method, candidate, report, list(failing),
                                             public_stats(problem), dossier.section(ctx.run_dir, "a2", method=method),
-                                            gate=gate, history=lessons.section(ctx.run_dir, "a2"), seed=seed)
+                                            gate=gate, history=lessons.section(ctx.run_dir, "a2"), seed=seed,
+                                            attempts=list(attempts), attribution=attribution)
     return _develop(problem, formulation, method, ctx, messages, role="a2:feasibility", origin="A2",
                     parent=candidate.id, strengthening=candidate.strengthening, previous=candidate.solver,
                     needs_mip=method.uses_mip, gate=list(gate))

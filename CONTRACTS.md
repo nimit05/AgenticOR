@@ -245,22 +245,39 @@ the solver sees it. Solvers keep calling `separate(instance, point, r)` unchange
   and becomes baseline and incumbent only after C2 and C5. Attempts are recorded in `state.json` `repairs`.
 - **Feasibility-repair line** (reviewer item P1-a; `_Run.feasibility_trigger`, `feasibility_seed`, `feasibility_line`,
   `a2.repair_feasibility`, `[repair] feasibility`, `defeated_by`, `attempts`, `lines`). Trigger rule: the problem has no
-  eligible incumbent in the registry (a paired track with a pinned incumbent: never) and one known-feasible blocking
+  eligible incumbent in the registry (a paired track whose pinned incumbent is CURRENTLY eligible: never; plan task 2:
+  a pin suspended since launch no longer suppresses it, `_Run.pin_eligible`) and one known-feasible blocking
   regression case of the kit was failed by at least `defeated_by` (2) DISTINCT solver hashes, counted per input
   (SHA-256 of its bytes): the registry rows' `failed_by`, the active fallback designation's unresolved blocking
   failures and the failure history (this and earlier runs). Where: before the first build of the baseline phase (the
   line is the primary path instead of fresh method cycling), inside `develop` when the same failure repeats on
   blocking cases (instead of the fresh rebuild and the method switch: the method is left for the line) and after each
-  method. Seed: the strongest available implementation, the registry's fallback designation (its editable
-  `parent/candidate.json`, else the body recovered from its bytes; inside a track only when its recorded authorship is
-  known and of the track's author family) and this run's newest runnable candidates (at most `[fallback] contenders`),
-  measured on the line's cases (every public case, the tiny cases, every known-feasible regression case and the gate;
-  never a sealed case) and ranked by `fallback.sort_key` (public, then blocking failures, then Q), then fewer failures;
-  a seed an earlier line started from or ended with is not used again. The line: up to `attempts` A2 feasibility
-  repairs (role `a2:feasibility`: the failing cases with size, structure, outcome and the checker's message, the test
-  results, the failure history; "the only goal") of the line's best so far; a repair replaces the best only when it
-  breaks no public or tiny case and fails fewer blocking (then fewer) cases; no A5 call until the best passes every line
-  case, then `develop(start=best)` runs the normal C2 (A5's review, stress cases), freeze and release. Recorded in
+  method. Seed (plan task 2): the strongest COMPATIBLE implementation, this run's newest runnable candidates (at most
+  `[fallback] contenders`) and the registry's parents (`_Run.seed_records`: the fallback designation, the eligible
+  records, then failed and suspended versions and archives by fewer recorded failures; at most `[repair] seed_records`
+  (4)), each recoverable (`_Run.registry_parent`: its `parent/candidate.json` only when it reproduces the recorded bytes
+  with one of engine.LOADERS, else `fora.wrappers.recognize`) and allowed (inside a track only when its recorded
+  authorship is known and of the track's author family, `seed_permission`; never a record of the open sibling track),
+  measured as its EXACT recorded bytes (`_Run.exact`, state.json `exact_bytes`) on the line's cases (every public case,
+  the tiny cases, every known-feasible regression case and the gate; never a sealed case) and ranked by
+  `fallback.sort_key` (public, then blocking failures, then Q), then fewer failures; deduplicated by bytes and editable
+  source; a seed an earlier line started from or ended with is not used again. Every exclusion is kept with its reason
+  (`seed.excluded`; with no seed, state.json `feasibility_seed_searches` and the event, and method development goes
+  on). A suspended seed stays suspended; a repair is a NEW candidate. The line (plan task 4): up to `attempts` A2
+  feasibility repairs (role `a2:feasibility`: the failing cases with size, structure, the run's termination, elapsed
+  time, memory, output bytes, time to the first validated answer and the checker's message, the constraint requirement
+  ids, the line's earlier repairs, the ablation's attribution (`line_attribution`: A4 module, evolved code,
+  construction, or formulation and validation), the failure history; "the only goal") of the line's best so far. Each
+  attempt is measured per input (`line_outcomes`: pass, fail, unknown); unknown rows (a missing row, a checker error, a
+  host interruption) are measured again up to `[repair] retries` (2) times first (`line_measure`); a repair replaces
+  the best only when no line case is still unknown (else it is "unresolved", routed to the evaluator: event `evaluator`,
+  the line's `infrastructure`; the last measured parent stays), it breaks no public or tiny case that passed, and it
+  has fewer public/tiny failures, then fewer DISTINCT confirmed blockers (per input content), then fewer remaining
+  failures (`line_compare`, `line_rank`). Every attempt keeps its per-input outcomes, what it fixed and broke, its
+  failure details and why it was (not) kept; the attempt that fixed most without being kept is `partial`. An answer
+  with empty decisions on a known-feasible case whose witness decides something is a failure whatever a checker says
+  (`feasibility.classify`, a silent empty sentinel). No A5 call until the best passes every line case, then
+  `develop(start=best)` runs the normal C2 (A5's review, stress cases), freeze and release. Recorded in
   state.json `feasibility_lines` (trigger, seed and its ranking, attempts, outcome `frozen`, `not verified at C2` or
   `unresolved`) and the failure history (`line<n>-seed`, `line<n>-<k>`). An unresolved line leaves method development
   to continue (with the history). At most `lines` (2) per run.
@@ -273,7 +290,10 @@ the solver sees it. Solvers keep calling `separate(instance, point, r)` unchange
   with what was tried (A2's notes, the review's hypotheses). Only shareable names are recorded (never a sealed stress,
   validation or final case). At its first phase a run copies the entries of the newest `[repair] history_runs` earlier
   runs of the same problem and key into the file's `earlier` list (a paired run's track never reads its sibling
-  tracks). `lessons.section(run, "a2"|"a1")` renders a bounded summary (`lessons.CHARS`): the blocking cases that keep
+  tracks), and at every phase start the registry's disclosed `failed_by` diagnostics of hashes without a history
+  of their own (archived and legacy solvers) into its `registry` list (`_Run.registry_history`, plan task 2;
+  never what the open sibling track recorded).
+  `lessons.section(run, "a2"|"a1")` renders a bounded summary (`lessons.CHARS`): the blocking cases that keep
   failing (distinct solvers, methods, classes, the checker's message), then the newest attempts; it is part of every
   A2 build, repair, construction, migration and feasibility-repair prompt and of A1's revision prompt. A5 never gets it.
 - **Evidence reuse** (reviewer item P2; `fora/evidence.py`, `[repair] reuse_evidence`, `reuse_reviews`): a case
