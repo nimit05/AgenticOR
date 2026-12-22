@@ -160,6 +160,10 @@ starter/.venv/bin/python -m fora.registry replay cordeau2006 c82b73ba455c --susp
 starter/.venv/bin/python -m fora.registry import-package <archive> --label "submission 2"  # archived solvers: awaiting qualification
 starter/.venv/bin/python -m fora.registry import-ledger ../AgenticOR-five-x/state/releases --runs ../AgenticOR-five-x/runs --awaiting
 starter/.venv/bin/python -m fora.registry inventory                                  # every archived hash and its disposition
+starter/.venv/bin/python -m fora.registry requalify-loader --dry-run                # reviewer P0: solvers whose answer was over
+                                                                                     # 16 MiB under the spaced loader, recomposed
+                                                                                     # compactly as NEW candidates awaiting
+                                                                                     # qualification (paired runs do it at the pin)
 starter/.venv/bin/python -m fora.failures replay cordeau2006 --out /tmp/diag          # replay suspended bytes natively: failure
                                                                                      # details under --out only (read-only)
 starter/.venv/bin/python -m fora.fallback counts cordeau2006                         # distinct confirmed failures per record

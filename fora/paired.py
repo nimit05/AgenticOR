@@ -19,10 +19,14 @@ one winner (fora.coordinator._Run.release).
    list), the problem's ONE declared budget (budget.json), and the registry's eligible incumbent (pin.json): its exact
    bytes copied read-only to pinned/solve.py with their SHA-256 and the registry token; its recovery (the recorded
    candidate, reviewed formulation, optional A4 module and the loader version whose assembly reproduces the pinned
-   bytes: releases made before commit 78ce7e5 carry the "legacy-1" loader). A release without editable source is a
+   bytes: releases made before commit 78ce7e5 carry the "legacy-1" loader, later ones before the compact
+   serialization "legacy-2"). A release without editable source is a
    replay control only after qualification (fora.release.recheck: its bytes on the public cases and the registry's
    regression suite); A2 may migrate it into a NEW candidate inside each track. No eligible incumbent: both tracks
-   develop their fresh solver only.
+   develop their fresh solver only. Before the pin, every recorded solver whose failure was an answer over the 16 MiB
+   limit under a spaced loader is recomposed with the current compact loader as a NEW candidate awaiting
+   qualification (fora.registry.requalify_at_pin; pin.json "requalified"), which the rotation then offers to the
+   common comparison like any archived candidate.
 2. Budget (declare_budget): the problem's wall clock `compute_minutes` covers both tracks (in parallel) and both
    starting points; before any search, the time of the common comparison (every possible contender: two nominees per
    track, the control and every distinct eligible historical version of the registry, on the scored suites and gates
@@ -133,11 +137,18 @@ def pin_incumbent(settings, problem, run_dir: Path, *, python: str, log=print, q
     folder = run_dir / PINNED
     folder.mkdir(parents=True, exist_ok=True)
     key = registry.key_of(problem, settings)
+    # reviewer P0: a solver whose recorded failure is an answer over the size limit under an earlier (spaced) loader is
+    # recomposed with the current compact loader as a NEW candidate awaiting qualification, before the budget reads
+    # the rotation; never eligible here, the original never un-suspended (fora.registry.requalify_loader)
+    requalified = registry.requalify_at_pin(settings, key, actor=f"paired {problem.slug}/{run_dir.name}", log=log)
     view = registry.view(settings, key)
     experiment = config.paired_experiment(settings.paired)
     pin = {"time": _now(), "problem": problem.slug, "experiment": experiment, "key": key, "key_id": view["key_id"],
            "registry": str(registry.location(settings)), "token": view["token"], "sha256": view["incumbent"],
            "editable": False, "loader": None, "qualified": None}
+    if requalified:
+        pin["requalified"] = [{k: r.get(k) for k in ("sha256", "outcome", "new_sha256", "loader_from", "why")}
+                              for r in requalified]
     sha = view["incumbent"]
     if sha is None:
         pin["why"] = "no eligible incumbent in the registry: a first run (both tracks develop their fresh solver)"

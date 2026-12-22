@@ -77,9 +77,13 @@ its bytes against the CURRENT regression suite (and bumps the generation: the co
 comparison must restart). contenders() is the one listing a comparison uses for historical versions: every eligible
 non-incumbent hash and every qualified candidate, each exactly once. Only a comparison win and C5 then publish one.
 Historical portal scores are never recorded where a ranker reads (provenance.json is retrospective only).
+A solver whose recorded failure is an answer over the 16 MiB limit under an earlier, spaced loader enters the same way
+as NEW bytes (requalify_loader, reviewer P0): its editable source recomposed with the current compact loader, a new
+SHA-256 awaiting qualification with its provenance; the original record and its suspension never change.
 
 API other modules rely on (stable): view, eligible, contenders, regression_cases, regression_suite (cases + the
-rows whose files are missing), failures, suspend, add_regressions, qualify, awaiting, publish, rollback.
+rows whose files are missing), failures, suspend, add_regressions, qualify, awaiting, publish, rollback,
+requalify_at_pin (fora.paired), failure_evidence.
 
 CLI (starter/.venv/bin/python -m fora.registry ...):
     where                                         the registry folder
@@ -91,6 +95,12 @@ CLI (starter/.venv/bin/python -m fora.registry ...):
                                                   populated regression index written before the seal existed
                                                   (refused when a row's input or witness is gone or the history
                                                   records a case the index lacks); --dry-run only reports
+    requalify-loader [SLUG ...] [--dry-run]       reviewer P0: every recorded solver of the current key whose failure
+                                                  evidence is an answer over the 16 MiB limit under a spaced loader,
+                                                  recomposed with the current compact loader as a NEW candidate
+                                                  awaiting qualification (never eligible; the original stays as it is,
+                                                  a suspended one suspended); --dry-run lists what would be recorded
+                                                  and writes nothing (paired runs do the same at pin time)
     import-ledger SRC [--runs DIR] [--data DIR] [--worktree NAME] [--awaiting]
                                                   import a per-worktree state/releases folder (migration): restores
                                                   the inputs of recorded failures as regression cases (verified by
@@ -1376,6 +1386,269 @@ def qualify(settings, key: dict, sha: str, *, recheck: dict, why: str, actor: st
     return view(settings, key)
 
 
+# ------------------------------------------------------------------------------------------ loader requalification
+#
+# Reviewer P0 (compact serialization). Until fora.engine.LOADER wrote compact JSON (LOADER_VERSION "compact-1"),
+# every composed solver wrote its answer with the default separators ", " and ": " (loaders "legacy-1", "legacy-2"),
+# so an answer that fits the 16 MiB limit compactly could exceed it: StockSim 14e906614129 wrote 20,709,117 bytes on a
+# large adversarial case (too_large), 13,893,474 compactly. Such a solver may be sound: only the fixed harness text
+# around it was at fault. It is NEVER repaired, un-suspended or made eligible in place (a suspended hash stays
+# suspended for good: its bytes would fail the same witness again). Instead its editable source is recomposed with the
+# current loader, mechanically, into NEW bytes (a new SHA-256), recorded as a candidate AWAITING QUALIFICATION with
+# its provenance (recomposed from <sha> with loader <name>, and why). From there only the normal path decides: a
+# comparison (the paired run's common comparison, which takes awaiting candidates through its rotation, or a release
+# contest) measures it under every hard gate with the same limits as every contender and qualifies it
+# (coordinator._Run.settle_archived; authorship is inherited from the original, so its reviewer is the model opposite
+# those authors) or suspends it with its own failures; only a comparison win and C5 with that independent review
+# publish it. Run by every paired run at pin time ([paired] requalify_loader, default true: requalify_at_pin) and by
+# `python -m fora.registry requalify-loader [SLUG ...] [--dry-run]`.
+
+TOO_LARGE_CLASS = "too_large"  # = fora.types.TOO_LARGE: an answer file over engine.MAX_SOLUTION_BYTES (never checked)
+RECOMPOSED = "recomposition.json"  # the new record's evidence: what was recomposed, from what, with what, and why
+
+
+def _status_of(folder: Path, sha: str) -> str:
+    """A recorded hash's standing in its key: incumbent, suspended, eligible, its candidates.json status, or
+    "recorded" (a record and nothing else). Read only."""
+    elig, cands = _eligibility(folder), _candidates(folder)
+    return ("incumbent" if elig["incumbent"] == sha else "suspended" if sha in elig["suspended"]
+            else "eligible" if sha in elig["eligible"] else (cands.get(sha) or {}).get("status") or "recorded")
+
+
+def _attachment_class(folder: Path, names: set[str]) -> tuple[str | None, str | None]:
+    """The failure class that a run of these exact bytes, attached to their record (a replay or a recheck: "details"
+    per failed case with its captured status, or "rows" with "case" and "status"), gives one of `names`, the latest
+    attachment first: (class, attachment file name); (None, None) when no attachment names a failure of them."""
+    files = sorted((folder / "attachments").glob("*.json"), reverse=True) if (folder / "attachments").is_dir() else []
+    for path in files:
+        data = _read_json(path, None)
+        if not isinstance(data, dict):
+            continue
+        details = data.get("details") if isinstance(data.get("details"), dict) else {}
+        for name in sorted(names):
+            found = details.get(name)
+            if isinstance(found, dict) and found.get("status"):
+                return str(found["status"]), path.name
+        for row in data.get("rows") or []:
+            if isinstance(row, dict) and row.get("case") in names and row.get("status") not in (None, "ok"):
+                return str(row["status"]), path.name
+    return None, None
+
+
+def failure_evidence(settings, key: dict, sha: str) -> list[dict]:
+    """Every recorded failure of `sha` on the key's CURRENT regression suite (its failed_by entries) with the failure
+    CLASS and where the class comes from, the most specific evidence first:
+        detail          the failure's own captured detail (failed_by[].detail, issue 21): the status of that run
+        attachment ...  a run of these exact bytes attached to their record (a replay or recheck naming the case)
+        case            the class the case was recorded with when it joined the suite (expected.class, e.g. A6's
+                        defeat of the incumbent that made it a regression case), for a failure that kept none itself
+    [{"name", "case", "class", "source", "why"}]; "class" None when nothing recorded one. Read only."""
+    folder = home(settings, key)
+    out = []
+    for row in _regression_rows(folder):
+        for entry in row.get("failed_by") or []:
+            if entry.get("sha256") != sha:
+                continue
+            detail = entry.get("detail") if isinstance(entry.get("detail"), dict) else {}
+            klass, source = (str(detail["status"]), "detail") if detail.get("status") else (None, None)
+            if klass is None:
+                klass, found = _attachment_class(folder / "records" / sha,
+                                                 {n for n in (row.get("name"), entry.get("case")) if n})
+                source = f"attachment {found}" if klass else None
+            if klass is None and (row.get("expected") or {}).get("class"):
+                klass, source = str(row["expected"]["class"]), "case"
+            out.append({"name": row.get("name"), "case": entry.get("case"), "class": klass, "source": source,
+                        "why": entry.get("why")})
+    return out
+
+
+def _recomposition(settings, key: dict, sha: str) -> dict:
+    """How the stored bytes of `sha` were assembled, and the same assembly with the current loader. Read only.
+    {"outcome": "recomposable" | "current loader" | "not recoverable", "loader": the engine.LOADERS entry the bytes end
+    with, "source": "recorded candidate" (the record's parent/candidate.json, with its A4 module, reproduces the exact
+    bytes with that loader) | "recovered body" (no such candidate: the fixed hooks and loader removed mechanically by
+    coordinator.recovered_body, accepted only when composing the body again reproduces the exact bytes) | None,
+    "candidate", "text" (engine.compose with the current loader), "prefix_sha256", "why"}. Everything before the
+    loader must be byte-identical in the old and new bytes: only the fixed harness text changes, never the solver."""
+    from fora import engine
+    from fora.types import Candidate
+
+    out = {"outcome": "not recoverable", "loader": None, "source": None, "candidate": None, "text": None, "why": ""}
+    try:
+        text = solver_bytes(settings, key, sha).decode()
+    except (OSError, UnicodeDecodeError, Refused) as error:
+        return out | {"why": f"its stored bytes cannot be read: {type(error).__name__}: {error}"}
+    cand, why = None, []
+    path = record_dir(settings, key, sha) / "parent" / "candidate.json"
+    if path.is_file():
+        try:
+            recorded = Candidate.from_dict(json.loads(path.read_text()))
+        except (OSError, ValueError, TypeError) as error:
+            recorded = None
+            why.append(f"its recorded candidate is unreadable ({type(error).__name__})")
+        if recorded is not None and engine.has_loader(recorded.solver):
+            why.append("its recorded solver body already holds a loader (never composed again)")
+        elif recorded is not None:
+            name = next((n for n in engine.LOADERS
+                         if engine.compose(recorded.solver, recorded.strengthening, loader=n) == text), None)
+            if name:
+                cand, out["loader"], out["source"] = recorded, name, "recorded candidate"
+            else:
+                why.append("its recorded candidate reproduces the stored bytes with none of the known loaders")
+    if cand is None:
+        from fora.coordinator import recovered_body
+
+        body = recovered_body(text)
+        if body is not None:
+            info = (record(settings, key, sha) or {}).get("info") or {}
+            cand = Candidate(solver=body, origin=str(info.get("origin") or "archive"),
+                             method=str(info.get("method") or "historical version"), parent=sha[:12],
+                             notes=f"solver body recovered mechanically from {sha} (the fixed hooks and loader removed)")
+            out["loader"], out["source"] = engine.loader_of(text), "recovered body"
+    if cand is None:
+        why.append("its bytes are not a known composition (they end with none of engine.LOADERS, or the text between "
+                   "the fixed hooks and the loader does not reproduce them): no editable source to recompose")
+        return out | {"why": "; ".join(why)}
+    out["candidate"] = cand
+    if out["loader"] == "current":
+        return out | {"outcome": "current loader", "why": f"its {out['source']} already ends with the current "
+                      f"{engine.LOADER_VERSION} loader: the answer's serialization cannot be the cause"}
+    fresh = engine.compose(cand.solver, cand.strengthening)
+    old_tail = engine.LOADERS[out["loader"]]
+    prefix = text[:len(text) - len(old_tail)]
+    if not (engine.loader_of(fresh) == "current" and fresh[:len(fresh) - len(engine.LOADER)] == prefix):
+        return out | {"why": "the recomposition would change more than the fixed loader: refused"}
+    return out | {"outcome": "recomposable", "text": fresh, "prefix_sha256": sha256(prefix),
+                  "why": f"its {out['source']} reproduces the stored bytes with the {out['loader']} loader"}
+
+
+def _inherited_authorship(settings, key: dict, sha: str) -> dict:
+    """The recomposed bytes' authors are the original's (coordinator.recorded_authors: its review bindings, its run's
+    author calls, its recorded provenance): the solver body is byte-identical and the loader is fixed framework text
+    no model wrote. Unknown stays unknown (a comparison then measures it only, never qualifies it). Read only."""
+    from fora.coordinator import recorded_authors
+
+    found = recorded_authors(settings, key, sha)
+    models = [str(m) for m in found.get("models") or [] if m]
+    return _authorship(models, [f"inherited from {sha[:12]} (the same solver body; only the fixed loader differs): "
+                                + "; ".join(found.get("sources") or [])] if models else [])
+
+
+def requalify_loader(settings, key: dict, *, dry_run: bool = False, actor: str = "requalify-loader") -> list[dict]:
+    """Reviewer P0 (the section comment above): every recorded solver of `key` whose failure evidence on the CURRENT
+    regression suite is an answer over the size limit (failure_evidence class too_large: suspended or merely with a
+    recorded failure), recomposed with the current loader as a NEW candidate awaiting qualification. One row per such
+    solver: {"problem", "key_id", "sha256", "status" (its own standing, never changed), "evidence", "loader_from",
+    "source", "authorship", "new_sha256", "outcome", "why"}, outcome one of
+        recorded          the new bytes are a new immutable record (evidence RECOMPOSED, the original's candidate and
+                          formulation as its editable parent, authorship inherited) and a candidates.json entry with
+                          status awaiting; a history event "awaiting" with recomposed_from and loader; a sighting in
+                          provenance.json; a "recomposed" attachment on the ORIGINAL record. Dry run: "would record"
+        already recorded  the new bytes have a record already: their own standing stands (a recomposition that was
+                          suspended in a comparison is never offered again; one awaiting or qualified stays so)
+        current loader    the bytes already end with the current loader: serialization cannot be the fix
+        not recoverable   no recorded candidate or mechanically recovered body reproduces the exact bytes
+    Never eligible, never the incumbent, never qualified here; the original's eligibility, suspension and failures are
+    untouched; the generation and the comparison token do not move (like an import). Idempotent. `dry_run` reads only
+    (no lock, no file, no event): it lists what a run would record."""
+    from fora import engine
+
+    folder = home(settings, key)
+    if not (folder / "records").is_dir():
+        return []
+    elig = _eligibility(folder)
+    rows = []
+    for sha in dict.fromkeys([*elig["suspended"], *sorted(_failed_hashes(folder))]):
+        original = record(settings, key, sha)
+        sized = [e for e in failure_evidence(settings, key, sha) if e["class"] == TOO_LARGE_CLASS]
+        if original is None or not sized:
+            continue
+        plan = _recomposition(settings, key, sha)
+        row = {"problem": key["problem"], "key_id": key_id(key), "sha256": sha, "status": _status_of(folder, sha),
+               "evidence": sized, "loader_from": engine.loader_version(plan["loader"]), "source": plan["source"],
+               "authorship": None, "new_sha256": None}
+        if plan["outcome"] != "recomposable":
+            rows.append(row | {"outcome": plan["outcome"], "why": plan["why"]})
+            continue
+        data = plan["text"].encode()
+        new = sha256(data)
+        authorship = _inherited_authorship(settings, key, sha)
+        row |= {"new_sha256": new, "authorship": authorship}
+        existing = record(settings, key, new)
+        interrupted = existing is not None and (existing.get("info") or {}).get("recomposed_from") == sha \
+            and _status_of(folder, new) == "recorded"  # a record whose candidate entry was never written: complete it
+        if existing is not None and not interrupted:
+            rows.append(row | {"outcome": "already recorded", "new_status": _status_of(folder, new),
+                               "why": "the recomposed bytes are recorded already: their own standing stands"})
+            continue
+        cases = sorted({e["case"] or e["name"] for e in sized})
+        why = (f"recorded failure(s) with an answer over the {engine.MAX_SOLUTION_BYTES:,}-byte limit on {cases} "
+               f"(evidence: {sorted({str(e['source']) for e in sized})}) under the {row['loader_from']} loader, which "
+               f"wrote JSON with the default separators; {plan['why']}; recomposed with the {engine.LOADER_VERSION} "
+               "loader (compact JSON), the bytes before the loader identical")
+        if dry_run:
+            rows.append(row | {"outcome": "would record", "why": why})
+            continue
+        info0 = original.get("info") or {}
+        cand = plan["candidate"]
+        source = f"recomposed from {sha} with the {engine.LOADER_VERSION} loader"
+        flags = [f"recomposed from {sha[:12]} ({row['loader_from']} -> {engine.LOADER_VERSION} loader): awaits "
+                 "qualification in a comparison; never eligible through recomposition"]
+        if authorship["status"] != "known":
+            flags.append("authorship unknown: a comparison measures it only, never qualifies it")
+        info = {"origin": info0.get("origin") or cand.origin, "candidate": cand.id,
+                "method": info0.get("method") or cand.method, "run": info0.get("run"),
+                "imported_as": "awaiting qualification", "source": source,
+                "label": f"{sha[:12]} recomposed with the {engine.LOADER_VERSION} loader",
+                "recomposed_from": sha, "loader": engine.LOADER_VERSION, "loader_from": row["loader_from"],
+                "why": why, "editable": True, "flags": flags, "authorship": authorship}
+        parent_dir = record_dir(settings, key, sha) / "parent"
+        parent = ({"candidate.json": parent_dir / "candidate.json"} if plan["source"] == "recorded candidate"
+                  else {"candidate.json": cand.to_dict()})
+        if (parent_dir / "formulation.json").is_file():
+            parent["formulation.json"] = parent_dir / "formulation.json"
+        evidence = {RECOMPOSED: {"recomposed_from": sha, "status_of_original": row["status"], "source": plan["source"],
+                                 "loader_from": row["loader_from"], "loader": engine.LOADER_VERSION,
+                                 "prefix_sha256": plan["prefix_sha256"], "identical_before_loader": True,
+                                 "failures": sized, "why": why, "actor": actor, "time": _now(),
+                                 "rule": "never eligible through recomposition: a comparison qualifies or suspends it "
+                                         "under every hard gate; only a win and C5 with an independent review "
+                                         "publish it"}}
+        save_record(settings, key, data, info=info, evidence=evidence, parent=parent,
+                    worktree=original.get("worktree"))
+        with locked(settings, key):
+            cands = _candidates(folder)
+            if new not in cands and _status_of(folder, new) == "recorded":
+                cands[new] = {"status": AWAITING, "since": _now(), "why": f"{source}: {why}"[:900],
+                              "label": info["label"], "editable": True, "flags": flags, "actor": actor,
+                              "recomposed_from": sha, "loader": engine.LOADER_VERSION}
+                _write_json(folder / CANDIDATES, cands)
+                _history(folder, "awaiting", sha=new, source=source, recomposed_from=sha, loader=engine.LOADER_VERSION,
+                         loader_from=row["loader_from"], why=why, actor=actor)
+            _note_provenance(folder, new, {"source": source, "recomposed_from": sha, "loader": engine.LOADER_VERSION,
+                                           "label": info["label"], "actor": actor})
+        attach(settings, key, sha, "recomposed", {"sha256": new, "loader": engine.LOADER_VERSION,
+                                                  "loader_from": row["loader_from"], "why": why, "actor": actor})
+        rows.append(row | {"outcome": "recorded", "why": why})
+    return rows
+
+
+def requalify_at_pin(settings, key: dict, *, actor: str, log=print) -> list[dict]:
+    """The paired run's pin-time step (fora.paired.pin_incumbent; [paired] requalify_loader, default true):
+    requalify_loader on the key before the pin and the budget read it, so a recomposition joins this run's rotation of
+    awaiting candidates. Never stops a pin: an error is returned as a row. Returns the rows (empty: nothing to do)."""
+    if not bool((getattr(settings, "paired", None) or {}).get("requalify_loader", True)):
+        return []
+    try:
+        rows = requalify_loader(settings, key, actor=actor)
+    except Exception as error:  # noqa: BLE001 - a requalification problem never stops the pin
+        rows = [{"problem": key.get("problem"), "outcome": "error", "why": f"{type(error).__name__}: {error}"}]
+    for row in rows:
+        log(f"loader requalification: {str(row.get('sha256') or '')[:12]} {row.get('outcome')}"
+            + (f" -> {row['new_sha256'][:12]}" if row.get("new_sha256") else "") + f": {str(row.get('why'))[:200]}")
+    return rows
+
+
 def _inventory_note(settings, row: dict) -> dict:
     """Upsert one archived hash's disposition in <registry>/inventory.json (keyed by source and hash)."""
     path = location(settings) / INVENTORY
@@ -2140,6 +2413,11 @@ def main(argv=None) -> None:
     p_seal = sub.add_parser("seal-regressions", help="issue 07 migration: seal regression indexes written before the seal")
     p_seal.add_argument("slugs", nargs="*")
     p_seal.add_argument("--dry-run", action="store_true", help="report what would be sealed; write nothing")
+    p_req = sub.add_parser("requalify-loader", help="reviewer P0: recompose solvers that failed with an answer over the "
+                                                    "size limit with the compact loader, as new candidates awaiting "
+                                                    "qualification")
+    p_req.add_argument("slugs", nargs="*")
+    p_req.add_argument("--dry-run", action="store_true", help="list what would be recomposed and recorded; write nothing")
     p_imp = sub.add_parser("import-ledger")
     p_imp.add_argument("source", help="a state/releases folder (read only)")
     p_imp.add_argument("--runs", help="the runs/ folder of the same worktree (parent artifacts, repair defects, the "
@@ -2228,6 +2506,18 @@ def main(argv=None) -> None:
                           "evidence": suite["evidence"]}, indent=2, default=str))
     elif args.command == "seal-regressions":
         print(json.dumps(seal_regressions(settings, args.slugs, dry_run=args.dry_run, actor="cli"), indent=2))
+    elif args.command == "requalify-loader":
+        root = location(settings)
+        slugs = list(args.slugs) or (sorted(p.name for p in root.iterdir() if p.is_dir()) if root.is_dir() else [])
+        rows = []
+        for slug in slugs:  # the CURRENT key of each problem: only it is compared (a recomposition keeps the key)
+            problem = _problem(data_dir, slug)
+            if problem is None:
+                rows.append({"problem": slug, "outcome": "skipped", "why": f"no problem data under {data_dir}: its "
+                                                                           "current key is unknown (pass --data)"})
+                continue
+            rows += requalify_loader(settings, key_of(problem, settings), dry_run=args.dry_run, actor="cli")
+        print(json.dumps(rows, indent=2, default=str))
     elif args.command == "import-ledger":
         source = Path(args.source).resolve()
         slugs = sorted(p.parent.name for p in source.glob("*/ledger.json"))

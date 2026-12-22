@@ -104,7 +104,57 @@ separate = _fora_admitted_only(separate, {ADMITTED_FAMILIES})
 #   python solve.py --problem <slug> --instance <path> --output <path> --time-limit <seconds>
 # Its names are local to one function: a loader that bound module globals (it once looped `for _name in ...`)
 # silently replaced solver helpers of the same name (a `_name()` variable-naming function became a string).
+# The answer is written COMPACTLY (separators "," and ":", no indentation, no spaces): the competition rejects an
+# answer file over MAX_SOLUTION_BYTES (status TOO_LARGE, a failure), and the default separators ", " and ": " add a
+# byte after every list element and two after every key. Measured (reviewer P0): the StockSim incumbent 14e906614129
+# wrote 20,709,117 bytes on a large adversarial case (too_large) with the default separators; the same answer
+# written compactly is 13,893,474 bytes (67.1%, under the 16,777,216-byte limit). The text is built in one call
+# (json.dumps, the C encoder) and written once: json.dump encodes chunk by chunk in pure Python (1.5 s for that
+# answer on the development machine, against 0.11 s), and the time limit counts the writing; a value that cannot be
+# serialized raises before the output file is opened, so no partial answer is ever left behind. Still allow_nan=False
+# (NaN and infinity are not JSON) and the numpy `plain` default. A change of this text changes every composed hash:
+# move the replaced text into LEGACY_LOADERS (old releases must still reproduce) and give the new one a new
+# LOADER_VERSION (provenance of recompositions, fora.registry.requalify_loader).
 LOADER = '''
+
+if __name__ == "__main__":
+    def _fora_main():
+        import argparse
+        import json
+
+        def plain(value):
+            if hasattr(value, "tolist"):  # numpy arrays and scalars
+                return value.tolist()
+            raise TypeError(f"{type(value).__name__} is not JSON serializable")
+
+        parser = argparse.ArgumentParser()
+        for option in ("--problem", "--instance", "--output", "--time-limit"):
+            parser.add_argument(option, required=True)
+        args = parser.parse_args()
+        with open(args.instance) as file:
+            instance = json.load(file)
+        solution = solve(instance, int(args.time_limit))
+        text = json.dumps(solution, default=plain, allow_nan=False, separators=(",", ":"))
+        with open(args.output, "w") as file:
+            file.write(text)
+
+    _fora_main()
+'''
+LOADER_VERSION = "compact-1"  # the stable name of LOADER (LOADERS calls it "current"), recorded in provenance
+COMPACT_SEPARATORS = (",", ":")  # what LOADER writes with (tests and the size estimate use the same)
+
+
+SOLVE_CALL = "        solution = solve(instance, int(args.time_limit))"  # the loader's call (seeded() rewrites it)
+
+# Loaders of earlier builds. A released solve.py keeps the loader it was composed with: releases made before
+# commit 78ce7e5 end with "legacy-1" (it bound module globals); releases made from then until the compact
+# serialization (reviewer P0) end with "legacy-2" (function-local names like LOADER, but json.dump with the default
+# separators ", " and ": ", so a large answer could exceed the 16 MiB limit that LOADER now stays under). Recovery of
+# an incumbent (fora.paired) recomposes its editable source with each loader until the pinned bytes are reproduced; a
+# new candidate always gets LOADER; a recorded solver whose failure was an answer over the size limit is recomposed
+# with LOADER as a NEW candidate awaiting qualification (fora.registry.requalify_loader), never changed in place.
+# Never append a loader to a composed source: a source that already has one is never a solver body.
+LEGACY_LOADERS = {"legacy-2": '''
 
 if __name__ == "__main__":
     def _fora_main():
@@ -127,16 +177,7 @@ if __name__ == "__main__":
             json.dump(solution, file, default=plain, allow_nan=False)
 
     _fora_main()
-'''
-
-
-SOLVE_CALL = "        solution = solve(instance, int(args.time_limit))"  # the loader's call (seeded() rewrites it)
-
-# Loaders of earlier builds. A released solve.py keeps the loader it was composed with: releases made before
-# commit 78ce7e5 end with "legacy-1" (it bound module globals). Recovery of an incumbent (fora.paired) recomposes
-# its editable source with each loader until the pinned bytes are reproduced; a new candidate always gets LOADER.
-# Never append a loader to a composed source: a source that already has one is never a solver body.
-LEGACY_LOADERS = {"legacy-1": '''
+''', "legacy-1": '''
 
 if __name__ == "__main__":
     import argparse as _argparse
@@ -183,6 +224,12 @@ def has_loader(text: str) -> bool:
 def loader_of(source: str) -> str | None:
     """Which loader version a composed source ends with (None: none of LOADERS)."""
     return next((name for name, text in LOADERS.items() if source.endswith(text)), None)
+
+
+def loader_version(name: str | None) -> str | None:
+    """The stable name of a LOADERS entry, for provenance that must stay true after the next loader change: "current"
+    is LOADER_VERSION; a legacy name is itself."""
+    return LOADER_VERSION if name == "current" else name
 
 
 def seeded(source: str, seed: int | None) -> str:

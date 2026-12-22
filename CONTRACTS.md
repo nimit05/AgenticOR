@@ -65,8 +65,27 @@ helpers and optional keyword arguments.
   responder may return `(text, usage)` with `usage["answered_model"]`. Role `audit` (paired runs) is the
   opposite-model audit of A5's tests (`fora.agents.a5_audit`).
 - `fora.engine.compose(solver, strengthening, loader=)`: `loader` only to reproduce an old release
-  (`engine.LOADERS`: "current", "legacy-1" before commit 78ce7e5); `has_loader(text)`: a source with a
-  `__main__` block is never a solver body and is never composed again.
+  (`engine.LOADERS`: "current" = `engine.LOADER_VERSION` "compact-1"; "legacy-2" from commit 78ce7e5 until the
+  compact serialization; "legacy-1" before 78ce7e5); `has_loader(text)`: a source with a `__main__` block is never a
+  solver body and is never composed again. The current loader writes the answer as COMPACT JSON (separators ","
+  and ":", no indentation; `allow_nan=False`; numpy values through `tolist`), built in one `json.dumps` call and
+  written once (no partial file when a value cannot be serialized); earlier loaders wrote ", " and ": ", so the same
+  answer could exceed the 16 MiB limit (StockSim 14e906614129: 20,709,117 bytes spaced, 13,893,474 compact). A
+  change of the loader text moves the replaced text into `engine.LEGACY_LOADERS` under a new name (old releases
+  must reproduce byte for byte) and gives the new one a new `LOADER_VERSION`.
+- `fora.registry.requalify_loader(settings, key, dry_run=)` (reviewer P0; `python -m fora.registry
+  requalify-loader [SLUG ...] [--dry-run]`, and every paired run at its pin: `requalify_at_pin`, `[paired]
+  requalify_loader`, default true; `pin.json` "requalified"): every recorded solver whose failure evidence on the
+  current regression suite is an answer over the size limit (`failure_evidence` class `too_large`: the failure's
+  own detail, else a run attached to its record, else the class the case was recorded with) and whose editable
+  source reproduces its exact bytes (its recorded candidate, else the mechanically recovered body) is recomposed
+  with the current loader into NEW bytes, recorded as a candidate AWAITING QUALIFICATION with its provenance
+  (`recomposed_from`, `loader`, `loader_from`, why; evidence `recomposition.json`; the bytes before the loader
+  identical; authorship inherited from the original). Never eligible, qualified or the incumbent there; the
+  original keeps its record, failures and suspension; the token does not move. Only a comparison qualifies it
+  (every hard gate, authorship established) and only a win with C5's independent review publishes it. Idempotent;
+  a recomposition already recorded keeps its own standing (a suspended one is never offered again); `dry_run` reads
+  only.
 - `fora.engine`: `compose(solver, strengthening=None)` → exact `solve.py` text;
   `evaluate(source, cases, slug=, python=, checker=, workers=, keep=)` → `Report` (kept solutions under
   `keep/<case>.json` when `keep` is given); `run_helper(python, script, args, timeout=)` for scripts run in
@@ -101,8 +120,9 @@ A solver body is Python source that:
   `deadline = _START + max(0.5 * time_limit_s, 0.9 * time_limit_s - 1.0)` (`fora.engine.time_budget`:
   10 s -> 8 s, 60 s -> 53 s, 300 s -> 269 s); the rest of the limit is for writing the answer and exiting.
   Why this formula: 5% of the limit is the comparison's runtime-margin gate (`[selection] min_margin`); 1 s covers
-  what no deadline check inside `solve` controls (start-up before the first line, writing up to 16 MB, interpreter
-  exit); another 5% covers the overrun of the last step, which grows with the limit (a MIP or CP-SAT call given the
+  what no deadline check inside `solve` controls (start-up before the first line, writing up to 16 MB (the loader's
+  one-call compact `json.dumps`: about 0.1 s for 14 MB, where chunked `json.dump` took 1.5 s), interpreter exit);
+  another 5% covers the overrun of the last step, which grows with the limit (a MIP or CP-SAT call given the
   remaining time returns late, a move started just before the deadline, timer noise on 2 shared vCPUs); for the
   10 s class this is 2 s, "a few seconds"; the floor of half the limit keeps reduced screen limits positive;
 - **is anytime at any size**: there is no size cap; it reaches a feasible answer first with a construction whose
