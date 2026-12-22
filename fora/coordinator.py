@@ -214,6 +214,87 @@ def _proof_of(review: Review, record: str) -> dict:
             "covered": verdict.get("covered") if verdict else None, "gaps": list(verdict.get("gaps") or [])}
 
 
+class PoolLedger:
+    """The accounting of a fallback pool (plan task 5): every hash considered is included once (by exact SHA-256), a
+    duplicate alias of an included hash, or excluded with the reason (beyond the predeclared [fallback] contenders
+    limit of its source, unreadable). close(ledger) returns the included entries and fills `ledger`: {"limits":
+    {"contenders": n}, "included": [{"name", "sha256", "source"}], "aliases": [{"name", "sha256", "source", "of"}],
+    "excluded": [{"name", "sha256", "source", "why"}]}; a hash excluded in one source and included from another is an
+    alias, and one excluded twice is listed once."""
+
+    def __init__(self, limit: int):
+        self.limit = limit
+        self.out: list[dict] = []
+        self.included: dict[str, str] = {}  # sha256 -> the included name
+        self.aliases: list[dict] = []
+        self.excluded: list[dict] = []
+        self.caps: dict[str, int | None] = {}
+        self.taken: dict[str, int] = {}
+
+    def source(self, name: str, *, limit: int | None = -1) -> str:
+        """A source of contenders, capped at the [fallback] contenders limit (`limit=None`: uncapped)."""
+        self.caps[name] = self.limit if limit == -1 else limit
+        self.taken.setdefault(name, 0)
+        return name
+
+    def known(self, sha: str) -> bool:
+        return sha in self.included
+
+    def full(self, source: str) -> bool:
+        cap = self.caps.get(source)
+        return cap is not None and self.taken.get(source, 0) >= cap
+
+    def offer(self, source: str, item: dict) -> bool:
+        """Include `item` (it needs "text" then), or record it as a duplicate alias or beyond its source's limit."""
+        sha = item["sha256"]
+        row = {"name": item.get("name"), "sha256": sha, "source": item.get("source") or source}
+        if sha in self.included:
+            self.aliases.append(row | {"of": self.included[sha]})
+            return False
+        if self.full(source):
+            self.excluded.append(row | {"why": f"beyond the [fallback] contenders limit ({self.limit} per source)"})
+            return False
+        self.included[sha] = item["name"]
+        self.taken[source] = self.taken.get(source, 0) + 1
+        self.out.append(item)
+        return True
+
+    def unreadable(self, name: str, source: str, error, *, sha: str | None = None) -> None:
+        why = error if isinstance(error, str) else f"unreadable: {type(error).__name__}: {str(error)[:200]}"
+        self.excluded.append({"name": name, "sha256": sha, "source": source, "why": why})
+
+    def close(self, ledger: dict | None) -> list[dict]:
+        if ledger is not None:
+            aliases, excluded, seen = list(self.aliases), [], set()
+            for row in self.excluded:
+                sha = row.get("sha256")
+                if sha in self.included:
+                    aliases.append({k: v for k, v in row.items() if k != "why"} | {"of": self.included[sha]})
+                elif sha is None or sha not in seen:
+                    seen.add(sha)
+                    excluded.append(row)
+            ledger.clear()
+            ledger.update({"limits": {"contenders": self.limit},
+                           "included": [{"name": i["name"], "sha256": i["sha256"], "source": i.get("source")}
+                                        for i in self.out], "aliases": aliases, "excluded": excluded})
+        return self.out
+
+    @staticmethod
+    def of(pool: list[dict]) -> dict:
+        """The ledger of a pool given without one: every member included, no limit recorded."""
+        return {"limits": None, "included": [{"name": c["name"], "sha256": c["sha256"], "source": c.get("source")}
+                                             for c in pool], "aliases": [], "excluded": []}
+
+    @staticmethod
+    def compact(ledger: dict | None) -> dict | None:
+        """What a registry designation keeps of the ledger: hashes, aliases and exclusions with their reasons."""
+        if not ledger:
+            return None
+        return {"limits": ledger.get("limits"), "included": [i["sha256"] for i in ledger.get("included") or []],
+                "aliases": [{"sha256": a["sha256"], "of": a.get("of")} for a in ledger.get("aliases") or []],
+                "excluded": [{"sha256": e.get("sha256"), "why": e.get("why")} for e in ledger.get("excluded") or []]}
+
+
 class _Run:
     """One coordinator process's view of a problem run: state, kit, reviewed formulation, deadlines."""
 
@@ -504,133 +585,150 @@ class _Run:
             self.event("fallback", "chain failed", why=f"{type(error).__name__}: {error}",
                        trace=traceback.format_exc()[-3000:])
 
-    def pool(self) -> list[dict]:
+    def pool(self, ledger: dict | None = None) -> list[dict]:
         """Fallback contenders, deduplicated by exact SHA-256: this run's incumbent, baseline, verified versions,
         designated fallback, held candidates and every runnable candidate (newest first, at most [fallback]
         contenders), then the registry's records of the key, suspended ones included (shared runs only, newest
-        first, at most [fallback] contenders). Each: {"name", "sha256", "text", "candidate", "origin", "source"}."""
-        limit = max(1, int(self.fallback_settings.get("contenders", 4)))
-        out, seen = [], set()
+        first, at most [fallback] contenders). Each: {"name", "sha256", "text", "candidate", "origin", "source"}.
+        `ledger` (plan task 5): filled with the accounting of every hash considered (PoolLedger.close)."""
+        book = PoolLedger(max(1, int(self.fallback_settings.get("contenders", 4))))
         entries = [self.st.get("incumbent"), self.st.get("baseline"), *reversed(self.st.get("verified") or []),
                    (self.st.get("fallback") or {}).get("entry"), *reversed(self.st.get("held") or []),
                    *reversed(self.st.get("candidates") or [])]
-        local = []
+        local = book.source("run")
         for entry in entries:
-            if not entry or not entry.get("path") or len(local) >= limit:
+            if not entry or not entry.get("path"):
                 continue
             try:
                 cand = self.candidate(entry)
-            except (OSError, ValueError, KeyError, TypeError):
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                book.unreadable(str(entry.get("id") or entry.get("path")), "run", error)
                 continue
             text = engine.compose(cand.solver, cand.strengthening)
-            sha = releases.sha256(text)
-            if sha in seen:
-                continue
-            seen.add(sha)
-            local.append({"name": cand.id, "sha256": sha, "text": text, "candidate": cand.id, "origin": cand.origin,
-                          "method": cand.method, "source": "run", "_cand": cand})
-        out += local
+            book.offer(local, {"name": cand.id, "sha256": releases.sha256(text), "text": text, "candidate": cand.id,
+                               "origin": cand.origin, "method": cand.method, "source": "run", "_cand": cand})
         if self.shared:
-            shown = 0
-            for sha in registry.records(self.ctx.settings, self.key):
-                if sha in seen or shown >= limit:
-                    continue
-                try:
-                    text = registry.solver_bytes(self.ctx.settings, self.key, sha).decode()
-                except (OSError, UnicodeDecodeError, registry.Refused):
-                    continue
-                info = (registry.record(self.ctx.settings, self.key, sha) or {}).get("info") or {}
-                seen.add(sha)
-                shown += 1
-                out.append({"name": f"r-{sha[:12]}", "sha256": sha, "text": text, "candidate": info.get("candidate"),
-                            "origin": info.get("origin"), "method": info.get("method"), "source": "registry"})
-        return out
+            self.registry_pool(book)
+        return book.close(ledger)
 
-    def external_pool(self, folders: list[Path], extra: list[dict] = ()) -> list[dict]:
+    def registry_pool(self, book: "PoolLedger") -> None:
+        """The registry's records of the key (suspended ones included, newest first) offered to a pool, at most
+        [fallback] contenders."""
+        group = book.source("registry")
+        for sha in registry.records(self.ctx.settings, self.key):
+            name = f"r-{sha[:12]}"
+            if book.known(sha) or book.full(group):  # a duplicate alias, or beyond the limit: recorded, never read
+                book.offer(group, {"name": name, "sha256": sha, "source": "registry"})
+                continue
+            try:
+                text = registry.solver_bytes(self.ctx.settings, self.key, sha).decode()
+            except (OSError, UnicodeDecodeError, registry.Refused) as error:
+                book.unreadable(name, "registry", error, sha=sha)
+                continue
+            info = (registry.record(self.ctx.settings, self.key, sha) or {}).get("info") or {}
+            book.offer(group, {"name": name, "sha256": sha, "text": text, "candidate": info.get("candidate"),
+                               "origin": info.get("origin"), "method": info.get("method"), "source": "registry"})
+
+    def external_pool(self, folders: list[Path], extra: list[dict] = (), ledger: dict | None = None) -> list[dict]:
         """Fallback contenders of a step that owns no development of its own (the cross step, a paired run's
         finalize): `extra` first (its contenders), then each run folder's designated fallback, incumbent, baseline,
         verified, held and runnable candidates (at most [fallback] contenders per folder), then the registry's records
-        of the key, suspended ones included; deduplicated by exact SHA-256."""
-        limit = max(1, int(self.fallback_settings.get("contenders", 4)))
-        out, seen = [], set()
+        of the key, suspended ones included; deduplicated by exact SHA-256. `ledger` (plan task 5): filled with the
+        accounting of every hash considered: included, a duplicate alias of an included one, or excluded with the
+        reason (beyond the predeclared [fallback] contenders limit, unreadable)."""
+        book = PoolLedger(max(1, int(self.fallback_settings.get("contenders", 4))))
+        given = book.source("extra", limit=None)  # the step's own contenders: every one of them
         for item in extra:
-            if item.get("sha256") and item["sha256"] not in seen:
-                seen.add(item["sha256"])
-                out.append(item)
+            if item.get("sha256"):
+                book.offer(given, item)
+            else:
+                book.unreadable(str(item.get("name")), str(item.get("source") or "extra"), "no SHA-256")
         for folder in folders:
             state = load_state(folder)
             entries = [(state.get("fallback") or {}).get("entry"), state.get("incumbent"), state.get("baseline"),
                        *reversed(state.get("verified") or []), *reversed(state.get("held") or []),
                        *reversed(state.get("candidates") or [])]
-            taken = 0
+            group = book.source(f"run {Path(folder).name}")
             for entry in entries:
-                if not entry or not entry.get("path") or taken >= limit:
+                if not entry or not entry.get("path"):
                     continue
                 try:
                     cand = Candidate.from_dict(json.loads((Path(folder) / entry["path"]).read_text()))
-                except (OSError, ValueError, KeyError, TypeError):
+                except (OSError, ValueError, KeyError, TypeError) as error:
+                    book.unreadable(f"{Path(folder).name}/{entry.get('id') or entry['path']}",
+                                    f"run {Path(folder).name}", error)
                     continue
                 text = engine.compose(cand.solver, cand.strengthening)
-                sha = releases.sha256(text)
-                if sha in seen:
-                    continue
-                seen.add(sha)
-                taken += 1
-                out.append({"name": f"{Path(folder).name}/{cand.id}", "sha256": sha, "text": text, "candidate": cand.id,
-                            "origin": cand.origin, "method": cand.method, "source": f"run {Path(folder).name}",
-                            "_cand": cand})
-        shown = 0
-        for sha in registry.records(self.ctx.settings, self.key):
-            if sha in seen or shown >= limit:
-                continue
-            try:
-                text = registry.solver_bytes(self.ctx.settings, self.key, sha).decode()
-            except (OSError, UnicodeDecodeError, registry.Refused):
-                continue
-            info = (registry.record(self.ctx.settings, self.key, sha) or {}).get("info") or {}
-            seen.add(sha)
-            shown += 1
-            out.append({"name": f"r-{sha[:12]}", "sha256": sha, "text": text, "candidate": info.get("candidate"),
-                        "origin": info.get("origin"), "method": info.get("method"), "source": "registry"})
-        return out
+                book.offer(group, {"name": f"{Path(folder).name}/{cand.id}", "sha256": releases.sha256(text),
+                                   "text": text, "candidate": cand.id, "origin": cand.origin, "method": cand.method,
+                                   "source": f"run {Path(folder).name}", "_cand": cand})
+        self.registry_pool(book)
+        return book.close(ledger)
+
+    def reusable(self, ranked: list[dict], items: dict[str, dict]) -> str | None:
+        """Why a decision's fallback ranking can NOT stand in for the pool (None: it can). Plan task 5: only when it
+        ranks every pool member, under the same bytes, in ONE recorded measurement (its rows share one
+        evidence_signature: cases, limits, seeds, retries, protocol) with complete evidence."""
+        names = {r["name"] for r in ranked}
+        unranked = sorted(set(items) - names)
+        if unranked:
+            return (f"the decision ranked {len(names & set(items))} of {len(items)} pool member(s); unranked: "
+                    f"{unranked[:8]}")
+        wrong = sorted(r["name"] for r in ranked if r.get("sha256") and r["sha256"] != items[r["name"]]["sha256"])
+        if wrong:
+            return f"different bytes under the pool's names: {wrong[:8]}"
+        signatures = {r.get("evidence_signature") for r in ranked}
+        if None in signatures or "" in signatures:
+            return ("no recorded measurement: a row carries no evidence signature (its cases, limits, seeds, retries "
+                    "and protocol cannot be matched)")
+        if len(signatures) > 1:
+            return f"the rows come from {len(signatures)} different measurements"
+        partial = sorted(r["name"] for r in ranked if r.get("incomplete"))
+        if partial:
+            return f"incomplete measurement of {partial[:8]}"
+        return None
 
     def chain(self, pool: list[dict], why: str, *, ranked: list[dict] | None = None,
-              notes: dict[str, str] | None = None, validation=None) -> dict:
+              notes: dict[str, str] | None = None, validation=None, ledger: dict | None = None) -> dict:
         """The guaranteed chain of a step without development (cross step, paired finalize): rank `pool` and designate
         the best. Constructions belong to the tracks' own chains.
 
         Every solver the designation compares is measured under IDENTICAL conditions, never rows from different
         places mixed in one ranking. `ranked`, a decision's fallback ranking (every row measured in that one
         comparison: the same public cases, gates, required regressions and validation suites, limits and retries), is
-        used only when it covers EVERY member of the pool, and then gets the same Docker replay of its leaders as any
-        other ranking. A decision ranks only the contenders it compared, so whenever the pool holds more (the tracks'
-        designated fallbacks, incumbents, baselines and candidates, the registry's records) the WHOLE pool, the
-        decision's contenders included, is measured again together (rank_pool: public cases, the regression cases,
-        the `validation` cases when the time left holds them, blocking feasibility failures, Q, the leaders' Docker
-        replay): a contender the decision ranked first is never designated over a better solver it never saw (the
-        Wang run of 22 December ranked only an archived candidate with 4 blocking failures and no Docker replay, while
-        both tracks held fallbacks with 2). `validation`: fallback_cases' supplier of fresh scored cases (fora.paired:
-        drawn from a track's generator; without it the pool is ranked on public and regression cases alone, for every
-        member alike). `notes`: sha256 -> a note carried into the designation's "why" when that solver is chosen
-        (fora.paired: a quality regression against a suspended incumbent)."""
+        used only when it matches the pool (reusable: every member, the same bytes, one recorded measurement, complete
+        evidence), and then gets the same Docker replay of its leaders as any other ranking. A decision ranks only the
+        contenders it compared, so whenever the pool holds more (the tracks' designated fallbacks, incumbents,
+        baselines and candidates, the registry's records) the WHOLE pool, the decision's contenders included, is
+        measured again together (rank_pool: public cases, the regression cases, the `validation` cases when the time
+        left holds them, blocking feasibility failures, Q, the leaders' Docker replay): a contender the decision
+        ranked first is never designated over a better solver it never saw (the Wang run of 22 December ranked only an
+        archived candidate with 4 blocking failures and no Docker replay, while both tracks held fallbacks with 2).
+        `validation`: fallback_cases' supplier of fresh scored cases (fora.paired: drawn from a track's generator;
+        without it the pool is ranked on public and regression cases alone, for every member alike). `notes`: sha256
+        -> a note carried into the designation's "why" when that solver is chosen (fora.paired: a quality regression
+        against a suspended incumbent). `ledger`: the pool's accounting (external_pool), kept with the designation."""
         texts = {c["name"]: c["text"] for c in pool}
         cands = {c["name"]: c["_cand"] for c in pool if c.get("_cand") is not None}
         items = {c["name"]: c for c in pool}
+        reuse = {"offered": len(ranked or []), "pool": len(items), "why": "no decision ranking offered"}
         if ranked:
             ranked = [dict(r, sha256=r.get("sha256") or items[r["name"]]["sha256"], source=items[r["name"]].get("source"),
                            candidate=items[r["name"]].get("candidate"), origin=items[r["name"]].get("origin"))
                       for r in ranked if r["name"] in items]
-            unranked = sorted(set(items) - {r["name"] for r in ranked})
-            if unranked:  # the decision never measured these: its rows are not comparable with theirs
-                self.event("fallback", "ranking the whole pool", why=f"the decision ranked {len(ranked)} of "
-                           f"{len(items)} pool member(s); unranked: {unranked[:8]}; every member is measured again on "
+            refused = self.reusable(ranked, items)
+            if refused:  # its rows are not comparable with a measurement of the whole pool: measured again together
+                self.event("fallback", "ranking the whole pool", why=f"{refused}; every member is measured again on "
                            "the same cases")
+                reuse["why"] = refused
                 ranked = None
-            elif ranked:
+            else:
+                reuse["why"] = "reused: the decision measured every pool member together, completely"
                 ranked = self.docker_public(ranked, texts, skip=set())
         if not ranked:
             ranked = self.rank_pool(pool, scored=validation is not None, validation=validation) if pool else []
-        return self.designate(ranked, texts, cands, why, notes=notes)
+        return self.designate(ranked, texts, cands, why, notes=notes, ledger=ledger or PoolLedger.of(pool),
+                              reuse=reuse)
 
     def pool_signature(self) -> str:
         try:
@@ -677,7 +775,10 @@ class _Run:
     def fallback_evidence(self, pool: list[dict], *, scored: bool = True, validation=None) -> dict:
         """Open a fallback ranking: fix its cases once (fallback_cases; validation only when the time left holds it for
         the whole pool) and measure `pool` on them (fallback_measure). Returns the evidence: {"cases", "sealed",
-        "plan", "policy", "texts", "entries", "runs", "observed", "profiles", "rows", "docker" (replayed names)}."""
+        "plan", "policy", "texts", "entries", "runs", "observed", "profiles", "rows", "docker" (replayed names),
+        "signature" (fora.fallback.evidence_signature: the cases, limits, retries and protocol every row shares),
+        "minimum" (the scored cases a quality comparison needs: the configured [selection] minimums), "incomplete"
+        ([round, case] of each measurement still missing after the retries, selection.measure)}."""
         base, _ = self.fallback_cases(scored=False)
         per_contender = self.estimate(base)
         try:
@@ -686,15 +787,24 @@ class _Run:
             scored = False
         cases, sealed = self.fallback_cases(scored=scored, validation=validation)
         policy = replace(self.policy, min_ordinary=0, min_adversarial=0)
+        try:
+            protocol = protocol_digest(self.ctx.settings)
+        except Exception:  # noqa: BLE001 - the policy record below still identifies the rule
+            protocol = None
         evidence = {"cases": cases, "sealed": sealed, "plan": selection.plan(cases, policy), "policy": policy,
-                    "texts": {}, "entries": [], "runs": {}, "observed": {}, "profiles": {}, "rows": [], "docker": set()}
+                    "texts": {}, "entries": [], "runs": {}, "observed": {}, "profiles": {}, "rows": [], "docker": set(),
+                    "signature": fallbacks.evidence_signature(cases, {"policy": policy.record(), "rounds": 0,
+                                                                      "label": "fallback", "protocol": protocol}),
+                    "minimum": {selection.ORDINARY: self.policy.min_ordinary,
+                                selection.ADVERSARIAL: self.policy.min_adversarial}, "incomplete": []}
         self.fallback_measure(evidence, pool)
         return evidence
 
     def fallback_measure(self, evidence: dict, entries: list[dict]) -> list[dict]:
         """Measure more solvers on an open fallback ranking's OWN cases (the same public, regression and validation
         cases, limits and retries as every row already in it) and add their rows; a name already measured is not
-        measured again. Returns the new rows."""
+        measured again. A measurement still missing after the retries (under the same conditions, selection.measure)
+        stays on its row: "incomplete", "unknown", Q withheld (plan task 5). Returns the new rows."""
         new = [e for e in entries if e["name"] not in evidence["texts"]]
         if not new:
             return []
@@ -725,6 +835,7 @@ class _Run:
         measured = selection.measure([e["name"] for e in new], cases, [], measure, rounds=0, retries=policy.retries,
                                      label="fallback")
         known = selection.required_feasible(cases)
+        evidence.setdefault("incomplete", []).extend(measured["incomplete"])
         rows = []
         for e in new:
             n = e["name"]
@@ -733,8 +844,9 @@ class _Run:
                                                         observed=measured["observed"][n])
             row = fallbacks.row_of(n, measured["observed"][n], cases, direction=self.p.direction,
                                    profile=evidence["profiles"][n], known_feasible=known, sealed=sealed,
-                                   sha256=e["sha256"])
-            rows.append(row | {"source": e.get("source"), "candidate": e.get("candidate"), "origin": e.get("origin")})
+                                   sha256=e["sha256"], minimum=evidence.get("minimum"))
+            rows.append(row | {"source": e.get("source"), "candidate": e.get("candidate"), "origin": e.get("origin"),
+                               "evidence_signature": evidence.get("signature")})
         evidence["entries"] += new
         evidence["rows"] += rows
         return rows
@@ -743,10 +855,13 @@ class _Run:
         """The open ranking's rows ranked, with the public cases of its leaders replayed in Docker (docker_public),
         each solver at most once: a verdict is kept on the evidence's own row, so a later step reuses it."""
         ranked = self.docker_public(fallbacks.rank(evidence["rows"]), evidence["texts"], skip=evidence["docker"])
-        verdicts = {r["name"]: r.get("public_docker") for r in ranked}
+        verdicts = {r["name"]: (r.get("public_docker"), r.get("docker_note")) for r in ranked}
         for row in evidence["rows"]:
-            if verdicts.get(row["name"]) is not None:
-                row["public_docker"] = verdicts[row["name"]]
+            verdict, note = verdicts.get(row["name"], (None, None))
+            if verdict is not None:
+                row["public_docker"] = verdict
+            if row.get("public_docker") is None:
+                row["docker_note"] = note  # a replay not run or still pending stays visible (plan task 5)
         return fallbacks.rank(evidence["rows"])
 
     def fallback_ranking(self, evidence: dict) -> list[dict]:
@@ -759,7 +874,10 @@ class _Run:
                     "plan": evidence["plan"], "profiles": evidence["profiles"], "why": "fallback ranking (decision 3)",
                     "settings": evidence["policy"].record()}
         self.record_decision(decision, kind="fallback", contenders={e["name"]: e["sha256"] for e in evidence["entries"]},
-                             incumbent=None, cases=cases, extra={"ranking": [r["name"] for r in ranked]})
+                             incumbent=None, cases=cases, extra={
+                                 "ranking": [r["name"] for r in ranked], "signature": evidence.get("signature"),
+                                 # plan task 5: what each solver could not be measured on, after the retries
+                                 "incomplete": {r["sha256"]: r["incomplete"] for r in ranked if r.get("incomplete")}})
         if evidence["sealed"]:
             comparison_reports = self.reports
             self.reports = {n: rep[0] for n, rep in runs.items()}
@@ -780,18 +898,32 @@ class _Run:
         """Criterion 1's Docker half: the public cases of the best [fallback] docker contenders that pass them
         natively, replayed in the official image when Docker and the images are present; re-ranked. `skip`: names
         already replayed in this ranking (they count among the leaders and are not replayed again); the names
-        replayed now are added to it."""
+        replayed now are added to it. A native passer without a Docker verdict keeps the reason as "docker_note" (not
+        run, pending beyond the leaders, failed to run, inconclusive): a pending replay stays visible (plan task 5)."""
         count = int(self.fallback_settings.get("docker", 2) or 0)
-        if not count or not self.ctx.settings.run.get("docker", False):
-            return ranked
+
+        def noted(why: str) -> list[dict]:
+            for row in ranked:
+                if row.get("public_native") and row.get("public_docker") is None:
+                    row["docker_note"] = why
+            return fallbacks.rank(ranked)
+
+        if not count:
+            return noted("not run: [fallback] docker = 0")
+        if not self.ctx.settings.run.get("docker", False):
+            return noted("not run: [run] docker is off")
         try:
             if not docker_gate.available(self.ctx.settings.root):
-                return ranked
-        except Exception:  # noqa: BLE001
-            return ranked
+                return noted("not run: Docker or the official images are unavailable")
+        except Exception as error:  # noqa: BLE001
+            return noted(f"not run: the Docker check failed ({type(error).__name__})")
         done = 0
         for row in ranked:
-            if done >= count or not row.get("public_native") or row["name"] not in texts:
+            if not row.get("public_native") or row["name"] not in texts:
+                continue
+            if done >= count:
+                if row.get("public_docker") is None:
+                    row["docker_note"] = f"pending: not among the {count} leader(s) replayed ([fallback] docker)"
                 continue
             done += 1
             if skip is not None and row["name"] in skip:
@@ -804,8 +936,11 @@ class _Run:
                 report = docker_gate.recheck(report, list(self.p.public), python=self.ctx.python, checker=self.p.checker)
                 status, _problems, _ = docker_gate.verdict(report)
                 row["public_docker"] = True if status == "pass" else False if status == "fail" else None
+                row["docker_note"] = (None if status in ("pass", "fail")
+                                      else f"pending: an inconclusive replay ({status})")
             except Exception as error:  # noqa: BLE001 - unknown, never a failure
                 self.ctx.log(f"fallback: Docker replay of {row['name']} failed to run: {type(error).__name__}: {error}")
+                row["docker_note"] = f"pending: the replay failed to run ({type(error).__name__}: {str(error)[:120]})"
         return fallbacks.rank(ranked)
 
     def construct(self, previous: Candidate | None, report: Report | None) -> Candidate | None:
@@ -864,8 +999,9 @@ class _Run:
         texts: dict[str, str] = {}
         cands: dict[str, Candidate] = {}
         evidence = None  # the one open fallback ranking (fallback_evidence)
+        ledger: dict = {}  # plan task 5: every hash the chain considered (pool, PoolLedger)
         try:
-            pool = self.pool()
+            pool = self.pool(ledger)
             texts = {c["name"]: c["text"] for c in pool}
             cands = {c["name"]: c["_cand"] for c in pool if c.get("_cand") is not None}
             if pool:
@@ -881,6 +1017,8 @@ class _Run:
                 text = engine.compose(cand.solver, cand.strengthening)
                 entry = {"name": cand.id, "sha256": releases.sha256(text), "text": text, "candidate": cand.id,
                          "origin": cand.origin, "method": cand.method, "source": "construction", "_cand": cand}
+                ledger.setdefault("included", []).append({"name": cand.id, "sha256": entry["sha256"],
+                                                          "source": "construction"})
                 if evidence is None:  # nothing ranked before it: the constructions' own ranking (public, regression)
                     evidence = self.fallback_evidence([entry], scored=False)
                 else:  # the very cases every row ranked so far ran (the pool's validation suites included)
@@ -898,12 +1036,15 @@ class _Run:
             self.ctx.budget.deadline = saved_deadline
         if evidence is not None:  # closed once, over every row it measured: one decision, identical conditions
             ranked = self.fallback_ranking(evidence)
-        return self.designate(ranked, texts, cands, why)
+        return self.designate(ranked, texts, cands, why, ledger=ledger or None)
 
     def designate(self, ranked: list[dict], texts: dict[str, str], cands: dict[str, Candidate], why: str, *,
-                  notes: dict[str, str] | None = None) -> dict:
+                  notes: dict[str, str] | None = None, ledger: dict | None = None, reuse: dict | None = None) -> dict:
         """Record the chain's choice: the registry's fallback designation (shared runs), state "fallback". `notes`
-        (sha256 -> text): a note about the chosen solver appended to the designation's "why" (chain)."""
+        (sha256 -> text): a note about the chosen solver appended to the designation's "why" (chain). Plan task 5: the
+        designation carries the chosen row ("rank": its incomplete flags, unknowns, distinct blockers, Docker status)
+        and its per-case evidence (fora.fallback.designation_record) with the pool's accounting (`ledger`,
+        PoolLedger.compact) and whether a decision's ranking was reused (`reuse`); state keeps the full ledger."""
         if not ranked:
             record = {"tier": None, "sha256": None, "why": f"no solver exists: {why}; no model produced runnable code "
                       "before the deadline", "time": _now()}
@@ -917,7 +1058,13 @@ class _Run:
                   "candidate": best.get("candidate"), "unresolved": best["unresolved"],
                   "why": f"{why}; {note}" if note else why, "time": _now(),
                   "ranking": [{k: r.get(k) for k in ("name", "sha256", "tier", "public_native", "public_docker",
-                                                    "public_failed", "blocking_count", "Q", "source")} for r in ranked[:8]]}
+                                                    "docker_note", "public_failed", "blocking_count", "unknown",
+                                                    "incomplete", "Q", "quality_withheld", "source")}
+                              for r in ranked[:8]]}
+        if ledger is not None:
+            record["pool_ledger"] = ledger
+        if reuse is not None:
+            record["reuse"] = reuse
         if cand is not None:
             record["entry"] = self.entry(cand, source=best.get("source"))
         if self.shared:
@@ -933,7 +1080,10 @@ class _Run:
                                          parent=self.parent_artifacts(cand) if cand else None, defects=best["unresolved"])
                 fallbacks.designate(settings, self.key, best, why=f"{why}: the best available solver (decision 3)"
                                     + (f"; {note}" if note else ""),
-                                    actor=f"coordinator {self.p.slug}/{self.ctx.run_dir.name}")
+                                    actor=f"coordinator {self.p.slug}/{self.ctx.run_dir.name}",
+                                    evidence=fallbacks.designation_record(best, checker=self.key.get("checker"), extra={
+                                        "pool": PoolLedger.compact(ledger),
+                                        "ranking": {"size": len(ranked), "reuse": (reuse or {}).get("why")}}))
                 record["registry"] = True
             except Exception as error:  # noqa: BLE001 - recorded; the run's state keeps the choice
                 record["registry_error"] = f"{type(error).__name__}: {error}"

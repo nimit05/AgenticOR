@@ -1,6 +1,9 @@
 """Issue 21 (register of 21 December 2026): the fallback ranking counts DISTINCT confirmed failures, one per solver
 hash, checker version and canonical input. Suspension, record defects and unmeasured cases are tracked apart (they
 are disclosed, never counted); a migration backfills the failures a paired pin recorded only in its pin.json.
+Plan task 5: a designation persists its per-case evidence and a reread reproduces its public status, distinct blockers
+and unknowns (the Hoffman and StockSim designations of 22 December are replayed on a disposable copy of the live
+registry when it is on this machine; the live registry is only read).
 Offline: no model, no Docker, no solver run. A temporary registry per test (FORA_REGISTRY is unset by tests/).
 
     starter/.venv/bin/python -B -m unittest tests.test_failure_counts -v
@@ -16,9 +19,9 @@ import time
 import unittest
 from pathlib import Path
 
-from fora import fallback, registry
-from fora.types import CRASH, INFEASIBLE, OK, PUBLIC, REGRESSION, Case, Report, RunResult
-from tests.support import toy_problem
+from fora import fallback, registry, selection
+from fora.types import CRASH, HOST_SLEPT, INFEASIBLE, OK, PUBLIC, REGRESSION, Case, Report, RunResult
+from tests.support import ROOT, toy_problem
 from tests.test_registry_submission import settings_at
 
 
@@ -184,6 +187,14 @@ class DistinctCountTests(unittest.TestCase):
         self.assertEqual(row["blocking_count"], 2)
         self.assertEqual(row["blocking_regression"], 2)
         self.assertEqual(sorted(row["blocking"]), ["block-b", "block-kit-a", "reg-0123456789ab"])  # names kept
+        # plan task 5: a missing result or an unmeasured alias of a measured input invents no failure and no unknown
+        runs = [Report([result(public, OK), result(kit, INFEASIBLE), result(reg, HOST_SLEPT), result(self.b, OK)])]
+        row = fallback.row_of("x", runs, [public, kit, reg, self.b], direction="maximize")
+        self.assertEqual((row["blocking_count"], row["unknown"], row["required_unmeasured"]), (1, 0, []))
+        runs = [Report([result(public, OK), result(kit, OK), result(reg, HOST_SLEPT), result(self.b, HOST_SLEPT)])]
+        row = fallback.row_of("x", runs, [public, kit, reg, self.b], direction="maximize")
+        self.assertEqual((row["blocking_count"], row["unknown"], row["required_unmeasured"]), (0, 1, ["block-b"]))
+        self.assertEqual(row["incomplete"], ["block-b", "reg-0123456789ab"])  # every row it could not measure
 
     def test_records_covering_different_tests_prefer_the_matched_failures(self):
         registry.add_regressions(self.settings, self.key, [self.a, self.b, self.c], why="restored", actor="test")
@@ -198,6 +209,7 @@ class DistinctCountTests(unittest.TestCase):
         registry.add_regressions(self.settings, self.key, [self.c], failed_by=narrow, why="pin", actor="t")
         ranked = fallback.rank_records(self.settings, self.key)
         by = {r["sha256"]: r for r in ranked}
+        self.assertEqual((by[wide]["unknown"], by[narrow]["unknown"]), (0, 2))
         self.assertEqual((by[wide]["blocking_count"], by[narrow]["blocking_count"]), (2, 1))
         self.assertEqual((by[wide]["matched_failures"], by[narrow]["matched_failures"]), (0, 1))  # on c only
         self.assertEqual(sorted(by[narrow]["regression_unmeasured"]), sorted([names["block-a"], names["block-b"]]))
@@ -308,6 +320,203 @@ class BackfillTests(unittest.TestCase):
         recs, entry = self.records(again)
         self.assertEqual((entry["changes"]["added"], entry["changes"]["filled"]), ([], []))
         self.assertEqual((recs[self.submitted]["distinct_before"], recs[self.submitted]["distinct_after"]), (3, 3))
+
+
+D = knap(13, [7, 6, 5], [10, 9, 8])
+E = knap(15, [8, 7, 6], [12, 10, 9])
+
+
+def result(case: Case, status: str) -> RunResult:
+    return RunResult(case=case.name, kind=case.kind, status=status, message=status,
+                     objective=10.0 if status == OK else None, claimed=None, seconds=1.0, limit=case.time_limit)
+
+
+def measured_row(name: str, sha: str, cases: list[Case], *, failing=(), unmeasured=(), docker=True) -> dict:
+    """A fallback ranking's row of recorded bytes (fora.fallback.row_of on one common measurement), Docker replayed."""
+    status = {n: INFEASIBLE for n in failing} | {n: HOST_SLEPT for n in unmeasured}
+    runs = [Report([result(c, status.get(c.name, OK)) for c in cases])]
+    row = fallback.row_of(name, runs, cases, direction="maximize", known_feasible=selection.required_feasible(cases),
+                          sha256=sha)
+    row["public_docker"] = docker
+    return fallback.rank([row])[0]
+
+
+class DesignationRoundTripTests(unittest.TestCase):
+    """Plan task 5: every designated hash persists its actual native and Docker public evidence and its per-case
+    results, and a reread reconciles them with the registry's failure records. Before: the Hoffman designation listed
+    three blocking failures while fora.fallback.record_row, rebuilt from the registry alone, showed zero failures, five
+    unmeasured regression cases, no public run and no Docker replay (tier last-resort)."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="fora-roundtrip-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.f = Fixture(self.tmp)
+        self.settings, self.key = self.f.settings, self.f.key
+        self.public = [Case(c.name, c.path, 10, PUBLIC) for c in self.f.problem.public]
+
+    def bare(self, label: str) -> str:
+        """Recorded bytes with no C5 evidence of their own (as a fallback designation saves them)."""
+        text = f"# fallback {label}\n"
+        registry.save_record(self.settings, self.key, text.encode(), info={"origin": "A2", "candidate": label},
+                             evidence={"fallback.json": {"why": "test"}})
+        return registry.sha256(text)
+
+    def regression(self, *data: tuple[str, dict]) -> list[Case]:
+        registry.add_regressions(self.settings, self.key, [self.f.case(n, d) for n, d in data], why="restored",
+                                 actor="test")
+        return registry.regression_cases(self.settings, self.key)
+
+    def designate(self, row: dict) -> dict:
+        fallback.designate(self.settings, self.key, row, why="test designation")
+        return registry.fallback(self.settings, self.key)
+
+    def assert_same(self, designated: dict, reread: dict) -> None:
+        rank = designated["rank"]
+        for field in ("public_native", "public_docker", "public_failed", "blocking_count", "unknown"):
+            self.assertEqual(reread[field], rank[field], field)
+        self.assertEqual(reread["tier"], designated["tier"])
+        self.assertEqual(sorted(f["name"] for f in reread["failures"]), sorted(rank["blocking"]))  # the same inputs
+
+    def test_a_hoffman_shaped_designation_round_trips_its_status_blockers_and_unknowns(self):
+        cases = self.regression(("a", A), ("b", B), ("c", C), ("d", D), ("e", E))
+        names = sorted(c.name for c in cases)
+        sha = self.bare("designated")
+        before = fallback.record_row(self.settings, self.key, sha)  # the historical mismatch
+        self.assertEqual((before["blocking_count"], len(before["regression_unmeasured"]), before["tier"]),
+                         (0, 5, "last-resort"))
+        row = measured_row("gpt-author/58bbf3e7dab2", sha, self.public + cases, failing=names[:3])
+        self.assertEqual((row["tier"], row["blocking_count"], row["unknown"]), ("fallback", 3, 0))
+        designated = self.designate(row)
+        evidence = designated["evidence"]
+        self.assertEqual(evidence["docker"]["status"], True)
+        self.assertEqual({c["case"]: c["outcome"] for c in evidence["cases"]},
+                         {n: "fail" if n in names[:3] else "pass" for n in names})
+        self.assertEqual(set(evidence["public"]), {c.name for c in self.public})
+        reread = fallback.record_row(self.settings, self.key, sha)
+        self.assert_same(designated, reread)
+        self.assertEqual(sorted(f["name"] for f in reread["failures"]), names[:3])
+        self.assertEqual((sorted(reread["regression_measured"]), reread["regression_unmeasured"]), (names, []))
+        self.assertEqual(reread["tier"], "fallback")
+        self.assertFalse(any("not measured" in u or "no Docker" in u for u in reread["unresolved"]))
+
+    def test_a_stocksim_shaped_designation_round_trips_without_blockers(self):
+        cases = self.regression(("a", A))
+        sha = self.bare("O/fresh")
+        designated = self.designate(measured_row("O/fresh", sha, self.public + cases))
+        reread = fallback.record_row(self.settings, self.key, sha)
+        self.assert_same(designated, reread)
+        self.assertEqual((reread["blocking_count"], reread["unknown"], reread["tier"]), (0, 0, "fallback"))
+
+    def test_only_genuinely_unmeasured_cases_stay_unknown_and_failure_records_are_reconciled(self):
+        cases = self.regression(("a", A), ("b", B), ("c", C))
+        names = sorted(c.name for c in cases)
+        sha = self.bare("designated")
+        row = measured_row("x", sha, self.public + cases, failing=[names[0]], unmeasured=[names[2]])
+        self.assertEqual((row["blocking_count"], row["unknown"]), (1, 1))
+        designated = self.designate(row)
+        self.assertEqual(designated["rank"]["incomplete"], [names[2]])
+        self.assertTrue(any(names[2] in u and "without a measured outcome" in u for u in designated["unresolved"]))
+        reread = fallback.record_row(self.settings, self.key, sha)
+        self.assert_same(designated, reread)
+        self.assertEqual(reread["regression_unmeasured"], [names[2]])
+        # the recorded failure of the same input counts once; a later failure record adds a distinct failure; a
+        # regression case added after the designation is genuinely unmeasured
+        failing = [c for c in cases if c.name in names[:2]]
+        registry.add_regressions(self.settings, self.key, failing, failed_by=sha, why="replayed", actor="test")
+        self.regression(("d", D))
+        reread = fallback.record_row(self.settings, self.key, sha)
+        self.assertEqual(reread["blocking_count"], 2)
+        self.assertEqual(sorted(f["name"] for f in reread["failures"]), names[:2])
+        added = next(r["name"] for r in self.f.rows() if r["source"] == "d")
+        self.assertEqual(sorted(reread["regression_unmeasured"]), sorted([names[2], added]))
+        self.assertEqual(reread["unknown"], 2)
+
+    def test_the_records_rank_a_measured_designation_above_an_unmeasured_record(self):
+        cases = self.regression(("a", A), ("b", B))
+        names = sorted(c.name for c in cases)
+        designated = self.bare("designated")
+        self.designate(measured_row("d", designated, self.public + cases, failing=[names[0]]))
+        unknown = self.bare("never-replayed")  # no outcome on either case: it must not win on 0 recorded failures
+        ranked = fallback.rank_records(self.settings, self.key)
+        self.assertEqual([r["sha256"] for r in ranked], [designated, unknown])
+        by = {r["sha256"]: r for r in ranked}
+        self.assertEqual((by[unknown]["blocking_count"], by[unknown]["unknown"]), (0, 2))
+        self.assertEqual((by[designated]["blocking_count"], by[designated]["unknown"]), (1, 0))
+
+
+LIVE_REGISTRY = ROOT.parent / "registry"
+LIVE_RUNS = ROOT.parent / "AgenticOR-five" / "runs"
+# (slug, key id, designated hash, the paired run whose final step designated it)
+HISTORICAL = {"hoffman1993": ("10c99fac2988009f", "7264e2b0911e84fc58fdf16ebb575b16d8c26487e9009b601503487468378bfb",
+                              "20261222-045407"),
+              "stocksim2026": ("cf6877ab8b4a1807", "ba44c6eddaac08633d4a763fa255c31a905be992926be3de1ac1348621e1ce89",
+                               "20261222-045427")}
+
+
+@unittest.skipUnless(all((LIVE_REGISTRY / s / k / "fallback.json").is_file()
+                         and (LIVE_RUNS / s / run / "final" / "state.json").is_file()
+                         for s, (k, _sha, run) in HISTORICAL.items()),
+                     "the live registry snapshot of 22 December is not on this machine")
+class HistoricalDesignationReplay(unittest.TestCase):
+    """The Hoffman and StockSim designations of 22 December, replayed through the registry in a disposable copy (the
+    live registry and runs are only read): the designation's own ranking (the final step's fallback decision: its
+    cases, every one measured) is designated again and reread with the same public status, distinct blockers and
+    unknowns. Before: the reread showed Hoffman with 0 failures and 5 unmeasured, StockSim with 1 unmeasured, both
+    without a public run (last-resort)."""
+
+    def copy_key(self, slug: str, kid: str, target: Path) -> Path:
+        source = LIVE_REGISTRY / slug / kid
+        folder = target / slug / kid
+        (folder / "regression").mkdir(parents=True)
+        for name in ("key.json", "eligibility.json", "fallback.json", "history.jsonl", "candidates.json",
+                     "regression-seal.json"):
+            if (source / name).is_file():
+                shutil.copyfile(source / name, folder / name)
+        shutil.copyfile(source / "regression" / "cases.json", folder / "regression" / "cases.json")
+        shutil.copytree(source / "records", folder / "records")
+        return folder
+
+    def test_hoffman_and_stocksim_designations_round_trip(self):
+        import ast
+        import os
+        from unittest import mock
+
+        tmp = Path(tempfile.mkdtemp(prefix="fora-historical-"))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        for slug, (kid, sha, run) in HISTORICAL.items():
+            live = json.loads((LIVE_REGISTRY / slug / kid / "fallback.json").read_text())
+            if live.get("sha256") != sha:
+                self.skipTest(f"the live {slug} designation moved since 22 December")
+            folder = self.copy_key(slug, kid, tmp / "registry")
+            for path in folder.rglob("*"):  # attachments are read-only once written; the copy must be removable
+                path.chmod(0o755 if path.is_dir() else 0o644)
+            with mock.patch.dict(os.environ, {registry.ENV_VAR: str(tmp / "registry")}):
+                settings = settings_at(tmp / "worktree")
+                key = json.loads((folder / "key.json").read_text())
+                key = {k: key[k] for k in ("problem", "spec", "checker", "env")}
+                self.assertEqual(registry.key_id(key), kid)
+                before = fallback.record_row(settings, key, sha)
+                self.assertNotEqual(before["tier"], live["tier"], slug)  # the mismatch this replay closes
+                state = json.loads((LIVE_RUNS / slug / run / "final" / "state.json").read_text())
+                decision = [d for d in state["decisions"] if d.get("kind") == "fallback"][-1]
+                self.assertEqual(decision["scores"][sha]["unmeasured"], 0, slug)  # every case was measured
+                text = next((u for u in live["unresolved"] if "blocking feasibility failure" in u), None)
+                failing = ast.literal_eval(text[text.index("["):]) if text else []
+                cases = [Case(c["name"], "", 60, c["kind"], expected=None if c["kind"] == PUBLIC else {"feasible": True})
+                         for c in decision["cases"]]
+                row = measured_row(live["rank"]["name"], sha, cases, failing=failing,
+                                   docker=live["rank"]["public_docker"])
+                self.assertEqual((row["tier"], row["blocking_count"], row["public_docker"]),
+                                 (live["tier"], live["rank"]["blocking_count"], live["rank"]["public_docker"]), slug)
+                fallback.designate(settings, key, row, why=live["why"])
+                designated = registry.fallback(settings, key)
+                reread = fallback.record_row(settings, key, sha)
+                for field in ("public_native", "public_docker", "public_failed", "blocking_count", "unknown"):
+                    self.assertEqual(reread[field], designated["rank"][field], f"{slug} {field}")
+                self.assertEqual(reread["tier"], live["tier"], slug)
+                self.assertEqual(sorted(f["name"] for f in reread["failures"]), sorted(failing), slug)
+                self.assertEqual(reread["regression_unmeasured"], [], slug)
+            self.assertEqual(json.loads((LIVE_REGISTRY / slug / kid / "fallback.json").read_text()), live)  # untouched
 
 
 if __name__ == "__main__":
