@@ -25,7 +25,7 @@ import dataclasses
 import json
 from pathlib import Path
 
-from fora import dossier, engine, feasibility, safety
+from fora import dossier, engine, feasibility, lessons, safety
 from fora.agents import a2_prompts as prompts
 from fora.agents import a2_static as static
 from fora.agents.a1_text import code_block, json_block, public_stats
@@ -269,7 +269,8 @@ def build(problem: Problem, formulation: Formulation, method: Method, ctx: Conte
     .mapping requirement -> component, .uses_mip, .exports_model, .formulation_version, .metrics["gate"].
     Saves a2/candidate-<id>.json."""
     messages = prompts.build_messages(problem, formulation, method, public_stats(problem),
-                                      dossier.section(ctx.run_dir, "a2", method=method), gate=gate)
+                                      dossier.section(ctx.run_dir, "a2", method=method), gate=gate,
+                                      history=lessons.section(ctx.run_dir, "a2"))
     return _develop(problem, formulation, method, ctx, messages, role="a2:build", origin="A2",
                     needs_mip=method.uses_mip, gate=list(gate))
 
@@ -281,7 +282,8 @@ def repair(problem: Problem, formulation: Formulation, candidate: Candidate, rev
     candidate.id), checked on `gate` like build()."""
     method = _method_of(formulation, candidate)
     messages = prompts.repair_messages(problem, formulation, method, candidate, review, report, public_stats(problem),
-                                       dossier.section(ctx.run_dir, "a2", method=method), gate=gate)
+                                       dossier.section(ctx.run_dir, "a2", method=method), gate=gate,
+                                       history=lessons.section(ctx.run_dir, "a2"))
     return _develop(problem, formulation, method, ctx, messages, role="a2:repair",
                     origin=candidate.origin if candidate.strengthening else "A2", parent=candidate.id,
                     strengthening=candidate.strengthening, previous=candidate.solver, needs_mip=method.uses_mip,
@@ -297,7 +299,8 @@ def migrate(problem: Problem, formulation: Formulation, legacy: str, sha256: str
     method = method or Method(name="incumbent (migrated)", family="", rank=0, plan="Keep the legacy program's algorithm.",
                               applies="", resources="", reproducible="", experiment="")
     messages = prompts.migration_messages(problem, formulation, method, legacy, sha256, public_stats(problem),
-                                          dossier.section(ctx.run_dir, "a2", method=method), gate=gate)
+                                          dossier.section(ctx.run_dir, "a2", method=method), gate=gate,
+                                          history=lessons.section(ctx.run_dir, "a2"))
     return _develop(problem, formulation, method, ctx, messages, role="a2:migrate", origin="A2 (migration)",
                     parent=sha256[:12], previous=legacy, needs_mip=method.uses_mip, gate=list(gate))
 
@@ -311,7 +314,8 @@ def construct(problem: Problem, formulation: Formulation, ctx: Context, *, repor
     method = prompts.CONSTRUCTION_METHOD
     messages = prompts.construction_messages(problem, formulation, public_stats(problem),
                                              dossier.section(ctx.run_dir, "a2", method=method), gate=gate, report=report,
-                                             previous=previous.solver if previous is not None else None)
+                                             previous=previous.solver if previous is not None else None,
+                                             history=lessons.section(ctx.run_dir, "a2"))
     return _develop(problem, formulation, method, ctx, messages, role="a2:construct", origin="A2 (construction)",
                     parent=previous.id if previous is not None else None, needs_mip=False, gate=list(gate))
 

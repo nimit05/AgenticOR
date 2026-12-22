@@ -202,6 +202,18 @@ the solver sees it. Solvers keep calling `separate(instance, point, r)` unchange
   else A1/A2 as A5's C2 review attributes) and the C1/C2 loop runs in repair mode (same_failure_limit, back to
   the model, then `[budget] repair_switches` other methods). A repaired candidate reruns every regression case
   and becomes baseline and incumbent only after C2 and C5. Attempts are recorded in `state.json` `repairs`.
+- **Failure history** (reviewer item P1-c; `fora/lessons.py`, `_Run.learn`): every candidate evaluated at C1, C2,
+  the feasibility-repair line or a failure-driven repair check adds one entry to `<run>/failure-history.json`: run,
+  registry key id, stage and label, candidate id and the SHA-256 of its composed bytes, method, how it was made
+  (`build`, `rebuild` (a fresh build from the reviewed model), `repair`, `revision`, `construction`, `feasibility
+  repair`), parent, formulation version, and its visible failing cases (name, kind, failure class, `blocking` (a
+  known-feasible regression case), the checker's first line, the input's SHA-256 prefix and size, seconds and limit)
+  with what was tried (A2's notes, the review's hypotheses). Only shareable names are recorded (never a sealed stress,
+  validation or final case). At its first phase a run copies the entries of the newest `[repair] history_runs` earlier
+  runs of the same problem and key into the file's `earlier` list (a paired run's track never reads its sibling
+  tracks). `lessons.section(run, "a2"|"a1")` renders a bounded summary (`lessons.CHARS`): the blocking cases that keep
+  failing (distinct solvers, methods, classes, the checker's message), then the newest attempts; it is part of every
+  A2 build, repair, construction, migration and feasibility-repair prompt and of A1's revision prompt. A5 never gets it.
 - **Failure details** (issues 04, 19, 20; `fora/failures.py`): every engine run records the solver's termination
   apart from the published checker's outcome: `RunResult.exit_code`, `signal`, `seconds`/`limit`, `peak_mb`,
   `slept` (host sleep: never a failure), `output_bytes` and `output_sha256` of the exact solution file (kept under
@@ -310,7 +322,8 @@ Only `validation` (70%) and `adversarial_validation` (30%) cases are scored, aga
 ```
 runs/<slug>/<run id>/        state.json, calls.jsonl, literature/ (dossier), a1/, a2/, a5_private/, reviews/C<k>-<n>.json,
                              cases/, solutions/<candidate id>/, evolution/, research/, comparison.json,
-                             release/ (solve.py, docker.json, release.json)
+                             release/ (solve.py, docker.json, release.json), failure-history.json (P1-c: this
+                             run's entries and the earlier runs' copied at its first phase)
 runs/<slug>/<run id>/        a paired run (fora.paired): protocol.json (version 2, its digest in budget.json; issue 14),
                              pin.json, budget.json (read-only), pinned/ (the incumbent's
                              exact bytes, candidate and formulation), <track>/ (one coordinator run per track; reviews/AUDIT-<n>

@@ -195,6 +195,15 @@ twins = true         # a fresh twin of each kept defeat (TRAIN, repair test)
 #   "none":        defeats stay TRAIN evidence only.
 block = "feasibility"
 
+[repair]
+# Problems that keep failing (reviewer items P1-a, P1-c, P2; fora/coordinator.py, fora/lessons.py).
+# Failure history (P1-c): every candidate evaluated at C1, C2, the feasibility-repair line or a repair check adds an
+# entry (case, failure class, checker message, method, how it was made, what was tried) to <run>/failure-history.json;
+# a bounded summary goes into every A2 build, repair and construction prompt and into A1's formulation revisions, so a
+# method switch or a fresh build keeps what earlier attempts learned. A new run first copies the history of the
+# newest `history_runs` earlier runs of the same problem and registry key (never a sibling track of the same paired run).
+history_runs = 6
+
 [run]
 concurrency = 4      # problems at once (each case run uses 2 threads; 11 cores here)
 workers = 2          # concurrent case runs per problem

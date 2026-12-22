@@ -228,14 +228,17 @@ def _constraint_ids(formulation: Formulation) -> str:
 
 
 def _context(problem: Problem, formulation: Formulation, method: Method, stats: list[str],
-             literature: str = "", gate=()) -> list[str]:
+             literature: str = "", gate=(), history: str = "") -> list[str]:
+    """The shared prompt context. `history`: the failure history section (fora.lessons.section; reviewer item P1-c),
+    placed last so that it sits right before the current solver and the task: what earlier attempts (other methods,
+    fresh builds, earlier runs) tried and how they failed."""
     return [_spec(problem, stats), gate_text(gate), "## Reviewed formulation\n" + formulation.text(),
-            method_text(method), literature_text(literature), contract(method), _checker(problem)]
+            method_text(method), literature_text(literature), contract(method), _checker(problem), history]
 
 
 def build_messages(problem: Problem, formulation: Formulation, method: Method, stats: list[str],
-                   literature: str = "", gate=()) -> list[dict]:
-    parts = _context(problem, formulation, method, stats, literature, gate)
+                   literature: str = "", gate=(), history: str = "") -> list[dict]:
+    parts = _context(problem, formulation, method, stats, literature, gate, history)
     parts.append("## Task\nImplement the method above as a complete solver that follows the contract. Feasibility "
                  f"first (point 4a): the first phase must reach a solution that satisfies {_constraint_ids(formulation)} "
                  "on every instance that has one, optional constraint families included, with a repair or "
@@ -257,12 +260,13 @@ CONSTRUCTION_METHOD = Method(
 
 
 def construction_messages(problem: Problem, formulation: Formulation, stats: list[str], literature: str = "",
-                          gate=(), report: Report | None = None, previous: str | None = None) -> list[dict]:
+                          gate=(), report: Report | None = None, previous: str | None = None,
+                          history: str = "") -> list[dict]:
     """The guaranteed chain's construction (decision 3): no solver passes the public cases yet, so A2 writes the
     simplest constraint-respecting feasible construction from the reviewed formulation (feasibility-first contract).
     `report`/`previous`: the last construction and its failing public results (a repair)."""
     method = CONSTRUCTION_METHOD
-    parts = _context(problem, formulation, method, stats, literature, gate)
+    parts = _context(problem, formulation, method, stats, literature, gate, history)
     if previous:
         parts.append("## Your previous construction\n```python\n" + previous.rstrip() + "\n```")
     evidence = report_text(report)
@@ -306,8 +310,8 @@ def report_text(report: Report | None, findings=None) -> str:
 
 def repair_messages(problem: Problem, formulation: Formulation, method: Method, candidate: Candidate,
                     review: Review, report: Report | None, stats: list[str], literature: str = "",
-                    gate=()) -> list[dict]:
-    parts = _context(problem, formulation, method, stats, literature, gate)
+                    gate=(), history: str = "") -> list[dict]:
+    parts = _context(problem, formulation, method, stats, literature, gate, history)
     parts.append("## Current solver (candidate " + candidate.id + ")\n```python\n" + candidate.solver.rstrip()
                  + "\n```\nIts requirement mapping: " + (str(candidate.mapping) if candidate.mapping else "(none)"))
     lines = []
@@ -333,10 +337,10 @@ def repair_messages(problem: Problem, formulation: Formulation, method: Method, 
 
 
 def migration_messages(problem: Problem, formulation: Formulation, method: Method, legacy: str, sha256: str,
-                       stats: list[str], literature: str = "", gate=()) -> list[dict]:
+                       stats: list[str], literature: str = "", gate=(), history: str = "") -> list[dict]:
     """A2 migrates a legacy released solve.py (no editable source on record) into a solver body under the current
     contract: the same algorithm, without the fixed hooks and loader the harness appends itself."""
-    parts = _context(problem, formulation, method, stats, literature, gate)
+    parts = _context(problem, formulation, method, stats, literature, gate, history)
     parts.append(f"## Legacy released program (sha256 {sha256[:12]}; no editable source was kept)\n```python\n"
                  + legacy.rstrip() + "\n```")
     parts.append("## Task\nMigrate this program into a solver that follows the contract. Keep its algorithm and "

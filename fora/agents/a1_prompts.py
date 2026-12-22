@@ -168,7 +168,9 @@ def failure_evidence(review: Review) -> str:
 
 
 def revision_messages(problem: Problem, formulation: Formulation, review: Review, findings: list,
-                      feedback: str) -> list[dict]:
+                      feedback: str, history: str = "") -> list[dict]:
+    """A1's revision prompt. `history`: the failure history section (fora.lessons.section(run, "a1"); reviewer item
+    P1-c): which methods and builds failed which cases before, in this run and earlier runs."""
     lines = []
     for number, finding in enumerate(findings, 1):
         lines.append(
@@ -192,7 +194,8 @@ def revision_messages(problem: Problem, formulation: Formulation, review: Review
         "Its constraints are shown as one text; reply with them as a list again.\n"
         f"```json\n{current_formulation(formulation)}\n```\n\n"
         f"## Independent review\n{review_text}\n"
-        "## Task\nAnswer every finding: either correct the model, or show exactly which constraint enforces "
+        + (f"{history}\n\n" if history else "")
+        + "## Task\nAnswer every finding: either correct the model, or show exactly which constraint enforces "
         "the requirement (cite the constraint id and the requirement id). Do not weaken a challenge rule to "
         "settle a finding; the challenge statement decides.\n"
         "Keep requirement ids stable: every existing id stays, with the same meaning (correct its text in "
