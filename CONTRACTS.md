@@ -409,7 +409,9 @@ runs/<slug>/<run id>/        a paired run (fora.paired): protocol.json (version 
                              exact bytes, candidate and formulation), <track>/ (one coordinator run per track; reviews/AUDIT-<n>
                              is the audit of A5's tests), final/ (paired.json, the common comparison, C5 of the one winner;
                              under a budget hold, issue 13: the hold record, state.json budget_hold and the guaranteed chain;
-                             paired.json "reference": the suspended pinned incumbent measured as a non-competing reference,
+                             paired.json "reference": the suspended pinned incumbent measured as a non-competing reference
+                             ("comparison": "measured", or "unavailable" with "skipped": why; time_check reference
+                             "seconds": its cost by paired.reference_cost, the same model that runs it),
                              "decision.reference" / "decision.quality_regression": the winner's V and Q against it;
                              "token": own, experiment (a verified track's suspension of the pin), foreign, regressions).
                              budget.json "calibration" (the reserve calibrated from the problem's measured finalize

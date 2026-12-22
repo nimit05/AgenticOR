@@ -75,7 +75,9 @@ one winner (fora.coordinator._Run.release).
    the registry, atomic against the token pinned at run start, advanced only by the experiment's own updates (the
    comparison's suspension of a failing control and its archived settlements, and a verified track of this run that
    suspended the pinned incumbent, whose witnesses the winner then faces in the gates or in C5). A pinned incumbent
-   suspended during the run is measured as a NON-COMPETING reference on the scored cases (step 5b): the winner's V and
+   suspended at its qualification or during the run is measured as a NON-COMPETING reference on the scored cases
+   (step 5b; one cost model admits and runs it, reference_cost; when it cannot run, why is recorded and its comparison
+   marked unavailable; never C5's time, never a gate): the winner's V and
    Q against it are recorded, and a winner worse on ordinary validation is flagged quality_regression (registry note,
    package build warning), never blocked. With no eligible incumbent afterwards the guaranteed chain designates the
    best available solver (decision 3, paired.json "fallback"), every shortlisted solver measured under identical
@@ -408,8 +410,9 @@ REDUCTION_RULE = (
     "rotation) and those the admission rule admits at finalize from spare time (budget.json admission_rule); every "
     "other one is deferred unrun and carried forward. The need is the calibrated one when the budget declared a "
     "calibration (budget.json calibration), never above the pessimistic model; when the pinned incumbent was "
-    "suspended during the run, the need also counts its one non-competing reference run on the scored cases with "
-    "the same repeats and retries (paired.json time_check reference)")
+    "suspended (at its qualification or during the run), the need also counts its one non-competing reference run on "
+    "the scored cases with the same repeats and retries, at the cost 5b checks before it runs (reference_cost; "
+    "paired.json time_check reference)")
 
 
 def _cap(value, count: int) -> int:
@@ -497,27 +500,30 @@ def final_need(labels: list[str], *, seconds: dict, settings, problem, cases: in
     per = [per_case_seconds(limit, seconds.get(label), factor=1.5) for label in labels]
     parts = comparison_seconds(per, cases=cases, repeat_cases=repeat_cases, policy=policy, workers=workers)
     reference = 0.0
-    if reference_cases > 0:
-        reference = sum(comparison_seconds([per_case_seconds(limit, reference_seconds, factor=1.5)],
-                                           cases=reference_cases, repeat_cases=repeat_cases, policy=policy,
-                                           workers=workers).values())
+    if reference_cases > 0:  # the same cost the reference is admitted at and run against (reference_cost)
+        reference = reference_cost(settings, problem, measured=reference_seconds, scored=reference_cases,
+                                   repeat_cases=repeat_cases, regressions=regressions, policy=policy, workers=workers,
+                                   calibration=calibration)["reference_s"]
     final = int((data.get("suites") or {}).get("final_min", 2)) + int((data.get("suites") or {}).get("final_typical", 1))
     c5 = c5_seconds(settings, limit=limit, public=len(problem.public), final=final, regressions=regressions,
                     workers=workers)
-    model = sum(parts.values()) + reference + c5["native_s"] + c5["docker_s"] + REVIEW_S
+    model = sum(parts.values()) + c5["native_s"] + c5["docker_s"] + REVIEW_S
     if not (calibration or {}).get("used"):
-        return model
-    extra = (reference_cases + policy.repeats * repeat_cases) if reference_cases > 0 else 0
+        return model + reference
     found = calibrated_seconds(calibration, contenders=len(labels), case_runs=cases + policy.repeats * repeat_cases,
-                               c5_model_s=c5["native_s"] + c5["docker_s"] + REVIEW_S, setup=False, extra_runs=extra)
-    return min(model, found["seconds"])
+                               c5_model_s=c5["native_s"] + c5["docker_s"] + REVIEW_S, setup=False)
+    return min(model, found["seconds"]) + reference
 
 
 REFERENCE_RULE = (
-    "a pinned incumbent suspended during the run (the plan's control, no longer eligible at finalize) is measured as a "
-    "non-competing reference on the comparison's scored cases only (ordinary and adversarial validation), with the "
-    "same repeats and retries; the time check counts that one extra run in the need (final_need reference_cases), so "
-    "the declared reduction and the admission rule leave room for it; it never competes and is never reduced")
+    "a pinned incumbent suspended at its qualification or during the run (no longer eligible at finalize) is measured "
+    "as a non-competing reference on the comparison's scored cases only (ordinary and adversarial validation), with "
+    "the same repeats and retries; ONE cost model (reference_cost, calibrated like the comparison when the budget "
+    "declared a calibration) both admits it in the time check (final_need reference_cases), so the declared reduction "
+    "and the admission rule leave room for it, and decides before it runs whether it still fits beside the winner's C5 "
+    "and the [fallback] reserve: it never takes C5's time. When it cannot run (insufficient time, or pinned bytes "
+    "missing or changed) the reason is recorded and its comparison marked unavailable (paired.json reference "
+    "comparison \"unavailable\"); it never competes, is never reduced and never gates publication")
 
 
 # Calibration (21-22 December review): the model above assumes every case runs to its limit (or 1.5-3 x a slowest
@@ -1483,12 +1489,15 @@ def experiment_coverage(problem, settings, kits: list, required: tuple, rows: li
                    "missing": [r for r in rows if r not in now], "problems": list(fresh[1].get("problems") or [])}
 
 
-def reference_seconds(settings, problem, *, measured: float | None, scored: int, repeat_cases: int, regressions: int,
-                      policy, workers: int) -> dict:
-    """The non-competing reference (finalize 5b): seconds for its run on the scored cases (repeats and retries
-    included, final_need's cost model for one solver) and what the winner's C5 still needs after it (natively and in
-    Docker with every required regression, plus the review allowance). The reference runs only when both fit before
-    the deadline (beside the [fallback] reserve), so it never takes C5's time."""
+def reference_cost(settings, problem, *, measured: float | None, scored: int, repeat_cases: int, regressions: int,
+                   policy, workers: int, calibration: dict | None = None) -> dict:
+    """The non-competing reference (finalize 5b, REFERENCE_RULE): ONE cost model, used by the time check (final_need)
+    to admit it and by 5b before it runs. Its run on the scored cases with the repeats and retries (the pessimistic
+    model: final_need's per-case cost for one solver), calibrated like the comparison when the budget declared a
+    calibration (the factor x the measured seconds per case run x its case runs, never above the model), and what the
+    winner's C5 still needs after it (calibrated likewise: the measured C5 x the factor, else the model's C5 and review
+    allowance). The reference runs only when both fit before the deadline beside the [fallback] reserve, so it never
+    takes C5's time. Returns {"reference_s", "c5_s", "model_reference_s", "calibrated"}."""
     limit = max(_limits(problem))
     data = settings.data or {}
     parts = comparison_seconds([per_case_seconds(limit, measured, factor=1.5)], cases=scored, repeat_cases=repeat_cases,
@@ -1496,7 +1505,19 @@ def reference_seconds(settings, problem, *, measured: float | None, scored: int,
     final = int((data.get("suites") or {}).get("final_min", 2)) + int((data.get("suites") or {}).get("final_typical", 1))
     c5 = c5_seconds(settings, limit=limit, public=len(problem.public), final=final, regressions=regressions,
                     workers=workers)
-    return {"reference_s": round(sum(parts.values()), 1), "c5_s": round(c5["native_s"] + c5["docker_s"] + REVIEW_S, 1)}
+    model_ref = sum(parts.values()) if scored > 0 else 0.0
+    model_c5 = c5["native_s"] + c5["docker_s"] + REVIEW_S
+    out = {"reference_s": round(model_ref, 1), "c5_s": round(model_c5, 1), "model_reference_s": round(model_ref, 1),
+           "calibrated": False}
+    if (calibration or {}).get("used"):
+        found = calibrated_seconds(calibration, contenders=0, case_runs=0, c5_model_s=model_c5, setup=False,
+                                   extra_runs=(scored + policy.repeats * repeat_cases) if scored > 0 else 0)
+        out.update(reference_s=round(min(model_ref, found["comparison_s"]), 1), c5_s=round(found["c5_s"], 1),
+                   calibrated=True)
+    return out
+
+
+reference_seconds = reference_cost  # 5b's name for the same model (one cost model: REFERENCE_RULE)
 
 
 def fallback_suites(problem, run, kits: dict, names: list[str], run_dir: Path, settings: dict, states: dict, *,
@@ -1822,11 +1843,14 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
     regressions = sum(1 for c in cases if c.kind == REGRESSION)
     fallback_s = 0.0 if control else 60.0 * float(selection.section(base, "fallback").get("reserve_minutes", 10))
     calibration = budget.get("calibration") if (budget.get("calibration") or {}).get("used") else None
-    # REFERENCE_RULE: the plan's control was suspended during the run (no longer eligible now): it is measured as a
-    # non-competing reference on the scored cases, so its one extra run is counted in every need below.
-    planned_control = int((((budget.get("plan") or {}).get("control")) or {}).get("count") or 0)
-    reference = bool(planned_control) and control is None and pin.get("sha256") in (view.get("suspended") or {})
+    # REFERENCE_RULE: the pinned incumbent was suspended (at its qualification or during the run; no longer eligible
+    # now): its readable pinned bytes are measured as a non-competing reference on the scored cases, so its one extra
+    # run is counted in every need below, at the same cost 5b checks before it runs (reference_cost).
+    reference = pinned_ok and control is None and pin.get("sha256") in (view.get("suspended") or {})
     reference_cases = sum(1 for c in cases if c.kind in suites.SCORED_KINDS) if reference else 0
+    reference_need = reference_cost(base, problem, measured=budget.get("incumbent_public_seconds"),
+                                    scored=reference_cases, repeat_cases=len(plan["repeat"]), regressions=regressions,
+                                    policy=policy, workers=workers, calibration=calibration) if reference else None
 
     def need(labels: list[str], *, calibrated: bool = True) -> float:
         return final_need(labels, seconds=seconds, settings=base, problem=problem, cases=len(cases),
@@ -1948,7 +1972,8 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
                             "admission_rule": budget.get("admission_rule"), "admitted": admitted,
                             "admission": admission,
                             "reference": {"counted": reference, "cases": reference_cases, "rule": REFERENCE_RULE,
-                                          "sha256": pin.get("sha256") if reference else None},
+                                          "sha256": pin.get("sha256") if reference else None,
+                                          "seconds": reference_need},
                             "at": _now()}
     save()
 
@@ -1997,20 +2022,28 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
     if adopting and control is not None and decision.get("suspend") == CONTROL and CONTROL in decision["profiles"]:
         ref_profile = decision["profiles"][CONTROL]
         reference = {"name": CONTROL, "source": "the comparison's control, suspended by it: measured with the contenders",
-                     "suspended": f"failed {selection.alias(decision.get('incumbent_failures') or [], sealed)} here"}
+                     "suspended": f"failed {selection.alias(decision.get('incumbent_failures') or [], sealed)} here",
+                     "comparison": "measured"}
+    elif adopting and control is None and pin.get("sha256") and pin["sha256"] in view["suspended"] and not pinned_ok:
+        reference = {"name": REFERENCE, "suspended": (view["suspended"][pin["sha256"]] or {}).get("why"),
+                     "source": "the pinned bytes (non-competing)", "comparison": "unavailable",
+                     "skipped": "the pinned bytes are missing or no longer match the pinned SHA-256: the reference "
+                                "cannot run, so no comparison against it is available"}
     elif adopting and control is None and pinned_ok and pin["sha256"] in view["suspended"]:
         reference = {"name": REFERENCE, "suspended": (view["suspended"][pin["sha256"]] or {}).get("why"),
                      "source": "the pinned bytes, measured apart on the comparison's scored cases (non-competing)"}
         cost = reference_seconds(base, problem, measured=budget.get("incumbent_public_seconds"),
                                  scored=len(plan["scored"]), repeat_cases=len(plan["repeat"]),
-                                 regressions=len(required[0]), policy=policy, workers=workers)
+                                 regressions=len(required[0]), policy=policy, workers=workers, calibration=calibration)
         spare = deadline - time.time() - 60.0 * float(selection.section(base, "fallback").get("reserve_minutes", 10)) \
             - cost["c5_s"]
         reference["seconds"] = cost | {"spare_s": round(spare, 1)}
         if spare < cost["reference_s"]:
             reference["skipped"] = (f"insufficient time: the reference needs {cost['reference_s']:.0f} s and only "
                                     f"{max(0.0, spare):.0f} s are left beside C5 and the fallback reserve")
+            reference["comparison"] = "unavailable"
         else:
+            reference["comparison"] = "measured"
             texts[REFERENCE] = Path(pin["path"]).read_text()
             measured_ref = selection.reference_profile(REFERENCE, cases, measure, plan_=plan, direction=problem.direction,
                                                        policy=policy, seeded=selection.takes_seed(texts[REFERENCE]),
@@ -2162,7 +2195,8 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
     # the margin a promotion would have to clear (released or not: never a reason to block).
     best = decision.get("winner")
     if reference is not None and reference.get("skipped"):
-        record["decision"]["reference"] = {"sha256": pin["sha256"], "skipped": reference["skipped"]}
+        record["decision"]["reference"] = {"sha256": pin["sha256"], "skipped": reference["skipped"],
+                                           "comparison": "unavailable"}
     elif best in against:
         shown = {k: against[best][k] for k in ("V", "Q", "A", "reference_V", "reference_Q", "reference_A", "gain",
                                                "required", "noise")}

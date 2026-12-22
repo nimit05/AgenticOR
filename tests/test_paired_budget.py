@@ -715,6 +715,77 @@ class SuspendedPinReference(unittest.TestCase):
                          (False, 0))
 
 
+class ReferenceCostAndAvailability(unittest.TestCase):
+    """Implementation plan task 1: one calibrated cost model admits and runs the suspended reference; a pin suspended
+    at its qualification counts too; a reference that cannot run is recorded with why and its comparison marked
+    unavailable; it never takes C5's time and never gates publication."""
+
+    def test_one_calibrated_cost_model_for_admitting_and_running_the_reference(self):
+        s = Scratch(self)  # one public case, 60 s limit
+        policy = selection.Policy.from_settings(s.settings)
+        cal = {"used": True, "factor": 1.5, "per_case_run_s": 2.0, "case_runs": 22, "setup_s": 0.0, "c5_s": 10.0}
+        args = dict(seconds={}, settings=s.settings, problem=s.problem, cases=20, repeat_cases=2, regressions=0,
+                    policy=policy, workers=2, calibration=cal)
+        counted = paired.final_need(["a", "b"], **args, reference_cases=14) - paired.final_need(["a", "b"], **args)
+        cost = paired.reference_seconds(s.settings, s.problem, measured=None, scored=14, repeat_cases=2, regressions=0,
+                                        policy=policy, workers=2, calibration=cal)
+        self.assertAlmostEqual(cost["reference_s"], counted, places=1)  # what the time check admitted is what runs
+        self.assertAlmostEqual(cost["reference_s"], 1.5 * 2.0 * (14 + policy.repeats * 2), places=1)
+        self.assertEqual(cost["c5_s"], 15.0)  # the measured C5 x the factor: the C5 the time check keeps
+        self.assertTrue(cost["calibrated"])
+        plain = paired.reference_seconds(s.settings, s.problem, measured=None, scored=14, repeat_cases=2,
+                                         regressions=0, policy=policy, workers=2)
+        self.assertFalse(plain["calibrated"])
+        self.assertGreater(plain["reference_s"], cost["reference_s"])  # the pessimistic model, without measurements
+
+    def test_a_pin_suspended_at_its_qualification_is_counted_and_measured_as_the_reference(self):
+        h = Paired(self, sets=[ARITHMETIC])
+        inc = h.seed_incumbent("inc")
+        h.blocked = {"inc": {"tiny_instance"}}  # the pinned bytes fail a public case at qualification: suspended
+        record = h.run()
+        self.assertTrue(h.pin["suspended"])
+        self.assertEqual(h.budget["plan"]["control"]["count"], 0)  # never planned as the control
+        scored = sum(record["evidence"]["cases"]["scored"].values())
+        counted = record["time_check"]["reference"]
+        self.assertEqual((counted["counted"], counted["cases"], counted["sha256"]), (True, scored, inc))
+        self.assertGreater(counted["seconds"]["reference_s"], 0.0)
+        self.assertEqual(record["reference"]["comparison"], "measured")
+        self.assertIsNone(record["reference"].get("skipped"))
+
+    def run_unavailable(self, why: str) -> dict:
+        h = Paired(self, sets=[ARITHMETIC])
+        inc = h.seed_incumbent("inc")
+        key = registry.key_of(h.problem, h.base)
+        original = paired.finalize
+
+        def broken(problem, run_dir, **kw):
+            pinned = run_dir / paired.PINNED / "solve.py"
+            pinned.chmod(0o644)
+            pinned.write_text(pinned.read_text() + "\n# changed after the pin\n")
+            return original(problem, run_dir, **kw)
+
+        patches = [mock.patch.object(paired, "finalize", side_effect=broken)] if why == "bytes" else \
+            [mock.patch.object(paired, "reference_seconds", return_value={"reference_s": 1e9, "c5_s": 0.0,
+                                                                          "calibrated": False})]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        return h.run(before_tracks=lambda: registry.suspend(h.base, key, inc, why="confirmed failure (test)"))
+
+    def test_a_reference_that_cannot_run_is_recorded_unavailable_and_never_gates_publication(self):
+        for why, text in (("time", "insufficient time"), ("bytes", "pinned bytes")):
+            with self.subTest(why):
+                record = self.run_unavailable(why)
+                reference = record["reference"]
+                self.assertEqual(reference["comparison"], "unavailable", reference)
+                self.assertIn(text, reference["skipped"])
+                self.assertEqual(record["decision"]["reference"]["comparison"], "unavailable")
+                self.assertIn(text, record["decision"]["reference"]["skipped"])
+                # never a gate: the comparison's winner is still published (the no-incumbent rule) or designated
+                self.assertTrue(record["decision"].get("released") or (record.get("fallback") or {}).get("tier"),
+                                record["decision"])
+
+
 class AdmissionAtFinalize(unittest.TestCase):
     """Reviewer P0 (22 December): Nagy's comparison needed 2375 s with 7374 s left, yet both deferred historical
     versions stayed out because the plan fixed before dispatch admitted none. The unused slots and spare time now go to
