@@ -85,8 +85,10 @@ class Backlog:
         case.write_text(json.dumps(dict(data, capacity=data["capacity"] + 7)))
         registry.add_regressions(self.settings, self.key, [Case("restored-1", str(case), 5, REGRESSION)],
                                  failed_by=s["failed"], why="infeasible on restored-1 (replay)", actor="replay")
+        rows = registry.regression_rows(self.settings, self.key)  # what the recheck ran, by name and by content
         registry.qualify(self.settings, self.key, s["qualified"], recheck={
-            "ok": True, "sha256": s["qualified"], "regression": 1, "public": 2, "cases": 3, "time": 1.0},
+            "ok": True, "sha256": s["qualified"], "regression": 1, "public": 2, "cases": 3, "time": 1.0,
+            "regression_cases": [r["name"] for r in rows], "inputs": [r["canonical"] for r in rows]},
             why="passed every gate of the paired run's common comparison (toyknap/R5)")
         registry.suspend(self.settings, self.key, s["suspended"], why="confirmed feasibility failure on val-3")
         damaged = registry.record_dir(self.settings, self.key, s["damaged"]) / "solve.py"

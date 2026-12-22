@@ -4438,6 +4438,11 @@ class _Run:
             if docker_info["status"] == "unavailable":
                 hold.append(f"C5 could not run in the target Docker image: {docker_info.get('message', '')[:200]}")
         ctx.save(str(folder / "docker.json"), docker_info | ({"report": docker.to_dict()} if docker else {}))
+        # the required list rehashed at execution (fora.required.verify): after the native run and the Docker replay,
+        # an input, witness, expectation or limit that changed since it was frozen, or a case that never ran, holds C5
+        drifted = required_list.verify(required, required_record, ran=native)
+        if drifted:
+            hold.append("required regression evidence changed or did not run: " + "; ".join(drifted)[:600])
         deps = self.dependencies(source)
         if deps.get("problem"):
             gate.append(deps["problem"])
@@ -4503,7 +4508,8 @@ class _Run:
             "approval": {"decision": approval.decision if approval else None, "record": approval_record,
                          "requested": approval is not None, "review_status": labelled.get("review_status"),
                          "independent": labelled.get("independent")},  # issue 23
-            "required_regressions": {k: required_record.get(k) for k in ("digest", "count", "problems", "cases")},
+            "required_regressions": {k: required_record.get(k) for k in ("digest", "count", "problems", "cases", "seal",
+                                                                       "version")},
             "outcome": outcome, "hold": hold,
             "gate": gate, "public": {r.case: (r.objective if r.ok else r.status) for r in native.of(PUBLIC)},
             "public_seconds": {r.case: r.seconds for r in native.of(PUBLIC)},
@@ -5082,11 +5088,12 @@ class _Run:
                         if selection.measured(r) and r.ok}
             unmeasured = [c for c in public if c not in ok_cases]
             missing = [m["name"] for m in suite["missing"]]
-            ran = []
+            ran, inputs = [], []
             for c in suite["cases"]:
                 hashed = suites.hashes(c.path)
                 if hashed and any(n in ok_cases for n in contents.get(hashed[0], [])):
                     ran.append(c.name)
+                    inputs.append(hashed[0])  # what it executed, by content (registry._check_recheck)
                 else:
                     unmeasured.append(f"registry regression {c.name}")
             if unmeasured or missing:
@@ -5098,7 +5105,7 @@ class _Run:
                 rows.append(row | {"outcome": "measured only", "why": UNKNOWN_AUTHORS})
                 continue
             recheck = {"ok": True, "sha256": sha, "regression": suite["size"], "regression_cases": ran,
-                       "public": len(public), "cases": len(cases), "time": _now(),
+                       "inputs": sorted(inputs), "public": len(public), "cases": len(cases), "time": _now(),
                        "source": f"{label} of {self.run_key}: every hard gate passed on the public cases, the required "
                                  "regressions and the sealed gates, the same limits and attempts as every contender"}
             try:

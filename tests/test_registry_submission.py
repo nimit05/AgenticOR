@@ -141,12 +141,17 @@ class RegistryTests(unittest.TestCase):
         two = complete(self.settings, self.problem, "two\n", self.root)
         registry.suspend(self.settings, self.key, two, why="confirmed", witnesses=[self.problem.public[0]])
         token = registry.view(self.settings, self.key)["token"]
-        for recheck in ({}, {"ok": True, "sha256": one, "regression": 0}, {"ok": False, "sha256": one, "regression": 1},
-                        {"ok": True, "sha256": two, "regression": 1}):
+        rows = registry.regression_rows(self.settings, self.key)
+        ran = {"regression_cases": [r["name"] for r in rows], "inputs": [r["canonical"] for r in rows]}
+        for recheck in ({}, {"ok": True, "sha256": one, "regression": 0} | ran,
+                        {"ok": False, "sha256": one, "regression": 1} | ran, {"ok": True, "sha256": two, "regression": 1} | ran,
+                        {"ok": True, "sha256": one, "regression": 1},  # count-only: names no case it ran
+                        {"ok": True, "sha256": one, "regression": 1, "regression_cases": ran["regression_cases"]},
+                        {"ok": True, "sha256": one, "regression": 1} | ran | {"inputs": ["0" * 64]}):  # other inputs
             with self.assertRaises(registry.Refused):
                 registry.rollback(self.settings, self.key, one, expected=token, why="back", recheck=recheck)
         view = registry.rollback(self.settings, self.key, one, expected=token, why="back",
-                                 recheck={"ok": True, "sha256": one, "regression": 1})
+                                 recheck={"ok": True, "sha256": one, "regression": 1} | ran)
         self.assertEqual(view["incumbent"], one)
 
     def test_release_rollback_rechecks_the_target_with_the_engine(self):

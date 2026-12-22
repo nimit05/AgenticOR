@@ -513,26 +513,40 @@ def recheck(settings, slug: str, problem, python: str, text: str, *, extra=(), w
     The result is what fora.registry.rollback requires; "inputs" lists the canonical input digests it executed.
     `keep`: where the outputs and logs are kept (the run folder); "details" holds the captured failure detail of every
     failed or unmeasured case (issue 21; fora.failures: termination, output path, SHA-256 and size, the checker's
-    message)."""
+    message).
+
+    A given list is a FROZEN one (fora.required): it is refreshed against the registry with its ids kept
+    (required.build(base=)), so its every case is rehashed against what it froze and a registry case added since is
+    appended; the cases are rehashed again right before and right after the replay (required.verify: an input,
+    witness, expectation, checker version or limit changed, a case gone, or a required case with no result HOLDS:
+    "held", nothing suspended on it)."""
     from fora import engine, failures, selection
     from fora import required as required_list
     from fora.types import Kit
 
     reg, key = _registry(), _key(settings, problem)
+    reserved = {c.name for c in problem.public}
     if required is None:
         given = Kit(invariants=[], verifier="", tiny=[], stress=[], regression=list(extra))
-        required = required_list.build(problem, settings, [("extra", given)], reserved={c.name for c in problem.public})
+        required = required_list.build(problem, settings, [("extra", given)], reserved=reserved)
+    else:  # the frozen list, rehashed and refreshed (registry cases added since), ids kept
+        required = required_list.build(problem, settings, [], reserved=reserved, base=required)
     suite, record = tuple(required[0]), required[1]
     out = {"sha256": sha256(text), "regression": len(reg.regression_rows(settings, key)), "public": len(problem.public),
            "regression_cases": required_list.registry_names(record),
-           "required": {k: record.get(k) for k in ("count", "digest", "inputs_digest")},
+           "required": {k: record.get(k) for k in ("count", "digest", "inputs_digest", "seal", "version")},
            "inputs": required_list.inputs(suite)}
-    if record.get("problems"):
-        return out | {"ok": False, "held": list(record["problems"]), "failed": [], "unmeasured": [], "cases": 0,
+    before = list(record.get("problems") or []) + required_list.verify(suite, record)
+    if before:
+        return out | {"ok": False, "held": before, "failed": [], "unmeasured": [], "cases": 0,
                       "time": _now(), "details": {}}
     cases = [*problem.public, *suite]
     report = engine.evaluate(text, cases, slug=slug, python=python, checker=problem.checker, workers=workers,
                              keep=keep)
+    after = required_list.verify(suite, record, ran=report)  # rehashed at execution: the executed set is the frozen one
+    if after:
+        return out | {"ok": False, "held": after, "failed": [], "unmeasured": [], "cases": len(cases),
+                      "time": _now(), "details": {}}
     # what must be answered feasibly: the strict public cases, every registry witness and every known-feasible case
     from_registry = {e["id"] for e in record.get("cases") or []
                      if any(str(x).startswith(required_list.REGISTRY + ":") for x in e.get("sources") or [])}

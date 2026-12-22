@@ -1166,8 +1166,11 @@ def suspend(settings, key: dict, sha: str, *, why: str, witnesses: list | None =
 
 def _check_recheck(key: dict, folder: Path, sha: str, recheck: dict, what: str, settings=None) -> None:
     """A recheck must show that these exact bytes passed the key's CURRENT regression suite: ok, the hash, the suite
-    size and, when the recheck names the cases it ran (`regression_cases`), every current case. Incomplete regression
-    evidence (issue 07: a corrupt, truncated, removed or unsealed index) refuses whatever the recheck says."""
+    size, the names of the cases it ran (`regression_cases`: a count-only recheck is refused) covering every current
+    case and, when the suite is not empty, the canonical input digests it executed (`inputs`) covering every current
+    row's input (cases swapped at a constant count, or a row whose input changed under its name, are refused).
+    Incomplete regression evidence (issue 07: a corrupt, truncated, removed or unsealed index) refuses whatever the
+    recheck says."""
     evidence = _evidence(folder, unsealed=_unsealed_policy(settings))
     if not evidence["ok"]:
         raise Refused(f"{key['problem']}: {what} {sha[:12]} holds: the required regression evidence is "
@@ -1175,11 +1178,24 @@ def _check_recheck(key: dict, folder: Path, sha: str, recheck: dict, what: str, 
     rows = _regression_rows(folder)
     suite = len(rows)
     ran = recheck.get("regression_cases") if isinstance(recheck, dict) else None
-    missing = sorted({r["name"] for r in rows} - set(ran or [])) if ran is not None else []
+    executed = recheck.get("inputs") if isinstance(recheck, dict) else None
+    problems = []
+    if not isinstance(ran, list):
+        problems.append("it names no regression cases it ran (a count-only recheck)")
+        ran = []
+    missing = sorted({r["name"] for r in rows} - set(ran))
+    if missing:
+        problems.append(f"not run: {missing}")
+    if rows and not isinstance(executed, list):
+        problems.append("it records no input digests it executed")
+    elif rows:
+        unrun = sorted(str(r.get("name")) for r in rows if _row_identity(folder, r) not in set(map(str, executed)))
+        if unrun:
+            problems.append(f"the inputs it executed are not the current ones of {unrun[:8]}")
     if not recheck or recheck.get("ok") is not True or recheck.get("sha256") != sha \
-            or int(recheck.get("regression", -1)) != suite or missing:
+            or int(recheck.get("regression", -1)) != suite or problems:
         raise Refused(f"{key['problem']}: {what} {sha[:12]} needs a passing recheck of these bytes against the current "
-                      f"regression suite ({suite} case(s)" + (f"; not run: {missing}" if missing else "")
+                      f"regression suite ({suite} case(s)" + (f"; {'; '.join(problems)}" if problems else "")
                       + f"); got {recheck}")
 
 
