@@ -91,6 +91,7 @@ from pathlib import Path
 
 from fora import (config, coverage, docker_gate, engine, evidence, evolve_store, fallback as fallbacks, feasibility,
                   instances, lessons, plateau, registry, selection, suites, tracks)
+from fora import evidence as evidence_reuse  # the P2 evidence store, by a name no local `evidence` ranking dict shadows
 from fora import problem as problem_loader
 from fora import release as releases
 from fora import required as required_list
@@ -710,7 +711,7 @@ class _Run:
                 return engine.evaluate(texts[name], todo, slug=self.p.slug, python=self.ctx.python,
                                        checker=self.p.checker, workers=self.ctx.workers, keep=keep)
 
-            report, reused = evidence.evaluate(texts[name], batch, store=self.evidence_store(), run=run, keep=keep,
+            report, reused = evidence_reuse.evaluate(texts[name], batch, store=self.evidence_store(), run=run, keep=keep,
                                                origin={"run": self.run_key, "candidate": name, "time": _now(),
                                                        "label": f"fallback-{label}", "report": str(keep.relative_to(
                                                            self.ctx.run_dir))})
