@@ -54,6 +54,11 @@ SHA-256:
                                                            archived hash (fora.dispositions; issue 03)
     <registry>/<slug>/exposure/<spec id>/exposure.json     evaluator-only exposure records of the problem
                                                            specification, shared by every worktree (fora.suites)
+    <registry>/<slug>/exposure/<spec id>/exposure.seal.json  their SEAL (review P1, 22 December): serial, sha256 of the
+                                                           bytes, hash chain, counts; a missing, emptied, rolled-back or
+                                                           edited exposure.json is exposure UNKNOWN, never empty
+    <registry>/<slug>/exposure-<spec id>.seal.json         the seal's mirror outside exposure/ (a deleted or restored
+                                                           exposure folder is still seen); a file, never a key folder
     <registry>/packages.json                               staged submission packages (fora.submission): id,
                                                            entries, snapshot digest, status pending -> ready
                                                            (issue 24: registered before the last freshness check),

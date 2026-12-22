@@ -2387,9 +2387,12 @@ class _Run:
             self.ctx.log(f"suites: feature measurement failed: {type(error).__name__}: {error}")
             return {}, []
 
-    def freeze_suite(self, kind: str, cases: list[Case], info: dict, *, purpose: str) -> list[Case]:
+    def freeze_suite(self, kind: str, cases: list[Case], info: dict, *, purpose: str,
+                     made_by: dict[str, dict] | None = None) -> list[Case]:
         """Check and freeze a drawn suite in the store (verified witnesses only, no input seen before under any
-        role, run or track; the features each case exercises recorded). Returns its cases ([] when rejected)."""
+        role, run or track, no generator that made training cases; the features each case exercises recorded).
+        `made_by`: the generator of each case another generator made than `info`'s (Store.freeze). Returns its
+        cases ([] when rejected)."""
         meta = self.st.setdefault("suites", {}).setdefault("log", [])
         if not cases:
             self.event("suites", "no cases", why=f"{kind}: A5's draw gave no case ({(info or {}).get('error', '')[:200]})")
@@ -2402,7 +2405,8 @@ class _Run:
                                                       "path", "seed", "draw", "knobs")}
         try:
             frozen = self.suite_store.freeze(kind, cases, run=self.run_key, track=self.track, generator=generator,
-                                       info=per_case, minimum=self.suite_minimum(kind), purpose=purpose)
+                                       info=per_case, minimum=self.suite_minimum(kind), purpose=purpose,
+                                       made_by=made_by)
         except suites.EmptySuite as error:
             self.event("suites", "rejected", why=str(error)[:500])
             meta.append({"kind": kind, "status": "rejected", "time": _now(), "why": str(error)[:300]})
@@ -4308,8 +4312,13 @@ class _Run:
         """C5's fresh final suite: A5's private stress generator on new seeds plus `[data.suites] final_typical`
         typical case(s) from A5's ordinary validation generator (no model call), frozen in the suite store (verified
         witnesses only, no input seen before under any role, run or track) and bound to the one candidate it
-        verifies (`candidate`, its sha256). An empty suite is rejected and one below the minimum is short: both set
-        self.final_problem (C5 holds). Recorded in state "datasets"; coverage updated."""
+        verifies (`candidate`, its sha256). The checks of a validation suite apply (review P1, 22 December): each
+        case is checked against the lineage of the generator that made it (the stress generator's version and
+        normalized fingerprint; a typical case's, through `made_by`), so a case of a generator that made training
+        cases anywhere is a related training variant and is dropped, and while the shared exposure records are
+        UNKNOWN no case is certified. An empty suite is rejected and one below the minimum is short: both set
+        self.final_problem (C5 holds; a redraw from the same generators could not change their lineage). Recorded
+        in state "datasets"; coverage updated."""
         self.final_problem = ""
         try:
             drawn = list(a5.final_stress(self.p, kit, self.ctx, attempt=attempt))
@@ -4346,13 +4355,19 @@ class _Run:
                     | measured.get(c.name, {}) for c in drawn}
         generator = {"role": "a5:stress" + (" + a5:validation" if typical else ""),
                      "family": "A5 stress generator (final knobs)" + (" + A5 ordinary generator (typical)" if typical else ""),
-                     "version": digest(kit.generator) if kit.generator else None, "typical": (info or {}).get("version")}
+                     "version": digest(kit.generator) if kit.generator else None, "typical": (info or {}).get("version"),
+                     "fingerprint": suites.generator_fingerprint(kit.generator) if kit.generator else None}
+        # the typical case(s) come from A5's ordinary generator: checked against ITS lineage (version, and the
+        # fingerprint of the source at its path), not the stress generator's
+        typical_gen = {"role": "a5:validation", "family": (info or {}).get("family") or "A5 ordinary generator",
+                       "version": (info or {}).get("version"), "path": (info or {}).get("path")}
+        made_by = {c.name: typical_gen for c in typical} if typical else None
         final: list[Case] = []
         entry = {"made_by": "A5", "purpose": f"sealed final suite of C5 attempt {attempt}", "attempt": attempt}
         try:
             frozen = self.suite_store.freeze(suites.FINAL, drawn, run=self.run_key, track=self.track, generator=generator,
                                        info=per_case, minimum=self.suite_minimum(suites.FINAL),
-                                       purpose=f"C5 attempt {attempt}")
+                                       purpose=f"C5 attempt {attempt}", made_by=made_by)
             final, record = frozen["cases"], frozen["suite"]
             entry |= {"suite": record["id"], "sufficient": record["sufficient"], "minimum": record["minimum"]}
             if frozen["dropped"]:
@@ -4360,8 +4375,11 @@ class _Run:
             if candidate:
                 self.suite_store.bind(record["id"], candidate)
             if not record["sufficient"]:
+                reasons = sorted({why.split(":")[0] for why in frozen["dropped"].values()})  # no sealed case name
                 self.final_problem = (f"final suite {record['id']} has {len(final)} verified case(s), fewer than the "
-                                      f"{record['minimum']} required")
+                                      f"{record['minimum']} required"
+                                      + (f" ({len(frozen['dropped'])} dropped: {'; '.join(reasons)[:300]})"
+                                         if reasons else ""))
         except suites.EmptySuite as error:
             self.final_problem = f"final suite rejected (empty): {str(error)[:300]}"
             entry["rejected"] = str(error)[:300]
