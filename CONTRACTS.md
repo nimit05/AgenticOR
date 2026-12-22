@@ -211,6 +211,27 @@ the solver sees it. Solvers keep calling `separate(instance, point, r)` unchange
   else A1/A2 as A5's C2 review attributes) and the C1/C2 loop runs in repair mode (same_failure_limit, back to
   the model, then `[budget] repair_switches` other methods). A repaired candidate reruns every regression case
   and becomes baseline and incumbent only after C2 and C5. Attempts are recorded in `state.json` `repairs`.
+- **Feasibility-repair line** (reviewer item P1-a; `_Run.feasibility_trigger`, `feasibility_seed`, `feasibility_line`,
+  `a2.repair_feasibility`, `[repair] feasibility`, `defeated_by`, `attempts`, `lines`). Trigger rule: the problem has no
+  eligible incumbent in the registry (a paired track with a pinned incumbent: never) and one known-feasible blocking
+  regression case of the kit was failed by at least `defeated_by` (2) DISTINCT solver hashes, counted per input
+  (SHA-256 of its bytes): the registry rows' `failed_by`, the active fallback designation's unresolved blocking
+  failures and the failure history (this and earlier runs). Where: before the first build of the baseline phase (the
+  line is the primary path instead of fresh method cycling), inside `develop` when the same failure repeats on
+  blocking cases (instead of the fresh rebuild and the method switch: the method is left for the line) and after each
+  method. Seed: the strongest available implementation, the registry's fallback designation (its editable
+  `parent/candidate.json`, else the body recovered from its bytes; inside a track only when its recorded authorship is
+  known and of the track's author family) and this run's newest runnable candidates (at most `[fallback] contenders`),
+  measured on the line's cases (every public case, the tiny cases, every known-feasible regression case and the gate;
+  never a sealed case) and ranked by `fallback.sort_key` (public, then blocking failures, then Q), then fewer failures;
+  a seed an earlier line started from or ended with is not used again. The line: up to `attempts` A2 feasibility
+  repairs (role `a2:feasibility`: the failing cases with size, structure, outcome and the checker's message, the test
+  results, the failure history; "the only goal") of the line's best so far; a repair replaces the best only when it
+  breaks no public or tiny case and fails fewer blocking (then fewer) cases; no A5 call until the best passes every line
+  case, then `develop(start=best)` runs the normal C2 (A5's review, stress cases), freeze and release. Recorded in
+  state.json `feasibility_lines` (trigger, seed and its ranking, attempts, outcome `frozen`, `not verified at C2` or
+  `unresolved`) and the failure history (`line<n>-seed`, `line<n>-<k>`). An unresolved line leaves method development
+  to continue (with the history). At most `lines` (2) per run.
 - **Failure history** (reviewer item P1-c; `fora/lessons.py`, `_Run.learn`): every candidate evaluated at C1, C2,
   the feasibility-repair line or a failure-driven repair check adds one entry to `<run>/failure-history.json`: run,
   registry key id, stage and label, candidate id and the SHA-256 of its composed bytes, method, how it was made

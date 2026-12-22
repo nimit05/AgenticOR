@@ -205,7 +205,22 @@ twins = true         # a fresh twin of each kept defeat (TRAIN, repair test)
 block = "feasibility"
 
 [repair]
-# Problems that keep failing (reviewer items P1-a, P1-c, P2; fora/coordinator.py, fora/lessons.py).
+# Problems that keep failing (reviewer items P1-a, P1-c, P2; fora/coordinator.py, fora/lessons.py, fora/evidence.py).
+# Feasibility-repair line (P1-a). TRIGGER: the problem has no eligible incumbent (a paired track with a pinned
+# incumbent: never) and one known-feasible blocking regression case was failed by at least `defeated_by` DISTINCT
+# solver hashes (the registry's failed_by records, the fallback designation's unresolved failures, the failure history
+# of this and earlier runs). Checked before the first build of the baseline phase (the line is then the primary path
+# instead of fresh method cycling), when a method's same failure repeats on blocking cases (instead of its fresh
+# rebuild and the switch), and after each method. SEED: the strongest available solver, the registry's fallback
+# designation (inside a track only when its recorded authors are of the track's model family) or this run's best
+# candidate by the fallback criteria (public cases, blocking failures, Q). LINE: up to `attempts` A2 feasibility
+# repairs (role a2:feasibility) of the best so far, given the failing cases' sizes, outcomes, checker messages and the
+# failure history; a repair that breaks a public or tiny case is never kept; once every public, tiny, known-feasible
+# regression and gate case passes, the normal C2, freeze and release follow. At most `lines` lines per run.
+feasibility = true
+defeated_by = 2
+attempts = 4
+lines = 2
 # Failure history (P1-c): every candidate evaluated at C1, C2, the feasibility-repair line or a repair check adds an
 # entry (case, failure class, checker message, method, how it was made, what was tried) to <run>/failure-history.json;
 # a bounded summary goes into every A2 build, repair and construction prompt and into A1's formulation revisions, so a

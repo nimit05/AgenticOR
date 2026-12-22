@@ -14,7 +14,8 @@ and is recorded in Candidate.metrics["gate"]. A candidate that still fails the g
 fallback (C1 then runs the same cases and A5 routes the failure).
 
 Model calls (all charged to role "a2"): a2:build (first version), a2:repair (answer to A5), a2:fix (A2's
-own follow-up after a reply that could not run), a2:migrate (a legacy release without editable source, paired runs). A reply is one ```python block (the whole solver) and one
+own follow-up after a reply that could not run), a2:migrate (a legacy release without editable source, paired runs),
+a2:feasibility (the feasibility-repair line of a problem that keeps failing the same blocking cases, P1-a). A reply is one ```python block (the whole solver) and one
 ```json block {"mapping": {requirement id: component}, "notes": str}. Generated code is only extracted
 and checked, never edited. integrate() makes no model call.
 """
@@ -288,6 +289,23 @@ def repair(problem: Problem, formulation: Formulation, candidate: Candidate, rev
                     origin=candidate.origin if candidate.strengthening else "A2", parent=candidate.id,
                     strengthening=candidate.strengthening, previous=candidate.solver, needs_mip=method.uses_mip,
                     gate=list(gate))
+
+
+def repair_feasibility(problem: Problem, formulation: Formulation, candidate: Candidate, ctx: Context,
+                       report: Report | None = None, *, failing: list[Case] | tuple = (), gate: list[Case] | tuple = (),
+                       seed: str = "") -> Candidate:
+    """The feasibility-repair line (reviewer item P1-a; role a2:feasibility, charged to a2): make the strongest
+    available solver answer the known-feasible cases it fails (`failing`: blocking regression cases first, each shown
+    with its size, structure, outcome and the checker's message) without breaking what passes; the prompt carries the
+    failure history of earlier attempts (fora.lessons). No review is needed to ask: the failures are deterministic
+    evidence. Returns a new runnable candidate (parent = candidate.id, origin "A2"), checked on `gate` like build()."""
+    method = _method_of(formulation, candidate)
+    messages = prompts.feasibility_messages(problem, formulation, method, candidate, report, list(failing),
+                                            public_stats(problem), dossier.section(ctx.run_dir, "a2", method=method),
+                                            gate=gate, history=lessons.section(ctx.run_dir, "a2"), seed=seed)
+    return _develop(problem, formulation, method, ctx, messages, role="a2:feasibility", origin="A2",
+                    parent=candidate.id, strengthening=candidate.strengthening, previous=candidate.solver,
+                    needs_mip=method.uses_mip, gate=list(gate))
 
 
 def migrate(problem: Problem, formulation: Formulation, legacy: str, sha256: str, ctx: Context, *,
