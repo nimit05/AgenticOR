@@ -47,7 +47,9 @@ one winner (fora.coordinator._Run.release).
    calls between its starting points, a line's unused share passing to the next (recorded per line). The clock starts
    when the problem's work starts: fora.run --paired pins every problem at launch, but declares a problem's budget only
    when a slot is free for both its tracks, which then start together (fora.run.pipeline gangs), so a problem that
-   waits for a slot loses none of its window and neither track starts ahead of the other.
+   waits for a slot loses none of its window and neither track starts ahead of the other. That deadline is each
+   track's authoritative limit in every phase ([budget] compute_minutes never clips it, fora.coordinator.phase_clock),
+   and a resumed run (fora.run --paired --run-id) keeps its declared budget and pin (resumed_budget): never a new clock.
 3. Both tracks run their phases (fora.coordinator in paired mode, `[run] paired` = pin.json): the fresh solver through
    C0-C2 without the incumbent, A6 probing both starting solvers, A3/A4 per parent, B/H/C/HC per parent on
    development cases, A5's C3/C4 on the nominee, the opposite-model audit of A5's tests; C5 deferred. A review that is
@@ -1062,8 +1064,24 @@ def prepare(settings, problem, run_dir: Path, *, python: str, log=print) -> tupl
     return pin, budget
 
 
+def resumed_budget(run_dir: Path) -> dict | None:
+    """The budget a resumed paired run already declared (budget.json; None when the run never declared one). Its
+    absolute deadlines stand: a resume never re-declares, so the clock never restarts (implementation plan task 1).
+    An unreadable or incomplete budget.json is refused (never silently replaced by a fresh window)."""
+    path = Path(run_dir) / BUDGET
+    if not path.is_file():
+        return None
+    data = _read(path, None)
+    if not isinstance(data, dict) or not all(isinstance(data.get(k), (int, float)) for k in
+                                             ("declared", "deadline", "tracks_deadline")):
+        raise ValueError(f"{path} exists but is unreadable or incomplete: the declared budget cannot be resumed and is "
+                         "never re-declared (that would restart the clock)")
+    return data
+
+
 def track_sets(name: str, run_dir: Path, budget: dict) -> list[str]:
-    """--set items of a paired track's coordinator processes."""
+    """--set items of a paired track's coordinator processes. run.deadline_at is the track's authoritative limit
+    (fora.coordinator.phase_clock, CLOCK_RULE): every phase and every resume ends by it."""
     items = [f"run.track={name}", f"run.paired={Path(run_dir).resolve() / PIN}",
              f"run.deadline_at={budget['tracks_deadline']}", "tracks.cross_reviewer=opposite"]
     calls = (budget.get("tracks") or {}).get(name, {}).get("calls") or {}
@@ -2268,6 +2286,12 @@ def run_all(slugs: list[str], *, root: Path, settings, python: str, data: str | 
         folder = runs_dir / slug / run_ids[slug]
         try:
             freeze_protocol(settings, problem, folder, sets=sets, log=lambda m, s=slug: runner._say(f"[{s}] {m}"))
+            kept = _read(folder / PIN, None) if (folder / BUDGET).is_file() else None
+            if isinstance(kept, dict) and kept.get("experiment"):  # a resumed run: the pin its budget planned stands
+                runner._say(f"[{slug}] pin: resumed, the pin of {folder.name} stands "
+                            f"({str(kept.get('sha256') or 'no incumbent')[:12]})")
+                pinned[slug] = (problem, kept)
+                continue
             pinned[slug] = (problem, pin_incumbent(settings, problem, folder, python=python,
                                                    log=lambda m, s=slug: runner._say(f"[{s}] {m}")))
         except Exception as error:  # noqa: BLE001 - one problem's pin never stops the others
@@ -2280,10 +2304,22 @@ def run_all(slugs: list[str], *, root: Path, settings, python: str, data: str | 
     budgets: dict[str, dict] = {}
 
     def start(slug) -> bool:
-        """The problem's one declared budget, from now: both its tracks start right after."""
+        """The problem's one declared budget, from now: both its tracks start right after. A resumed run (its
+        budget.json already declared: fora.run --paired --run-id after an interrupt or a crash) keeps it: the clock
+        never restarts (resumed_budget)."""
         problem, pin = pinned[slug]
         try:
-            budgets[slug] = declare_budget(settings, problem, pin, runs_dir / slug / run_ids[slug])
+            folder = runs_dir / slug / run_ids[slug]
+            kept = resumed_budget(folder)
+            if kept is not None:
+                budgets[slug] = kept
+                runner._say(f"[{slug}] budget: resumed, the declared deadline stands: "
+                            f"{max(0.0, float(kept['tracks_deadline']) - time.time()) / 60:.1f} min left for the tracks "
+                            f"(declared {(time.time() - float(kept['declared'])) / 60:.1f} min ago)")
+                if kept.get("hold"):
+                    exits[slug]["budget"] = "hold"
+                return True
+            budgets[slug] = declare_budget(settings, problem, pin, folder)
         except Exception as error:  # noqa: BLE001 - one problem's failure never stops the others
             runner._say(f"[{slug}] could not declare the budget: {type(error).__name__}: {error}")
             exits[slug]["budget"] = -1

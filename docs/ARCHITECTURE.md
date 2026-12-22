@@ -339,7 +339,7 @@ Data separation as enforced by the coordinator:
 | Finding-owner table | C1/C2 routing above (A1, A2, both); A3/A4 rejections are recorded with the reason (`comparison.json`, memory `experiments`) |
 | Minimum review record | `reviews/C<k>-<n>.json` (A5's Review: findings with observation, hypothesis, witness, owner, severity, retest; evidence) + `C<k>-<n>.binding.json` |
 | Memory: literature, algorithms, mathematics, failures, experiments | A1's literature stage writes literature (one record per dossier), A1 mathematics; the coordinator writes `experiments` (baseline freeze, every promotion, rejection, release and revert with its reason), `failures` (confirmed findings with a witness), `mathematics` (admitted families; excluded ones flagged as conjectures) |
-| One budget per problem; reserve for validation, stress and Docker replay | `Budget(calls, deadline)`; `state.clock` spans both phases; development stops `final_testing_minutes` before the deadline (`_Run.dev_deadline`); the search window also leaves room for the four-way comparison and the decisions (`_Run.searches`); `_Run.need` checks the time before each evaluation stage |
+| One budget per problem; reserve for validation, stress and Docker replay | `Budget(calls, deadline)`; `state.clock` spans both phases (`coordinator.phase_clock`: a standalone run's elapsed phase time against `compute_minutes`, a paired track's absolute `deadline_at`); development stops `final_testing_minutes` before the deadline (`_Run.dev_deadline`); the search window also leaves room for the four-way comparison and the decisions (`_Run.searches`); `_Run.need` checks the time before each evaluation stage |
 | Redirect A4's allocation when it cannot help | `a4.applicable` false -> A3 |
 | Repeated failure | `same_failure_limit` -> back to the reviewed model -> next method; incumbent preserved |
 | Plateau | A3/A4 `patience` (early stop inside the searches); then `fora.plateau.decide` on A3's unused budget: restart from the best with a new seed, restart on harder TRAIN cases when every program tied the seed, or stop (spare time to selection reruns); recorded in `search_decisions` |
@@ -465,7 +465,9 @@ is launched: no gang, phase, rescue, cross step or finalize (every launcher rais
 that the per-problem `except Exception` handlers let through). Each stopped coordinator's run records it in
 `state.json`: status `interrupted`, `interruptions` (phase, started, `status_before`, why), the phase clock
 closed, a history event. No summary is written; `fora.run` exits with code 130. A watchdog kill of a hung phase is
-different and keeps its rescue phase (decision 3), unless an interrupt came too.
+different and keeps its rescue phase (decision 3), unless an interrupt came too. Resuming an interrupted paired run
+(`fora.run --paired --run-id ID`) keeps its declared `budget.json` and `pin.json` (`paired.resumed_budget`): the
+tracks resume against the same absolute deadline (an expired one launches no phase), never a re-declared window.
 
 **Unused search budget** (`fora/plateau.py`, `[plateau]`): after A3 stops with time and calls left,
 `restart` (signal but plateau or iterations used: from the best program, new seed, at the level not yet
@@ -749,8 +751,15 @@ the submission builder's refusal of problems with no eligible entry.
    baseline did not solve has no reference, and a feasible result there scores 1.
 7. **Progress over blocking at C0 and C1.** C0 still on REVISE after `formulation_revisions` revisions, and
    a C0 or C1 HOLD, proceed with the open points recorded; C2 and C5 are the gates that decide.
-8. **Time accounting.** Only time spent inside a phase counts against `compute_minutes` (there is no
-   longer a wait between passes: each problem's phases run back to back).
+8. **Time accounting** (`coordinator.phase_clock`, `CLOCK_RULE`). A standalone run: only time spent inside a
+   phase counts against `[budget] compute_minutes` (there is no longer a wait between passes: each problem's
+   phases run back to back). A paired run's track: the problem's one declared budget is the limit, an absolute
+   deadline (`[run] deadline_at` from `budget.json` `tracks_deadline`) in every phase and every resume; `[budget]
+   compute_minutes` neither shortens nor extends it (it used to clip every paired track to 100 minutes, whatever the
+   planner granted: Barnhart 144.4, Hoffman 154.6, Wang 150.6 minutes in a replay of the 200-minute default). A phase
+   whose process died without closing its clock is counted up to its last recorded event when the next phase starts
+   (state `clock.recovered`), and `fora.run --paired --run-id` resumes a run with its own `budget.json` and `pin.json`
+   (`paired.resumed_budget`): the clock never restarts.
 9. **Memory is written as events happen** (there is no "both tracks closed" moment in one track).
 10. **Docker replay covers every public case, every required regression case and the whole fresh final
     suite** (`[run] docker_stress` and `docker_regressions`, default "all"; a number caps them, chosen by

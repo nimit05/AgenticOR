@@ -194,6 +194,175 @@ class PairedBudgetTests(unittest.TestCase):
         self.assertGreater(min(firsts["p3"], firsts["p4"]) - max(firsts["p1"], firsts["p2"]), 2 * self.PHASE_S - 0.15)
 
 
+class FakeClock:
+    """time.time() under the test's control (every module reads it through the time module); thread-safe."""
+
+    def __init__(self, start: float = 1_900_000_000.0):
+        self.now = float(start)
+        self.lock = threading.Lock()
+
+    def __call__(self) -> float:
+        with self.lock:
+            return self.now
+
+    def advance(self, seconds: float) -> float:
+        with self.lock:
+            self.now += float(seconds)
+            return self.now
+
+    def patch(self):
+        return mock.patch("time.time", side_effect=self)
+
+
+class PairedClockTests(unittest.TestCase):
+    """Implementation plan task 1: the paired plan's absolute deadline is a track's authoritative limit in every phase
+    and on resume ([budget] compute_minutes, 100 by default, once clipped every paired track to 100 minutes whatever the
+    planner granted: Barnhart 144.4, Hoffman 154.6, Wang 150.6 ...); a standalone run keeps its elapsed-time budget;
+    the clock never restarts (a phase that died without closing its clock, a resumed or cancelled paired run)."""
+
+    GRANT_S = 180 * 60.0
+
+    def setUp(self):
+        self.root = temp_root(self, "fora-clock-")
+        self.clock = FakeClock()
+        real = config.load
+
+        def load(path=None, overrides=None, **kw):
+            settings = real(path, overrides, **kw)
+            settings.root = self.root
+            return settings
+
+        patcher = mock.patch.object(coordinator.config, "load", side_effect=load)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def left(self, phase: str, *sets: str, run_id: str = "R1/opus-author", data: str | None = None,
+             slug: str = "toyknap") -> float:
+        """A coordinator process's context for `phase` at the fake clock's time: the seconds it may still use."""
+        with self.clock.patch():
+            _, ctx = coordinator.build_context(slug, phase, run_id=run_id, data=data or str(FIXTURES),
+                                               python=algo_python(), sets=list(sets))
+            return ctx.budget.remaining_s()
+
+    def state(self, run_id: str = "R1/opus-author") -> dict:
+        return coordinator.load_state(self.root / "runs" / "toyknap" / run_id)
+
+    def close_phase(self, spent_s: float, run_id: str = "R1/opus-author") -> None:
+        """What _Run.end() leaves after a phase that ran `spent_s` seconds."""
+        state = self.state(run_id)
+        state["clock"] = {**state["clock"], "spent_s": float(state["clock"].get("spent_s") or 0.0) + spent_s,
+                          "phase_started": None}
+        coordinator.save_state(self.root / "runs" / "toyknap" / run_id, state)
+
+    def test_a_180_minute_grant_gives_180_minutes_at_launch_and_140_after_40_elapsed(self):
+        at = self.clock.now + self.GRANT_S
+        sets = (f"run.deadline_at={at}",)
+        self.assertAlmostEqual(self.left("baseline", *sets), 180 * 60.0, places=3)  # was 100 min: [budget] clipped it
+        state = self.state()
+        self.assertEqual((state["clock"]["mode"], state["clock"]["deadline"], state["clock"]["deadline_at"]),
+                         ("paired", at, at))
+        self.close_phase(30 * 60.0)  # the baseline phase ran 30 minutes ...
+        self.clock.advance(40 * 60.0)  # ... and the improve phase starts 10 minutes later (a pause counts: one deadline)
+        self.assertAlmostEqual(self.left("improve", *sets), 140 * 60.0, places=3)
+        # the planner's grant is the limit both ways: an explicit [budget] override neither shortens nor extends it
+        self.assertAlmostEqual(self.left("improve", *sets, "budget.compute_minutes=300"), 140 * 60.0, places=3)
+        self.assertAlmostEqual(self.left("improve", *sets, "budget.compute_minutes=30"), 140 * 60.0, places=3)
+        self.clock.advance(150 * 60.0)  # past the deadline: nothing left, never a fresh window
+        self.assertLessEqual(self.left("improve", *sets), 0.0)
+
+    def test_a_standalone_run_keeps_its_elapsed_time_budget_across_phases(self):
+        sets = ("budget.compute_minutes=180",)
+        self.assertAlmostEqual(self.left("baseline", *sets, run_id="S1"), 180 * 60.0, places=3)
+        self.assertEqual(self.state("S1")["clock"]["mode"], "standalone")
+        self.close_phase(30 * 60.0, run_id="S1")
+        self.clock.advance(40 * 60.0)  # a 10-minute pause between the phases is not spent
+        self.assertAlmostEqual(self.left("improve", *sets, run_id="S1"), 150 * 60.0, places=3)
+
+    def test_a_phase_that_died_without_closing_its_clock_is_counted_on_resume(self):
+        # standalone: the baseline process started at T0, last recorded an event 30 minutes later and died (no end());
+        # 15 minutes later the phase is resumed: the 30 minutes are spent, the downtime is not, the clock not restarted
+        sets = ("budget.compute_minutes=180",)
+        self.left("baseline", *sets, run_id="S1")
+        state = self.state("S1")
+        t0 = self.clock.now
+        state["clock"]["phase_started"] = t0
+        state["history"] = [{"time": t0, "phase": "baseline", "stage": "baseline", "event": "start"},
+                            {"time": t0 + 1800.0, "phase": "baseline", "stage": "A2", "event": "built"}]
+        coordinator.save_state(self.root / "runs" / "toyknap" / "S1", state)
+        self.clock.advance(45 * 60.0)
+        self.assertAlmostEqual(self.left("baseline", *sets, run_id="S1"), 150 * 60.0, places=3)
+        clock = self.state("S1")["clock"]
+        self.assertIsNone(clock["phase_started"])
+        self.assertEqual(clock["spent_s"], 1800.0)
+        self.assertEqual(clock["recovered"][-1]["seconds"], 1800.0)
+        # a paired track resumed the same way: its deadline is absolute (45 minutes gone of the 180)
+        at = t0 + self.GRANT_S
+        self.assertAlmostEqual(self.left("improve", f"run.deadline_at={at}", run_id="R1/gpt-author"), 135 * 60.0,
+                               places=3)
+
+    def test_a_queued_problem_and_a_cancelled_then_resumed_run_keep_their_declared_deadline(self):
+        """Queue: p2 waits for p1's slots; its 180-minute grant starts when its tracks start. Cancellation: Ctrl+C in
+        p2's improve phase; resumed 20 minutes later (fora.run --paired --run-id), p2 keeps budget.json and its
+        deadline: 140 minutes left after 40 elapsed, never a re-declared budget."""
+        slugs = ["p1", "p2"]
+        data = data_with(self.root, slugs)
+        settings = paired_settings(self.root, "paired.compute_minutes=210", "paired.final_minutes=20",
+                                   "fallback.reserve_minutes=10")  # no eligible incumbent: 20 + 10 min reserved
+        launched, lock = [], threading.Lock()
+
+        def coordinator_run(slug, phase, *, root, run_id, python, data, sets, out, timeout=None):
+            at = float(next(s.split("=", 1)[1] for s in sets if s.startswith("run.deadline_at=")))
+            track = run_id.split("/")[1]
+            with lock:
+                launched.append({"slug": slug, "track": track, "phase": phase, "now": self.clock(), "deadline_at": at,
+                                 "run": len(runs)})
+            if track == NAMES[0]:  # one track per problem moves the clock: 20 minutes per phase
+                if (slug, phase, len(runs)) == ("p2", "improve", 1):
+                    runner.interrupt()  # Ctrl+C while p2 improves
+                    return 130
+                self.clock.advance(20 * 60.0)
+            return 0
+
+        runs: list[str] = []
+
+        def run_all(names: list[str], **kw):
+            runs.append("run")
+            return paired.run_all(names, root=self.root, settings=settings, python="py", data=str(data), sets=[],
+                                  concurrency=2, stamp="S1", **kw)
+
+        def estimate(settings, problem, *, contenders=5, measured=None, regressions=0, historical=0):
+            return {"seconds": 60.0, "contenders": contenders, "historical": historical}
+
+        with self.clock.patch(), mock.patch.object(paired, "pin_incumbent", side_effect=fake_pin), \
+                mock.patch.object(paired, "final_estimate", side_effect=estimate), \
+                mock.patch.object(runner, "run_coordinator", coordinator_run), \
+                mock.patch.object(paired, "_run_finalize_process", lambda slug, *a, **k: 0), \
+                mock.patch.object(runner, "_say"):
+            with self.assertRaises(runner.Interrupted):
+                run_all(slugs)
+            budgets = {s: json.loads((self.root / "runs" / s / "S1" / "budget.json").read_text()) for s in slugs}
+            for slug, budget in budgets.items():
+                self.assertEqual(budget["tracks_window_s"], self.GRANT_S, slug)
+            first = {s: min(e["now"] for e in launched if e["slug"] == s and e["run"] == 1) for s in slugs}
+            self.assertGreaterEqual(first["p2"] - first["p1"], 40 * 60.0)  # queued behind p1's two phases ...
+            for slug in slugs:  # ... yet each problem's tracks get the whole grant from their own start
+                self.assertAlmostEqual(budgets[slug]["tracks_deadline"] - first[slug], self.GRANT_S, places=0)
+            runner.reset_interrupt()
+            self.clock.advance(20 * 60.0)  # the pause before the resume
+            run_all(["p2"], run_id="S1")
+        resumed = [e for e in launched if e["run"] == 2]
+        self.assertTrue(resumed)
+        self.assertEqual(json.loads((self.root / "runs" / "p2" / "S1" / "budget.json").read_text()), budgets["p2"])
+        for e in resumed:
+            self.assertEqual(e["deadline_at"], budgets["p2"]["tracks_deadline"])  # never re-declared
+        start = min(e["now"] for e in resumed)
+        self.assertAlmostEqual(start - first["p2"], 40 * 60.0, places=0)
+        self.assertAlmostEqual(budgets["p2"]["tracks_deadline"] - start, 140 * 60.0, places=0)
+        self.assertAlmostEqual(self.left("improve", f"run.deadline_at={budgets['p2']['tracks_deadline']}",
+                                         run_id="S1/opus-author", data=str(data), slug="p2") + (self.clock.now - start),
+                               140 * 60.0, places=0)
+
+
 class Stand_in:
     """Coordinator processes replaced by a script that records its state as running and hangs; every real
     process it starts is kept, so the test can check none survives."""

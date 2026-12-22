@@ -24,7 +24,9 @@ cache_days = 30    # HTTP answers cached under state/literature/http/
 [budget]
 # Separate limits for model calls, compute time, repairs and final testing (architecture section 8).
 calls = { a1 = 10, a2 = 16, a3 = 40, a4 = 30, a5 = 30, a6 = 8, generator = 6 }  # a5: + its two validation generators
-compute_minutes = 100        # wall clock per problem, both phases
+compute_minutes = 100        # wall clock per problem, both phases (phase time only; a phase whose process died is
+                             # counted up to its last event on resume). A standalone run's limit: a paired run's
+                             # tracks end by [paired] compute_minutes' declared deadline instead, never clipped
 final_testing_minutes = 15   # reserved for the release check (C5)
 repairs = 3                  # A2 repairs per build before escalating
 formulation_revisions = 2    # C0 revise loop

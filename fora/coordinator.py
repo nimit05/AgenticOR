@@ -5873,6 +5873,52 @@ def make_logger(slug: str, run_dir: Path):
     return log
 
 
+CLOCK_RULE = ("a paired run's track ([run] deadline_at, set by fora.paired.track_sets): the problem's ONE declared "
+              "budget is the authoritative limit in every phase and on every resume, an absolute deadline (wall clock: "
+              "a pause between phases counts, nothing restarts it; [budget] compute_minutes neither shortens nor "
+              "extends it); a standalone run: [budget] compute_minutes of phase time across its phases (state clock "
+              "spent_s; the time between phases is not spent); a phase that ended without closing its clock (a "
+              "crashed process) is counted up to its last recorded event before the next phase starts")
+
+
+def close_open_phase(state: dict) -> float | None:
+    """A phase whose process died without closing the clock (state clock phase_started still set, no _Run.end and no
+    fora.run watchdog or interrupt record): its time is spent up to its last recorded event (state history; the
+    downtime after it is not), recorded in clock "recovered". Returns the seconds added (None: nothing was open)."""
+    clock = state.setdefault("clock", {})
+    started = clock.get("phase_started")
+    if not started:
+        return None
+    started = float(started)
+    seen = [float(e["time"]) for e in state.get("history") or []
+            if isinstance(e, dict) and isinstance(e.get("time"), (int, float)) and float(e["time"]) >= started]
+    seconds = round(max([started, *seen]) - started, 1)
+    clock["spent_s"] = round(float(clock.get("spent_s") or 0.0) + seconds, 1)
+    clock["phase_started"] = None
+    clock.setdefault("recovered", []).append({"time": _now(), "phase": state.get("phase"), "started": started,
+                                              "seconds": seconds, "why": "the phase ended without closing its clock: "
+                                              "counted up to its last recorded event"})
+    return seconds
+
+
+def phase_clock(state: dict, settings) -> dict:
+    """The clock of the phase about to start (CLOCK_RULE), written into state "clock": "mode" ("paired" or
+    "standalone"), "deadline" (absolute), "budget_s" (a standalone run's [budget] compute_minutes in seconds; None in a
+    paired track, whose limit is "deadline_at"), "spent_s" (phase time so far, both modes)."""
+    clock = state.setdefault("clock", {})
+    clock.setdefault("spent_s", 0.0)
+    close_open_phase(state)
+    at = (settings.run or {}).get("deadline_at")
+    if at:  # a paired run's track: the problem's one declared budget (fora.paired) is the limit, never clipped
+        clock.update(mode="paired", budget_s=None, deadline_at=float(at), deadline=round(float(at), 3),
+                     rule=CLOCK_RULE)
+    else:
+        budget_s = 60.0 * float(settings.budget.get("compute_minutes", 100))
+        clock.update(mode="standalone", budget_s=budget_s, rule=CLOCK_RULE,
+                     deadline=round(time.time() + max(0.0, budget_s - float(clock["spent_s"] or 0.0)), 3))
+    return clock
+
+
 def build_context(slug: str, phase: str, *, run_id: str | None = None, data: str | None = None,
                   python: str | None = None, sets: list[str] | None = None) -> tuple[Problem, Context]:
     settings = config.load(overrides=parse_sets(sets))
@@ -5886,13 +5932,8 @@ def build_context(slug: str, phase: str, *, run_id: str | None = None, data: str
     run_dir = settings.runs_dir / problem.slug / run_id
     run_dir.mkdir(parents=True, exist_ok=True)
     state = load_state(run_dir) or new_state(problem.slug, run_id)
-    clock = state.setdefault("clock", {})
-    clock["budget_s"] = 60.0 * float(settings.budget.get("compute_minutes", 100))
-    clock.setdefault("spent_s", 0.0)
-    deadline = time.time() + max(0.0, clock["budget_s"] - float(clock["spent_s"] or 0.0))
-    if settings.run.get("deadline_at"):  # a paired run's track: the problem's one declared budget (fora.paired)
-        deadline = min(deadline, float(settings.run["deadline_at"]))
-    clock["deadline"] = round(deadline, 3)
+    clock = phase_clock(state, settings)
+    deadline = float(clock["deadline"])
     budget = Budget(dict(settings.budget.get("calls", {})), deadline)
     budget.used = {k: int(v) for k, v in (state.get("calls_used") or {}).items()}
     save_state(run_dir, state)
