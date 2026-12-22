@@ -510,6 +510,102 @@ class DesignationBindingTests(unittest.TestCase):
         self.assertTrue(any("predates the binding of fallback designations" in p for p in result["problems"]), result)
 
 
+class AlwaysASolverTests(unittest.TestCase):
+    """Task 6 (bullet 6): the always-a-solver chain in a package: an eligible release, a successfully rechecked
+    eligible rollback, a designated (suspended) fallback, an explicit last-resort designation and a builder-chosen entry
+    are counted apart; a suspended fallback is never described as eligible; genuine coverage gaps on an intact suite
+    are disclosed, never refused; a problem with no solver bytes is reported and no package of it verifies. (The
+    bounded construction and the last-resort tier of the chain itself: tests.test_coord_flow, 771-810.)"""
+
+    SLUGS = ["pa", "pb", "pc", "pd", "pe"]
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="fora-pkg-chain-"))
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        self.settings = settings_at(self.root)
+        self.data = problem_data(self.root, self.SLUGS + ["pz"])
+        self.problems = {s: registry._problem(self.data, s) for s in self.SLUGS + ["pz"]}
+        self.keys = {s: registry.key_of(p, self.settings) for s, p in self.problems.items()}
+        self.sha = {"pa": complete(self.settings, self.problems["pa"], "# pa\nprint(1)\n", self.root)}
+        # pb: its incumbent was suspended; an earlier eligible release came back through a rechecked rollback
+        earlier = complete(self.settings, self.problems["pb"], "# pb earlier\nprint(1)\n", self.root)
+        later = complete(self.settings, self.problems["pb"], "# pb later\nprint(2)\n", self.root)
+        registry.suspend(self.settings, self.keys["pb"], later, why="confirmed failure on block-1")
+        registry.rollback(self.settings, self.keys["pb"], earlier, expected=registry.view(self.settings, self.keys["pb"])
+                          ["token"], recheck={"ok": True, "sha256": earlier, "regression": 0, "regression_cases": [],
+                                              "inputs": []}, why="rechecked rollback")
+        self.sha["pb"] = earlier
+        # pc: a suspended solver designated as the fallback, on an intact suite that its evidence does not cover
+        suspended = complete(self.settings, self.problems["pc"], "# pc\nprint(1)\n", self.root)
+        registry.suspend(self.settings, self.keys["pc"], suspended, why="confirmed failure on block-2")
+        registry.add_regressions(self.settings, self.keys["pc"], [regression_case(self.problems["pc"], self.root, "gap")],
+                                 why="a restored case nobody ran")
+        registry.set_fallback(self.settings, self.keys["pc"], suspended, tier="fallback", why="the best available",
+                              unresolved=["suspended: confirmed failure on block-2"])
+        self.sha["pc"] = suspended
+        # pd: nothing passes the public cases: an explicit last-resort designation
+        self.sha["pd"] = registry.save_record(self.settings, self.keys["pd"], b"# pd attempt\n",
+                                              info={"origin": "A2 (construction)"})["sha256"]
+        registry.set_fallback(self.settings, self.keys["pd"], self.sha["pd"], tier="last-resort",
+                              why="no candidate passes every public case", unresolved=["fails tiny_instance"])
+        # pe: a recorded, suspended solver and no designation: chosen by the builder
+        self.sha["pe"] = complete(self.settings, self.problems["pe"], "# pe\nprint(1)\n", self.root)
+        registry.suspend(self.settings, self.keys["pe"], self.sha["pe"], why="confirmed failure on block-3")
+
+    def build(self, slugs=None, name="pkg", lines=None) -> dict:
+        return submission.build(self.settings, list(slugs or self.SLUGS), self.root / name, data_dir=self.data,
+                                log=(lines.append if lines is not None else (lambda m: None)))
+
+    def test_every_tier_is_counted_apart_and_a_suspended_fallback_is_never_eligible(self):
+        lines = []
+        manifest = self.build(lines=lines)
+        rows = {r["problem"]: r for r in manifest["problems"]}
+        self.assertEqual({s: rows[s]["sha256"] for s in self.SLUGS}, self.sha)
+        self.assertEqual({s: rows[s]["status"] for s in ("pa", "pb", "pc", "pd")},
+                         {"pa": "incumbent", "pb": "incumbent", "pc": "fallback", "pd": "last-resort"})
+        self.assertEqual((rows["pb"]["authorization"]["kind"], rows["pa"]["authorization"]["kind"]),
+                         ("rollback", "publication"))
+        counts = manifest["counts"]
+        self.assertEqual((counts["incumbent"], counts["last-resort"], counts["chosen_by_builder"], counts["other"]),
+                         (2, 1, 1, 0))
+        self.assertEqual(counts["fallback"] + counts["last-resort"], 3)
+        self.assertTrue(any(line.startswith("entries: 2 eligible incumbent(s)") for line in lines), lines)
+        for slug in ("pc", "pe"):  # suspended: flagged so, never presented as eligible
+            self.assertNotEqual(rows[slug]["status"], "incumbent")
+            self.assertTrue(any(f.startswith("SUSPENDED (not eligible)") for f in rows[slug]["flags"]), rows[slug])
+            self.assertIn(slug, manifest["fallback_entries"])
+        self.assertTrue(any("does not cover 1 of 1 current required regression case" in f for f in rows["pc"]["flags"]))
+        self.assertTrue(rows["pd"]["flags"][0].startswith("LAST-RESORT"))
+        self.assertEqual(submission.verify(self.settings, self.root / "pkg"), {"ok": True, "problems": []})
+        path = submission.manifest_path(self.root / "pkg")
+        manifest["counts"]["last-resort"] = 0  # counts that disagree with the rows fail (the manifest is re-registered)
+        text = json.dumps(manifest, indent=2, default=str)
+        path.write_text(text)
+        rows_ = registry.packages(self.settings)
+        next(r for r in rows_ if r["id"] == manifest["package_id"])["manifest_sha256"] = registry.sha256(text)
+        (registry.location(self.settings) / registry.PACKAGES).write_text(json.dumps(rows_))
+        result = submission.verify(self.settings, self.root / "pkg")
+        self.assertFalse(result["ok"])
+        self.assertTrue(any("entry counts" in p for p in result["problems"]), result)
+
+    def test_a_problem_without_solver_bytes_is_reported_and_no_package_of_it_verifies(self):
+        with self.assertRaises(submission.Refused) as raised:
+            self.build(self.SLUGS + ["pz"])
+        self.assertIn("pz: no solver bytes are recorded for it under any key", str(raised.exception))
+        self.assertFalse((self.root / "pkg").exists())
+        result = submission.verify(self.settings, self.root / "pkg")
+        self.assertFalse(result["ok"])
+        self.assertTrue(result["problems"][0].startswith("no manifest"), result)
+
+    def test_damaged_required_evidence_is_refused_while_a_genuine_gap_is_only_disclosed(self):
+        self.build(["pc"])  # an intact suite: the uncovered case is disclosed (above), the build is not refused
+        index = registry.home(self.settings, self.keys["pc"]) / "regression" / "cases.json"
+        index.write_text("[]")  # damaged: refused, whatever the solver
+        with self.assertRaises(submission.Refused) as raised:
+            self.build(["pc"], name="pkg-2")
+        self.assertIn("pc: the required regression evidence is held", str(raised.exception))
+
+
 # ------------------------------------------------------------------------------------------------- issue 17
 
 

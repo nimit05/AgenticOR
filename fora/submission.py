@@ -467,6 +467,7 @@ def build(settings, slugs: list[str], out: Path, *, data_dir: Path, snapshot: di
         if late:
             raise Refused("refused: the registry changed while staging: " + "; ".join(late))
         flagged = [r["problem"] for r in rows if r.get("status") != "incumbent"]
+        counts = tiers(rows)
         manifest = {"package": str(out), "built": registry._now(), "registry": snap.get("registry"),
                     # the code that PACKAGED, kept apart from each solver's generating commit (row "provenance")
                     "packaging": packaging,
@@ -479,6 +480,8 @@ def build(settings, slugs: list[str], out: Path, *, data_dir: Path, snapshot: di
                     "problems": [{k: v for k, v in r.items() if k != "key"} | {"key_of_entry": registry.key_id(r["key"])}
                                  for r in rows],
                     "fallback_entries": flagged,
+                    # task 6: eligible, fallback and last-resort entries counted apart (and how many the builder chose)
+                    "counts": counts,
                     "warning": (f"FALLBACK ENTRIES: {flagged} have no eligible incumbent; each carries the best "
                                 "available solver with its unresolved failures (decision 3)") if flagged else None,
                     # fora.paired 5b: entries adopted in place of a suspended incumbent that scored better on ordinary
@@ -535,6 +538,8 @@ def build(settings, slugs: list[str], out: Path, *, data_dir: Path, snapshot: di
         elif row.get("flags"):
             log(f"!   {row['problem']}: incumbent {row['sha256'][:12]} with incomplete evidence: "
                 + "; ".join(row["flags"])[:400])
+    log(f"entries: {counts['incumbent']} eligible incumbent(s), {counts['fallback']} fallback(s), "
+        f"{counts['last-resort']} last-resort; {counts['chosen_by_builder']} chosen by the builder without a designation")
     log(f"staged {len(rows)} problem(s) in {out}"
         + (f" ({len(manifest['fallback_entries'])} FALLBACK entr{'y' if len(manifest['fallback_entries']) == 1 else 'ies'}: "
            f"{manifest['fallback_entries']})" if manifest["fallback_entries"] else "")
@@ -543,6 +548,16 @@ def build(settings, slugs: list[str], out: Path, *, data_dir: Path, snapshot: di
 
 
 STATUSES = ("incumbent",) + tuple(registry.FALLBACK_TIERS)  # the only statuses a manifest row may carry
+
+
+def tiers(rows: list[dict]) -> dict:
+    """Task 6: the package's entries counted by status (incumbent, fallback, last-resort, others) and how many of the
+    non-incumbent ones the builder chose itself (no registry designation: fallback without a serial)."""
+    out = {s: sum(1 for r in rows if r.get("status") == s) for s in STATUSES}
+    out["other"] = sum(1 for r in rows if r.get("status") not in STATUSES)
+    out["chosen_by_builder"] = sum(1 for r in rows if r.get("status") != "incumbent"
+                                   and (r.get("fallback") or {}).get("serial") is None)
+    return out
 _SOLVER_FILE = re.compile(r"algorithms/([^/]+)/solve\.py")
 
 
@@ -680,6 +695,8 @@ def _verify(settings, out: Path, path: Path, raw: bytes, data_dir: Path | None) 
     problems += [f"{slug}: listed more than once in fallback_entries" for slug in sorted(set(listed))
                  if listed.count(slug) > 1]
     problems += [f"{slug}: listed in fallback_entries but has no manifest row" for slug in sorted(set(listed) - set(by_slug))]
+    if "counts" in manifest and manifest.get("counts") != tiers(rows):
+        problems.append(f"the manifest's entry counts {manifest.get('counts')} disagree with its rows {tiers(rows)}")
     # --- each row: its hash, status, flags, snapshot agreement, lineage and recorded failures
     stale: list[str] = []
     for row in rows:

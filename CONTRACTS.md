@@ -321,7 +321,10 @@ non-incumbent entry; it refuses only changed, stale or tampered bytes, a problem
 required regression evidence that is neither verified against its seal nor genuinely empty. An entry whose
 publication or designation `why` carries a `quality_regression` note (a paired run adopted it in place of a
 suspended incumbent that scores better on ordinary validation, `fora.paired` finalize 5b) is never refused: its row
-gets `quality_regression`, the manifest `quality_regressions` lists it and the build prints a `!!!` line.
+gets `quality_regression`, the manifest `quality_regressions` lists it and the build prints a `!!!` line. The manifest
+counts its entries apart (task 6, `counts`: `incumbent`, `fallback`, `last-resort`, `other`, `chosen_by_builder`;
+`submission.tiers`), the build prints them, and `verify` fails counts that disagree with the rows. A suspended fallback
+is never described as eligible (status `fallback`/`last-resort`, flag `SUSPENDED (not eligible)`).
 `fora.submission.verify` (issues 22 and 24) passes only a package with exactly one row and one staged solver per
 requested problem, matching its registered entries and its snapshot, whose registry state (key, generation,
 incumbent, fallback designation (task 6: by `registry.designation_digest`, a digest over the designation's WHOLE content:
