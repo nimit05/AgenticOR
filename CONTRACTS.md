@@ -214,6 +214,22 @@ the solver sees it. Solvers keep calling `separate(instance, point, r)` unchange
   tracks). `lessons.section(run, "a2"|"a1")` renders a bounded summary (`lessons.CHARS`): the blocking cases that keep
   failing (distinct solvers, methods, classes, the checker's message), then the newest attempts; it is part of every
   A2 build, repair, construction, migration and feasibility-repair prompt and of A1's revision prompt. A5 never gets it.
+- **Evidence reuse** (reviewer item P2; `fora/evidence.py`, `[repair] reuse_evidence`, `reuse_reviews`): a case
+  result is reused only when the composed solver's bytes, the input's bytes, the time limit, the published checker's
+  bytes and the interpreter are identical (one key over their hashes; the case's name does not matter; never across
+  different solver bytes). The store is `runs/<slug>/_evidence/<key[:2]>/<key>.json` (written once), shared by the
+  problem's runs, a paired run's tracks and its final step. Only `ok`/`infeasible` with the kept output still present,
+  `crash`, `no_output`, `invalid_json` and `too_large` are stored; a timeout, a memory kill, a host sleep or a checker
+  error is measured again. `_Run.evaluate(..., reuse=True)` is used at C1, C2, the repair check and its ablations, the
+  feasibility-repair line and the guaranteed chain's constructions, and the fallback ranking's measurements reuse too;
+  C5, comparisons, screens and timing references never do. Every reused row is listed in the saved report
+  (`"reused": {case: {"from": {run, candidate, label, report, time}, "key"}}`; the fallback ranking writes
+  `fallback/<name>/<label>/reused.json`), its kept output and log are copied into the new folder, and state.json
+  `evidence_reused` counts them. A5's previous REVISE at C1/C2 (same develop loop) is reused instead of a new A5 call
+  when the next candidate fails EXACTLY as the reviewed one (same case list, failing cases, failure classes and checker
+  messages: `_Run.signature`); the reused review is written as its own `reviews/C<k>-<n>.json` (with `"reused"`) and
+  binding (`reused_from`, the candidate's SHA-256, the signature digest), only ever as a REVISE, and A2's feedback says
+  its change left every failure as it was.
 - **Failure details** (issues 04, 19, 20; `fora/failures.py`): every engine run records the solver's termination
   apart from the published checker's outcome: `RunResult.exit_code`, `signal`, `seconds`/`limit`, `peak_mb`,
   `slept` (host sleep: never a failure), `output_bytes` and `output_sha256` of the exact solution file (kept under
@@ -335,6 +351,7 @@ runs/<slug>/<run id>/        a paired run (fora.paired): protocol.json (version 
                              "compared": {"<sha256>": {"run", "time", "serial"}}}; deferred hashes are taken first next run;
                              only a hash the comparison actually measured is stamped "compared" (a comparison that
                              held before measuring it defers it with the reason)
+runs/<slug>/_evidence/       P2: reusable case results keyed on (solver bytes, input bytes, limit, checker, interpreter)
 algorithms/<slug>/solve.py   the released solver (composed source)
 state/memory/*.jsonl         shared research memory; state/memory_private/ (A5); state/usage.jsonl (tokens)
 state/literature/            literature HTTP cache, pacing files, reusable dossiers

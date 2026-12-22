@@ -19,6 +19,9 @@ Baseline phase (secure a verified baseline for as many problems as possible firs
      The same failure repeated (same_failure_limit) -> back to the reviewed model or the next method. Every
      evaluated candidate adds an entry to the failure history (fora.lessons, P1-c): a fresh build, a method switch,
      A1's revision and a later run of the same problem see what earlier attempts tried and how they failed.
+     Unchanged evidence is not produced twice (fora.evidence, P2): a case result of the exact same bytes, input,
+     limit and checker is reused at C1/C2 (and across a paired run's tracks and final step), and A5's previous REVISE
+     is reused for a candidate whose failures are identical.
   6. C5 release of the baseline (algorithms/<slug>/solve.py), so a verified solver exists early.
 Improve phase:
   7. A6 (fora/agents/a6_adversary.py): feature analysis, TRAIN and VALIDATION cases from its knob-based
@@ -79,8 +82,8 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 
-from fora import (config, coverage, docker_gate, engine, evolve_store, fallback as fallbacks, feasibility, instances,
-                  lessons, plateau, registry, selection, suites, tracks)
+from fora import (config, coverage, docker_gate, engine, evidence, evolve_store, fallback as fallbacks, feasibility,
+                  instances, lessons, plateau, registry, selection, suites, tracks)
 from fora import problem as problem_loader
 from fora import release as releases
 from fora import required as required_list
@@ -108,7 +111,10 @@ AUDIT_DEFAULT = "hold"  # [paired] audit: a confirmed defect in A5's tests holds
 # cap (decision 4): a level may exceed 1 (beyond the generator's SIZE_MAX), and generators must honour any size.
 # [repair] (fora.toml): the failure history (reviewer item P1-c). history_runs: earlier run folders of the same
 # problem and registry key whose failure history a new run reads (0: this run's own history only).
-REPAIR = {"history_runs": 6}
+# Evidence reuse (P2): reuse_evidence reuses a stored case result of the exact same solver bytes, input bytes, time
+# limit, checker and interpreter (fora.evidence) at C1, C2, the repair checks and the guaranteed chain; reuse_reviews
+# reuses A5's previous C1/C2 REVISE for a candidate whose failures are identical to the reviewed one's.
+REPAIR = {"history_runs": 6, "reuse_evidence": True, "reuse_reviews": True}
 HARDER = [{"size": 0.75, "density": 0.8, "tightness": 0.95, "hardness": 0.9, "features": "all"},
           {"size": 0.9, "density": 0.6, "tightness": 0.85, "hardness": 0.8, "features": "all"}]
 
@@ -255,6 +261,7 @@ class _Run:
         # "revision", "construction", "feasibility repair"), and the inputs' SHA-256 prefixes and sizes by path.
         self.made: dict[str, str] = {}
         self._inputs: dict[tuple, tuple[str, int | None]] = {}
+        self._evidence: evidence.Store | None = None  # the problem's evidence store (P2), opened on first use
 
     # ----------------------------------------------------------------- records
 
@@ -627,8 +634,22 @@ class _Run:
         plan = selection.plan(cases, policy)
 
         def measure(name: str, batch: list[Case], label: str, seed: int | None) -> Report:
-            report = engine.evaluate(texts[name], batch, slug=self.p.slug, python=self.ctx.python, checker=self.p.checker,
-                                     workers=self.ctx.workers, keep=self.ctx.run_dir / "fallback" / name / label)
+            # P2: the same bytes measured on the same inputs before (a track's C1/C2, the other track's chain, an
+            # earlier ranking) are not run again; the reused rows and their origin are written beside the outputs
+            keep = self.ctx.run_dir / "fallback" / name / label
+
+            def run(todo: list[Case]) -> Report:
+                return engine.evaluate(texts[name], todo, slug=self.p.slug, python=self.ctx.python,
+                                       checker=self.p.checker, workers=self.ctx.workers, keep=keep)
+
+            report, reused = evidence.evaluate(texts[name], batch, store=self.evidence_store(), run=run, keep=keep,
+                                               origin={"run": self.run_key, "candidate": name, "time": _now(),
+                                                       "label": f"fallback-{label}", "report": str(keep.relative_to(
+                                                           self.ctx.run_dir))})
+            if reused:
+                keep.mkdir(parents=True, exist_ok=True)
+                (keep / "reused.json").write_text(json.dumps(reused, indent=1, default=str))
+                self.ctx.log(f"fallback-{name}-{label}: {len(reused)} result(s) of the same bytes reused")
             self.exposed(batch, report, label=f"fallback-{name}-{label}", candidate=name)
             return report
 
@@ -747,7 +768,7 @@ class _Run:
                     break
                 text = engine.compose(cand.solver, cand.strengthening)
                 cases, _ = self.fallback_cases(scored=False)
-                report = self.evaluate(cand, cases, f"construction-{attempts}")
+                report = self.evaluate(cand, cases, f"construction-{attempts}", reuse=True)
                 self.made.setdefault(cand.id, "construction")
                 self.learn(cand, report, stage="construction", label=f"construction-{attempts}")
                 row = fallbacks.row_of(cand.id, [report], cases, direction=self.p.direction,
@@ -1032,13 +1053,31 @@ class _Run:
 
     # ----------------------------------------------------------------- evaluation and reviews
 
-    def evaluate(self, cand: Candidate, cases: list[Case], label: str, seed: int | None = None) -> Report:
+    def evaluate(self, cand: Candidate, cases: list[Case], label: str, seed: int | None = None, *,
+                 reuse: bool = False) -> Report:
+        """Run `cand` on `cases`; the report is saved as solutions/<id>/<label>.json. `reuse` (P2; C1, C2, the
+        feasibility-repair line, repair checks): a case whose result for these exact bytes, input, time limit, checker
+        and interpreter is already stored is not run again (fora.evidence); the saved report lists every reused row
+        and where it came from ("reused"). Never for C5, a comparison or a timing reference."""
         source = engine.compose(cand.solver, cand.strengthening, seed=seed)
         keep = self.ctx.run_dir / "solutions" / cand.id / label
-        report = engine.evaluate(source, cases, slug=self.p.slug, python=self.ctx.python, checker=self.p.checker,
-                                 workers=self.ctx.workers, keep=keep)
-        self.ctx.save(f"solutions/{cand.id}/{label}.json", report.to_dict())
-        self.ctx.log(f"{label} {cand.id}: {report.feasible}/{len(report.results)} feasible")
+
+        def run(batch: list[Case]) -> Report:
+            return engine.evaluate(source, batch, slug=self.p.slug, python=self.ctx.python, checker=self.p.checker,
+                                   workers=self.ctx.workers, keep=keep)
+
+        store = self.evidence_store() if reuse else None
+        name = f"solutions/{cand.id}/{label}.json"
+        report, reused = evidence.evaluate(source, cases, store=store, run=run, keep=keep, origin={
+            "run": self.run_key, "candidate": cand.id, "label": label, "report": name, "time": _now()})
+        self.ctx.save(name, report.to_dict() | ({"reused": reused} if reused else {}))
+        self.ctx.log(f"{label} {cand.id}: {report.feasible}/{len(report.results)} feasible"
+                     + (f" ({len(reused)} result(s) of the same bytes reused)" if reused else ""))
+        if reused:
+            with self.lock:
+                self.st.setdefault("evidence_reused", []).append(
+                    {"time": _now(), "label": label, "candidate": cand.id, "cases": len(reused),
+                     "from": sorted({f"{v['from'].get('run')}:{v['from'].get('label')}" for v in reused.values()})[:5]})
         self.exposed(cases, report, label=label, candidate=cand.id)
         return report
 
@@ -1278,6 +1317,19 @@ class _Run:
             return cast(self.repair_settings.get(name, default))
         except (TypeError, ValueError):
             return default
+
+    def _flag(self, name: str, default: bool) -> bool:
+        value = self.repair_settings.get(name, default)
+        return value if isinstance(value, bool) else str(value).strip().lower() in ("1", "true", "yes", "on")
+
+    def evidence_store(self) -> evidence.Store | None:
+        """The problem's evidence store (fora.evidence, P2) when [repair] reuse_evidence is on, else None."""
+        if not self._flag("reuse_evidence", True):
+            return None
+        if self._evidence is None:
+            self._evidence = evidence.Store(evidence.folder_of(self.ctx.settings, self.p.slug), python=self.ctx.python,
+                                            checker=self.p.checker)
+        return self._evidence
 
     def history_start(self) -> None:
         """Copy the failure history of the EARLIER runs of this problem and registry key into this run's history file
@@ -1605,6 +1657,50 @@ class _Run:
         return tuple(sorted((f.owner, f.requirement or "", re.sub(r"\d+", "#", f.observation)[:48])
                             for f in review.findings if f.confirmed))
 
+    def review_memo(self, review: Review, report: Report) -> dict:
+        """What reuse_review compares a later review with: the reviewed candidate's case list and failure signature."""
+        return {"review": review, "record": self.last_record, "names": [r.case for r in report.results],
+                "signature": self.signature(report, review), "subject": review.subject}
+
+    def reuse_review(self, checkpoint: str, previous: dict | None, report: Report, cand: Candidate) -> Review | None:
+        """P2: A5's previous review at this checkpoint (same develop loop), reused instead of a new A5 call when the new
+        candidate's results fail EXACTLY as the reviewed one's did: the same cases in the same order, the same failing
+        cases with the same failure classes and checker messages (signature()), and the previous decision REVISE. A
+        reused review is only ever a REVISE (never an approval); it carries the previous findings and tells A2 that
+        its change left every failure as it was. Recorded as its own reviews/C<k>-<n>.json with a binding naming the
+        reused record ("reused_from"), the candidate's SHA-256 and the signature digest. [repair] reuse_reviews."""
+        if not previous or not self._flag("reuse_reviews", True) or previous["review"].decision != REVISE:
+            return None
+        if previous["names"] != [r.case for r in report.results] or report.all_ok():
+            return None
+        signature = self.signature(report, previous["review"])
+        if signature != previous["signature"]:
+            return None
+        old = previous["review"]
+        note = (f"A5's review {previous['record']} of {previous['subject']} is reused for {cand.id}: it fails exactly "
+                f"as {previous['subject']} did (the same cases, failure classes and checker messages), so the change "
+                "left every failure as it was. Change what the failing cases need.")
+        feedback = dict(old.feedback)
+        feedback["A2"] = note + ("\n" + feedback["A2"] if feedback.get("A2") else "")
+        review = replace(old, subject=cand.id, feedback=feedback,
+                         evidence=dict(old.evidence or {}) | {"reused_from": previous["record"]})
+        record = self._reserve(self.ctx.run_dir / "reviews", checkpoint)
+        self._counter(checkpoint)
+        name = str(record.relative_to(self.ctx.run_dir))
+        reused = {"from": previous["record"], "subject": previous["subject"],
+                  "signature": digest(json.dumps(signature, default=str)), "why": "identical failure signature"}
+        record.write_text(json.dumps(review.to_dict() | {"reused": reused}, indent=2, default=str))
+        binding = {"checkpoint": checkpoint, "record": name, "decision": review.decision, "subject": cand.id,
+                   "author": "A2", "reviewer": "A5", "reused_from": previous["record"], "reused": reused,
+                   "artifact_sha256": self.exact_sha(cand), "parent": cand.parent, "origin": cand.origin,
+                   "reviewer_models_used": [], "phase": self.st.get("phase"), "time": _now(),
+                   "formulation_version": self.reviewed.version if self.reviewed else None}
+        record.with_name(record.stem + ".binding.json").write_text(json.dumps(binding, indent=2))
+        self.last_record = name
+        self.event(checkpoint, "review reused", decision=review.decision, subject=cand.id, record=name,
+                   why=f"identical failures to {previous['subject']} ({previous['record']}): no new A5 call")
+        return review
+
     def develop(self, method: Method, *, start: Candidate | None = None, repair: str | None = None) -> bool:
         """Steps 3-6 for one method: build, C1, C2, freeze, release, with C1/C2 routing. True once a baseline
         is frozen (released or not).
@@ -1628,14 +1724,17 @@ class _Run:
         repairs = revisions = rebuilds = 0
         seen: Counter = Counter()
         frozen = False
+        last: dict[str, dict] = {}  # checkpoint -> the previous review's failure signature (P2: review reuse)
         for _step in range(4 * (repair_limit + revision_limit + 3)):
             if stage == "C1":
                 cases = [self.p.public[0], *self.kit.tiny, *self.kit.regression, *gate]
                 self.need("C1", self.estimate(cases))
-                report = self.evaluate(cand, cases, f"C1-{self.st['counters'].get('C1', 0) + 1}")
-                review = self.review("C1", a5.review_first_run, self.p, self.kit, self.reviewed, cand, report, self.ctx,
-                                     cases=gate, subject=cand.id, author=cand.origin if repair else "A2", artifact=cand)
+                report = self.evaluate(cand, cases, f"C1-{self.st['counters'].get('C1', 0) + 1}", reuse=True)
+                review = self.reuse_review("C1", last.get("C1"), report, cand) or self.review(
+                    "C1", a5.review_first_run, self.p, self.kit, self.reviewed, cand, report, self.ctx,
+                    cases=gate, subject=cand.id, author=cand.origin if repair else "A2", artifact=cand)
                 review = self.enforce_blocking(review, report)
+                last["C1"] = self.review_memo(review, report)
                 self.learn(cand, report, stage="C1", label=f"C1-{self.st['counters'].get('C1', 0)}", review=review)
                 self.route_feedback(review, "C1")
                 if review.decision in (PASS, HOLD):
@@ -1646,10 +1745,12 @@ class _Run:
             else:
                 cases = [*self.p.public, *self.kit.tiny, *self.kit.regression, *self.kit.stress, *gate]
                 self.need("C2", self.estimate(cases))
-                report = self.evaluate(cand, cases, f"C2-{self.st['counters'].get('C2', 0) + 1}")
-                review = self.review("C2", a5.review_baseline, self.p, self.kit, self.reviewed, cand, report, self.ctx,
-                                     cases=gate, subject=cand.id, author=cand.origin if repair else "A2", artifact=cand)
+                report = self.evaluate(cand, cases, f"C2-{self.st['counters'].get('C2', 0) + 1}", reuse=True)
+                review = self.reuse_review("C2", last.get("C2"), report, cand) or self.review(
+                    "C2", a5.review_baseline, self.p, self.kit, self.reviewed, cand, report, self.ctx,
+                    cases=gate, subject=cand.id, author=cand.origin if repair else "A2", artifact=cand)
                 review = self.enforce_blocking(review, report)
+                last["C2"] = self.review_memo(review, report)
                 self.learn(cand, report, stage="C2", label=f"C2-{self.st['counters'].get('C2', 0)}", review=review)
                 disclosed = [n for n in (review.evidence.get("disclosed") or []) if isinstance(n, str)]
                 if disclosed:
@@ -2781,13 +2882,13 @@ class _Run:
         C2 review attributes. Returns (owner, the candidate the repair loop starts from)."""
         if incumbent.strengthening:
             plain = replace(incumbent, strengthening=None, origin="A2", parent=incumbent.id, metrics={})
-            report = self.evaluate(plain, failing, "repair-ablation-a4")
+            report = self.evaluate(plain, failing, "repair-ablation-a4", reuse=True)
             if not self.blocking_failures(report) and report.all_ok():
                 return "A4", plain
         base = self.st.get("baseline") or {}
         if "A3" in (incumbent.origin or "") and base.get("id") and base["id"] != incumbent.id:
             baseline = self.candidate(base)
-            report = self.evaluate(baseline, failing, "repair-ablation-a3")
+            report = self.evaluate(baseline, failing, "repair-ablation-a3", reuse=True)
             if not self.blocking_failures(report) and report.all_ok():
                 return "A3", baseline
         return "A1/A2", incumbent
@@ -2803,7 +2904,7 @@ class _Run:
         if not cases:
             return incumbent
         self.need("repair check", self.estimate(cases))
-        report = self.evaluate(incumbent, cases, "repair-check")
+        report = self.evaluate(incumbent, cases, "repair-check", reuse=True)
         self.learn(incumbent, report, stage="repair-check", label="repair-check")
         failing_names = self.blocking_failures(report)
         if not failing_names:
