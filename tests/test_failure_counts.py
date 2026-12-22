@@ -444,6 +444,47 @@ class DesignationRoundTripTests(unittest.TestCase):
         self.assertEqual((by[designated]["blocking_count"], by[designated]["unknown"]), (1, 0))
 
 
+class RecordReviewFixTests(unittest.TestCase):
+    """The independent review of plan task 5 (fixes 1 and 3): a record never measured on the public cases counts
+    EVERY public case as not shown to pass, and a designation's evidence case lands on a registry row only by its
+    canonical input (by name only for legacy evidence that names no input)."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="fora-review5-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.f = Fixture(self.tmp)
+        self.settings, self.key = self.f.settings, self.f.key
+        self.public = sorted(c.name for c in self.f.problem.public)
+        self.assertGreaterEqual(len(self.public), 2)
+
+    def save(self, label: str, evidence: dict | None = None) -> str:
+        text = f"# {label}\nprint({label!r})\n"
+        registry.save_record(self.settings, self.key, text.encode(), info={"candidate": label}, evidence=evidence)
+        return registry.sha256(text)
+
+    def test_a_record_without_public_evidence_counts_every_public_case_as_not_shown_to_pass(self):
+        """Before: one "(no recorded public run)" placeholder, so a record never measured (1 public case not shown
+        to pass) outranked one whose C5 measured every public case and found two failures (2 not shown to pass, but
+        complete): by sort_key's own rule both have 2, and the complete row wins."""
+        results = {n: ("infeasible" if i < 2 else 10.0) for i, n in enumerate(self.public)}
+        measured = self.save("measured", {"release.json": {"public": results}})
+        unmeasured = self.save("unmeasured")
+        ranked = fallback.rank_records(self.settings, self.key)
+        self.assertEqual([r["sha256"] for r in ranked], [measured, unmeasured])
+        by = {r["sha256"]: r for r in ranked}
+        self.assertEqual(by[unmeasured]["public_unmeasured"], self.public)
+        self.assertEqual((by[unmeasured]["public"], by[unmeasured]["public_native"]), (len(self.public), False))
+        self.assertEqual(fallback.record_row(self.settings, self.key, unmeasured)["public_unmeasured"], self.public)
+        self.assertEqual(by[measured]["public_unmeasured"], [])
+
+    def test_the_problems_own_public_cases_count_when_no_record_measured_any(self):
+        shutil.copytree(Path(self.f.problem.public[0].path).parent.parent,
+                        self.settings.data_dir / "problems" / "toyknap")  # the problem's data beside the worktree
+        unmeasured = self.save("unmeasured")
+        row = fallback.record_row(self.settings, self.key, unmeasured)
+        self.assertEqual((row["public_unmeasured"], row["public"]), (self.public, len(self.public)))
+
+
 LIVE_REGISTRY = ROOT.parent / "registry"
 LIVE_RUNS = ROOT.parent / "AgenticOR-five" / "runs"
 # (slug, key id, designated hash, the paired run whose final step designated it)
