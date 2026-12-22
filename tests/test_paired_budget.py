@@ -9,6 +9,11 @@ fresh only) and the eligible control (never a suspended pin, a non-editable one 
 deterministic rotation (deferred hashes recorded in the registry's deferred.json and taken first next time), then the
 reserved nominee slots down to one per author track; a plan that still does not fit is an explicit budget hold: no
 track starts, and the guaranteed chain designates a solver when nothing is eligible.
+
+Review of 22 December: the reserve is calibrated from the problem's measured finalize steps (paired.json timing, or an
+older record's whole final step), the safety factor x the measured time, never above the pessimistic model; the time
+check uses the same calibration and its declared reduction stays the safety net; deferred historical versions are
+admitted at finalize from unused slots and spare time, in rotation order; a suspended pin's reference run is counted.
 """
 
 import json
@@ -21,12 +26,13 @@ from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
-from fora import config, coordinator, dispositions, engine, paired, registry
+from fora import config, coordinator, dispositions, engine, paired, registry, selection
 from fora import run as runner
 from fora.types import HOST_SLEPT, OK, VALIDATION, Report, RunResult
 from tests.support import algo_python, toy_problem
 from tests.test_paired import NAMES, Paired, tagged
-from tests.test_paired_archived import archive
+from tests.test_paired_archived import archive, row_of
+from tests.test_paired_protocol import finalize_with, six_solvers
 from tests.test_run_sched import data_with, fake_pin, paired_settings, temp_root
 
 STOCKSIM_WINDOWS = {5: 80.5, 6: 60.9, 7: 41.2, 8: 21.6, 9: 1.9, 10: -17.7}  # minutes, the present estimator
@@ -83,8 +89,8 @@ def minutes(seconds: float) -> float:
 class StockSimReplay(unittest.TestCase):
     """The acceptance test: the 200-minute StockSim plan with 5 to 10 contenders."""
 
-    def stocksim(self) -> tuple[Scratch, str, list[str]]:
-        s = Scratch(self)
+    def stocksim(self, *sets: str) -> tuple[Scratch, str, list[str]]:
+        s = Scratch(self, *sets)
         historical = [s.eligible(f"old{i}") for i in range(3)] + [s.archived(f"arch{i}") for i in range(2)]
         inc = s.incumbent("inc")
         return s, inc, historical
@@ -98,7 +104,7 @@ class StockSimReplay(unittest.TestCase):
         self.assertEqual(paired.final_estimate(s.settings, s.problem, contenders=10)["seconds"], 13061.2)
 
     def test_a_60_minute_minimum_admits_six_contenders_with_one_historical_solver(self):
-        s, inc, historical = self.stocksim()
+        s, inc, historical = self.stocksim("paired.plan_historical=5")  # no cap: the development minimum reduces
         budget = s.declare(s.pin(inc))
         self.assertIsNone(budget["hold"])
         self.assertEqual({k: budget["contenders"][k] for k in ("nominees", "control", "historical", "total")},
@@ -321,26 +327,37 @@ class Dispatch(unittest.TestCase):
 
 
 class FinalizeFollowsThePlan(unittest.TestCase):
-    """The common comparison runs the historical batch the plan admitted; the rest is deferred, never run, and
-    carried forward in the registry."""
+    """The common comparison runs the historical batch the plan admitted; without spare time at finalize the rest is
+    deferred, never run, and carried forward in the registry (with spare time: AdmissionAtFinalize)."""
 
-    def test_only_the_admitted_historical_batch_runs_and_the_rest_is_carried_forward(self):
+    def test_without_spare_time_only_the_planned_batch_runs_and_the_rest_is_carried_forward(self):
         h = Paired(self)
         old = [h.seed_incumbent(f"old{i}") for i in range(3)]  # each published, then superseded: three eligible
         h.seed_incumbent("inc")
-        with flat_estimate(1300.0):  # 12000 - 1300 x (5 + k) >= 3600: one historical version
+        patches = finalize_with(h, 450.0)  # 100 s per contender: the four planned ones fit, a fifth does not
+        with flat_estimate(1300.0), patches[0], patches[1]:  # 12000 - 1300 x (5 + k) >= 3600: one historical version
             record = h.run()
         budget = json.loads((h.run_dir / "budget.json").read_text())
         admitted = budget["contenders"]["historical_hashes"]
         self.assertEqual(len(admitted), 1)
+        self.assertEqual((len(record["contenders"]), record["reductions"]), (4, []))  # control, 2 nominees, 1 old
         ran = [n for n in record["contenders"] if n.startswith("hist/")]
         self.assertEqual(ran, [f"hist/{admitted[0][:12]}"])
         deferred = {x["sha256"] for x in record["historical"] if x.get("deferred")}
         self.assertEqual(deferred, set(old) - set(admitted))
         self.assertFalse(any((h.run_dir / "final" / "runs" / f"hist-{sha[:12]}").exists() for sha in deferred))
+        check = record["time_check"]
+        self.assertEqual(check["admitted"], [])
+        first = budget["plan"]["deferred"][0]["sha256"]  # the rotation's first deferred hash was tried, and stopped it
+        self.assertEqual(check["admission"]["stopped"]["sha256"], first)
+        self.assertEqual(check["admission"]["stopped"]["need_s"], 500.0)
+        self.assertEqual(check["admission"]["slots"]["nominees_reserved"], 4)  # two slots unused, no time to spare
+        self.assertEqual(check["admission"]["slots"]["nominees_shortlisted"], 2)
         key = registry.key_of(h.problem, h.base)
         stored = paired.deferred_record(h.base, key)
         self.assertEqual({d["sha256"] for d in stored["deferred"]}, deferred)
+        for entry in stored["deferred"]:
+            self.assertIn("not admitted at finalize", entry["reason"])
         self.assertIn(admitted[0], stored["compared"])  # compared: it goes to the back of the rotation
 
 
@@ -396,6 +413,414 @@ class HeldComparisonsCompareNobody(unittest.TestCase):
         self.assertIn("not measured", out["deferred"][0]["reason"])
         stored = paired.deferred_record(s.settings, s.key)
         self.assertEqual((list(stored["compared"]), [d["sha256"] for d in stored["deferred"]]), ([a], [b]))
+
+
+# ------------------------------------------------------------------------------------- calibration (22 December)
+
+
+def sibling(s_or_h, run: str, record: dict, *, protocol: dict | None = None, slug: str | None = None) -> Path:
+    """A past run of the same problem beside the next one: <tmp>/runs/<slug>/<run>/final/paired.json (+ protocol)."""
+    slug = slug or s_or_h.problem.slug
+    folder = s_or_h.tmp / "runs" / slug / run
+    (folder / "final").mkdir(parents=True, exist_ok=True)
+    (folder / "final" / "paired.json").write_text(json.dumps(record))
+    if protocol is not None:
+        (folder / "protocol.json").write_text(json.dumps(protocol))
+    return folder
+
+
+def timed(s, *, measured: int = 2, case_runs: int = 26, comparison_s: float = 700.0, setup_s: float = 100.0,
+          c5_s: float | None = None, workers: int = 2, docker: bool = True, key_id: str | None = None,
+          limits: dict | None = None, when: float = 1000.0) -> dict:
+    """A paired.json written by this code (a "timing" block, paired.timing_record)."""
+    return {"time": when, "contenders": ["control", "O/fresh"][:measured] or ["x"],
+            "timing": {"version": paired.TIMING_VERSION, "key_id": key_id or registry.key_id(s.key),
+                       "limits": ({c.name: int(c.time_limit) for c in s.problem.public} if limits is None
+                                  else limits),
+                       "workers": workers, "docker": docker, "contenders": measured, "measured": measured,
+                       "case_runs": case_runs, "setup_s": setup_s, "comparison_s": comparison_s, "after_s": 5.0,
+                       "c5": c5_s is not None, "c5_s": c5_s}}
+
+
+def legacy(s, *, used: float = 857.2, contenders: int = 2, scored=(4, 2), gates: int = 10, held: bool = False,
+           measured: bool = True, key_id: str | None = None, when: float = 900.0) -> tuple[dict, dict]:
+    """A paired.json of 22 December (no "timing" block) and its protocol.json: the shape of
+    runs/nagy2015/20261222-045427 (2 contenders, 4 + 2 scored cases, 10 gates, 2 sealed repeat cases, 857.2 s)."""
+    record = {"time": when, "contenders": ["control", "O/fresh", "G/fresh", "O/incumbent", "arch/x"][:contenders],
+              "time_check": {"held": held, "need_s": 2375.0},
+              "head_to_head": [{"name": n, "Q": 1.07 if measured else None} for n in range(contenders)],
+              "evidence": {"cases": {"scored": {"validation": scored[0], "adversarial_validation": scored[1]},
+                                     "gates": gates}},
+              "policy": {"repeats": 1, "repeat_cases": ["2 sealed case(s)"]},
+              "budget": {"final_used_s": used}}
+    protocol = {"problem": {"key_id": key_id or registry.key_id(s.key)},
+                "limits": {"time_limits": {c.name: int(c.time_limit) for c in s.problem.public}, "workers": 2,
+                           "docker": True}}
+    return record, protocol
+
+
+class CalibratedReserve(unittest.TestCase):
+    """Review of 22 December: the reserve (7496-8349 s of 12000 s) was ten times what the final steps used (711-1143
+    s), so A3/A4 never ran. With measured finalize steps of the same problem, key and limits the reserve is the
+    safety factor x the measured time, never above the pessimistic model; without, the model as before."""
+
+    def test_without_history_the_pessimistic_model_stands_and_the_window_is_exposed(self):
+        s = Scratch(self)
+        inc = s.incumbent()
+        budget = s.declare(s.pin(inc))
+        self.assertFalse(budget["calibration"]["used"])
+        self.assertIn("no measured finalize step", budget["calibration"]["why"])
+        self.assertNotIn("pessimistic_s", budget["estimate"])
+        self.assertEqual(minutes(budget["tracks_window_s"]), 80.5)  # STOCKSIM_WINDOWS[5]: unchanged
+        self.assertEqual(budget["tracks_window_s"], budget["tracks"][NAMES[0]]["window_s"])
+        self.assertAlmostEqual(budget["tracks_window_s"] + budget["reserve_s"], 12000.0, places=0)
+        self.assertTrue(budget["admission_rule"])  # declared at launch, with the rest of the plan
+
+    def test_a_measured_finalize_step_calibrates_the_reserve_and_is_recorded(self):
+        s = Scratch(self, "paired.plan_historical=5")  # no cap here: every version the calibrated reserve can hold
+        historical = [s.eligible(f"old{i}") for i in range(3)] + [s.archived(f"arch{i}") for i in range(2)]
+        inc = s.incumbent()
+        sibling(s, "R0", timed(s, comparison_s=700.0, case_runs=26, measured=2, setup_s=100.0))
+        budget = s.declare(s.pin(inc))
+        cal = budget["calibration"]
+        self.assertTrue(cal["used"], cal)
+        self.assertEqual((cal["factor"], cal["case_runs"], cal["setup_s"], cal["c5_s"]), (1.5, 26, 100.0, None))
+        self.assertAlmostEqual(cal["per_case_run_s"], 700.0 / (2 * 26), places=3)
+        self.assertEqual(cal["per_contender_s"], 350.0)
+        self.assertEqual([(r["run"], r["contenders"], r["per_contender_s"]) for r in cal["sources"]],
+                         [(f"{s.problem.slug}/R0", 2, 350.0)])
+        # Ten contenders (4 nominees, the control, all 5 historical): 1.5 x (100 + 10 x 350) + the model's C5 (980 s,
+        # never measured) + the 300 s review allowance = 6680 s, below the model's 13061 s: every version is admitted.
+        self.assertEqual(budget["contenders"]["total"], 10)
+        self.assertEqual(sorted(budget["contenders"]["historical_hashes"]), sorted(historical))
+        self.assertAlmostEqual(budget["reserve_s"], 6680.0, places=0)
+        self.assertEqual(budget["estimate"]["pessimistic_s"], 13061.2)
+        self.assertAlmostEqual(budget["tracks_window_s"], 12000.0 - 6680.0, places=0)
+        self.assertEqual(budget["plan"]["steps"][0]["pessimistic_s"], 13061.2)
+
+    def test_the_default_plan_reserves_one_historical_version_and_gives_the_rest_to_the_tracks(self):
+        s = Scratch(self)  # [paired] plan_historical = 1
+        historical = [s.eligible(f"old{i}") for i in range(3)] + [s.archived(f"arch{i}") for i in range(2)]
+        inc = s.incumbent()
+        sibling(s, "R0", timed(s, comparison_s=700.0, case_runs=26, measured=2, setup_s=100.0))
+        budget = s.declare(s.pin(inc))
+        # Six contenders (4 nominees, the control, the rotation's first version): 1.5 x (100 + 6 x 350) + 980 + 300.
+        self.assertEqual((budget["contenders"]["total"], budget["contenders"]["historical"]), (6, 1))
+        self.assertEqual(budget["plan"]["historical_cap"], 1)
+        self.assertEqual([step["historical"] for step in budget["plan"]["steps"]], [1])  # never a larger batch
+        self.assertAlmostEqual(budget["reserve_s"], 4580.0, places=0)
+        self.assertAlmostEqual(budget["tracks_window_s"], 12000.0 - 4580.0, places=0)
+        deferred = [d["sha256"] for d in budget["plan"]["deferred"]]
+        self.assertEqual(sorted(budget["contenders"]["historical_hashes"] + deferred), sorted(historical))
+        for d in budget["plan"]["deferred"]:
+            self.assertIn("plan_historical", d["reason"])
+            self.assertIn("admissible at finalize", d["reason"])
+
+    def test_an_older_record_counts_its_whole_final_step(self):
+        s = Scratch(self)
+        inc = s.incumbent()
+        record, protocol = legacy(s)  # nagy2015/20261222-045427: 857.2 s, 2 contenders, 16 cases + 2 repeats
+        sibling(s, "20261222-045427", record, protocol=protocol)
+        cal = s.declare(s.pin(inc))["calibration"]
+        self.assertTrue(cal["used"], cal)
+        self.assertEqual(cal["case_runs"], 18)
+        self.assertEqual(cal["per_contender_s"], 428.6)
+        self.assertIn("whole final step", cal["sources"][0]["source"])
+
+    def test_steps_of_another_key_other_limits_or_without_a_measurement_are_skipped(self):
+        s = Scratch(self)
+        inc = s.incumbent()
+        record, protocol = legacy(s, key_id="0" * 16)
+        sibling(s, "A-key", record, protocol=protocol)
+        sibling(s, "B-limits", timed(s, limits={"tiny_instance": 5}))
+        record, protocol = legacy(s, held=True)
+        sibling(s, "C-held", record, protocol=protocol)
+        record, protocol = legacy(s, used=0.2, measured=False)  # barnhart 20261221-211051: nothing measured
+        sibling(s, "D-unmeasured", record, protocol=protocol)
+        sibling(s, "E-unmeasured", timed(s, measured=0, comparison_s=0.0))
+        budget = s.declare(s.pin(inc))
+        cal = budget["calibration"]
+        self.assertFalse(cal["used"])
+        reasons = {row["run"].split("/")[-1]: row["why"] for row in cal["skipped"]}
+        self.assertIn("another registry key", reasons["A-key"])
+        self.assertIn("other time limits", reasons["B-limits"])
+        for run in ("C-held", "D-unmeasured", "E-unmeasured"):
+            self.assertIn("measured no contender", reasons[run])
+        self.assertEqual(minutes(budget["tracks_window_s"]), 80.5)  # the pessimistic model, as without history
+
+    def test_the_most_recent_steps_count_the_largest_wins_and_the_model_is_the_ceiling(self):
+        s = Scratch(self, "paired.calibration_runs=2")
+        inc = s.incumbent()
+        sibling(s, "P1", timed(s, comparison_s=400.0, when=1000.0))
+        sibling(s, "P2", timed(s, comparison_s=800.0, case_runs=20, when=2000.0))
+        sibling(s, "P3", timed(s, comparison_s=99999.0, when=10.0))  # the oldest: beyond calibration_runs
+        cal = s.declare(s.pin(inc))["calibration"]
+        self.assertEqual([r["run"].split("/")[-1] for r in cal["sources"]], ["P2", "P1"])
+        self.assertAlmostEqual(cal["per_case_run_s"], 800.0 / 40, places=3)  # the largest of 400/52 and 800/40
+        self.assertEqual(cal["case_runs"], 26)  # the largest case-run count
+        huge = Scratch(self)
+        inc = huge.incumbent()
+        sibling(huge, "P1", timed(huge, comparison_s=99999.0))
+        budget = huge.declare(huge.pin(inc))
+        self.assertTrue(budget["calibration"]["used"])
+        self.assertEqual(budget["estimate"]["seconds"], budget["estimate"]["pessimistic_s"])  # never above the model
+
+    def test_a_measured_c5_replaces_the_model_and_the_factor_is_at_least_one(self):
+        s = Scratch(self, "paired.calibration_factor=0.5")
+        inc = s.incumbent()
+        sibling(s, "P1", timed(s, comparison_s=520.0, case_runs=26, setup_s=0.0, c5_s=400.0))
+        budget = s.declare(s.pin(inc))
+        self.assertEqual(budget["calibration"]["factor"], 1.0)  # clamped: a factor below 1 is never applied
+        self.assertEqual(budget["calibration"]["c5_s"], 400.0)
+        self.assertEqual(budget["reserve_s"], 1.0 * (5 * 260.0 + 400.0))  # five contenders x 260 s + the measured C5
+        other = Scratch(self, "run.docker=false")  # a C5 measured with Docker does not stand for one without
+        inc = other.incumbent()
+        sibling(other, "P1", timed(other, c5_s=400.0, docker=True, workers=1))
+        cal = other.declare(other.pin(inc))["calibration"]
+        self.assertIsNone(cal["c5_s"])
+        self.assertEqual(cal["per_contender_s"], 175.0)  # 700 s on 1 worker, now 2: half of 350 per contender
+
+    def test_calibration_can_be_switched_off(self):
+        s = Scratch(self, "paired.calibration_runs=0")
+        inc = s.incumbent()
+        sibling(s, "P1", timed(s))
+        budget = s.declare(s.pin(inc))
+        self.assertFalse(budget["calibration"]["used"])
+        self.assertIn("calibration off", budget["calibration"]["why"])
+
+
+def calibrated_finalize(h: Paired, seconds_left: float, ran: set | None = None):
+    """Patch paired.finalize: the deadline is `seconds_left` away when finalize starts; final_need is NOT mocked (the
+    calibrated time check runs as in production). `ran` collects the contenders that ran a case."""
+    return finalize_with(h, seconds_left, ran)[0]
+
+
+class CalibratedTimeCheck(unittest.TestCase):
+    """Finalize measures its own time (paired.json timing), the next plan calibrates from it, and the time check uses
+    the launch's calibration: the declared reduction stays the safety net when the calibrated reserve turns out
+    short."""
+
+    def test_finalize_records_its_timing_and_the_next_plan_calibrates_from_it(self):
+        h = Paired(self)
+        h.seed_incumbent("inc")
+        record = h.run()
+        timing = record["timing"]
+        key = registry.key_of(h.problem, h.base)
+        self.assertEqual((timing["version"], timing["key_id"], timing["workers"]), (1, registry.key_id(key), 2))
+        self.assertEqual(timing["measured"], len(record["contenders"]))
+        self.assertEqual(timing["case_runs"], record["time_check"]["case_runs"])
+        self.assertGreater(timing["comparison_s"], 0.0)
+        self.assertGreaterEqual(timing["setup_s"], 0.0)
+        self.assertFalse(record["time_check"]["calibrated"])  # the first run had no history
+        budget = paired.declare_budget(h.base, h.problem, h.pin, h.tmp / "runs" / h.problem.slug / "R2")
+        cal = budget["calibration"]
+        self.assertTrue(cal["used"], cal)
+        self.assertEqual([r["run"] for r in cal["sources"]], [f"{h.problem.slug}/R1"])
+        self.assertEqual(cal["sources"][0]["comparison_s"], timing["comparison_s"])
+        self.assertLessEqual(budget["estimate"]["seconds"], budget["estimate"]["pessimistic_s"])
+
+    def run_short(self, seconds_left: float | None, per_case_run_s: float = 0.5) -> tuple[Paired, dict, set, dict]:
+        """six_solvers (the control, four nominees, one historical version) planned with a calibration of
+        `per_case_run_s` (and a measured 20 s C5, Docker off), finalized with `seconds_left` (None: as planned)."""
+        h, shas = six_solvers(self)
+        s = type("S", (), {"problem": h.problem, "key": registry.key_of(h.problem, h.base), "tmp": h.tmp})
+        sibling(s, "R0", timed(s, measured=1, case_runs=10, comparison_s=10 * per_case_run_s, setup_s=0.0,
+                               c5_s=20.0, docker=False))
+        ran: set = set()
+        if seconds_left is None:
+            record = h.run()
+        else:
+            with calibrated_finalize(h, seconds_left, ran):
+                record = h.run()
+        return h, record, ran, shas
+
+    def test_the_calibrated_need_admits_the_whole_shortlist_the_pessimistic_one_would_cut(self):
+        h, record, ran, shas = self.run_short(None)
+        check = record["time_check"]
+        self.assertTrue(check["calibrated"])
+        self.assertEqual(len(record["contenders"]), 6)
+        runs = check["case_runs"]
+        self.assertAlmostEqual(check["need_s"], 1.5 * 6 * 0.5 * runs + 1.5 * 20.0, places=0)  # the calibrated rule
+        self.assertLess(check["need_s"], check["pessimistic_need_s"])
+
+    def test_when_the_calibrated_reserve_is_short_the_declared_reduction_still_applies_before_validation(self):
+        h, record, _, _ = self.run_short(None)  # the same fixture with time: its case runs per contender
+        runs = record["time_check"]["case_runs"]
+        need = {n: 1.5 * n * 0.5 * runs + 30.0 for n in range(1, 7)}  # calibrated: 1.5 x n x 0.5 s x runs + 1.5 x 20 s
+        h, record, ran, shas = self.run_short(need[3] + 0.9 * (need[4] - need[3]))  # three fit, four do not
+        check = record["time_check"]
+        self.assertTrue(check["calibrated"])
+        self.assertFalse(check["held"])
+        self.assertEqual(len(record["contenders"]), 3, record["reductions"])  # the control, one nominee, the old one
+        self.assertIn("control", record["contenders"])
+        self.assertIn(f"hist/{shas['old'][:12]}", record["contenders"])
+        self.assertEqual(len(record["reductions"]), 3)  # three nominees left, the smallest development gain first
+        self.assertLessEqual(check["need_s"], check["left_s"])
+        self.assertEqual(check["admitted"], [])  # a reduced shortlist has no spare time to give
+        self.assertEqual(ran, {c.replace("/", "-") for c in record["contenders"]})  # dropped ones never ran
+        h, record, ran, shas = self.run_short(need[2] - 5.0)  # not even the control and one challenger: held
+        self.assertTrue(record["time_check"]["held"])
+        self.assertEqual(record["outcome"]["outcome"], "hold")
+        self.assertEqual(ran, set())
+
+
+class SuspendedPinReference(unittest.TestCase):
+    """A pinned incumbent suspended during the run is measured as a non-competing reference on the scored cases (the
+    finalize branch); its one extra run, with the same repeats and retries, is counted in the time check's need."""
+
+    def test_final_need_counts_one_scored_cases_run_with_repeats_and_retries(self):
+        s = Scratch(self)  # one public case, 60 s limit: a case costs 65 s in the model
+        policy = selection.Policy.from_settings(s.settings)
+        args = dict(seconds={}, settings=s.settings, problem=s.problem, cases=20, repeat_cases=2, regressions=0,
+                    policy=policy, workers=2)
+        base = paired.final_need(["a", "b"], **args)
+        with_reference = paired.final_need(["a", "b"], **args, reference_cases=14)
+        runs = 14 * 65.0 / 2 + policy.repeats * 2 * 65.0 / 2
+        self.assertAlmostEqual(with_reference - base, runs * (1 + paired.RETRY_SHARE * policy.retries), places=3)
+        cal = {"used": True, "factor": 1.5, "per_case_run_s": 2.0, "case_runs": 22, "setup_s": 0.0, "c5_s": 10.0}
+        base = paired.final_need(["a", "b"], **args, calibration=cal)
+        with_reference = paired.final_need(["a", "b"], **args, calibration=cal, reference_cases=14)
+        self.assertAlmostEqual(base, 1.5 * 2.0 * 2 * (20 + policy.repeats * 2) + 1.5 * 10.0, places=0)
+        self.assertAlmostEqual(with_reference - base, 1.5 * 2.0 * (14 + policy.repeats * 2), places=0)
+
+    def test_the_time_check_counts_the_reference_when_the_planned_control_was_suspended_during_the_run(self):
+        h = Paired(self)
+        inc = h.seed_incumbent("inc")
+        key = registry.key_of(h.problem, h.base)
+        calls = []
+        original = paired.final_need
+
+        def spy(labels, **kw):
+            calls.append(kw.get("reference_cases"))
+            return original(labels, **kw)
+
+        with mock.patch.object(paired, "final_need", side_effect=spy):
+            record = h.run(before_tracks=lambda: registry.suspend(h.base, key, inc, why="confirmed failure (test)"))
+        self.assertEqual(h.budget["plan"]["control"]["count"], 1)  # planned as the control at launch
+        self.assertIsNone(record["control"])  # no longer eligible at finalize
+        scored = sum(record["evidence"]["cases"]["scored"].values())
+        reference = record["time_check"]["reference"]
+        self.assertEqual((reference["counted"], reference["cases"], reference["sha256"]), (True, scored, inc))
+        self.assertTrue(calls and set(calls) == {scored})  # every need of the time check counts it
+        plain = Paired(self)  # an eligible control: no reference
+        plain.seed_incumbent("inc")
+        record = plain.run()
+        self.assertEqual((record["time_check"]["reference"]["counted"], record["time_check"]["reference"]["cases"]),
+                         (False, 0))
+
+
+class AdmissionAtFinalize(unittest.TestCase):
+    """Reviewer P0 (22 December): Nagy's comparison needed 2375 s with 7374 s left, yet both deferred historical
+    versions stayed out because the plan fixed before dispatch admitted none. The unused slots and spare time now go to
+    the deferred versions before validation opens, in rotation order, while the comparison with each still fits."""
+
+    def test_with_spare_time_the_deferred_versions_join_in_rotation_order_and_are_stamped_compared(self):
+        h = Paired(self)
+        old = [h.seed_incumbent(f"old{i}") for i in range(3)]
+        h.seed_incumbent("inc")
+        with flat_estimate(1300.0):  # the plan admits one of three; finalize has hours left (the real final_need)
+            record = h.run()
+        budget = json.loads((h.run_dir / "budget.json").read_text())
+        planned = budget["contenders"]["historical_hashes"]
+        deferred = [d["sha256"] for d in budget["plan"]["deferred"]]
+        self.assertEqual((len(planned), len(deferred)), (1, 2))
+        check = record["time_check"]
+        self.assertEqual([a["sha256"] for a in check["admitted"]], deferred)  # rotation order, every one fits
+        self.assertEqual(check["admission"]["order"], [f"hist/{sha[:12]}" for sha in deferred])
+        self.assertEqual(check["admission_rule"], budget["admission_rule"])
+        self.assertGreater(check["admission"]["spare_s"], 0)
+        names = [f"hist/{sha[:12]}" for sha in old]
+        self.assertEqual(sorted(n for n in record["contenders"] if n.startswith("hist/")), sorted(names))
+        for a in check["admitted"]:
+            self.assertLessEqual(a["need_s"], a["left_s"])
+        rows = {r["sha256"]: r for r in record["historical"] if r.get("sha256") in old}
+        for sha in deferred:
+            self.assertNotIn("deferred", rows[sha])
+            self.assertIn("admission rule", rows[sha]["admitted"])
+            self.assertEqual(rows[sha]["name"], f"hist/{sha[:12]}")
+        self.assertTrue(all(row["Q"] is not None for row in record["head_to_head"]))  # measured like the others
+        stored = paired.deferred_record(h.base, registry.key_of(h.problem, h.base))
+        self.assertEqual(stored["deferred"], [])
+        self.assertEqual(sorted(stored["compared"]), sorted(old))
+        self.assertEqual(sorted(record["rotation"]["compared"]), sorted(old))
+        decision = [d for d in coordinator.load_state(h.run_dir / "final")["decisions"] if d["kind"] == "paired"][-1]
+        self.assertEqual(sorted(decision["historical"]), sorted(old))
+
+    def test_the_launch_batch_is_capped_and_finalize_admits_the_rest_from_spare_time(self):
+        h = Paired(self)  # [paired] plan_historical = 1; the real cost model (no flat estimate): all three would fit
+        old = [h.seed_incumbent(f"old{i}") for i in range(3)]
+        h.seed_incumbent("inc")
+        record = h.run()
+        budget = json.loads((h.run_dir / "budget.json").read_text())
+        self.assertEqual((budget["contenders"]["historical"], budget["plan"]["historical_cap"]), (1, 1))
+        uncapped = paired.plan_budget(12000.0, tracks=list(NAMES), lines=budget["plan"]["lines"], control=1,
+                                      historical=old, estimate=lambda n, k: {"seconds": 10.0 * n}, final_s=1200.0,
+                                      dev_min_s=3600.0, fallback_s=0.0)
+        self.assertEqual(uncapped["chosen"]["historical"], 3)  # without the cap the plan would have reserved all three
+        deferred = [d["sha256"] for d in budget["plan"]["deferred"]]
+        self.assertEqual(len(deferred), 2)
+        check = record["time_check"]
+        self.assertEqual([a["sha256"] for a in check["admitted"]], deferred)  # finalize admits them, in rotation order
+        self.assertEqual(sorted(n for n in record["contenders"] if n.startswith("hist/")),
+                         sorted(f"hist/{sha[:12]}" for sha in old))
+        stored = paired.deferred_record(h.base, registry.key_of(h.problem, h.base))
+        self.assertEqual((stored["deferred"], sorted(stored["compared"])), ([], sorted(old)))
+
+    def test_admissions_stop_at_the_first_version_that_does_not_fit(self):
+        h = Paired(self)
+        [h.seed_incumbent(f"old{i}") for i in range(3)]
+        h.seed_incumbent("inc")
+        patches = finalize_with(h, 550.0)  # 100 s per contender: four planned + one admitted = 500 s; six do not fit
+        with flat_estimate(1300.0), patches[0], patches[1]:
+            record = h.run()
+        budget = json.loads((h.run_dir / "budget.json").read_text())
+        first, second = [d["sha256"] for d in budget["plan"]["deferred"]]
+        check = record["time_check"]
+        self.assertEqual([a["sha256"] for a in check["admitted"]], [first])
+        self.assertEqual(check["admission"]["stopped"]["sha256"], second)
+        self.assertEqual(len(record["contenders"]), 5)
+        stored = paired.deferred_record(h.base, registry.key_of(h.problem, h.base))
+        self.assertEqual([d["sha256"] for d in stored["deferred"]], [second])
+        self.assertIn(first, stored["compared"])
+
+    def test_an_admitted_archived_candidate_is_qualified_and_can_win_like_a_planned_one(self):
+        h = Paired(self)
+        h.seed_incumbent("inc")
+        sha = archive(h, "qwin")
+        h.values = {"qwin": 12.0}  # better than every other contender
+        with flat_estimate(1600.0):  # 12000 - 1600 x 6 < 3600: the plan defers the archived candidate
+            record = h.run()
+        budget = json.loads((h.run_dir / "budget.json").read_text())
+        self.assertEqual(budget["contenders"]["historical_hashes"], [])
+        name = f"arch/{sha[:12]}"
+        self.assertEqual([a["name"] for a in record["time_check"]["admitted"]], [name])
+        self.assertEqual(record["time_check"]["admitted"][0]["kind"], "archived")
+        self.assertEqual(row_of(record, sha)["outcome"], "qualified", row_of(record, sha)["why"])
+        self.assertFalse([r for r in record["archived"] if r.get("outcome") == "deferred"])
+        self.assertEqual((record["outcome"]["outcome"], record["outcome"]["winner"]), ("promote", name))
+        self.assertEqual(record["decision"]["released"], name)  # C5 on the exact bytes and republication
+        self.assertEqual(registry.view(h.base, registry.key_of(h.problem, h.base))["incumbent"], sha)
+
+    def test_a_budget_declared_before_the_rule_admits_nothing(self):
+        h = Paired(self)
+        [h.seed_incumbent(f"old{i}") for i in range(3)]
+        h.seed_incumbent("inc")
+        original = paired.declare_budget
+
+        def without_rule(*a, **k):
+            budget = original(*a, **k)
+            path = h.run_dir / "budget.json"
+            path.chmod(0o644)
+            data = json.loads(path.read_text())
+            data.pop("admission_rule")
+            path.write_text(json.dumps(data))
+            return budget
+
+        with flat_estimate(1300.0), mock.patch.object(paired, "declare_budget", side_effect=without_rule):
+            record = h.run()
+        self.assertEqual(record["time_check"]["admitted"], [])
+        self.assertIn("declares no admission rule", record["time_check"]["admission"]["why"])
+        self.assertEqual(sum(1 for n in record["contenders"] if n.startswith("hist/")), 1)
 
 
 if __name__ == "__main__":

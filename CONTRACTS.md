@@ -411,11 +411,18 @@ runs/<slug>/<run id>/        a paired run (fora.paired): protocol.json (version 
                              under a budget hold, issue 13: the hold record, state.json budget_hold and the guaranteed chain;
                              paired.json "reference": the suspended pinned incumbent measured as a non-competing reference,
                              "decision.reference" / "decision.quality_regression": the winner's V and Q against it;
-                             "token": own, experiment (a verified track's suspension of the pin), foreign, regressions)
+                             "token": own, experiment (a verified track's suspension of the pin), foreign, regressions).
+                             budget.json "calibration" (the reserve calibrated from the problem's measured finalize
+                             steps: used or why not, sources with per-contender seconds, factor), "tracks_window_s" and
+                             "admission_rule"; paired.json "timing" (version 1: key_id, limits, workers, docker,
+                             measured contenders, case_runs, setup_s, comparison_s, after_s, c5_s; the next plans read it)
+                             and time_check "admitted"/"admission" (deferred historical versions admitted from spare time)
 <registry>/<slug>/<key id>/deferred.json   issue 13: the historical rotation (written under the key's lock, never an
                              eligibility change): {"version": 1, "problem", "key_id", "serial", "updated", "deferred":
                              [{"sha256", "reason", "run": "<slug>/<run id>", "time", "since", "serial", "first_serial"}],
-                             "compared": {"<sha256>": {"run", "time", "serial"}}}; deferred hashes are taken first next run;
+                             "compared": {"<sha256>": {"run", "time", "serial"}}}; the launch plan reserves for at most
+                             [paired] plan_historical (default 1) of them, the rotation's first; deferred hashes are
+                             admitted at finalize from spare time in rotation order, else taken first next run;
                              only a hash the comparison actually measured is stamped "compared" (a comparison that
                              held before measuring it defers it with the reason)
 runs/<slug>/_evidence/       P2: reusable case results keyed on (solver bytes, input bytes, limit, checker, interpreter)
