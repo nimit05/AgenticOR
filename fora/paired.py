@@ -27,16 +27,20 @@ one winner (fora.coordinator._Run.release).
    starting points; before any search, the time of the common comparison (every possible contender: two nominees per
    track, the control and every distinct eligible historical version of the registry, on the scored suites and gates
    with the registry's required regressions, the repeats and retries) and of C5 with Docker replay is reserved
-   (`final_minutes` at least), and the rule that reduces the shortlist when time runs short is declared. Issue 13: the
+   (`final_minutes` at least), and the rule that reduces the shortlist when time runs short is declared. The estimate
+   is CALIBRATED (calibrate, CALIBRATION_RULE; review of 22 December: 7496-8349 s reserved, 711-1143 s used) from the
+   problem's own measured finalize steps under the same registry key and limits: the safety factor ([paired]
+   calibration_factor) x the measured seconds per contender case run, never above the pessimistic model, which stays
+   the rule without such a step (budget.json "calibration": sources, per-contender seconds, factor). Issue 13: the
    plan (plan_budget) counts only what can run (each track's real starting points, an ELIGIBLE control: never a
    suspended pin), keeps the [fallback] reserve apart when there is no eligible control and protects [paired]
    dev_min_minutes for the tracks: the historical batch is reduced first by a deterministic rotation (the rest deferred,
    recorded in the registry's deferred.json and taken first next time), then the reserved nominee slots down to one per
    track; when even that cannot fit the budget HOLDS ("hold"): no track starts, the eligible incumbent stays, and with
-   none the guaranteed chain designates a solver at finalize (held_budget). The tracks get
-   the rest as an absolute deadline ([run] deadline_at); each track splits its window, A3/A4 iterations and calls
-   between its starting points, a line's unused share passing to the next (recorded per line). The clock starts when
-   the problem's work starts: fora.run --paired pins every problem at launch, but declares a problem's budget only
+   none the guaranteed chain designates a solver at finalize (held_budget). The tracks get the rest (budget.json
+   "tracks_window_s") as an absolute deadline ([run] deadline_at); each track splits its window, A3/A4 iterations and
+   calls between its starting points, a line's unused share passing to the next (recorded per line). The clock starts
+   when the problem's work starts: fora.run --paired pins every problem at launch, but declares a problem's budget only
    when a slot is free for both its tracks, which then start together (fora.run.pipeline gangs), so a problem that
    waits for a slot loses none of its window and neither track starts ahead of the other.
 3. Both tracks run their phases (fora.coordinator in paired mode, `[run] paired` = pin.json): the fresh solver through
@@ -48,7 +52,10 @@ one winner (fora.coordinator._Run.release).
    incumbent added once as the control), reduced by the declared rule when the time left cannot hold the comparison
    (nominees by development gain, then historical versions, the longest-eligible first; never the control, never a
    case; still too long: the comparison is held before any validation case runs, and the guaranteed fallback chain
-   keeps its own reserve); then ONE fora.selection.head_to_head on the scored suites both tracks' A5 froze
+   keeps its own reserve; the need is calibrated as the reserve was); when the planned shortlist fits with time to
+   spare, the unused nominee slots and the spare time go to the historical versions the plan deferred, in rotation
+   order, one at a time while the comparison with each still fits (ADMISSION_RULE, declared in budget.json;
+   paired.json time_check "admitted"); then ONE fora.selection.head_to_head on the scored suites both tracks' A5 froze
    before search (opened here for the first time; a missing one is drawn fresh from that track's A5 generator), with
    the control as the incumbent and every ELIGIBLE historical version of the registry as a contender too (amendment
    section 1; deduplicated by exact hash, suspended ones never; paired.json "historical"); the suites retire with the
@@ -56,13 +63,15 @@ one winner (fora.coordinator._Run.release).
    Docker replay; the same C5 on the exact bytes when a historical version wins, _republish); publication through
    the registry, atomic against the token pinned at run start. With no
    eligible incumbent afterwards the guaranteed chain designates the best available solver (decision 3, paired.json
-   "fallback"). Unused and reassigned compute is recorded (paired.json "budget").
+   "fallback"). Unused and reassigned compute is recorded (paired.json "budget"), and the step's measured time
+   (paired.json "timing": setup, comparison, C5) calibrates the problem's next plans.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import re
 import stat
 import sys
 import time
@@ -371,8 +380,12 @@ REDUCTION_RULE = (
     "first; the control never; when the control and one challenger still do not fit, the comparison is held (its "
     "suites stay unopened for the next comparison). The guaranteed fallback chain is separate: with no eligible "
     "incumbent its own [fallback] reserve_minutes is kept out of the comparison's time. The historical versions are "
-    "only those of the batch the budget plan admitted before dispatch (issue 13: budget.json plan.historical, the "
-    "rotation); every other one is deferred unrun and carried forward")
+    "those of the batch the budget plan admitted before dispatch (issue 13: budget.json plan.historical, the "
+    "rotation) and those the admission rule admits at finalize from spare time (budget.json admission_rule); every "
+    "other one is deferred unrun and carried forward. The need is the calibrated one when the budget declared a "
+    "calibration (budget.json calibration), never above the pessimistic model; when the pinned incumbent was "
+    "suspended during the run, the need also counts its one non-competing reference run on the scored cases with "
+    "the same repeats and retries (paired.json time_check reference)")
 
 
 def _cap(value, count: int) -> int:
@@ -439,18 +452,243 @@ def final_estimate(settings, problem, *, contenders: int = 5, measured: float | 
 
 
 def final_need(labels: list[str], *, seconds: dict, settings, problem, cases: int, repeat_cases: int, regressions: int,
-               policy, workers: int) -> float:
+               policy, workers: int, calibration: dict | None = None, reference_cases: int = 0,
+               reference_seconds: float | None = None) -> float:
     """What the common comparison of `labels` and the winner's C5 need NOW (finalize): each contender's measured
     development time (1.5 x its slowest run, else its limit), the actual case counts, repeats, retries, C5 natively
-    and in Docker with every required regression, and the review allowance. The same model as final_estimate."""
+    and in Docker with every required regression, and the review allowance. The same model as final_estimate.
+
+    `reference_cases` (REFERENCE_RULE): a pinned incumbent suspended during the run is measured as a NON-competing
+    reference on the comparison's scored cases only, with the same repeats (the repeat subset) and retries: one more
+    run of `reference_cases` cases at its own cost (`reference_seconds`, the pin's slowest public run, else the
+    limit). 0: no reference.
+
+    With the `calibration` the budget declared at launch (budget.json "calibration", used): the same rule as the
+    reserve (calibrated_seconds): the factor x the measured seconds per case run x the ACTUAL case runs (each
+    contender: cases + repeats x repeat cases; the reference: its scored cases + repeats x repeat cases), plus C5
+    (measured x the factor, else this model's C5 and review), never above this model. No setup term: the suites are
+    already open when the time check runs."""
     limit = max(_limits(problem))
     data = settings.data or {}
     per = [per_case_seconds(limit, seconds.get(label), factor=1.5) for label in labels]
     parts = comparison_seconds(per, cases=cases, repeat_cases=repeat_cases, policy=policy, workers=workers)
+    reference = 0.0
+    if reference_cases > 0:
+        reference = sum(comparison_seconds([per_case_seconds(limit, reference_seconds, factor=1.5)],
+                                           cases=reference_cases, repeat_cases=repeat_cases, policy=policy,
+                                           workers=workers).values())
     final = int((data.get("suites") or {}).get("final_min", 2)) + int((data.get("suites") or {}).get("final_typical", 1))
     c5 = c5_seconds(settings, limit=limit, public=len(problem.public), final=final, regressions=regressions,
                     workers=workers)
-    return sum(parts.values()) + c5["native_s"] + c5["docker_s"] + REVIEW_S
+    model = sum(parts.values()) + reference + c5["native_s"] + c5["docker_s"] + REVIEW_S
+    if not (calibration or {}).get("used"):
+        return model
+    extra = (reference_cases + policy.repeats * repeat_cases) if reference_cases > 0 else 0
+    found = calibrated_seconds(calibration, contenders=len(labels), case_runs=cases + policy.repeats * repeat_cases,
+                               c5_model_s=c5["native_s"] + c5["docker_s"] + REVIEW_S, setup=False, extra_runs=extra)
+    return min(model, found["seconds"])
+
+
+REFERENCE_RULE = (
+    "a pinned incumbent suspended during the run (the plan's control, no longer eligible at finalize) is measured as a "
+    "non-competing reference on the comparison's scored cases only (ordinary and adversarial validation), with the "
+    "same repeats and retries; the time check counts that one extra run in the need (final_need reference_cases), so "
+    "the declared reduction and the admission rule leave room for it; it never competes and is never reduced")
+
+
+# Calibration (21-22 December review): the model above assumes every case runs to its limit (or 1.5-3 x a slowest
+# run) plus start-up, 25% retries and C5 with full Docker replay; the paired runs of 22 December reserved 7496-8349 s
+# of 12000 s while their final steps used 711-1143 s, leaving the tracks no time for A3/A4. The plan therefore scales
+# what the problem's own finalize steps MEASURED, with a safety factor, and keeps the model as the ceiling and as the
+# rule when nothing was measured.
+CALIBRATION_FACTOR = 1.5  # [paired] calibration_factor: the safety factor on measured finalize time (at least 1)
+CALIBRATION_RUNS = 5  # [paired] calibration_runs: the most recent measured finalize steps of the problem used (0: off)
+TIMING = "timing"  # paired.json "timing" (timing_record): this finalize step's measured time, a later plan's source
+TIMING_VERSION = 1
+CALIBRATION_RULE = (
+    "declared at launch (budget.json calibration): the common comparison's time is calibrated from the most recent "
+    "MEASURED finalize steps of the same problem ([paired] calibration_runs, the sibling runs' final/paired.json, the "
+    "most recent first) under the same registry key (specification with its time limits, checker, environment) and the "
+    "same time limits; a step counts only when its comparison measured a contender. Per sample: its comparison seconds "
+    "(paired.json timing; a record without that block counts its WHOLE final step: suite draws, C5 and the fallback "
+    "chain included) x its workers / this run's workers / (contenders x case runs per contender). Calibrated: the "
+    "largest seconds per case run, the largest case-run count, the largest setup (finalize's start to the end of the "
+    "time check: suites opened or drawn), and the largest measured C5 step (C5 or a republish, with the fallback chain "
+    "when both ran) under the same Docker setting. Estimate = factor x (setup + contenders x seconds per case run x "
+    "case runs + measured C5), and, while no C5 was ever measured, plus the pessimistic model's C5 (every case to its "
+    "limit, Docker replay of every required regression) and review allowance unscaled; never above the pessimistic "
+    "model (final_estimate). Reserve = max(final_minutes, that estimate for the planned contenders), plus the "
+    "[fallback] reserve when there is no eligible control. At finalize the time check uses the same calibration with "
+    "the actual case runs and no setup (final_need). No measured step: the pessimistic model alone")
+
+
+def _repeat_count(items) -> int:
+    """How many repeat cases a recorded policy lists (selection.alias shows the sealed ones as one count)."""
+    count = 0
+    for item in items or []:
+        found = re.fullmatch(r"(\d+) sealed case\(s\)", str(item))
+        count += int(found.group(1)) if found else 1
+    return count
+
+
+def timing_record(record: dict, *, problem, settings, key: dict, started: float, decision: dict | None,
+                  ended: float | None = None) -> dict:
+    """paired.json "timing" (TIMING_VERSION): what this finalize step measured, the calibration source of the
+    problem's later plans (calibrate). Times in seconds:
+      setup_s       finalize's start to the end of the time check (the tracks' records, the shortlist, the suites
+                    opened or drawn fresh, the time check and its admissions);
+      comparison_s  from there to the decision record (`decision`["time"]: the common comparison with its repeats and
+                    retries, the rotation and the archived candidates' settlement); 0 when it held or had no contender;
+      after_s       the rest (C5 or a republish, the fallback chain, the records);
+      c5_s          after_s when C5 ran (paired.json "release"), else None.
+    "measured": the contenders the decision measured (state decision "measured"; 0: no calibration sample);
+    "case_runs": per contender, the cases plus the repeat runs (time_check "case_runs")."""
+    ended = time.time() if ended is None else ended
+    check = record.get("time_check") or {}
+    at, decided = check.get("at"), (decision or {}).get("time")
+    ran = bool(record.get("contenders")) and not check.get("held") and at is not None and decided is not None
+    since = float(decided) if ran else float(at if at is not None else started)
+    c5 = record.get("release") is not None
+    return {"version": TIMING_VERSION, "key_id": registry.key_id(key),
+            "limits": {c.name: int(c.time_limit) for c in problem.public},
+            "workers": max(1, int(settings.run.get("workers", 2))), "docker": bool(settings.run.get("docker", True)),
+            "contenders": len(record.get("contenders") or []),
+            "measured": len((decision or {}).get("measured") or []) if ran else 0,
+            "case_runs": check.get("case_runs"),
+            "setup_s": round(float(at) - started, 3) if at is not None else None,
+            "comparison_s": round(max(0.0, float(decided) - float(at)), 3) if ran else 0.0,
+            "after_s": round(max(0.0, ended - since), 3), "c5": c5,
+            "c5_s": round(max(0.0, ended - since), 3) if c5 else None, "total_s": round(ended - started, 3)}
+
+
+def timing_sample(run_dir: Path) -> tuple[dict | None, str | None]:
+    """One past finalize step of `run_dir` as a calibration sample, or (None, why not).
+    Sample: {"time", "source", "key_id", "limits", "workers", "docker", "contenders", "case_runs", "comparison_s",
+    "setup_s", "c5_s"}. A record with a "timing" block (timing_record) gives its measured parts; an older record its
+    whole final step (budget.final_used_s) as the comparison (conservative: suite draws, C5 and the fallback chain
+    included), with the case counts it recorded (evidence.cases, policy) and the registry key, time limits and workers
+    of the run's protocol.json (else pin.json's key). Only a step whose comparison measured a contender counts."""
+    record = _read(Path(run_dir) / FINAL / RECORD, None)
+    if not isinstance(record, dict):
+        return None, "no readable final/paired.json"
+    timing = record.get(TIMING)
+    if isinstance(timing, dict) and timing.get("version") == TIMING_VERSION:
+        if not timing.get("measured") or not float(timing.get("comparison_s") or 0) > 0 or not timing.get("case_runs"):
+            return None, "its common comparison measured no contender (held, empty or unmeasured)"
+        return {"time": record.get("time"), "source": "measured (paired.json timing)", "key_id": timing.get("key_id"),
+                "limits": timing.get("limits"), "workers": max(1, int(timing.get("workers") or 1)),
+                "docker": timing.get("docker"), "contenders": int(timing["measured"]),
+                "case_runs": int(timing["case_runs"]), "comparison_s": float(timing["comparison_s"]),
+                "setup_s": float(timing.get("setup_s") or 0.0), "c5_s": timing.get("c5_s")}, None
+    check = record.get("time_check") or {}
+    rows = [r for r in record.get("head_to_head") or [] if isinstance(r, dict)]
+    if check.get("held") or not record.get("contenders") or not any(r.get("Q") is not None for r in rows):
+        return None, "its common comparison measured no contender (held, empty or unmeasured)"
+    used = (record.get("budget") or {}).get("final_used_s")
+    cases = (record.get("evidence") or {}).get("cases") or {}
+    try:
+        count = sum(int(v) for v in (cases.get("scored") or {}).values()) + int(cases.get("gates") or 0)
+    except (TypeError, ValueError):
+        count = 0
+    policy = record.get("policy") or {}
+    runs = count + int(policy.get("repeats") or 0) * _repeat_count(policy.get("repeat_cases"))
+    if not isinstance(used, (int, float)) or isinstance(used, bool) or used <= 0 or not count:
+        return None, "no recorded final step seconds or case counts"
+    protocol = _read(Path(run_dir) / PROTOCOL, {}) or {}
+    limits = protocol.get("limits") or {}
+    return {"time": record.get("time"), "source": "whole final step (an older paired.json without a timing block: "
+                                                    "suite draws, C5 and the fallback chain counted as comparison)",
+            "key_id": ((protocol.get("problem") or {}).get("key_id")
+                       or (_read(Path(run_dir) / PIN, {}) or {}).get("key_id")),
+            "limits": limits.get("time_limits"), "workers": max(1, int(limits.get("workers") or 2)),
+            "docker": limits.get("docker"), "contenders": len(record["contenders"]), "case_runs": runs,
+            "comparison_s": float(used), "setup_s": 0.0, "c5_s": None}, None
+
+
+def calibrate(settings, problem, run_dir: Path, *, key: dict | None = None) -> dict:
+    """The calibration of the comparison's time model (CALIBRATION_RULE), from the problem's sibling runs (the
+    folders beside `run_dir`, itself excluded): budget.json "calibration". Read-only. Returns
+    {"used", "why", "rule", "factor", "runs", "key_id", "workers", "docker", and when used: "per_case_run_s",
+     "case_runs", "per_contender_s", "setup_s", "c5_s", "sources": [one row per sample, the most recent first],
+     "skipped": [{"run", "why"}]}. Deterministic for a given set of records."""
+    cfg = settings.paired
+    runs = int(cfg.get("calibration_runs", CALIBRATION_RUNS))
+    factor = max(1.0, float(cfg.get("calibration_factor", CALIBRATION_FACTOR)))
+    workers = max(1, int(settings.run.get("workers", 2)))
+    docker = bool(settings.run.get("docker", True))
+    key = key if key is not None else registry.key_of(problem, settings)
+    key_id = registry.key_id(key)
+    limits = {c.name: int(c.time_limit) for c in problem.public}
+    out: dict = {"used": False, "rule": CALIBRATION_RULE, "factor": factor, "runs": runs, "key_id": key_id,
+                 "workers": workers, "docker": docker, "sources": [], "skipped": []}
+    if runs <= 0:
+        out["why"] = "calibration off ([paired] calibration_runs = 0): the pessimistic model"
+        return out
+    run_dir = Path(run_dir)
+    folder = run_dir.parent
+    found = []
+    for sibling in sorted(folder.iterdir()) if folder.is_dir() else []:
+        if sibling.name == run_dir.name or not (sibling / FINAL / RECORD).is_file():
+            continue
+        sample, why = timing_sample(sibling)
+        if sample is not None and sample.get("key_id") != key_id:
+            sample, why = None, f"another registry key ({sample.get('key_id')}, now {key_id})"
+        elif sample is not None and sample.get("limits") is not None and sample["limits"] != limits:
+            sample, why = None, f"other time limits ({sample['limits']}, now {limits})"
+        if sample is None:
+            out["skipped"].append({"run": f"{problem.slug}/{sibling.name}", "why": why})
+            continue
+        found.append(sample | {"run": f"{problem.slug}/{sibling.name}"})
+    found.sort(key=lambda s: (float(s.get("time") or 0.0), s["run"]), reverse=True)  # the most recent first
+    samples = found[:runs]
+    if not samples:
+        out["why"] = ("no measured finalize step of this problem under the same registry key and time limits: the "
+                      "pessimistic model")
+        return out
+    for s in samples:
+        s["per_contender_s"] = round(s["comparison_s"] * s["workers"] / workers / s["contenders"], 1)
+        s["per_case_run_s"] = round(s["comparison_s"] * s["workers"] / workers / (s["contenders"] * s["case_runs"]), 6)
+    per_run = max(s["per_case_run_s"] for s in samples)
+    case_runs = max(s["case_runs"] for s in samples)
+    c5 = [float(s["c5_s"]) for s in samples if s.get("c5_s") is not None and s.get("docker") == docker]
+    out.update(used=True, why=f"{len(samples)} measured finalize step(s) of this problem",
+               per_case_run_s=per_run, case_runs=case_runs, per_contender_s=round(per_run * case_runs, 1),
+               setup_s=max(s["setup_s"] for s in samples), c5_s=max(c5) if c5 else None,
+               c5_source="measured" if c5 else "the pessimistic model (no C5 measured under this Docker setting)",
+               sources=[{k: s.get(k) for k in ("run", "source", "contenders", "case_runs", "workers", "comparison_s",
+                                               "setup_s", "c5_s", "per_contender_s", "per_case_run_s")}
+                        for s in samples])
+    return out
+
+
+def calibrated_seconds(calibration: dict, *, contenders: int, case_runs: float, c5_model_s: float,
+                       setup: bool = True, extra_runs: float = 0) -> dict:
+    """CALIBRATION_RULE for `contenders` with `case_runs` per contender: factor x (setup + contenders x seconds per
+    case run x case runs + measured C5), plus `c5_model_s` (the model's C5 and review) unscaled while no C5 was
+    measured. `setup`: the plan counts the finalize setup; the time check (suites already open) does not.
+    `extra_runs`: case runs outside the contenders' (a suspended pin's reference, REFERENCE_RULE)."""
+    factor = float(calibration["factor"])
+    comparison = (contenders * float(case_runs) + float(extra_runs)) * float(calibration["per_case_run_s"])
+    before = float(calibration.get("setup_s") or 0.0) if setup else 0.0
+    measured_c5 = calibration.get("c5_s")
+    c5 = factor * float(measured_c5) if measured_c5 is not None else float(c5_model_s)
+    return {"seconds": round(factor * (before + comparison) + c5, 1), "comparison_s": round(factor * comparison, 1),
+            "setup_s": round(factor * before, 1), "c5_s": round(c5, 1),
+            "c5": "measured x factor" if measured_c5 is not None else "the pessimistic model"}
+
+
+def calibrated_estimate(found: dict, calibration: dict | None) -> dict:
+    """final_estimate's dict under the calibration (budget.json): "seconds" becomes min(the model, the calibrated
+    estimate for its contenders), with "pessimistic_s" and "calibrated_s" kept for the record. Unchanged without a
+    used calibration."""
+    if not (calibration or {}).get("used"):
+        return found
+    c5_model = float(found.get("c5_s") or 0.0) + float(found.get("reviews_s") or 0.0)
+    calibrated = calibrated_seconds(calibration, contenders=int(found["contenders"]),
+                                    case_runs=float(calibration["case_runs"]), c5_model_s=c5_model)
+    return found | {"seconds": round(min(float(found["seconds"]), calibrated["seconds"]), 1),
+                    "pessimistic_s": found["seconds"], "calibrated_s": calibrated["seconds"],
+                    "calibrated_parts": {k: v for k, v in calibrated.items() if k != "seconds"}}
 
 
 DEV_MIN_MINUTES = 60.0  # [paired] dev_min_minutes: the tracks' window the plan protects (issue 13)
@@ -529,6 +767,19 @@ def note_rotation(settings, key: dict, *, run: str, compared=(), deferred: dict 
 
 
 DEFER_UNPLANNED = "not in this run's historical batch (the budget plan's rotation): never run here, taken first next time"
+ADMISSION_RULE = (
+    "declared at launch (budget.json admission_rule; reviewer P0 of 22 December: a plan fixed before dispatch could "
+    "leave every historical version out while the comparison had hours to spare): at finalize, BEFORE any validation "
+    "case runs, when the planned shortlist fits the time left without any reduction, the unused nominee slots and the "
+    "spare time go to the historical versions the plan deferred (eligible, qualified and archived ones awaiting "
+    "qualification; never a suspended hash, a duplicate of a contender or one with a recorded failure). They are taken "
+    "in rotation order (the key's deferred.json: least recently compared first; among never-compared ones the "
+    "longest-deferred first; ties in the registry's listing order), one at a time; each is admitted only when the "
+    "comparison and C5 including it (final_need, calibrated as the reserve was) fit the time left, minus the "
+    "[fallback] reserve when there is no eligible control; the first that does not fit ends the admissions (no later "
+    "hash overtakes it); one whose bytes cannot be read is skipped with its reason. An admitted version joins exactly "
+    "as a planned one (hist/ or arch/ label, the same gates, qualification, rotation stamp and republication) and is "
+    "listed in paired.json time_check.admitted; the others stay deferred and are carried forward")
 
 
 def measured_by(decision: dict) -> set[str]:
@@ -602,8 +853,8 @@ def plan_budget(total: float, *, tracks: list[str], lines: list[str], control: i
     `dev_min_s` (and a positive window), with `fallback_s` (the guaranteed chain's [fallback] reserve, when there is no
     eligible control) kept apart. Reduced in this order: the historical batch (in `historical`'s rotation order, the
     first ones kept), then the reserved nominee slots down to one per author track; the control is never dropped.
-    `estimate(contenders, historical)` -> final_estimate's dict. Returns {"chosen": step or None, "steps": [...],
-    "minimum": the smallest step}."""
+    `estimate(contenders, historical)` -> final_estimate's dict, calibrated when the problem has measured finalize
+    steps (calibrated_estimate). Returns {"chosen": step or None, "steps": [...], "minimum": the smallest step}."""
     steps: list[dict] = []
     full = len(tracks) * len(lines)
     floor = len(tracks)  # one nominee per author track: both tracks keep a place in the comparison
@@ -616,6 +867,8 @@ def plan_budget(total: float, *, tracks: list[str], lines: list[str], control: i
         row = {"contenders": nominees + control + batch, "nominees": nominees, "control": control, "historical": batch,
                "comparison_s": round(comparison, 1), "reserve_s": round(reserve, 1), "window_s": round(window, 1),
                "fits": window > 0 and window >= dev_min_s, "estimate": found}
+        if "pessimistic_s" in found:  # calibrated (calibrated_estimate): the model it is capped by, for the record
+            row["pessimistic_s"] = found["pessimistic_s"]
         steps.append(row)
         return row
 
@@ -656,10 +909,15 @@ def declare_budget(settings, problem, pin: dict, run_dir: Path, *, started: floa
     start = starting_points(settings, pin, view.get("suspended"))
     fallback_s = 0.0 if start["control"] else 60.0 * float(selection.section(settings, "fallback").get("reserve_minutes", 10))
     dev_min_s = 60.0 * float(cfg.get("dev_min_minutes", DEV_MIN_MINUTES))
+    try:  # the problem's measured finalize steps (CALIBRATION_RULE); read-only
+        calibration = calibrate(settings, problem, run_dir, key=key)
+    except Exception as error:  # noqa: BLE001 - unreadable records: the pessimistic model, said so
+        calibration = {"used": False, "rule": CALIBRATION_RULE, "why": f"calibration failed ({type(error).__name__}: "
+                       f"{error}): the pessimistic model"}
 
     def estimate(contenders: int, batch: int) -> dict:
-        return final_estimate(settings, problem, contenders=contenders, measured=measured, regressions=regressions,
-                              historical=batch)
+        return calibrated_estimate(final_estimate(settings, problem, contenders=contenders, measured=measured,
+                                                  regressions=regressions, historical=batch), calibration)
 
     plan = plan_budget(total, tracks=names, lines=start["lines"], control=start["control"], historical=historical,
                        estimate=estimate, final_s=60.0 * float(cfg.get("final_minutes", 20)), dev_min_s=dev_min_s,
@@ -696,14 +954,22 @@ def declare_budget(settings, problem, pin: dict, run_dir: Path, *, started: floa
     budget = {"declared": _now(), "problem": problem.slug, "experiment": pin["experiment"]["id"],
               "compute_minutes": total / 60.0, "deadline": round(started + total, 3),
               "tracks_deadline": round(started + window, 3), "reserve_s": round(reserve, 1),
+              # the tracks' whole window (both run in parallel, each gets all of it): compute_minutes - reserve_s; the
+              # per-track split between starting points and between checks and A3/A4 is the coordinator's
+              "tracks_window_s": round(window, 1),
               "reserve_rule": "max(final_minutes, estimate of the common comparison of the planned contenders (the "
                               "reserved nominees, the eligible control and the admitted historical versions) with the "
                               "required regressions, its repeats and retries, and C5 with Docker replay), plus the "
                               "[fallback] reserve when there is no eligible control, fixed before any search; the tracks "
-                              "keep at least [paired] dev_min_minutes or the budget holds (issue 13)",
+                              "keep at least [paired] dev_min_minutes or the budget holds (issue 13). The estimate is "
+                              "calibrated from the problem's measured finalize steps when there are any (calibration: "
+                              "the safety factor x the measured time, never above the pessimistic model), else the "
+                              "pessimistic model",
+              "calibration": calibration,
               "contenders": {"nominees": used["nominees"], "control": used["control"], "historical": len(batch),
                              "historical_hashes": batch, "total": contenders},
               "reduction_rule": REDUCTION_RULE,
+              "admission_rule": ADMISSION_RULE,
               "plan": {"dev_min_s": dev_min_s, "fallback_reserve_s": fallback_s,
                        "final_min_s": 60.0 * float(cfg.get("final_minutes", 20)),
                        "control": {"count": start["control"], "why": start["why"]}, "lines": start["lines"],
@@ -736,9 +1002,15 @@ def announce(budget: dict, log=print) -> None:
         log(f"budget: HOLD, no track starts: {budget['hold']['why']}; {budget['hold']['fallback']}")
         return
     deferred = len((budget.get("plan") or {}).get("deferred") or [])
+    calibration = budget.get("calibration") or {}
+    estimate = budget.get("estimate") or {}
     log(f"budget: {budget['compute_minutes']:.0f} min for both tracks and starting points; {budget['reserve_s']:.0f} s "
         f"reserved for the common comparison of {budget['contenders']['total']} contender(s) and C5 before search"
-        + (f" ({deferred} historical version(s) deferred by the rotation)" if deferred else "")
+        + (f" (calibrated from {len(calibration.get('sources') or [])} measured finalize step(s) x "
+           f"{calibration.get('factor')}; the pessimistic model: {estimate.get('pessimistic_s', 0):.0f} s)"
+           if calibration.get("used") else "")
+        + (f" ({deferred} historical version(s) deferred by the rotation, admissible at finalize with spare time)"
+           if deferred else "")
         + f"; tracks end by {time.strftime('%H:%M:%S', time.localtime(budget['tracks_deadline']))}")
 
 
@@ -1072,10 +1344,26 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
     # re-published through the registry.
     historical: dict[str, dict] = {}
     taken = {e["sha256"] for e in candidates.values()} | ({pin["sha256"]} if control else set())
-    # Issue 13: only the historical batch the budget plan admitted before dispatch runs (budget.json "plan"); every
-    # other historical hash is deferred (never run here) and carried forward in the registry's deferred.json.
+    # Issue 13: the historical batch the budget plan admitted before dispatch runs (budget.json "plan"); every other
+    # historical hash is deferred and waits (`waiting`, in the registry's listing order) for the admission rule of the
+    # time check (3b, budget.json admission_rule): admitted from spare time, else never run here and carried forward
+    # in the registry's deferred.json.
     planned = set((budget.get("plan") or {}).get("historical") or []) if budget.get("plan") else None
     unplanned: dict[str, str] = {}
+    waiting: dict[str, dict] = {}  # name -> {"sha256", "info"} (eligible or qualified) or {"sha256", "archived": entry}
+
+    def eligible_entry(sha: str, info: dict | None) -> dict:
+        """The comparison entry of an eligible (or qualified) historical version: its exact bytes from the registry
+        (raises when they cannot be read) and its recorded metadata. One path for planned and admitted versions."""
+        text = registry.solver_bytes(base, key, sha).decode()
+        meta = (registry.record(base, key, sha) or {}).get("info") or {}
+        timed = [float(v) for v in ((meta.get("scores") or {}).get("public_seconds") or {}).values()
+                 if isinstance(v, (int, float)) and not isinstance(v, bool)]
+        return {"name": f"hist/{sha[:12]}", "sha256": sha, "text": text, "version": meta.get("ledger_version")
+                or meta.get("version"), "candidate": meta.get("candidate"), "origin": meta.get("origin"),
+                "run": meta.get("run"), "eligible_since": (info or {}).get("since"), "why": (info or {}).get("why"),
+                "public_seconds": max(timed) if timed else None}
+
     for sha, info in registry.contenders(base, key):
         if sha in view["suspended"]:
             continue
@@ -1085,26 +1373,33 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
         if planned is not None and sha not in planned:
             unplanned[sha] = DEFER_UNPLANNED
             record["historical"].append({"sha256": sha, "name": f"hist/{sha[:12]}", "deferred": DEFER_UNPLANNED})
+            waiting[f"hist/{sha[:12]}"] = {"sha256": sha, "info": info}
             continue
         try:
-            text = registry.solver_bytes(base, key, sha).decode()
+            entry = eligible_entry(sha, info)
         except (OSError, UnicodeDecodeError, registry.Refused) as error:
             record["historical"].append({"sha256": sha, "skipped": f"{type(error).__name__}: {error}"})
             continue
-        meta = (registry.record(base, key, sha) or {}).get("info") or {}
-        name = f"hist/{sha[:12]}"
         taken.add(sha)
-        timed = [float(v) for v in ((meta.get("scores") or {}).get("public_seconds") or {}).values()
-                 if isinstance(v, (int, float)) and not isinstance(v, bool)]
-        historical[name] = {"name": name, "sha256": sha, "text": text, "version": meta.get("ledger_version")
-                            or meta.get("version"), "candidate": meta.get("candidate"), "origin": meta.get("origin"),
-                            "run": meta.get("run"), "eligible_since": (info or {}).get("since"),
-                            "why": (info or {}).get("why"), "public_seconds": max(timed) if timed else None}
-        record["historical"].append({k: v for k, v in historical[name].items() if k != "text"})
+        historical[entry["name"]] = entry
+        record["historical"].append({k: v for k, v in entry.items() if k != "text"})
     # Issue 03: archived candidates AWAITING qualification join the same comparison once each, under the same gates,
     # limits and attempt rules; this comparison qualifies (or suspends) them. Importing never made one eligible.
     archived: set[str] = set()
     blocked_authors: dict[str, list[str]] = {}
+
+    def join_archived(entry: dict) -> dict:
+        """An archived candidate awaiting qualification joins the comparison (planned, or admitted at the time check):
+        measured under the same gates, settled afterwards (_Run.settle_archived), blocked when its authorship is
+        unknown. Returns its paired.json "historical" row."""
+        taken.add(entry["sha256"])
+        historical[entry["name"]] = entry | {"public_seconds": None}
+        archived.add(entry["name"])
+        if not (entry.get("authors") or {}).get("models"):
+            blocked_authors[entry["name"]] = [coordinator.UNKNOWN_AUTHORS]
+        return ({k: v for k, v in entry.items() if k not in ("text", "authors")}
+                | {"authors": (entry.get("authors") or {}).get("models") or []})
+
     for entry in coordinator.archived_versions(base, key, taken, prefix="arch/"):
         if entry.get("excluded"):
             record["archived"].append({k: entry.get(k) for k in ("name", "sha256", "label", "excluded")})
@@ -1114,14 +1409,9 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
             record["historical"].append({"sha256": entry["sha256"], "name": entry["name"], "deferred": DEFER_UNPLANNED})
             record["archived"].append({k: entry.get(k) for k in ("name", "sha256", "label")}
                                       | {"outcome": "deferred", "why": DEFER_UNPLANNED})
+            waiting[entry["name"]] = {"sha256": entry["sha256"], "archived": entry}
             continue
-        taken.add(entry["sha256"])
-        historical[entry["name"]] = entry | {"public_seconds": None}
-        archived.add(entry["name"])
-        if not (entry.get("authors") or {}).get("models"):
-            blocked_authors[entry["name"]] = [coordinator.UNKNOWN_AUTHORS]
-        record["historical"].append({k: v for k, v in entry.items() if k not in ("text", "authors")}
-                                    | {"authors": (entry.get("authors") or {}).get("models") or []})
+        record["historical"].append(join_archived(entry))
     save()
 
     # 3. The contenders' texts and measured development times (the time check follows in 3b, once the cases are known;
@@ -1193,17 +1483,28 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
 
     # 3b. The time check (issue 13): every contender, the historical ones included, the required regressions,
     #     repeats, retries and C5 with Docker; reduced by the rule declared at launch (budget.json) BEFORE any validation
-    #     case runs, or held. The guaranteed fallback chain keeps its own reserve when nothing is eligible.
+    #     case runs, or held. The guaranteed fallback chain keeps its own reserve when nothing is eligible. The need is
+    #     calibrated as the reserve was (budget.json calibration, CALIBRATION_RULE), never above the pessimistic model;
+    #     when the planned shortlist fits with time to spare, the deferred historical versions are admitted by the rule
+    #     declared at launch (budget.json admission_rule, ADMISSION_RULE).
     seconds = {label: entry.get("dev_seconds") for label, entry in candidates.items()}
     seconds[CONTROL] = budget.get("incumbent_public_seconds")
     for name, entry in historical.items():
         seconds[name] = entry.get("public_seconds")
     regressions = sum(1 for c in cases if c.kind == REGRESSION)
     fallback_s = 0.0 if control else 60.0 * float(selection.section(base, "fallback").get("reserve_minutes", 10))
+    calibration = budget.get("calibration") if (budget.get("calibration") or {}).get("used") else None
+    # REFERENCE_RULE: the plan's control was suspended during the run (no longer eligible now): it is measured as a
+    # non-competing reference on the scored cases, so its one extra run is counted in every need below.
+    planned_control = int((((budget.get("plan") or {}).get("control")) or {}).get("count") or 0)
+    reference = bool(planned_control) and control is None and pin.get("sha256") in (view.get("suspended") or {})
+    reference_cases = sum(1 for c in cases if c.kind in suites.SCORED_KINDS) if reference else 0
 
-    def need(labels: list[str]) -> float:
+    def need(labels: list[str], *, calibrated: bool = True) -> float:
         return final_need(labels, seconds=seconds, settings=base, problem=problem, cases=len(cases),
-                          repeat_cases=len(plan["repeat"]), regressions=regressions, policy=policy, workers=workers)
+                          repeat_cases=len(plan["repeat"]), regressions=regressions, policy=policy, workers=workers,
+                          calibration=calibration if calibrated else None, reference_cases=reference_cases,
+                          reference_seconds=budget.get("incumbent_public_seconds"))
 
     def left() -> float:
         return deadline - time.time() - fallback_s
@@ -1229,11 +1530,98 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
         record["reductions"].append({"dropped": dropped, "why": f"{need(contenders):.0f} s needed, {left():.0f} s "
                                      f"left: {rule} leaves before validation opens"})
         contenders.remove(dropped)
+    # The admission rule (reviewer P0, 22 December): the unused nominee slots and the spare time go to the deferred
+    # historical versions, in rotation order, one at a time while the comparison with each still fits; the first that
+    # does not fit ends it. Only a budget that declared the rule at launch admits (the protocol is frozen there).
+    admitted: list[dict] = []
+    admission: dict = {"declared": bool(budget.get("admission_rule")), "waiting": len(waiting),
+                       "slots": {"nominees_reserved": (budget.get("contenders") or {}).get("nominees"),
+                                 "nominees_shortlisted": len(candidates),
+                                 "historical_reserved": (budget.get("contenders") or {}).get("historical"),
+                                 "historical_planned_present": len(historical)}}
+    fits_now = not contenders or need(contenders) <= left()
+    if not waiting:
+        admission["why"] = "no deferred historical version"
+    elif not admission["declared"]:
+        admission["why"] = "the launch budget declares no admission rule (prepared before it existed): none admitted"
+    elif record["reductions"] or not fits_now:
+        admission["why"] = "no spare time: the planned shortlist itself needed the declared reduction or does not fit"
+        for item in waiting.values():
+            unplanned[item["sha256"]] = f"{DEFER_UNPLANNED}; not admitted at finalize: {admission['why']}"
+    else:
+        admission["spare_s"] = round(left() - (need(contenders) if contenders else 0.0), 1)
+        try:  # ROTATION on the key's record as it stands (this run's own deferrals were recorded at launch)
+            order = rotation_order(deferred_record(base, key), [w["sha256"] for w in waiting.values()])
+        except Exception:  # noqa: BLE001 - unreadable record: the registry's listing order
+            order = [w["sha256"] for w in waiting.values()]
+        by_sha = {w["sha256"]: name for name, w in waiting.items()}
+        admission["order"] = [by_sha[sha] for sha in order]
+        stop = None
+        for sha in order:
+            name = by_sha[sha]
+            item = waiting[name]
+            if stop is not None:
+                unplanned[sha] = f"{DEFER_UNPLANNED}; not admitted at finalize: {stop['name']} came first in the " \
+                                 "rotation and did not fit"
+                continue
+            if "archived" in item:
+                entry = item["archived"]
+            else:
+                try:
+                    entry = eligible_entry(sha, item.get("info"))
+                except (OSError, UnicodeDecodeError, registry.Refused) as error:
+                    why = f"{type(error).__name__}: {error}"
+                    admission.setdefault("skipped", []).append({"name": name, "sha256": sha, "why": why})
+                    unplanned[sha] = f"{DEFER_UNPLANNED}; not admissible at finalize: unreadable bytes ({why})"
+                    continue
+            seconds[name] = entry.get("public_seconds")  # recorded public seconds; an archived one: None
+            needed, spare = need([*contenders, name]), left()
+            if needed > spare:
+                stop = {"name": name, "sha256": sha, "need_s": round(needed, 1), "left_s": round(spare, 1)}
+                unplanned[sha] = (f"{DEFER_UNPLANNED}; not admitted at finalize: the comparison with it would need "
+                                  f"{needed:.0f} s, {spare:.0f} s left (the admission rule)")
+                continue
+            if "archived" in item:
+                row = join_archived(entry)
+                record["archived"] = [r for r in record["archived"]  # its "deferred" row: settled after the decision
+                                      if not (r.get("sha256") == sha and r.get("outcome") == "deferred")]
+            else:
+                taken.add(sha)
+                historical[name] = entry
+                row = {k: v for k, v in entry.items() if k != "text"}
+            texts[name] = entry["text"]
+            contenders.append(name)
+            unplanned.pop(sha, None)
+            del waiting[name]
+            note = {"name": name, "sha256": sha, "kind": "archived" if "archived" in item else "eligible",
+                    "need_s": round(needed, 1), "left_s": round(spare, 1)}
+            admitted.append(note)
+            joined = row | {"admitted": "at finalize by the admission rule (budget.json admission_rule)"}
+            record["historical"] = [joined if r.get("sha256") == sha and r.get("deferred") else r
+                                    for r in record["historical"]]
+        admission["stopped"] = stop
+        admission["why"] = f"{len(admitted)} admitted" + (
+            f"; stopped at {stop['name']}: {stop['need_s']:.0f} s needed, {stop['left_s']:.0f} s left" if stop else "")
+    for row in record["historical"]:  # the final reason of every version still deferred (deferred.json gets the same)
+        if row.get("deferred") and row.get("sha256") in unplanned:
+            row["deferred"] = unplanned[row["sha256"]]
+    for row in record["archived"]:
+        if row.get("outcome") == "deferred" and row.get("sha256") in unplanned:
+            row["why"] = unplanned[row["sha256"]]
     held = bool(contenders) and need(contenders) > left()
     record["time_check"] = {"rule": budget.get("reduction_rule") or REDUCTION_RULE, "before": before,
                             "after": contenders, "need_s": round(need(contenders), 1) if contenders else 0.0,
                             "left_s": round(left(), 1), "fallback_reserve_s": fallback_s, "held": held,
-                            "historical_reserved": (budget.get("contenders") or {}).get("historical")}
+                            "historical_reserved": (budget.get("contenders") or {}).get("historical"),
+                            "calibrated": calibration is not None,
+                            "pessimistic_need_s": (round(need(contenders, calibrated=False), 1)
+                                                   if contenders and calibration is not None else None),
+                            "case_runs": len(cases) + policy.repeats * len(plan["repeat"]),
+                            "admission_rule": budget.get("admission_rule"), "admitted": admitted,
+                            "admission": admission,
+                            "reference": {"counted": reference, "cases": reference_cases, "rule": REFERENCE_RULE,
+                                          "sha256": pin.get("sha256") if reference else None},
+                            "at": _now()}
     save()
 
     # 5. ONE comparison under fora.selection (the control is the incumbent; without one, the no-incumbent rule).
@@ -1389,6 +1777,8 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
     # 7. The declared budget against what was used: calls per role and track, time, unused and reassigned compute.
     record["answered_final"] = answered_models(folder)
     record["budget"] = account(run_dir, names, budget, states, started=started)
+    record[TIMING] = timing_record(record, problem=problem, settings=base, key=key, started=started,
+                                   decision=decision_record)  # the calibration source of later plans (calibrate)
     record["seconds"] = round(time.time() - started, 1)
     save()
     log(f"paired: {record['decision'].get('released') and 'released ' + record['decision']['released'] or record['decision']['why']}")

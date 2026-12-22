@@ -315,7 +315,12 @@ runs/<slug>/<run id>/        a paired run (fora.paired): protocol.json (version 
                              pin.json, budget.json (read-only), pinned/ (the incumbent's
                              exact bytes, candidate and formulation), <track>/ (one coordinator run per track; reviews/AUDIT-<n>
                              is the audit of A5's tests), final/ (paired.json, the common comparison, C5 of the one winner;
-                             under a budget hold, issue 13: the hold record, state.json budget_hold and the guaranteed chain)
+                             under a budget hold, issue 13: the hold record, state.json budget_hold and the guaranteed chain).
+                             budget.json "calibration" (the reserve calibrated from the problem's measured finalize
+                             steps: used or why not, sources with per-contender seconds, factor), "tracks_window_s" and
+                             "admission_rule"; paired.json "timing" (version 1: key_id, limits, workers, docker,
+                             measured contenders, case_runs, setup_s, comparison_s, after_s, c5_s; the next plans read it)
+                             and time_check "admitted"/"admission" (deferred historical versions admitted from spare time)
 <registry>/<slug>/<key id>/deferred.json   issue 13: the historical rotation (written under the key's lock, never an
                              eligibility change): {"version": 1, "problem", "key_id", "serial", "updated", "deferred":
                              [{"sha256", "reason", "run": "<slug>/<run id>", "time", "since", "serial", "first_serial"}],
