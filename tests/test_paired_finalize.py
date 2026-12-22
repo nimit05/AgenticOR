@@ -14,8 +14,12 @@ production C5 and release approval with only the model transport faked), the coo
    winner's V and Q against it are recorded and a winner worse on ordinary validation is flagged (never blocked),
    in paired.json, the registry's publication or fallback note and the package build's console.
 3. The fallback designation compares every shortlisted solver under identical conditions: a decision's ranking is
-   used only when it covers the whole pool, else the whole pool is measured together; a track's own chain measures
-   its constructions on the very cases its pool ran.
+   used only when it matches the pool (every member, the same bytes, one recorded measurement, complete evidence),
+   else the whole pool is measured together; a track's own chain measures its constructions on the very cases its
+   pool ran.
+4. Plan task 5: the partial Wang ranking replayed with every pool hash accounted for; a contender missing a measured
+   case never wins; a partial suspended reference reports insufficient evidence and raises no warning; a
+   designation's incomplete evidence reaches the package manifest.
 """
 
 import json
@@ -25,9 +29,9 @@ import unittest
 from dataclasses import replace
 from pathlib import Path
 
-from fora import coordinator, engine, paired, registry, selection, submission
+from fora import coordinator, engine, fallback, paired, registry, selection, submission
 from fora import release as releases
-from fora.types import ADV_VALIDATION, OK, PUBLIC, REGRESSION, VALIDATION, Case
+from fora.types import ADV_VALIDATION, HOST_SLEPT, OK, PUBLIC, REGRESSION, VALIDATION, Case, Report, RunResult
 from tests.support import toy_problem
 from tests.test_coord_flow import Harness, formulation
 from tests.test_coord_flow import tagged as coord_tagged
@@ -44,22 +48,29 @@ def blocking_case(h: Paired) -> Case:
 
 
 def own_track_suspension(test: unittest.TestCase, values: dict | None = None,
-                         seen: list | None = None) -> tuple[Paired, str, dict]:
+                         seen: list | None = None, slept=None) -> tuple[Paired, str, dict]:
     """A paired run whose pinned incumbent ("inc") fails a known-feasible blocking regression case of the kits: a
     track suspends it during its run (_Run.check_incumbent_line, actor "coordinator toyknap/R1/<track>") and the
     witness joins the registry's regression suite; then finalize. `values`: objectives by tag prefix; `seen`
-    collects (tag, keep folder, case kinds) of every evaluation."""
+    collects (tag, keep folder, case kinds) of every evaluation; `slept(keep, row)`: rows the host slept through
+    (not measured, on every attempt)."""
     h = Paired(test)
     inc = h.seed_incumbent("inc")
     h.kit = replace(h.kit, regression=[blocking_case(h)])
     h.blocked = {"inc": {BLOCK}}  # the pinned bytes and every copy of them fail it; the fresh solvers pass
     h.values = dict(values or {})
-    if seen is not None:
+    if seen is not None or slept is not None:
         inner = engine.evaluate.side_effect
 
         def spy(source, cases, **kw):
-            seen.append((tag_of(source), str(kw.get("keep") or ""), sorted({c.kind for c in cases})))
-            return inner(source, cases, **kw)
+            keep = str(kw.get("keep") or "")
+            if seen is not None:
+                seen.append((tag_of(source), keep, sorted({c.kind for c in cases})))
+            report = inner(source, cases, **kw)
+            if slept is not None:
+                report = Report([replace(r, status=HOST_SLEPT, objective=None, solution=None) if slept(keep, r) else r
+                                 for r in report.results])
+            return report
 
         engine.evaluate.side_effect = spy
     record = h.run()
@@ -203,6 +214,30 @@ class TrackSuspensionReleaseTests(unittest.TestCase):
         self.assertFalse(decisions[-1]["reference"]["competing"])
         self.assertNotIn(inc, decisions[-1]["contenders"])
 
+    def test_a_partial_suspended_reference_reports_insufficient_evidence_and_flags_nothing(self):
+        """Plan task 5: the reference needs the contenders' complete scored set. Here it is the same worse-on-ordinary
+        replacement as above, but the host slept through the reference's runs of one ordinary case on every attempt:
+        V over the remaining cases is no evidence, so no quality warning; the release goes on (never blocked)."""
+        folder = paired.REFERENCE
+
+        def slept(keep: str, row) -> bool:
+            return f"/runs/{folder}/" in keep and row.kind == VALIDATION and "val-0" in row.case
+
+        h, inc, record = own_track_suspension(self, values={"inc": 12.0, "inc-": 10.0}, slept=slept)
+        winner = record["outcome"]["winner"]
+        self.assertEqual(record["decision"]["released"], winner)
+        self.assertTrue(record["reference"]["incomplete"])
+        self.assertNotIn(selection.QUALITY_REGRESSION, record["decision"])
+        shown = record["decision"]["reference"]
+        self.assertEqual(shown["evidence"], "insufficient evidence")
+        self.assertTrue(shown["missing"]["reference"])
+        self.assertEqual(shown["missing"]["contender"], [])
+        self.assertFalse(any("val-0" in m for m in shown["missing"]["reference"]))  # sealed names stay out
+        self.assertFalse(record["reference"]["contenders"][winner][selection.QUALITY_REGRESSION])
+        key = registry.key_of(h.problem, h.base)
+        publication = registry.publication(h.base, key, record["decision"]["sha256"])
+        self.assertNotIn(selection.QUALITY_REGRESSION, publication["why"])
+
 
 class AgainstReferenceTests(unittest.TestCase):
     def profile(self, v: float, a: float, noise: float = 0.0) -> dict:
@@ -261,12 +296,119 @@ class FallbackIdenticalConditionsTests(unittest.TestCase):
         h.docker_ready = True
         self.h.ctx.settings.run["docker"] = True
         pool = [self.entry("only", "paired contender")]
+        # plan task 5: reused only with the recorded measurement every row shares (selection.head_to_head's signature)
         ranked = [{"name": "only", "sha256": pool[0]["sha256"], "tier": "fallback", "public_native": True,
-                   "public_docker": None, "public_failed": [], "blocking_count": 0, "unresolved": [], "Q": 1.0}]
+                   "public_docker": None, "public_failed": [], "blocking_count": 0, "unresolved": [], "Q": 1.0,
+                   "incomplete": [], "evidence_signature": "one-measurement"}]
         chosen = self.run.chain(pool, "no eligible solver", ranked=ranked)
         self.assertEqual(h.evaluations, [])  # nothing measured again: the decision's rows are all comparable
         self.assertEqual(len(h.replayed), 1)  # but its leader's public cases are replayed in Docker like any other
         self.assertEqual(chosen["ranking"][0]["public_docker"], True)
+        self.assertEqual(chosen["reuse"]["why"], "reused: the decision measured every pool member together, completely")
+
+    def test_a_ranking_is_reused_only_when_hashes_measurement_and_completeness_match(self):
+        """Plan task 5: a decision's fallback ranking stands in for the pool only with the same hashes, one recorded
+        measurement (cases, limits, seeds, retries, protocol) and complete evidence; anything else is measured again."""
+        pool = [self.entry("only", "paired contender")]
+        row = {"name": "only", "sha256": pool[0]["sha256"], "tier": "fallback", "public_native": True,
+               "public_docker": None, "public_failed": [], "blocking_count": 0, "unresolved": [], "Q": 1.0,
+               "incomplete": [], "evidence_signature": "one-measurement"}
+        variants = {"no recorded measurement": {k: v for k, v in row.items() if k != "evidence_signature"},
+                    "incomplete": row | {"incomplete": ["block-r"]},
+                    "different bytes": row | {"sha256": "0" * 64}}
+        for why, variant in variants.items():
+            self.h.evaluations.clear()
+            chosen = self.run.chain(pool, "no eligible solver", ranked=[variant])
+            self.assertEqual([tag for tag, _cases in self.h.evaluations], ["only"], why)  # measured again
+            self.assertIn(why, chosen["reuse"]["why"])
+
+    def test_a_contender_missing_an_ordinary_case_never_wins_the_pool_ranking(self):
+        """Plan task 5's acceptance example through the coordinator's own ranking (chain -> rank_pool): ordinary
+        ratios [0.5, 1.4, 1.4] against [missing, 1.3, 1.3], adversarial means 1.0, on fresh validation suites."""
+        h = self.h
+        values = {"complete": {"validation-0": 5.0, "validation-1": 14.0, "validation-2": 14.0},
+                  "partial": {"validation-0": None, "validation-1": 13.0, "validation-2": 13.0}}
+
+        def outcome(tag, case):
+            value = next((v for k, v in values.get(tag, {}).items() if case.name.startswith(k)), 10.0)
+            return (HOST_SLEPT, None) if value is None else (OK, value)
+
+        h.outcome = outcome
+        pool = [self.entry("partial", "run gpt-author"), self.entry("complete", "run opus-author")]
+        chosen = self.run.chain(pool, "no eligible solver",
+                                validation=lambda: self.run.validation_cases(purpose="the fallback ranking"))
+        self.assertEqual(chosen["name"], "complete")
+        by = {r["name"]: r for r in chosen["ranking"]}
+        self.assertEqual(by["complete"]["Q"], 1.07)
+        self.assertIsNone(by["partial"]["Q"])
+        self.assertEqual(by["partial"]["incomplete"], ["1 sealed case(s)"])
+        # the stored designation carries the evidence: incomplete flags, per-case results, Docker status, the pool
+        designated = registry.fallback(h.ctx.settings, self.run.key)
+        self.assertEqual(designated["sha256"], pool[1]["sha256"])
+        self.assertEqual((designated["rank"]["incomplete"], designated["rank"]["unknown"]), ([], 0))
+        evidence = designated["evidence"]
+        self.assertEqual(evidence["public"], {c.name: "pass" for c in h.problem.public})
+        self.assertEqual({c["case"]: c["outcome"] for c in evidence["cases"]}, {"block-r": "pass"})
+        self.assertEqual(evidence["sealed"], {"cases": 5, "fail": 0, "unmeasured": 0})
+        self.assertIsNone(evidence["docker"]["status"])
+        self.assertIn("[run] docker is off", evidence["docker"]["note"])  # a Docker replay not run stays visible
+        self.assertTrue(any("no Docker replay" in u and "[run] docker is off" in u for u in designated["unresolved"]))
+        self.assertEqual(sorted(evidence["pool"]["included"]), sorted(e["sha256"] for e in pool))
+        decision = [d for d in self.run.st["decisions"] if d["kind"] == "fallback"][-1]
+        self.assertEqual(decision["incomplete"], {pool[0]["sha256"]: ["1 sealed case(s)"]})
+
+    def test_the_partial_wang_ranking_is_replaced_by_the_whole_pool_with_every_hash_accounted_for(self):
+        """Wang, 22 December, replayed: the common comparison's fallback ranking held ONE archived contender (4
+        blocking failures, Q 1.4069, no Docker replay) while the pool held eleven distinct solvers: the tracks'
+        candidates and the registry's records. The whole pool is measured together, the better track solver is
+        designated, and every hash is accounted for: included, a duplicate alias, or beyond the predeclared limit."""
+        h, run = self.h, self.run
+        key, settings = run.key, h.ctx.settings
+        h.outcome = lambda tag, c: (OK, 10.0) if tag == "g2" or c.kind != REGRESSION else ("infeasible", None)
+
+        def track(name: str, tags: list[str]) -> Path:
+            folder = h.tmp / "runs" / "toyknap" / "W" / name
+            (folder / "solutions").mkdir(parents=True)
+            state = coordinator.new_state("toyknap", name)
+            for tag in tags:
+                cand = coordinator.Candidate(solver=coord_tagged(tag), origin="A2", method="m1")
+                (folder / "solutions" / f"{cand.id}.json").write_text(json.dumps(cand.to_dict()))
+                state.setdefault("candidates", []).append({"id": cand.id, "path": f"solutions/{cand.id}.json"})
+            coordinator.save_state(folder, state)
+            return folder
+
+        folders = [track("opus-author", ["o1", "o2", "o3", "o4", "o5"]),
+                   track("gpt-author", ["g1", "g2", "o3", "g3", "g4"])]
+        arch = self.entry("arch", "paired contender")
+        for tag in ("r1", "r2", "arch"):
+            registry.save_record(settings, key, engine.compose(coord_tagged(tag)).encode(), info={"origin": "A2"})
+        ledger: dict = {}
+        pool = run.external_pool(folders, extra=[arch], ledger=ledger)
+        sha = {tag: releases.sha256(engine.compose(coord_tagged(tag))) for tag in
+               ("arch", "o1", "o2", "o3", "o4", "o5", "g1", "g2", "g3", "g4", "r1", "r2")}
+        self.assertEqual(len(pool), 11)
+        self.assertEqual(sorted(i["sha256"] for i in ledger["included"]), sorted(e["sha256"] for e in pool))
+        self.assertEqual([(e["sha256"], e["why"]) for e in ledger["excluded"]],
+                         [(sha["o1"], "beyond the [fallback] contenders limit (4 per source)")])
+        self.assertEqual(sorted(a["sha256"] for a in ledger["aliases"]), sorted([sha["o3"], sha["arch"]]))
+        self.assertEqual(ledger["limits"], {"contenders": 4})
+        ranked = [{"name": "arch", "sha256": arch["sha256"], "tier": "fallback", "public_native": True,
+                   "public_docker": None, "public_failed": [], "blocking_count": 4, "unresolved": [], "Q": 1.4069,
+                   "incomplete": [], "evidence_signature": "the common comparison"}]
+        chosen = run.chain(pool, "no eligible solver after the common comparison", ranked=ranked, ledger=ledger)
+        measured = {tag: sorted(c.name for c in cases) for tag, cases in h.evaluations}
+        self.assertEqual(sorted(measured), sorted(t for t in sha if t != "o1"))  # 11 distinct solvers, once each
+        self.assertEqual(len({tuple(v) for v in measured.values()}), 1)  # on the very same cases
+        self.assertEqual(chosen["sha256"], sha["g2"])
+        self.assertIn("the decision ranked 1 of 11", chosen["reuse"]["why"])
+        self.assertEqual(chosen["pool_ledger"]["excluded"], ledger["excluded"])
+        designated = registry.fallback(settings, key)
+        self.assertEqual(designated["sha256"], sha["g2"])
+        self.assertEqual((len(designated["evidence"]["pool"]["included"]), designated["evidence"]["pool"]["excluded"]),
+                         (11, [{"sha256": sha["o1"], "why": "beyond the [fallback] contenders limit (4 per source)"}]))
+        decision = [d for d in run.st["decisions"] if d["kind"] == "fallback"][-1]
+        self.assertEqual(sorted(decision["contenders"]), sorted(e["sha256"] for e in pool))
+
 
     def test_a_tracks_constructions_run_on_the_very_cases_its_pool_ran(self):
         """The track's own chain: the pool (with fresh validation suites) and A2's constructions are one ranking."""
@@ -317,6 +459,27 @@ class SubmissionQualityFlagTests(unittest.TestCase):
         self.assertEqual(sorted(manifest["quality_regressions"]), ["toyknap", "toyknap2"])
         for slug, sha in (("toyknap", one), ("toyknap2", two)):
             self.assertTrue(any(line.startswith(f"!!! {slug}: {sha[:12]} QUALITY REGRESSION") for line in lines))
+        self.assertTrue(submission.verify(self.settings, self.root / "pkg")["ok"])
+
+    def test_the_manifest_carries_a_designations_incomplete_evidence(self):
+        """Plan task 5: selection.measure's incomplete measurements reach the row, the designation and the manifest."""
+        key = registry.key_of(self.problems["toyknap"], self.settings)
+        text = "# partial\n"
+        registry.save_record(self.settings, key, text.encode(), info={"origin": "A2"})
+        cases = [Case(c.name, c.path, 10, PUBLIC) for c in self.problems["toyknap"].public] + [
+            Case("reg-x", "", 10, REGRESSION, expected={"feasible": True})]
+        runs = [Report([RunResult(case=c.name, kind=c.kind, status=HOST_SLEPT if c.name == "reg-x" else OK,
+                                   message="", objective=None if c.name == "reg-x" else 10.0, claimed=None,
+                                   seconds=0.1, limit=10) for c in cases])]
+        row = fallback.rank([fallback.row_of("partial", runs, cases, direction="maximize", sha256=registry.sha256(text),
+                                             known_feasible=selection.required_feasible(cases))])[0]
+        fallback.designate(self.settings, key, row, why="test")
+        manifest = submission.build(self.settings, ["toyknap"], self.root / "pkg", data_dir=self.data,
+                                    log=lambda m: None)
+        (entry,) = manifest["problems"]
+        self.assertEqual(entry["fallback"]["rank"]["incomplete"], ["reg-x"])
+        self.assertEqual((entry["fallback"]["rank"]["unknown"], entry["fallback"]["rank"]["blocking_count"]), (1, 0))
+        self.assertTrue(any("reg-x" in u and "without a measured outcome" in u for u in entry["unresolved"]))
         self.assertTrue(submission.verify(self.settings, self.root / "pkg")["ok"])
 
     def test_no_flag_without_the_marker(self):

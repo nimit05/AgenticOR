@@ -1824,7 +1824,10 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
     #     Each contender's ordinary and combined scores are set against it (selection.against_reference: judge()'s
     #     gain, noise and required margin); one worse on ordinary validation by more than that margin is FLAGGED
     #     (quality_regression, carried into the registry's publication or fallback note and the package manifest),
-    #     never blocked: the suspended solver genuinely fails a blocking case.
+    #     never blocked: the suspended solver genuinely fails a blocking case. Plan task 5: the reference needs the same
+    #     completeness as a contender: a scored case either side could not measure completely after the retries, or a
+    #     skipped reference, gives "insufficient evidence" with the missing cases or the reason, and no warning (never
+    #     one built on unequal denominators).
     ref_profile, reference, against, notes = None, None, {}, {}
     adopting = decision.get("outcome") in (selection.FIRST, selection.FALLBACK) and bool(decision.get("profiles"))
     if adopting and control is not None and decision.get("suspend") == CONTROL and CONTROL in decision["profiles"]:
@@ -1843,6 +1846,7 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
         if spare < cost["reference_s"]:
             reference["skipped"] = (f"insufficient time: the reference needs {cost['reference_s']:.0f} s and only "
                                     f"{max(0.0, spare):.0f} s are left beside C5 and the fallback reserve")
+            reference["evidence"] = selection.INSUFFICIENT
         else:
             texts[REFERENCE] = Path(pin["path"]).read_text()
             measured_ref = selection.reference_profile(REFERENCE, cases, measure, plan_=plan, direction=problem.direction,
@@ -1860,6 +1864,8 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
                      if a[selection.QUALITY_REGRESSION]}
             reference |= {k: ref_profile.get(k) for k in ("Q", "V", "A", "worst", "margin", "noise", "failures",
                                                           "timeouts", "unmeasured")} | {"contenders": against}
+            complete = bool(against) and all(a.get("evidence") == "complete" for a in against.values())
+            reference["evidence"] = "complete" if complete else selection.INSUFFICIENT
     record["reference"] = reference
     record["rotation"] = rotate_after(base, key, f"{problem.slug}/{run_dir.name}", historical, contenders,
                                       ran=bool(contenders) and not held, reductions=record["reductions"],
@@ -1995,10 +2001,11 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
     # the margin a promotion would have to clear (released or not: never a reason to block).
     best = decision.get("winner")
     if reference is not None and reference.get("skipped"):
-        record["decision"]["reference"] = {"sha256": pin["sha256"], "skipped": reference["skipped"]}
+        record["decision"]["reference"] = {"sha256": pin["sha256"], "skipped": reference["skipped"],
+                                           "evidence": selection.INSUFFICIENT}
     elif best in against:
-        shown = {k: against[best][k] for k in ("V", "Q", "A", "reference_V", "reference_Q", "reference_A", "gain",
-                                               "required", "noise")}
+        shown = {k: against[best].get(k) for k in ("V", "Q", "A", "reference_V", "reference_Q", "reference_A", "gain",
+                                                   "required", "noise", "evidence", "missing")}
         record["decision"]["reference"] = {"winner": best, "sha256": pin["sha256"], **shown}
         if against[best][selection.QUALITY_REGRESSION]:
             record["decision"][selection.QUALITY_REGRESSION] = {"winner": best, "against": pin["sha256"], **shown,
@@ -2019,14 +2026,17 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
                   "origin": (candidates.get(n) or historical.get(n) or {}).get("origin"),
                   "source": "paired contender", **({"_cand": candidates[n]["_cand"]} if n in candidates else {})}
                  for n in contenders]
-        pool = run.external_pool([run_dir / n for n in names], extra=extra)
+        ledger: dict = {}  # plan task 5: every hash of the pool accounted for (included, alias, excluded and why)
+        pool = run.external_pool([run_dir / n for n in names], extra=extra, ledger=ledger)
         why = f"paired run {run_dir.name}: no eligible solver after the common comparison ({record['decision'].get('why')})"
         ranked = decision.get("fallback") if decision.get("outcome") == selection.FALLBACK else None
-        chosen = run.chain(pool, why[:600], ranked=ranked, notes=notes, validation=lambda: fallback_suites(
-            problem, run, kits, names, run_dir, settings, states, python=python, deadline=deadline, workers=workers,
-            log=log))
+        chosen = run.chain(pool, why[:600], ranked=ranked, notes=notes, ledger=ledger,
+                           validation=lambda: fallback_suites(problem, run, kits, names, run_dir, settings, states,
+                                                              python=python, deadline=deadline, workers=workers,
+                                                              log=log))
         record["fallback"] = {k: chosen.get(k) for k in ("tier", "sha256", "name", "source", "candidate", "unresolved",
-                                                         "ranking", "why", "registry", "registry_error")}
+                                                         "ranking", "why", "registry", "registry_error", "reuse",
+                                                         "pool_ledger")}
         if chosen.get("tier"):
             record["decision"]["fallback"] = {"tier": chosen["tier"], "sha256": chosen["sha256"], "name": chosen["name"]}
             flagged = next((n for n, a in against.items() if a[selection.QUALITY_REGRESSION]
