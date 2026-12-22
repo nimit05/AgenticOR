@@ -166,6 +166,8 @@ starter/.venv/bin/python -m fora.fallback counts cordeau2006                    
 starter/.venv/bin/python -m fora.fallback backfill-failures --runs runs --dry-run    # issue 21 migration (idempotent)
 starter/.venv/bin/python -m fora.registry dispositions --evidence ../AgenticOR-five* --record --dry-run  # one disposition per archived hash (issue 03)
 starter/.venv/bin/python -m fora.suites share state/suites --worktree NAME --runs runs   # share a store's exposure history
+starter/.venv/bin/python -m fora.suites reset-exposure SLUG --why TEXT       # UNKNOWN exposure records (corrupt, lost, rolled back)
+starter/.venv/bin/python -m fora.suites import-history ROOT... --rebuild TEXT  # reset them and rebuild from run artefacts
 starter/.venv/bin/python -m fora.suites import-history ../AgenticOR-five* --dry-run --report history.json  # archived training rows (issue 09)
 starter/.venv/bin/python -m fora.submission snapshot hoffman1993 wang2019_lmts --out snap.json
 starter/.venv/bin/python -m fora.submission build hoffman1993 wang2019_lmts --snapshot snap.json --out submissions/<name>

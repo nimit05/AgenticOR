@@ -271,7 +271,7 @@ def cross(problem, run_dir: Path, *, python: str, sets: list[str] | None = None,
           root: Path | None = None) -> dict:
     """The cross-track step of one problem run (runs/<slug>/<run id>/): see the module docstring. Returns the
     cross record (also saved as cross/cross.json)."""
-    from fora import coordinator, engine
+    from fora import coordinator, engine, suites
     from fora.agents import a5_checker as a5
 
     overrides = coordinator.parse_sets(sets)
@@ -331,6 +331,7 @@ def cross(problem, run_dir: Path, *, python: str, sets: list[str] | None = None,
               (ADV_VALIDATION, "a", max(0, int(cfg.get("cross_stress", 2))), a5.stress_knobs(ctx, "final_stress")))
     seen = [*problem.public, *(c for k in kits.values() if k for c in (*k.tiny, *k.regression, *k.stress))]
     shared: list[Case] = []
+    made_by: dict[str, dict] = {}  # case name -> the track generator that drew it (its own lineage is checked)
     for k, n in enumerate(names):
         kit = kits[n]
         if kit is None or not kit.generator:
@@ -344,6 +345,9 @@ def cross(problem, run_dir: Path, *, python: str, sets: list[str] | None = None,
             drawn = a5.draw_sealed(problem, kit, ctx, out_dir=folder / "a5_private" / "shared" / f"g{k + 1}{tag}", seed=seed,
                                    prefix=f"x{k + 1}{tag}", knobs=[knobs[i % len(knobs)] for i in range(count)])
             drawn, dropped = coordinator._disjoint([replace(c, kind=kind) for c in drawn], seen + shared)
+            made_by |= {c.name: {"role": "a5:stress", "family": f"A5 stress generator of track {n}",
+                                 "version": digest(kit.generator),
+                                 "fingerprint": suites.generator_fingerprint(kit.generator)} for c in drawn}
             shared += drawn
             record["evidence"][n]["cases"] += [c.name for c in drawn]
             record["evidence"][n]["dropped"] += dropped
@@ -358,7 +362,8 @@ def cross(problem, run_dir: Path, *, python: str, sets: list[str] | None = None,
                                                        "version": digest("".join(k.generator for k in kits.values()
                                                                                  if k and k.generator)),
                                                        "independent_of": "both tracks' searches"},
-                                       purpose="the cross-track head-to-head")
+                                       purpose="the cross-track head-to-head",
+                                       made_by={c.name: made_by[c.name] for c in members if c.name in made_by})
     record["evidence"]["frozen"] = {kind: sum(1 for c in frozen if c.kind == kind) for kind in (VALIDATION, ADV_VALIDATION)}
     shared = frozen
     cases = run.labelled([*problem.public, *shared])
