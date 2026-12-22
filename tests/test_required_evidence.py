@@ -319,9 +319,12 @@ class PairedRequiredListTests(unittest.TestCase):
         return kits
 
     def comparison_runs(self, h: Recorder) -> dict[str, list[str]]:
-        """Each contender's regression inputs in the common comparison (its first full-limit attempt)."""
+        """Each contender's regression inputs in the common comparison (its first full-limit attempt). The suspended
+        pin's non-competing reference (finalize 5b, final/runs/reference/) runs the scored cases only: no contender."""
         out = {}
         for tag, cases, keep, _ in h.calls:
+            if f"/final/runs/{paired.REFERENCE}/" in keep:
+                continue
             if "/final/runs/" in keep and tag not in out and any(c.kind == VALIDATION for c in cases):
                 out[tag] = regressions_run(cases)
         return out

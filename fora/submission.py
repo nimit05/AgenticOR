@@ -20,7 +20,10 @@ build
        d. no record under the current key: the best record under an earlier key of the problem (the specification,
           checker or environment changed), flagged.
      Every non-incumbent entry is flagged LOUDLY in the manifest ("status", "flags", "unresolved",
-     "fallback_entries", "warning") and on the console. The only refusals: changed bytes (staged bytes differ from
+     "fallback_entries", "warning") and on the console. An entry whose authorization (the publication of an
+     incumbent, the active designation of a fallback) carries a quality_regression note (fora.paired finalize 5b: it
+     replaced a suspended incumbent that scores better on ordinary validation) is never refused either: its row
+     carries "quality_regression", the manifest "quality_regressions" lists it and a "!!!" line is printed. The only refusals: changed bytes (staged bytes differ from
      the recorded ones), a stale snapshot, tampered registry bytes (they do not hash to their record), a problem
      with no solver bytes recorded under any key (it never produced code), and required regression evidence that is
      neither verified against its seal nor genuinely empty (registry.package_regression_digest "held": a removed,
@@ -60,7 +63,7 @@ import sys
 from pathlib import Path
 
 from fora import fallback as fallbacks
-from fora import registry
+from fora import registry, selection
 
 TOML = "frontieror.toml"
 
@@ -100,6 +103,18 @@ def _json(path: Path) -> dict:
         return {}
 
 
+def quality_regression(note) -> str | None:
+    """The quality-regression note an authorization carries (fora.paired finalize 5b: a solver adopted in place of a
+    suspended incumbent that scores better on ordinary validation; marker selection.QUALITY_REGRESSION), from the
+    "why" of the publication that authorized an incumbent or of the active fallback designation; None without one.
+    Never a refusal: the suspended solver fails a blocking case, so the replacement stays, flagged LOUDLY."""
+    text = str(note or "")
+    if selection.QUALITY_REGRESSION not in text:
+        return None
+    start = text.find("QUALITY REGRESSION")
+    return text[max(0, start):][:600]
+
+
 def check_entry(settings, slug: str, key: dict, sha: str | None) -> tuple[dict, list[str]]:
     """(manifest row, reasons for refusal) of one problem's incumbent: refusals are missing or tampered bytes only;
     incomplete evidence is listed in the row's "flags"."""
@@ -112,6 +127,7 @@ def check_entry(settings, slug: str, key: dict, sha: str | None) -> tuple[dict, 
     if view["incumbent"] != sha or sha not in view["eligible"]:
         return row, [f"{slug}: {sha[:12]} is not the eligible incumbent (now {(view['incumbent'] or '-')[:12]})"]
     row["status"] = "incumbent"
+    row["quality_regression"] = quality_regression((row.get("publication") or {}).get("why"))
     return row, []
 
 
@@ -302,7 +318,8 @@ def choose(settings, slug: str, key: dict, snap_row: dict) -> tuple[dict, list[s
         if refusals:
             return row, refusals
         row |= {"status": designated["tier"], "unresolved": list(designated.get("unresolved") or []),
-                "fallback": {k: designated.get(k) for k in ("tier", "why", "time", "actor", "serial", "rank")}}
+                "fallback": {k: designated.get(k) for k in ("tier", "why", "time", "actor", "serial", "rank")},
+                "quality_regression": quality_regression(designated.get("why"))}
         row["flags"] = [f"{designated['tier'].upper()}: no eligible incumbent; the registry's designated "
                         f"{designated['tier']} ({designated.get('why')})"] + row["flags"]
         return row, []
@@ -421,6 +438,9 @@ def build(settings, slugs: list[str], out: Path, *, data_dir: Path, snapshot: di
                     "fallback_entries": flagged,
                     "warning": (f"FALLBACK ENTRIES: {flagged} have no eligible incumbent; each carries the best "
                                 "available solver with its unresolved failures (decision 3)") if flagged else None,
+                    # fora.paired 5b: entries adopted in place of a suspended incumbent that scored better on ordinary
+                    # validation (flagged in their row's "quality_regression"; never refused)
+                    "quality_regressions": [r["problem"] for r in rows if r.get("quality_regression")],
                     "files": files, "frontieror_toml": str(toml),
                     "upload": "not done: uploading is a separate action the user authorizes"}
     except BaseException:
@@ -461,6 +481,8 @@ def build(settings, slugs: list[str], out: Path, *, data_dir: Path, snapshot: di
             marker.unlink(missing_ok=True)
         raise
     for row in rows:
+        if row.get("quality_regression"):  # fora.paired 5b: worse than the suspended solver it replaced (never refused)
+            log(f"!!! {row['problem']}: {row['sha256'][:12]} {row['quality_regression']}")
         if row.get("status") != "incumbent":
             log(f"!!! {row['problem']}: {str(row.get('status')).upper()} ENTRY {row['sha256'][:12]} (not an eligible "
                 f"incumbent): " + "; ".join(row.get("flags") or [])[:600]

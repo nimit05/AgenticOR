@@ -643,6 +643,42 @@ def judge(challenger: dict, incumbent: dict, policy: Policy, sealed: set[str] = 
           f"{100 * challenger['margin']:.0f}% vs {100 * incumbent['margin']:.0f}%")}
 
 
+QUALITY_REGRESSION = "quality_regression"  # the flag (and its marker in registry notes) of against_reference
+
+
+def reference_profile(name: str, cases: list[Case], run: Callable, *, plan_: dict, direction: str, policy: Policy,
+                      seeded: bool = False, label: str = "reference") -> dict:
+    """A NON-COMPETING reference measured on a decision's scored cases (plan_["scored"]: the ordinary and adversarial
+    validation cases with their fixed references; never a gate case), under the decision's repeat schedule (the same
+    repeat subset, rounds and seeds), limits and retries, in a measurement of its OWN: nothing of the contenders'
+    measurement (their matched attempts, retries, gates, ranking) changes, and a row the reference could not measure
+    never reruns or holds them. `run` is the decision's runner. Returns {"profile": profile() on `plan_`,
+    "incomplete": [[round, case], ...], "retried": [...]}."""
+    scored = set(plan_["scored"])
+    batch = [c for c in cases if c.name in scored]
+    repeat = [c for c in plan_["repeat"] if c.name in scored]
+    found = measure([name], batch, repeat, run, rounds=policy.repeats if repeat else 0, retries=policy.retries,
+                    seeded={name: seeded}, label=label)
+    return {"profile": profile(found["runs"][name], batch, plan_, direction, policy, observed=found["observed"][name]),
+            "incomplete": found["incomplete"], "retried": found["retried"]}
+
+
+def against_reference(challenger: dict, reference: dict, policy: Policy, sealed: set[str] = frozenset()) -> dict:
+    """A contender's scores against a NON-COMPETING reference measured on the same scored cases (fora.paired: the
+    pinned incumbent suspended during the run, which can never win, be released or gate anyone). The gain, noise and
+    required margins are judge()'s, computed exactly as for an eligible incumbent, but nothing here ranks, gates or
+    accepts: the result is evidence only. Returns {"V", "Q", "A", "reference_V", "reference_Q", "reference_A", "gain",
+    "required", "noise", QUALITY_REGRESSION}: the flag is True when the contender is worse on ORDINARY validation by
+    more than the margin a promotion would have to clear (ordinary gain < -required, i.e. the reference's V exceeds
+    the contender's by more than max(min_gain, ordinary noise))."""
+    verdict = judge(dict(challenger, blockers=[]), reference, policy, sealed)
+    gain, required = verdict["gain"], verdict["required"]
+    worse = gain["V"] is not None and -gain["V"] > required["V"]
+    return {"V": challenger.get("V"), "Q": challenger.get("Q"), "A": challenger.get("A"),
+            "reference_V": reference.get("V"), "reference_Q": reference.get("Q"), "reference_A": reference.get("A"),
+            "gain": gain, "required": required, "noise": verdict["noise"], QUALITY_REGRESSION: bool(worse)}
+
+
 def order(rows: list[dict], policy: Policy) -> list[dict]:
     """Qualifying contenders, best first: Q (differences within min_gain are ties), then the worst scored case,
     then the runtime margin. Rows carry "Q" (or "mean"), "worst" and "margin"."""

@@ -1,0 +1,328 @@
+"""The paired run's finalize after a track's own registry change, the suspended incumbent as a non-competing reference,
+and the fallback designation under identical conditions (fora/paired.py finalize steps 5b, 6 and 6b;
+fora/coordinator.py own_update_token, chain, rescue). Offline: the paired fixture (tests.test_paired.Paired: the
+production C5 and release approval with only the model transport faked), the coordinator harness, scratch registries.
+
+    starter/.venv/bin/python -m unittest discover -s tests -t . -p 'test_paired_finalize.py' -v
+
+1. StockSim, 22 December: the Opus track suspended the pinned incumbent after a genuine feasibility failure and added
+   its witness to the regression suite; finalize read that as a foreign registry change and held the winner before
+   C5. A verified suspension of the pinned incumbent by a track of the SAME run is the experiment's own update: the
+   token after it is the comparison's, the winner faces the witness (in the gates, else in C5) and is published.
+   Anything else stays foreign.
+2. Measure before replacing: the suspended incumbent runs as a NON-COMPETING reference on the scored cases; the
+   winner's V and Q against it are recorded and a winner worse on ordinary validation is flagged (never blocked),
+   in paired.json, the registry's publication or fallback note and the package build's console.
+3. The fallback designation compares every shortlisted solver under identical conditions: a decision's ranking is
+   used only when it covers the whole pool, else the whole pool is measured together; a track's own chain measures
+   its constructions on the very cases its pool ran.
+"""
+
+import json
+import shutil
+import tempfile
+import unittest
+from dataclasses import replace
+from pathlib import Path
+
+from fora import coordinator, engine, paired, registry, selection, submission
+from fora import release as releases
+from fora.types import ADV_VALIDATION, OK, PUBLIC, REGRESSION, VALIDATION, Case
+from tests.support import toy_problem
+from tests.test_coord_flow import Harness, formulation
+from tests.test_coord_flow import tagged as coord_tagged
+from tests.test_paired import NAMES, Paired, tag_of
+from tests.test_registry_submission import settings_at, two_problem_data
+
+BLOCK = "block-big"  # the known-feasible blocking regression case the pinned incumbent fails
+
+
+def blocking_case(h: Paired) -> Case:
+    """A known-feasible blocking regression case of both tracks' kits (an A6 defeat kept with its witness)."""
+    return Case(BLOCK, h.variant("regression/block-big"), 5, REGRESSION,
+                expected=h.witnessed("block-big") | {"blocking": True, "source": "A6"})
+
+
+def own_track_suspension(test: unittest.TestCase, values: dict | None = None,
+                         seen: list | None = None) -> tuple[Paired, str, dict]:
+    """A paired run whose pinned incumbent ("inc") fails a known-feasible blocking regression case of the kits: a
+    track suspends it during its run (_Run.check_incumbent_line, actor "coordinator toyknap/R1/<track>") and the
+    witness joins the registry's regression suite; then finalize. `values`: objectives by tag prefix; `seen`
+    collects (tag, keep folder, case kinds) of every evaluation."""
+    h = Paired(test)
+    inc = h.seed_incumbent("inc")
+    h.kit = replace(h.kit, regression=[blocking_case(h)])
+    h.blocked = {"inc": {BLOCK}}  # the pinned bytes and every copy of them fail it; the fresh solvers pass
+    h.values = dict(values or {})
+    if seen is not None:
+        inner = engine.evaluate.side_effect
+
+        def spy(source, cases, **kw):
+            seen.append((tag_of(source), str(kw.get("keep") or ""), sorted({c.kind for c in cases})))
+            return inner(source, cases, **kw)
+
+        engine.evaluate.side_effect = spy
+    record = h.run()
+    return h, inc, record
+
+
+class OwnExperimentUpdateTests(unittest.TestCase):
+    """coordinator.own_update_token(experiment=) and paired.experiment_actors on a scratch registry."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="fora-own-"))
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        self.settings = settings_at(self.root)
+        self.problem = toy_problem()
+        self.key = registry.key_of(self.problem, self.settings)
+        self.inc = self.record("# pinned\n", publish=True)
+        self.token = registry.view(self.settings, self.key)["token"]
+        self.final = "coordinator toyknap/R1/final"
+        self.track = "coordinator toyknap/R1/opus-author"
+        witness = self.root / "witness.json"
+        witness.write_text(json.dumps({"capacity": 7}))
+        self.witness = Case("block-big", str(witness), 5, REGRESSION, expected={"feasible": True})
+
+    def record(self, text: str, *, publish: bool = False) -> str:
+        sha = registry.sha256(text)
+        registry.save_record(self.settings, self.key, text.encode(), info={"origin": "A2"})
+        if publish:
+            registry.publish(self.settings, self.key, sha, expected=registry.view(self.settings, self.key)["token"],
+                             why="seeded")
+        return sha
+
+    def own(self, experiment=()):
+        return coordinator.own_update_token(self.settings, self.key, self.token, actor=self.final, sha=self.inc,
+                                            experiment=set(experiment))
+
+    def test_a_tracks_suspension_of_the_pinned_incumbent_is_the_experiments_own_update(self):
+        registry.suspend(self.settings, self.key, self.inc, why="confirmed feasibility failure of the pinned incumbent",
+                         witnesses=[self.witness], actor=self.track)
+        token, rec = self.own(experiment={self.track})
+        self.assertEqual(token, registry.view(self.settings, self.key)["token"])  # the token after the own events
+        self.assertNotEqual(token, self.token)
+        self.assertEqual(rec["foreign"], [])
+        self.assertEqual(len(rec["experiment"]), 2)  # the suspension and its witness joining the suite
+        self.assertEqual(len(rec["experiment_regressions"]), 1)
+        self.assertTrue(rec["experiment_regressions"][0].startswith("reg-"))
+
+    def test_without_a_verified_actor_the_same_change_stays_foreign(self):
+        registry.suspend(self.settings, self.key, self.inc, why="confirmed failure", witnesses=[self.witness],
+                         actor=self.track)
+        token, rec = self.own()  # before this fix: the StockSim hold
+        self.assertIsNone(token)
+        self.assertEqual(len(rec["foreign"]), 2)
+        token, rec = self.own(experiment={"coordinator toyknap/R0/opus-author"})  # another run's track
+        self.assertIsNone(token)
+
+    def test_any_other_change_by_a_track_of_the_run_stays_foreign(self):
+        other = self.record("# another eligible version\n")
+        registry.add_eligible(self.settings, self.key, other, why="kept out", actor="migration")
+        self.token = registry.view(self.settings, self.key)["token"]
+        registry.suspend(self.settings, self.key, other, why="a failure of another hash", actor=self.track)
+        token, rec = self.own(experiment={self.track})
+        self.assertIsNone(token)  # only the pinned incumbent's suspension and witnesses are the experiment's
+        self.assertEqual(len(rec["foreign"]), 1)
+        self.assertEqual(rec["experiment"], [])
+
+    def test_a_track_change_is_verified_only_against_its_own_state(self):
+        run_dir = self.root / "runs" / "toyknap" / "R1"
+        settings = {n: self.settings for n in NAMES}
+        pin = {"sha256": self.inc}
+        states = {"opus-author": {"suspended": [{"sha256": self.inc, "why": "confirmed failure"}]},
+                  "gpt-author": {"suspended": [{"sha256": self.inc, "why": "local only", "scope": "track"}]}}
+        found = paired.experiment_actors(run_dir, list(NAMES), settings, states, pin, {self.inc: {"why": "x"}})
+        self.assertEqual(found["actors"], ["coordinator toyknap/R1/opus-author"])
+        self.assertFalse(found["tracks"]["gpt-author"]["verified"])  # a track-local note is no registry suspension
+        found = paired.experiment_actors(run_dir, list(NAMES), settings, states, pin, {})
+        self.assertEqual(found["actors"], [])  # the registry does not show the suspension: nothing is own
+
+
+class TrackSuspensionReleaseTests(unittest.TestCase):
+    """Fix 1 end to end, with fix 2's reference: the StockSim case on the paired fixture."""
+
+    def test_the_winner_completes_c5_after_a_track_suspended_the_pinned_incumbent(self):
+        h, inc, record = own_track_suspension(self)
+        key = registry.key_of(h.problem, h.base)
+        suspends = [e for e in registry.history(h.base, key) if e.get("action") == "suspend" and e.get("sha") == inc]
+        self.assertTrue(suspends and suspends[0]["actor"].startswith("coordinator toyknap/R1/"))  # a track did it
+        self.assertIsNone(record["control"])  # the comparison ran after it: no control
+        self.assertEqual(record["outcome"]["outcome"], "first")
+        winner = record["outcome"]["winner"]
+        self.assertEqual(record["token"]["foreign"], [])
+        self.assertTrue(record["token"]["experiment"])
+        self.assertTrue(any(t["verified"] for t in record["token"]["tracks"].values()))
+        rows = record["token"]["experiment_regressions"]
+        self.assertTrue(rows)
+        self.assertEqual(record["token"]["regressions"]["in_comparison"], rows)  # the gates already ran the witness
+        self.assertEqual(record["token"]["regressions"]["missing"], [])
+        self.assertEqual(record["decision"]["released"], winner, record["decision"].get("why"))
+        sources = [s for c in record["release"]["required_regressions"]["cases"] for s in c["sources"]]
+        self.assertTrue(all(f"registry:{r}" in sources for r in rows))  # C5 ran it too, natively and in Docker
+        view = registry.view(h.base, key)
+        self.assertEqual(view["incumbent"], record["decision"]["sha256"])
+        # fix 2: the suspended incumbent measured apart as a non-competing reference (all objectives equal here)
+        self.assertEqual(record["reference"]["name"], paired.REFERENCE)
+        self.assertNotIn(paired.REFERENCE, record["contenders"])
+        self.assertEqual(record["decision"]["reference"]["winner"], winner)
+        self.assertEqual(record["decision"]["reference"]["V"], record["decision"]["reference"]["reference_V"])
+        self.assertNotIn(selection.QUALITY_REGRESSION, record["decision"])
+
+    def test_a_replacement_worse_than_the_suspended_incumbent_is_released_and_flagged(self):
+        # the pinned bytes ("inc") score 12 on every case they answer; its copies ("inc-") and the fresh solvers 10
+        h, inc, record = own_track_suspension(self, values={"inc": 12.0, "inc-": 10.0})
+        winner = record["outcome"]["winner"]
+        self.assertEqual(record["outcome"]["outcome"], "first")  # the reference never competes
+        self.assertEqual(record["decision"]["released"], winner)  # never blocked
+        flag = record["decision"][selection.QUALITY_REGRESSION]
+        self.assertEqual((flag["V"], flag["reference_V"], flag["against"]), (1.0, 1.2, inc))
+        self.assertLess(flag["gain"]["V"], -flag["required"]["V"])
+        self.assertIn(selection.QUALITY_REGRESSION, flag["note"])
+        self.assertTrue(record["reference"]["contenders"][winner][selection.QUALITY_REGRESSION])
+        key = registry.key_of(h.problem, h.base)
+        publication = registry.publication(h.base, key, record["decision"]["sha256"])
+        self.assertIn(selection.QUALITY_REGRESSION, publication["why"])  # the registry's publication note
+        row, refusals = submission.check_entry(h.base, "toyknap", key, record["decision"]["sha256"])
+        self.assertEqual(refusals, [])
+        self.assertTrue(row["quality_regression"].startswith("QUALITY REGRESSION"))
+
+    def test_the_reference_never_changes_the_contenders_measurement(self):
+        """The reference runs in a measurement of its own on the scored cases only: the contenders' rows, gates and
+        ranking are those of the comparison."""
+        seen = []
+        h, inc, record = own_track_suspension(self, seen=seen)
+        folder = str(h.run_dir / "final" / "runs" / paired.REFERENCE)
+        reference = [(tag, kinds) for tag, keep, kinds in seen if keep.startswith(folder)]
+        self.assertTrue(reference)
+        self.assertTrue(all(tag == "inc" and set(kinds) <= {VALIDATION, ADV_VALIDATION} for tag, kinds in reference))
+        self.assertTrue(all(Path(keep).name.startswith("paired-reference") for _tag, keep, _k in seen
+                            if keep.startswith(folder)))
+        self.assertEqual([r["name"] for r in record["head_to_head"]], record["contenders"])
+        decisions = [d for d in coordinator.load_state(h.run_dir / "final")["decisions"] if d["kind"] == "paired"]
+        self.assertEqual(decisions[-1]["reference"]["sha256"], inc)
+        self.assertFalse(decisions[-1]["reference"]["competing"])
+        self.assertNotIn(inc, decisions[-1]["contenders"])
+
+
+class AgainstReferenceTests(unittest.TestCase):
+    def profile(self, v: float, a: float, noise: float = 0.0) -> dict:
+        per_case = {"o1": {"group": selection.ORDINARY, "score": v}, "a1": {"group": selection.ADVERSARIAL, "score": a}}
+        weights = {selection.ORDINARY: 0.7, selection.ADVERSARIAL: 0.3}
+        return {"V": v, "A": a, "Q": round(0.7 * v + 0.3 * a, 6), "worst": min(v, a), "margin": 0.5,
+                "noise": {selection.ORDINARY: noise, selection.ADVERSARIAL: 0.0}, "weights_applied": weights,
+                "per_case": per_case}
+
+    def test_worse_on_ordinary_validation_beyond_the_required_margin_is_flagged(self):
+        policy = selection.Policy()
+        out = selection.against_reference(self.profile(1.0, 1.3), self.profile(1.1, 1.0), policy)
+        self.assertTrue(out[selection.QUALITY_REGRESSION])  # worse on V, although better on Q
+        self.assertGreater(out["gain"]["Q"], 0)
+        out = selection.against_reference(self.profile(1.0, 1.0), self.profile(1.0001, 1.0), policy)
+        self.assertFalse(out[selection.QUALITY_REGRESSION])  # within min_gain
+        out = selection.against_reference(self.profile(1.0, 1.0, noise=0.05), self.profile(1.04, 1.0), policy)
+        self.assertFalse(out[selection.QUALITY_REGRESSION])  # within the run-to-run noise
+        self.assertEqual(out["required"]["V"], 0.05)
+
+
+class FallbackIdenticalConditionsTests(unittest.TestCase):
+    """Fix 3: every shortlisted fallback is compared under identical conditions before designation."""
+
+    def setUp(self):
+        self.h = Harness(self)
+        coordinator.save_state(self.h.ctx.run_dir, coordinator.new_state("toyknap", "r1"))
+        self.run = coordinator._Run(self.h.problem, self.h.ctx)
+        self.run.kit = replace(self.h.kit, regression=[Case("block-r", self.h.variant("block-r"), 5, REGRESSION,
+                                                            expected=self.h.witnessed("block-r"))])
+
+    def entry(self, tag: str, source: str) -> dict:
+        text = engine.compose(coord_tagged(tag))
+        return {"name": tag, "sha256": releases.sha256(text), "text": text, "candidate": tag, "origin": "A2",
+                "source": source}
+
+    def test_a_decision_ranking_of_part_of_the_pool_never_short_circuits_the_whole_pool(self):
+        """Wang, 22 December: the decision ranked only its contender (4 blocking failures); the tracks' fallbacks were
+        never ranked. Now the whole pool runs on the same cases and the better track fallback is designated."""
+        h = self.h
+        h.outcome = lambda tag, c: ("infeasible", None) if tag == "arch" and c.kind == REGRESSION else (OK, 10.0)
+        pool = [self.entry("arch", "paired contender"), self.entry("trackfb", "run opus-author")]
+        ranked = [{"name": "arch", "sha256": pool[0]["sha256"], "tier": "fallback", "public_native": True,
+                   "public_docker": None, "public_failed": [], "blocking_count": 4, "unresolved": [], "Q": 1.4}]
+        chosen = self.run.chain(pool, "no eligible solver", ranked=ranked)
+        self.assertEqual(chosen["name"], "trackfb")
+        self.assertEqual(sorted(r["name"] for r in chosen["ranking"]), ["arch", "trackfb"])
+        measured = {tag: sorted(c.name for c in cases) for tag, cases in h.evaluations}
+        self.assertEqual(measured["arch"], measured["trackfb"])  # the decision's contender ran again, on the same cases
+        self.assertIn("block-r", measured["arch"])
+        decision = [d for d in self.run.st["decisions"] if d["kind"] == "fallback"][-1]
+        self.assertEqual(sorted(decision["contenders"]), sorted(e["sha256"] for e in pool))
+
+    def test_a_decision_ranking_of_the_whole_pool_is_used_with_its_leaders_docker_replay(self):
+        h = self.h
+        h.docker_ready = True
+        self.h.ctx.settings.run["docker"] = True
+        pool = [self.entry("only", "paired contender")]
+        ranked = [{"name": "only", "sha256": pool[0]["sha256"], "tier": "fallback", "public_native": True,
+                   "public_docker": None, "public_failed": [], "blocking_count": 0, "unresolved": [], "Q": 1.0}]
+        chosen = self.run.chain(pool, "no eligible solver", ranked=ranked)
+        self.assertEqual(h.evaluations, [])  # nothing measured again: the decision's rows are all comparable
+        self.assertEqual(len(h.replayed), 1)  # but its leader's public cases are replayed in Docker like any other
+        self.assertEqual(chosen["ranking"][0]["public_docker"], True)
+
+    def test_a_tracks_constructions_run_on_the_very_cases_its_pool_ran(self):
+        """The track's own chain: the pool (with fresh validation suites) and A2's constructions are one ranking."""
+        h = self.h
+        h.ctx.settings.extra["sections"]["fallback"] = {"reserve_minutes": 1, "calls": 2}
+        (h.ctx.run_dir / coordinator.FORMULATION).write_text(json.dumps(formulation().to_dict()))
+        run = coordinator._Run(h.problem, h.ctx)
+        run.set_kit(self.run.kit)
+        old = coordinator.Candidate(solver=coord_tagged("old"), origin="A2", method="m1")
+        run.note_candidate(old, "test")
+        h.outcome = lambda tag, c: ("infeasible", None) if tag == "old" and c.kind == PUBLIC else (OK, 10.0)
+        state = run.rescue("no verified finalist")
+        self.assertEqual(state["source"], "construction")
+        measured = {tag: sorted(c.name for c in cases) for tag, cases in h.evaluations if tag in ("old", "construct-1")}
+        self.assertEqual(measured["old"], measured["construct-1"])
+        kinds = {c.kind for tag, cases in h.evaluations if tag == "construct-1" for c in cases}
+        self.assertTrue({VALIDATION, ADV_VALIDATION} <= kinds)  # the pool's validation suites, not a cheaper set
+        decisions = [d for d in run.st["decisions"] if d["kind"] == "fallback"]
+        self.assertEqual(len(decisions), 1)  # one ranking, closed once over every row
+        self.assertEqual(len(decisions[0]["contenders"]), 2)
+
+
+class SubmissionQualityFlagTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="fora-qr-"))
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        self.settings = settings_at(self.root)
+        self.data = two_problem_data(self.root)
+        self.problems = {s: registry._problem(self.data, s) for s in ("toyknap", "toyknap2")}
+        self.note = ("O/fresh: first under the comparison rule; QUALITY REGRESSION (quality_regression): O/fresh is "
+                     "worse on ordinary validation than the suspended incumbent 14e906614129: V 1.0 vs 1.2")
+
+    def test_the_build_warns_loudly_for_a_flagged_incumbent_and_a_flagged_fallback(self):
+        key1 = registry.key_of(self.problems["toyknap"], self.settings)
+        key2 = registry.key_of(self.problems["toyknap2"], self.settings)
+        one = registry.sha256("# one\n")
+        registry.save_record(self.settings, key1, b"# one\n", info={"origin": "A2"})
+        registry.publish(self.settings, key1, one, expected=registry.view(self.settings, key1)["token"], why=self.note)
+        two = registry.sha256("# two\n")
+        registry.save_record(self.settings, key2, b"# two\n", info={"origin": "A2"})
+        registry.set_fallback(self.settings, key2, two, tier="fallback", why=f"paired: no eligible solver; {self.note}")
+        lines = []
+        manifest = submission.build(self.settings, ["toyknap", "toyknap2"], self.root / "pkg", data_dir=self.data,
+                                    log=lines.append)
+        rows = {r["problem"]: r for r in manifest["problems"]}
+        self.assertTrue(rows["toyknap"]["quality_regression"].startswith("QUALITY REGRESSION"))
+        self.assertTrue(rows["toyknap2"]["quality_regression"].startswith("QUALITY REGRESSION"))
+        self.assertEqual(sorted(manifest["quality_regressions"]), ["toyknap", "toyknap2"])
+        for slug, sha in (("toyknap", one), ("toyknap2", two)):
+            self.assertTrue(any(line.startswith(f"!!! {slug}: {sha[:12]} QUALITY REGRESSION") for line in lines))
+        self.assertTrue(submission.verify(self.settings, self.root / "pkg")["ok"])
+
+    def test_no_flag_without_the_marker(self):
+        self.assertIsNone(submission.quality_regression("published after C5"))
+        self.assertIsNone(submission.quality_regression(None))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -564,10 +564,25 @@ class _Run:
                         "origin": info.get("origin"), "method": info.get("method"), "source": "registry"})
         return out
 
-    def chain(self, pool: list[dict], why: str, *, ranked: list[dict] | None = None) -> dict:
-        """The guaranteed chain of a step without development (cross step, paired finalize): rank `pool` (or use
-        `ranked`, a decision's fallback ranking over the same names) and designate the best. Constructions belong to
-        the tracks' own chains."""
+    def chain(self, pool: list[dict], why: str, *, ranked: list[dict] | None = None,
+              notes: dict[str, str] | None = None, validation=None) -> dict:
+        """The guaranteed chain of a step without development (cross step, paired finalize): rank `pool` and designate
+        the best. Constructions belong to the tracks' own chains.
+
+        Every solver the designation compares is measured under IDENTICAL conditions, never rows from different
+        places mixed in one ranking. `ranked`, a decision's fallback ranking (every row measured in that one
+        comparison: the same public cases, gates, required regressions and validation suites, limits and retries), is
+        used only when it covers EVERY member of the pool, and then gets the same Docker replay of its leaders as any
+        other ranking. A decision ranks only the contenders it compared, so whenever the pool holds more (the tracks'
+        designated fallbacks, incumbents, baselines and candidates, the registry's records) the WHOLE pool, the
+        decision's contenders included, is measured again together (rank_pool: public cases, the regression cases,
+        the `validation` cases when the time left holds them, blocking feasibility failures, Q, the leaders' Docker
+        replay): a contender the decision ranked first is never designated over a better solver it never saw (the
+        Wang run of 22 December ranked only an archived candidate with 4 blocking failures and no Docker replay, while
+        both tracks held fallbacks with 2). `validation`: fallback_cases' supplier of fresh scored cases (fora.paired:
+        drawn from a track's generator; without it the pool is ranked on public and regression cases alone, for every
+        member alike). `notes`: sha256 -> a note carried into the designation's "why" when that solver is chosen
+        (fora.paired: a quality regression against a suspended incumbent)."""
         texts = {c["name"]: c["text"] for c in pool}
         cands = {c["name"]: c["_cand"] for c in pool if c.get("_cand") is not None}
         items = {c["name"]: c for c in pool}
@@ -575,9 +590,17 @@ class _Run:
             ranked = [dict(r, sha256=r.get("sha256") or items[r["name"]]["sha256"], source=items[r["name"]].get("source"),
                            candidate=items[r["name"]].get("candidate"), origin=items[r["name"]].get("origin"))
                       for r in ranked if r["name"] in items]
+            unranked = sorted(set(items) - {r["name"] for r in ranked})
+            if unranked:  # the decision never measured these: its rows are not comparable with theirs
+                self.event("fallback", "ranking the whole pool", why=f"the decision ranked {len(ranked)} of "
+                           f"{len(items)} pool member(s); unranked: {unranked[:8]}; every member is measured again on "
+                           "the same cases")
+                ranked = None
+            elif ranked:
+                ranked = self.docker_public(ranked, texts, skip=set())
         if not ranked:
-            ranked = self.rank_pool(pool, scored=False) if pool else []
-        return self.designate(ranked, texts, cands, why)
+            ranked = self.rank_pool(pool, scored=validation is not None, validation=validation) if pool else []
+        return self.designate(ranked, texts, cands, why, notes=notes)
 
     def pool_signature(self) -> str:
         try:
@@ -585,37 +608,69 @@ class _Run:
         except Exception:  # noqa: BLE001
             return ""
 
-    def fallback_cases(self, *, scored: bool) -> tuple[list[Case], set[str]]:
-        """The fallback ranking's evidence: every public case, the known-feasible regression cases (the kit's and the
-        registry's suite) and, with `scored`, a fresh frozen pair of validation suites (criterion 3)."""
+    def fallback_cases(self, *, scored: bool, validation=None) -> tuple[list[Case], set[str]]:
+        """The fallback ranking's evidence: every public case, the regression cases and, with `scored`, a fresh frozen
+        pair of validation suites (criterion 3). Regression cases: with other kits to answer to (a paired finalize: both
+        tracks' kits, self.regression_kits), the ONE required list (required_set: both kits and the registry's suite,
+        by content, the comparison's ids kept), less the cases known infeasible, exactly as the comparison's gates ran
+        them; else the kit's known-feasible cases and the registry's suite. `validation`: a zero-argument callable that
+        supplies the scored cases instead of this run's own A5 draw (fora.paired: fresh suites from a track's
+        generator, the final step having none of its own), called only when `scored` holds."""
         kit = self.kit or Kit(invariants=[], verifier="", tiny=[], stress=[])
-        regression = [c for c in kit.regression if feasibility.known_feasible(c)]
-        if self.shared:
-            names = {c.name for c in regression}
-            regression += [c for c in registry.regression_cases(self.ctx.settings, self.key) if c.name not in names]
-        validation = []
+        regression = None
+        if self.regression_kits:
+            try:
+                required, _record = self.required_set()
+                regression = [c for c in required if (c.expected or {}).get("feasible") is not False]
+            except Exception as error:  # noqa: BLE001 - the kit's and the registry's cases below
+                self.ctx.log(f"fallback: required regression list unavailable: {type(error).__name__}: {error}")
+        if regression is None:
+            regression = [c for c in kit.regression if feasibility.known_feasible(c)]
+            if self.shared:
+                names = {c.name for c in regression}
+                regression += [c for c in registry.regression_cases(self.ctx.settings, self.key) if c.name not in names]
+        found = []
         if scored:
             try:
-                validation = self.validation_cases(purpose="the fallback ranking (decision 3)")
+                found = list(validation() if validation is not None
+                             else self.validation_cases(purpose="the fallback ranking (decision 3)"))
             except Exception as error:  # noqa: BLE001 - criterion 3 is then unmeasured (time or generator)
                 self.ctx.log(f"fallback: no validation suites: {type(error).__name__}: {error}")
-        cases = self.labelled([*self.p.public, *regression, *validation])
-        return cases, {c.name for c in validation}
+        cases = self.labelled([*self.p.public, *regression, *found])
+        return cases, {c.name for c in found if c.kind in suites.SCORED_KINDS}
 
-    def rank_pool(self, pool: list[dict], *, scored: bool = True) -> list[dict]:
-        """Measure every contender on the same cases and rank them by the fallback criteria (fora.fallback.rank):
-        public cases, then blocking feasibility failures, then Q on fresh validation suites (skipped when the time
-        left cannot hold them); the leaders' public cases are replayed in Docker when it answers."""
-        texts = {c["name"]: c["text"] for c in pool}
+    # The fallback ranking keeps its evidence open while the chain adds solvers (rescue: A2's constructions), so every
+    # row it ranks was measured under identical conditions: the same public, regression and validation cases, the
+    # same limits and retries, the same Docker replay of the leaders. Rows measured elsewhere (a comparison's
+    # decision, another ranking's suites) are never mixed into it.
+
+    def fallback_evidence(self, pool: list[dict], *, scored: bool = True, validation=None) -> dict:
+        """Open a fallback ranking: fix its cases once (fallback_cases; validation only when the time left holds it for
+        the whole pool) and measure `pool` on them (fallback_measure). Returns the evidence: {"cases", "sealed",
+        "plan", "policy", "texts", "entries", "runs", "observed", "profiles", "rows", "docker" (replayed names)}."""
         base, _ = self.fallback_cases(scored=False)
         per_contender = self.estimate(base)
         try:
-            self.need("fallback ranking", per_contender * len(pool) * 2.5)
+            self.need("fallback ranking", per_contender * max(1, len(pool)) * 2.5)
         except BudgetExceeded:
             scored = False
-        cases, sealed = self.fallback_cases(scored=scored)
+        cases, sealed = self.fallback_cases(scored=scored, validation=validation)
         policy = replace(self.policy, min_ordinary=0, min_adversarial=0)
-        plan = selection.plan(cases, policy)
+        evidence = {"cases": cases, "sealed": sealed, "plan": selection.plan(cases, policy), "policy": policy,
+                    "texts": {}, "entries": [], "runs": {}, "observed": {}, "profiles": {}, "rows": [], "docker": set()}
+        self.fallback_measure(evidence, pool)
+        return evidence
+
+    def fallback_measure(self, evidence: dict, entries: list[dict]) -> list[dict]:
+        """Measure more solvers on an open fallback ranking's OWN cases (the same public, regression and validation
+        cases, limits and retries as every row already in it) and add their rows; a name already measured is not
+        measured again. Returns the new rows."""
+        new = [e for e in entries if e["name"] not in evidence["texts"]]
+        if not new:
+            return []
+        texts = evidence["texts"]
+        texts.update({e["name"]: e["text"] for e in new})
+        cases, sealed, plan, policy = evidence["cases"], evidence["sealed"], evidence["plan"], evidence["policy"]
 
         def measure(name: str, batch: list[Case], label: str, seed: int | None) -> Report:
             report = engine.evaluate(texts[name], batch, slug=self.p.slug, python=self.ctx.python, checker=self.p.checker,
@@ -623,24 +678,45 @@ class _Run:
             self.exposed(batch, report, label=f"fallback-{name}-{label}", candidate=name)
             return report
 
-        measured = selection.measure(list(texts), cases, [], measure, rounds=0, retries=policy.retries, label="fallback")
-        runs = measured["runs"]
-        profiles = {n: selection.profile(runs[n], cases, plan, self.p.direction, policy, observed=measured["observed"][n])
-                    for n in runs}
+        measured = selection.measure([e["name"] for e in new], cases, [], measure, rounds=0, retries=policy.retries,
+                                     label="fallback")
         known = selection.required_feasible(cases)
         rows = []
-        for c in pool:
-            row = fallbacks.row_of(c["name"], measured["observed"][c["name"]], cases, direction=self.p.direction,
-                                   profile=profiles.get(c["name"]), known_feasible=known, sealed=sealed,
-                                   sha256=c["sha256"])
-            rows.append(row | {"source": c["source"], "candidate": c.get("candidate"), "origin": c.get("origin")})
-        ranked = fallbacks.rank(rows)
-        ranked = self.docker_public(ranked, texts)
+        for e in new:
+            n = e["name"]
+            evidence["runs"][n], evidence["observed"][n] = measured["runs"][n], measured["observed"][n]
+            evidence["profiles"][n] = selection.profile(measured["runs"][n], cases, plan, self.p.direction, policy,
+                                                        observed=measured["observed"][n])
+            row = fallbacks.row_of(n, measured["observed"][n], cases, direction=self.p.direction,
+                                   profile=evidence["profiles"][n], known_feasible=known, sealed=sealed,
+                                   sha256=e["sha256"])
+            rows.append(row | {"source": e.get("source"), "candidate": e.get("candidate"), "origin": e.get("origin")})
+        evidence["entries"] += new
+        evidence["rows"] += rows
+        return rows
+
+    def fallback_docker(self, evidence: dict) -> list[dict]:
+        """The open ranking's rows ranked, with the public cases of its leaders replayed in Docker (docker_public),
+        each solver at most once: a verdict is kept on the evidence's own row, so a later step reuses it."""
+        ranked = self.docker_public(fallbacks.rank(evidence["rows"]), evidence["texts"], skip=evidence["docker"])
+        verdicts = {r["name"]: r.get("public_docker") for r in ranked}
+        for row in evidence["rows"]:
+            if verdicts.get(row["name"]) is not None:
+                row["public_docker"] = verdicts[row["name"]]
+        return fallbacks.rank(evidence["rows"])
+
+    def fallback_ranking(self, evidence: dict) -> list[dict]:
+        """Close an open fallback ranking: every row ranked by the fallback criteria (fora.fallback.rank) with the
+        leaders' Docker replay, the decision recorded (state.json "decisions", every solver it measured) and its
+        validation suites retired (one decision per suite; failures disclosed only now). Returns the ranking."""
+        ranked = self.fallback_docker(evidence)
+        cases, runs = evidence["cases"], evidence["runs"]
         decision = {"outcome": selection.FALLBACK, "winner": ranked[0]["name"] if ranked else None, "runs": runs,
-                    "plan": plan, "profiles": profiles, "why": "fallback ranking (decision 3)", "settings": policy.record()}
-        self.record_decision(decision, kind="fallback", contenders={c["name"]: c["sha256"] for c in pool},
+                    "plan": evidence["plan"], "profiles": evidence["profiles"], "why": "fallback ranking (decision 3)",
+                    "settings": evidence["policy"].record()}
+        self.record_decision(decision, kind="fallback", contenders={e["name"]: e["sha256"] for e in evidence["entries"]},
                              incumbent=None, cases=cases, extra={"ranking": [r["name"] for r in ranked]})
-        if sealed:
+        if evidence["sealed"]:
             comparison_reports = self.reports
             self.reports = {n: rep[0] for n, rep in runs.items()}
             try:
@@ -649,9 +725,18 @@ class _Run:
                 self.reports = comparison_reports
         return ranked
 
-    def docker_public(self, ranked: list[dict], texts: dict[str, str]) -> list[dict]:
+    def rank_pool(self, pool: list[dict], *, scored: bool = True, validation=None) -> list[dict]:
+        """Measure every contender on the same cases and rank them by the fallback criteria (fora.fallback.rank):
+        public cases, then blocking feasibility failures, then Q on fresh validation suites (skipped when the time
+        left cannot hold them; `validation`: fallback_cases); the leaders' public cases are replayed in Docker when it
+        answers."""
+        return self.fallback_ranking(self.fallback_evidence(pool, scored=scored, validation=validation))
+
+    def docker_public(self, ranked: list[dict], texts: dict[str, str], *, skip: set[str] | None = None) -> list[dict]:
         """Criterion 1's Docker half: the public cases of the best [fallback] docker contenders that pass them
-        natively, replayed in the official image when Docker and the images are present; re-ranked."""
+        natively, replayed in the official image when Docker and the images are present; re-ranked. `skip`: names
+        already replayed in this ranking (they count among the leaders and are not replayed again); the names
+        replayed now are added to it."""
         count = int(self.fallback_settings.get("docker", 2) or 0)
         if not count or not self.ctx.settings.run.get("docker", False):
             return ranked
@@ -665,6 +750,10 @@ class _Run:
             if done >= count or not row.get("public_native") or row["name"] not in texts:
                 continue
             done += 1
+            if skip is not None and row["name"] in skip:
+                continue
+            if skip is not None:
+                skip.add(row["name"])
             try:
                 report = docker_gate.replay(self.p, texts[row["name"]], list(self.p.public), root=self.ctx.settings.root,
                                             keep=self.ctx.run_dir / "fallback" / row["name"] / "docker", log=self.ctx.log)
@@ -705,7 +794,14 @@ class _Run:
         construction, repaired with the failing public cases, until the deadline (at least the [fallback] reserve
         from now) or A2's extra [fallback] calls run out. 4. The best candidate anyway (last resort). The choice is
         designated in the registry (shared runs; state "fallback" inside a track, where the cross step or the paired
-        finalize designates) with its tier and unresolved failures. Returns state "fallback"."""
+        finalize designates) with its tier and unresolved failures. Returns state "fallback".
+
+        One ranking, identical conditions: the pool's ranking stays open (fallback_evidence) while A2's constructions
+        join it, each measured on the very cases the pool was (the same public, regression and validation cases,
+        limits and retries; fallback_measure) with the same Docker replay of the leaders, and it is closed once over
+        every row (fallback_ranking: one decision, its suites retired). A construction is never ranked from a cheaper
+        measurement beside pool rows that also carry validation failures and Q. With an empty pool the constructions'
+        own ranking uses the public and regression cases."""
         settings = self.ctx.settings
         if self.shared and self.fallback(f"guaranteed chain: {why}") is not None:
             self.st["fallback"] = {"tier": None, "why": "an earlier eligible release was rechecked and rolled back",
@@ -723,12 +819,14 @@ class _Run:
         ranked: list[dict] = []
         texts: dict[str, str] = {}
         cands: dict[str, Candidate] = {}
+        evidence = None  # the one open fallback ranking (fallback_evidence)
         try:
             pool = self.pool()
             texts = {c["name"]: c["text"] for c in pool}
             cands = {c["name"]: c["_cand"] for c in pool if c.get("_cand") is not None}
             if pool:
-                ranked = self.rank_pool(pool)
+                evidence = self.fallback_evidence(pool)
+                ranked = self.fallback_docker(evidence)
             previous, report, attempts = None, None, 0
             while (not ranked or ranked[0]["tier"] != fallbacks.FALLBACK) and self.ctx.budget.remaining_s() > 0 \
                     and self.ctx.budget.left("a2") > 0 and attempts < 4 * max(1, extra):
@@ -737,22 +835,29 @@ class _Run:
                 if cand is None:
                     break
                 text = engine.compose(cand.solver, cand.strengthening)
-                cases, _ = self.fallback_cases(scored=False)
-                report = self.evaluate(cand, cases, f"construction-{attempts}")
-                row = fallbacks.row_of(cand.id, [report], cases, direction=self.p.direction,
-                                       known_feasible=selection.required_feasible(cases), sha256=releases.sha256(text))
-                row |= {"source": "construction", "candidate": cand.id, "origin": cand.origin}
+                entry = {"name": cand.id, "sha256": releases.sha256(text), "text": text, "candidate": cand.id,
+                         "origin": cand.origin, "method": cand.method, "source": "construction", "_cand": cand}
+                if evidence is None:  # nothing ranked before it: the constructions' own ranking (public, regression)
+                    evidence = self.fallback_evidence([entry], scored=False)
+                else:  # the very cases every row ranked so far ran (the pool's validation suites included)
+                    self.fallback_measure(evidence, [entry])
+                report = evidence["runs"][cand.id][0]  # A2 sees only its visible rows (construct: self.visible)
+                self.ctx.save(f"solutions/{cand.id}/construction-{attempts}.json", report.to_dict())
                 texts[cand.id], cands[cand.id] = text, cand
-                ranked = self.docker_public(fallbacks.rank([*ranked, row]), {cand.id: text})
+                ranked = self.fallback_docker(evidence)
                 previous = cand
         except BudgetExceeded as error:
             self.event("fallback", "deadline", why=str(error)[:300])
         finally:
             self.ctx.budget.deadline = saved_deadline
+        if evidence is not None:  # closed once, over every row it measured: one decision, identical conditions
+            ranked = self.fallback_ranking(evidence)
         return self.designate(ranked, texts, cands, why)
 
-    def designate(self, ranked: list[dict], texts: dict[str, str], cands: dict[str, Candidate], why: str) -> dict:
-        """Record the chain's choice: the registry's fallback designation (shared runs), state "fallback"."""
+    def designate(self, ranked: list[dict], texts: dict[str, str], cands: dict[str, Candidate], why: str, *,
+                  notes: dict[str, str] | None = None) -> dict:
+        """Record the chain's choice: the registry's fallback designation (shared runs), state "fallback". `notes`
+        (sha256 -> text): a note about the chosen solver appended to the designation's "why" (chain)."""
         if not ranked:
             record = {"tier": None, "sha256": None, "why": f"no solver exists: {why}; no model produced runnable code "
                       "before the deadline", "time": _now()}
@@ -760,9 +865,11 @@ class _Run:
             self.event("fallback", "no solver", why=record["why"])
             return record
         best = ranked[0]
+        note = (notes or {}).get(best["sha256"])
         cand = cands.get(best["name"])
         record = {"tier": best["tier"], "sha256": best["sha256"], "name": best["name"], "source": best.get("source"),
-                  "candidate": best.get("candidate"), "unresolved": best["unresolved"], "why": why, "time": _now(),
+                  "candidate": best.get("candidate"), "unresolved": best["unresolved"],
+                  "why": f"{why}; {note}" if note else why, "time": _now(),
                   "ranking": [{k: r.get(k) for k in ("name", "sha256", "tier", "public_native", "public_docker",
                                                     "public_failed", "blocking_count", "Q", "source")} for r in ranked[:8]]}
         if cand is not None:
@@ -778,7 +885,8 @@ class _Run:
                     registry.save_record(settings, self.key, texts[best["name"]].encode(), info=info,
                                          evidence={"fallback.json": {"ranking": record["ranking"], "why": why}},
                                          parent=self.parent_artifacts(cand) if cand else None, defects=best["unresolved"])
-                fallbacks.designate(settings, self.key, best, why=f"{why}: the best available solver (decision 3)",
+                fallbacks.designate(settings, self.key, best, why=f"{why}: the best available solver (decision 3)"
+                                    + (f"; {note}" if note else ""),
                                     actor=f"coordinator {self.p.slug}/{self.ctx.run_dir.name}")
                 record["registry"] = True
             except Exception as error:  # noqa: BLE001 - recorded; the run's state keeps the choice
@@ -827,10 +935,7 @@ class _Run:
 
     @property
     def run_key(self) -> str:
-        try:
-            return str(self.ctx.run_dir.resolve().relative_to(Path(self.ctx.settings.runs_dir).resolve()))
-        except (ValueError, OSError):
-            return self.ctx.run_dir.name
+        return run_key_of(self.ctx.settings, self.ctx.run_dir)
 
     @property
     def track(self) -> str | None:
@@ -4605,21 +4710,55 @@ def registry_changes(settings, key: dict, token: str) -> dict:
     return {"changed": view["token"] != token, "token": view["token"], "events": [_event_text(e) for e in events]}
 
 
+def run_key_of(settings, run_dir: Path) -> str:
+    """A run folder's key: its path under the settings' runs/ ("<slug>/<run id>", "<slug>/<run id>/<track>" for a
+    paired run's track, ".../final" for its common comparison), else the folder's name. Unique across runs."""
+    try:
+        return str(Path(run_dir).resolve().relative_to(Path(settings.runs_dir).resolve()))
+    except (ValueError, OSError):
+        return Path(run_dir).name
+
+
+def actor_of(settings, run_dir: Path) -> str:
+    """The registry actor of the coordinator working in `run_dir` (`_Run.actor`): "coordinator <run key>"."""
+    return f"coordinator {run_key_of(settings, run_dir)}"
+
+
 def own_update_token(settings, key: dict, token: str, *, actor: str, sha: str,
-                     archived: set[str] | frozenset = frozenset()) -> tuple[str | None, dict]:
+                     archived: set[str] | frozenset = frozenset(),
+                     experiment: set[str] | frozenset = frozenset()) -> tuple[str | None, dict]:
     """The token a comparison publishes against after ITS OWN suspension of its incumbent `sha` (issue 08). Read under
     the key's lock: every eligibility change since `token` must be that very update (a suspension of `sha`, or its
     witnesses joining the regression suite) by `actor`, or the comparison's own settlement of the `archived`
     candidates it measured (their qualification, or their suspension and witnesses; issue 03); the token after them
     is then the comparison's token. Any other change (another eligible solver, a new regression case, a publication):
-    (None, why) - a new comparison is required, because the comparison no longer describes the registry."""
+    (None, why) - a new comparison is required, because the comparison no longer describes the registry.
+
+    `experiment`: the actors of the SAME paired experiment whose changes the caller has verified (fora.paired
+    finalize: this run's tracks, "coordinator <slug>/<run id>/<track>", when the track's own state records the
+    suspension). Their suspension of the pinned incumbent `sha` and its witnesses joining the regression suite are the
+    experiment's own update too: the common comparison ran after them (its shortlist dropped the suspended control, its
+    required list already read the registry's suite), so they never make it stale. Nothing else of theirs is own: a
+    suspension of another hash, a publication or any other change stays foreign. The record lists those events apart
+    ("experiment") with the regression rows they added or noted ("experiment_regressions"), so the caller can make
+    sure the winner faces every one of them before release."""
     view, events = _changes_since(settings, key, token)
     mine = {sha} | set(archived)
-    foreign = [e for e in events if not (e.get("actor") == actor and (
+    sibling = {a for a in experiment if a and a != actor}
+
+    def by_experiment(e: dict) -> bool:
+        return bool(sha) and e.get("actor") in sibling and e.get("action") in ("suspend", "regression") \
+            and e.get("sha") == sha
+
+    foreign = [e for e in events if not by_experiment(e) and not (e.get("actor") == actor and (
         (e.get("action") in ("suspend", "regression") and e.get("sha") in mine)
         or (e.get("action") == "qualified" and e.get("sha") in set(archived))))]
+    shared = [e for e in events if by_experiment(e)]
+    rows = sorted({str(n) for e in shared if e.get("action") == "regression"
+                   for n in [*(e.get("witnesses") or []), *(e.get("failed_by_noted") or [])] if n})
     record = {"before": token, "token": view["token"], "own": [_event_text(e) for e in events if e not in foreign],
-              "foreign": [_event_text(e) for e in foreign]}
+              "foreign": [_event_text(e) for e in foreign], "experiment": [_event_text(e) for e in shared],
+              "experiment_regressions": rows}
     return (None, record) if foreign else (view["token"], record)
 
 
