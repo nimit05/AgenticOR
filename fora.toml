@@ -216,8 +216,8 @@ block = "feasibility"
 # run's candidates and at most `seed_records` registry parents (the fallback designation, eligible records, then
 # failed and suspended versions and archives), each recoverable (its recorded candidate reproducing the exact bytes,
 # else a known wrapper format, fora.wrappers), inside a track only of the track's author family, measured as its exact
-# recorded bytes and ranked by the fallback criteria (public cases, blocking failures, Q); every exclusion is recorded
-# with its reason, and with none left method development goes on. LINE (plan task 4): up to `attempts` A2 feasibility
+# recorded bytes and ranked per input (public and tiny cases, distinct blockers, other failures, then quality); every
+# exclusion is recorded with its reason, and with none left method development goes on. LINE (plan task 4): up to `attempts` A2 feasibility
 # repairs (role a2:feasibility) of the best so far, given the failing cases' sizes, runs and checker messages, the
 # constraint ids, the line's earlier attempts, the ablation's attribution and the failure history. Each attempt is
 # compared PER INPUT: rows without a measurement (a checker error, a missing row, a host interruption) are measured

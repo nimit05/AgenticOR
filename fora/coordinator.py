@@ -2400,8 +2400,8 @@ class _Run:
         at most [fallback] contenders) and the registry's parents (seed_records: the designation, eligible records,
         failed and suspended versions, each allowed here and recoverable, its exact recorded bytes measured), measured
         on the line's cases (matched visible evidence; evidence reuse; unknown rows retried, line_measure) and ranked
-        by the fallback criteria (fora.fallback.sort_key: public cases, then blocking failures, then Q), then fewer
-        failing cases. Deduplicated by exact bytes and by editable source; a seed an earlier line started from, or
+        by seed_rank (public and tiny cases, distinct confirmed blockers, remaining failures, then quality on the
+        cases passed, then the order considered). Deduplicated by exact bytes and by editable source; a seed an earlier line started from, or
         ended with, is not used again; a track never takes its open sibling's records. Every exclusion is kept with
         its reason (self.last_seed_search and the line record). Returns {"cand", "source", "sha256", "report",
         "ranking", "excluded"} or None (then method development, i.e. a fresh construction, goes on)."""
@@ -2437,28 +2437,44 @@ class _Run:
         if not unique:
             return None
         cases = self.line_cases()
-        known = selection.required_feasible(cases)
         rows = []
-        for item in unique:
+        for order, item in enumerate(unique):
             if item.get("exact"):  # measured as recorded: its evidence matches the registry's failure records
                 self.exact[item["cand"].id] = item["exact"]
             self.need("feasibility line seed", self.estimate(cases))
             report = self.line_measure(item["cand"], cases, f"line{line}-seed")
-            row = fallbacks.row_of(item["cand"].id, [report], cases, direction=self.p.direction, known_feasible=known,
-                                   sha256=item["sha256"])
-            row["failed_total"] = sum(1 for r in report.results if not r.ok)
-            rows.append((row, item, report))
-        rows.sort(key=lambda t: (fallbacks.sort_key(t[0]), -t[0]["failed_total"]), reverse=True)
-        row, item, report = rows[0]
+            rows.append((self.seed_rank(report, cases, order), item, report))
+        rows.sort(key=lambda t: t[0], reverse=True)
+        _rank, item, report = rows[0]
         for _r, other, _rep in rows[1:]:  # only the seed keeps its recorded bytes
             if other.get("exact") and other["cand"].id != item["cand"].id:
                 self.exact.pop(other["cand"].id, None)
         if item.get("exact"):
             self.keep_exact(item["cand"])
-        ranking = [{"candidate": r["name"], "sha256": r["sha256"], "source": i["source"], "public_failed": r["public_failed"],
-                    "blocking_count": r["blocking_count"], "failed": r["failed_total"]} for r, i, _rep in rows]
+        ranking = []
+        for _r, i, rep in rows:
+            out = self.line_outcomes(rep, cases)
+            ranking.append({"candidate": i["cand"].id, "sha256": i["sha256"], "source": i["source"],
+                            "public_failed": [c.name for c in cases if c.kind == PUBLIC and out[c.name] != self.PASSED],
+                            "blocking": -self.line_rank(out, cases)[1],
+                            "failed": sum(1 for v in out.values() if v != self.PASSED)})
         return {"cand": item["cand"], "source": item["source"], "sha256": item["sha256"], "report": report,
                 "ranking": ranking, "excluded": excluded}
+
+    def seed_rank(self, report: Report, cases: list[Case], order: int) -> tuple:
+        """A seed's rank on the matched line cases (plan task 2, on task 4's per-input evidence), larger is better:
+        line_rank (public and tiny cases not passing, distinct confirmed blockers, remaining failures; an unmeasured
+        case never counts as passing), then the mean official score against the known witnesses on the cases it passes
+        (quality, only between seeds that are equally feasible), then the order considered (this run's newest
+        candidates first, then the registry's parents in seed_records order). The line's own rule, independent of
+        fora.fallback's ranking."""
+        out = self.line_outcomes(report, cases)
+        rows = {r.case: r for r in report.results}
+        scores = [feasibility.classify(rows[c.name], c, direction=self.p.direction)["score"] for c in cases
+                  if out[c.name] == self.PASSED and c.name in rows]
+        scores = [s for s in scores if isinstance(s, (int, float))]
+        quality = sum(scores) / len(scores) if scores else -1.0
+        return (self.line_rank(out, cases), quality, -order)
 
     def keep_exact(self, cand: Candidate) -> None:
         """Remember that `cand` stands for exact recorded bytes (a registry seed): its solutions/<id>/solve.py holds them

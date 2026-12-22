@@ -260,7 +260,8 @@ the solver sees it. Solvers keep calling `separate(instance, point, r)` unchange
   authorship is known and of the track's author family, `seed_permission`; never a record of the open sibling track),
   measured as its EXACT recorded bytes (`_Run.exact`, state.json `exact_bytes`) on the line's cases (every public case,
   the tiny cases, every known-feasible regression case and the gate; never a sealed case) and ranked by
-  `fallback.sort_key` (public, then blocking failures, then Q), then fewer failures; deduplicated by bytes and editable
+  `_Run.seed_rank` (public and tiny cases, distinct confirmed blockers, remaining failures, then quality; never
+  fora.fallback's ranking); deduplicated by bytes and editable
   source; a seed an earlier line started from or ended with is not used again. Every exclusion is kept with its reason
   (`seed.excluded`; with no seed, state.json `feasibility_seed_searches` and the event, and method development goes
   on). A suspended seed stays suspended; a repair is a NEW candidate. The line (plan task 4): up to `attempts` A2

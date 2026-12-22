@@ -467,6 +467,29 @@ class SeedTest(unittest.TestCase):
         self.assertIn("not recoverable", reasons[self.lsha])
         self.assertNotEqual(seed["sha256"], self.lsha)
 
+    def test_seeds_rank_on_the_line_evidence_alone(self):
+        self.baseline()
+        run = track_run(self.h, None, name="rank")
+        cases = run.line_cases()
+        public = run.p.public[0].name
+        self.assertIn(self.reg, [c.name for c in cases])
+
+        def report(**status):
+            return Report([RunResult(case=c.name, kind=c.kind, status=status.get(c.name, OK), message="x",
+                                     objective=10.0 if status.get(c.name, OK) == OK else None, claimed=10.0,
+                                     seconds=0.1, limit=5) for c in cases])
+
+        blocked, broken = report(**{self.reg: INFEASIBLE}), report(**{public: INFEASIBLE})
+        unmeasured = report(**{self.reg: CHECKER_ERROR})
+        self.assertGreater(run.seed_rank(blocked, cases, 1), run.seed_rank(broken, cases, 0))  # public cases first
+        self.assertEqual(run.seed_rank(unmeasured, cases, 0), run.seed_rank(blocked, cases, 0))  # unmeasured: no pass
+        self.assertGreater(run.seed_rank(report(), cases, 3), run.seed_rank(blocked, cases, 0))
+        self.assertGreater(run.seed_rank(blocked, cases, 0), run.seed_rank(blocked, cases, 1))  # then the order
+        with mock.patch.object(coordinator.fallbacks, "sort_key", side_effect=AssertionError("not the line's rule")):
+            seed = run.feasibility_seed({"cases": [self.reg], "why": "test"}, 1)
+        self.assertEqual(seed["ranking"][0]["sha256"], seed["sha256"])
+        self.assertIn("blocking", seed["ranking"][0])
+
     def test_without_a_compatible_parent_each_exclusion_is_explained_and_fresh_construction_follows(self):
         self.baseline()
         opus = track_run(self.h, "opus-author", name="opus-fresh")
