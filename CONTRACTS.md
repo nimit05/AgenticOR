@@ -189,6 +189,15 @@ the solver sees it. Solvers keep calling `separate(instance, point, r)` unchange
   `gate` witnessed TRAIN cases with every optional feature active run after the first public case at every A2
   build and repair. A feasibility failure there is A2's own defect with a witness (the case), repaired like a
   crash within `[budget] repairs`; the same cases run at C1 and C2.
+- **Scale ladder** (reviewer item P1-b; `a6.scale_targets`, `a6.scale_cases`, `_Run.scale_train`, `[data] scale`,
+  `scale_regression`, `scale_gate`): in the same baseline step, before A2's first build, A6's saved training generator
+  (no model call) adds TRAIN cases `scale-k<i>-<seed>` at representative sizes: the `medium` and `large` tiers of its
+  size axis (levels 0.5 and 1; level 1 is its SIZE_MAX, the statement's largest realistic instance) and the sizes of
+  the registry's regression cases of the key (`regression` tier: an explicit `"multiple"` of the largest public
+  instance in the knob levels, the largest and the median, by compact JSON bytes; only sizes are read, never content).
+  They are TRAIN of A6's lineage (recorded with their `tier` in `cases/train/records.json` and state.json `scale`,
+  checked disjoint, registered in the suite store), so validation and final suites stay independent. The largest
+  witnessed one joins the gate (`scale_gate`, default 1), and A2's gate prompt lists every gate case's size.
 - **Blocking regression cases** (`[data.adversary] block`, default `"feasibility"`): an A6 defeat with a
   planted witness whose failure is a feasibility failure becomes a regression case. A candidate with a
   feasibility failure on any known-feasible regression case (A6 defeats, A5's reproduced witnesses with an
@@ -307,7 +316,7 @@ failure keeps the eligible incumbent.
 |---|---|---|---|
 | `public` | portal | everyone, via the evaluator | 0% |
 | `tiny` | A5 (with `expected`) | A5 designs; results shared as regression evidence | 0% |
-| `train` | A6 (`fora.agents.a6_adversary`, role `a6`): its train set, optional holdout, kept adversarial defeats and their twins (repair tests) | A3 and A4 searches; A2's feasibility gate | 0% |
+| `train` | A6 (`fora.agents.a6_adversary`, role `a6`): its train set, optional holdout, the scale ladder (`scale-*`, P1-b), kept adversarial defeats and their twins (repair tests) | A3 and A4 searches; A2's feasibility gate | 0% |
 | `validation` | A5's ordinary generator (role `a5:validation`, "sample, then construct"), frozen in the suite store | coordinator and A5 only (the comparison), never the searches or an author | 70% |
 | `adversarial_validation` | A5's adversarial generator (role `a5:adversarial`, "several planted solutions and decoys"), frozen in the suite store | coordinator and A5 only | 30% |
 | `stress` | A5's private generator: the C2 set, and a fresh final suite per C5 (suite kind `final`) | A5 and the coordinator's gates only; never prompts, never shared memory | 0% |

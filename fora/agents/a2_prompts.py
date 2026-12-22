@@ -205,11 +205,23 @@ def contract(method: Method) -> str:
 GATE_CHARS = 2500
 
 
+def _kb(path: str) -> str:
+    try:
+        size = Path(path).stat().st_size
+    except OSError:
+        return "size unknown"
+    return f"{size // 1024} KB" if size < 10 * 2**20 else f"{size / 2**20:.1f} MB"
+
+
 def gate_text(gate: list[Case] | tuple = ()) -> str:
     """Structure of the feature-rich generated training instances the build must answer feasibly (A6's TRAIN
-    cases with every optional feature active; never validation or held-out cases)."""
+    cases with every optional feature active; never validation or held-out cases). The scale ladder's case
+    (scale-*, reviewer item P1-b) is shown too, with every gate case's size: the solver meets the real instance
+    sizes in its own build loop, not first at review."""
+    cases = list(gate)
+    picked = cases[:2] + [c for c in cases[2:] if c.name.startswith("scale-")][:1]
     shown = []
-    for case in list(gate)[:2]:
+    for case in picked:
         try:
             text = problems.instance_stats(case.path)
         except (OSError, ValueError):
@@ -217,9 +229,14 @@ def gate_text(gate: list[Case] | tuple = ()) -> str:
         shown.append(f"Instance {case.name} (time limit {case.time_limit} s):\n{clip(text, GATE_CHARS)}")
     if not shown:
         return ""
+    sizes = "Sizes of every gate instance: " + ", ".join(f"{c.name} ({_kb(c.path)})" for c in cases) + "."
+    if any(c.name.startswith("scale-") for c in cases):
+        sizes += (" The scale-* instance has a representative REAL size (the statement's realistic range and the "
+                  "large instances earlier solvers failed): reach a complete feasible answer at that size within the "
+                  "time limit, before any improvement.")
     return ("## Feature-rich training instances (structure only; your solver must answer them feasibly before review)\n"
             "Generated from the statement with every optional constraint family and field active; a feasible "
-            "solution of each is known. Hidden instances can look like these.\n\n" + "\n\n".join(shown))
+            "solution of each is known. Hidden instances can look like these.\n" + sizes + "\n\n" + "\n\n".join(shown))
 
 
 def _constraint_ids(formulation: Formulation) -> str:

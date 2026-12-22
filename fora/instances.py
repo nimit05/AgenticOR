@@ -13,7 +13,10 @@ Two generator contracts:
      "features": "all" | "none" | [feature ids]}. Callers give LEVELS (`knobs=[{"size": level >= 0, ...}]`); the
      runner maps the size level to SIZE_MAX ** level: level 1 is the largest realistic instance the generator
      declares, and a level above 1 asks for larger instances still. SIZE_MAX calibrates the axis; it is NOT a cap:
-     no size is refused (a case is valid at any size; a solver must still answer it in time).
+     no size is refused (a case is valid at any size; a solver must still answer it in time). A level entry may
+     instead name the multiplier itself, "multiple": m >= 1 (m x the largest public instance, whatever SIZE_MAX):
+     the scale ladder (reviewer item P1-b, fora.agents.a6_adversary.scale_targets) asks for the sizes of known cases
+     that way, e.g. the registry's regression cases.
 
 Users (each in its own context):
   - A6 (fora/agents/a6_adversary.py): TRAIN (A3/A4 feedback), VALIDATION (selection) and adversarial cases;
@@ -667,11 +670,19 @@ def _levels(knob: dict) -> dict:
         out[axis] = round(min(top, max(0.0, value)), 4) if math.isfinite(value) else 0.5
     features = knob.get("features", "all")
     out["features"] = features if isinstance(features, (str, list)) else "all"
+    try:  # an explicit multiplier of the largest public instance (no upper bound; at least 1)
+        multiple = float(knob["multiple"]) if knob.get("multiple") is not None else None
+    except (TypeError, ValueError):
+        multiple = None
+    if multiple is not None and math.isfinite(multiple):
+        out["multiple"] = round(max(1.0, multiple), 4)
     return out
 
 
 def _show(knobs: dict) -> str:
     parts = [f"{a}={knobs[a]:g}" for a in AXES if isinstance(knobs.get(a), (int, float))]
+    if isinstance(knobs.get("multiple"), (int, float)):
+        parts = [f"size={knobs['multiple']:g}x"] + [x for x in parts if not x.startswith("size=")]
     features = knobs.get("features")
     if features is not None:
         parts.append(f"features={features if isinstance(features, str) else ','.join(map(str, features))}")

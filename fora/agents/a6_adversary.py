@@ -13,6 +13,10 @@ Deliverables (all under the given out_dir, normally <run>/cases/):
                                  TRAIN cases (A3/A4 search, A2's feasibility gate) and, only when [data]
                                  a6_holdout lists knobs, a holdout from another seed block (also kind TRAIN),
                                  each case recorded with its knobs and measures (records.json)
+  train/scale-k<i>-<seed>.json   scale_cases() (reviewer item P1-b): the SCALE LADDER, TRAIN cases from the same
+                                 training generator at representative sizes (medium and large tiers of the size axis,
+                                 and the sizes of the registry's regression cases), made before A2's first build so
+                                 the solver meets the scale it is judged on (records carry their "tier")
   adversarial/                   challenge(): the incumbent is run on escalating cases (each difficulty axis
                                  raised on its own, then together, then A6's own proposals); cases it fails,
                                  times out on, answers empty or invalid, or ends far from the witness are kept.
@@ -44,7 +48,13 @@ from fora.types import (CRASH, INFEASIBLE, INVALID_JSON, MEMORY, NO_OUTPUT, OK, 
 
 ROLE = "a6"
 KINDS = ("constraint_family", "optional_field", "structural_variation", "value_range", "edge_case")
-SEEDS = {"train": 10_000_000, "holdout": 20_000_000, "probe": 30_000_000, "twin": 40_000_000}
+SEEDS = {"train": 10_000_000, "holdout": 20_000_000, "probe": 30_000_000, "twin": 40_000_000, "scale": 60_000_000}
+# The scale ladder (P1-b): size levels of the medium and large tiers (SIZE_MAX ** level x the largest public instance;
+# level 1 = the largest realistic instance the generator declares from the statement), and the other axes of every
+# scale case (feature-rich, tight, moderately hard: representative, not adversarial).
+SCALE_TIERS = (("medium", 0.5), ("large", 1.0))
+SCALE_SHAPE = {"density": 0.6, "tightness": 0.85, "hardness": 0.6, "features": "all"}
+SCALE_MIN_MULTIPLE = 2.0  # a reference case at most this many times the largest public instance adds no tier
 DEFAULT_TRAIN = [
     {"size": 0.0, "density": 0.5, "tightness": 0.5, "hardness": 0.3, "features": "all"},
     {"size": 0.35, "density": 0.8, "tightness": 0.8, "hardness": 0.6, "features": "all"},
@@ -327,6 +337,82 @@ def build(problem: Problem, ctx: Context, *, out_dir: Path, seed: int, incumbent
         | instances.records(out_dir / "adversarial")
     built["seconds"] = round(time.time() - start, 1)
     return built
+
+
+# ----------------------------------------------------------------------------------- scale ladder (P1-b)
+
+
+def _compact_bytes(path) -> int | None:
+    """Bytes of an instance as compact JSON (the measure fora.instances sizes the public instances by)."""
+    try:
+        return len(json.dumps(json.loads(Path(path).read_text()), separators=(",", ":")))
+    except (OSError, ValueError):
+        return None
+
+
+def scale_targets(problem: Problem, references: list[Case] = (), *, regression_tiers: int = 2) -> list[dict]:
+    """The representative sizes TRAIN must reach before A2 builds (reviewer item P1-b), as knob entries
+    [{"tier", "levels", "why"}]:
+      - "medium" and "large": size levels SCALE_TIERS of the training generator's own size axis. Level 1 is SIZE_MAX,
+        the largest realistic instance the generator declares from the statement (its stated ranges and the
+        benchmark literature); 0.5 is its geometric midpoint with the largest public instance (level 0);
+      - "regression": the sizes of the `references` (the registry's regression cases: the large, tight instances
+        earlier solvers failed), as explicit multiples of the largest public instance (compact JSON bytes), the
+        largest and the median when they differ by more than 2x, at most `regression_tiers` of them; cases at most
+        SCALE_MIN_MULTIPLE times the largest public instance add nothing.
+    Only sizes are taken from the references, never their content: the cases are drawn from A6's training generator
+    (lineage TRAIN), so they stay disjoint from A5's validation and final generators (fora.suites)."""
+    publics = [b for b in (_compact_bytes(c.path) for c in problem.public) if b]
+    largest = max(publics, default=0)
+    targets = [{"tier": name, "levels": {"size": level, **SCALE_SHAPE},
+                "why": f"size level {level:g} of the training generator (level 1 = its SIZE_MAX, the largest realistic "
+                       "instance of the statement)"} for name, level in SCALE_TIERS]
+    if not largest or regression_tiers <= 0:
+        return targets
+    sized = []
+    for case in references or []:
+        size = _compact_bytes(case.path)
+        if size and size / largest > SCALE_MIN_MULTIPLE:
+            sized.append((size / largest, case.name))
+    sized.sort()
+    picks = []
+    if sized:
+        picks.append(sized[-1])
+        median = sized[(len(sized) - 1) // 2]
+        if median[0] * 2 < sized[-1][0]:
+            picks.append(median)
+    for multiple, name in picks[:regression_tiers]:
+        rounded = float(f"{multiple:.3g}")
+        names = [n for m, n in sized if m >= rounded / 1.5 and m <= rounded * 1.5][:4]
+        targets.append({"tier": "regression", "levels": {"size": 1.0, "multiple": rounded, **SCALE_SHAPE},
+                        "why": f"the size of registry regression case(s) {names or [name]} (about {rounded:g} x the "
+                               "largest public instance)"})
+    return targets
+
+
+def scale_cases(problem: Problem, ctx: Context, *, out_dir: Path, seed: int, targets: list[dict]) \
+        -> tuple[list[Case], list[str]]:
+    """The scale ladder's TRAIN cases (P1-b): the saved training generator (<out_dir>/train/generator.py; no model
+    call) run at every target's levels, named scale-k<i>-<seed>, written beside the train cases with their planted
+    witnesses checked by the published checker (fora.instances.generate: no size cap; a witness the checker cannot
+    judge within its limits is dropped). Each record carries its "tier" and "why". Returns (cases, problems); no
+    generator or no target: ([], [why])."""
+    out_dir = Path(out_dir)
+    train_dir = out_dir / "train"
+    saved = train_dir / "generator.py"
+    if not targets:
+        return [], ["no scale target"]
+    if not saved.is_file():
+        return [], ["no training generator was saved (train/generator.py): the scale ladder needs A6's generator"]
+    first = SEEDS["scale"] + seed
+    cases, problems = instances.generate(problem, saved.read_text(), ctx, kind=TRAIN, out_dir=train_dir, seed=first,
+                                         knobs=[t["levels"] for t in targets], prefix="scale")
+    names = {instances._knob_name("scale", i, first + i): t for i, t in enumerate(targets)}
+    found = instances.records(train_dir)
+    notes = {name: dict(found[name]) | {"tier": t["tier"], "why": t["why"]} for name, t in names.items() if name in found}
+    if notes:
+        instances._merge_records(train_dir, notes)
+    return cases, problems
 
 
 # --------------------------------------------------------------------------------------- adversarial

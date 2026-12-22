@@ -8,7 +8,7 @@ jobs.json is [{"name": str, "seed": int, "scale": float}, ...] (contract 1: gene
 [{"name": str, "seed": int, "levels": {"size": level, "density": d, "tightness": t, "hardness": h,
 "features": ...}}, ...] (contract 2: generate(seed, knobs)). For contract 2 the size level (any level >= 0: 1 is
 SIZE_MAX, above 1 is larger still) becomes the multiplier SIZE_MAX ** level (SIZE_MAX is the module's constant,
-at least 1; default 4). There is NO size cap: SIZE_MAX calibrates the size axis, and an instance of any size is
+at least 1; default 4); a "multiple" in the levels is the multiplier itself (at least 1). There is NO size cap: SIZE_MAX calibrates the size axis, and an instance of any size is
 written (the generator's own time and the helper's memory are its only bounds). A module whose second parameter is
 not named knobs/params/spec gets that multiplier as a plain scale.
 
@@ -68,6 +68,8 @@ def _knobs(job: dict, size_max: float) -> dict | None:
         return None
     level = max(0.0, float(levels.get("size", 0.0)))  # no upper bound: above 1 asks for more than SIZE_MAX
     knobs = {"size": round(size_max ** level, 4)}
+    if levels.get("multiple") is not None:  # an explicit multiplier of the largest public instance (scale ladder)
+        knobs["size"] = round(max(1.0, float(levels["multiple"])), 4)
     for axis in AXES:
         knobs[axis] = round(min(1.0, max(0.0, float(levels.get(axis, 0.5)))), 4)
     features = levels.get("features", "all")

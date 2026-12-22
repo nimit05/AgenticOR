@@ -9,7 +9,8 @@ Baseline phase (secure a verified baseline for as many problems as possible firs
   1. In parallel: A1 formulates (consulting memory); A5 prepares its independent kit; A6 builds the TRAIN and
      VALIDATION datasets ([data] gate > 0). Up to `gate` witnessed TRAIN cases with every optional feature
      active form A2's feasibility gate (improvement 6): A2 must answer them feasibly before C1, and they run
-     at C1 and C2 as well.
+     at C1 and C2 as well. The scale ladder (P1-b, scale_train) adds TRAIN cases at representative sizes (the size
+     axis's medium and large tiers, the registry regression cases' sizes); the largest joins the gate.
   2. C0: A5 reviews the formulation; REVISE -> A1 revises (<= budget formulation_revisions).
   3. A2 builds the first runnable candidate for the top-ranked method.
   4. C1: run the first public case + A5's tiny cases; A5's first-run report goes to both A1 and A2.
@@ -2527,14 +2528,52 @@ class _Run:
 
     def _a6_datasets(self) -> dict | None:
         """Baseline step 1 (thread): A6's analysis, generator and TRAIN without an incumbent, so A2's feasibility
-        gate has feature-rich witnessed cases before C1. Never fatal."""
+        gate has feature-rich witnessed cases before C1, then the scale ladder (scale_train, P1-b). Never fatal."""
         try:
-            return a6.build(self.p, self.ctx, out_dir=self.ctx.run_dir / "cases", seed=self._a6_seed(), incumbent=None)
+            built = a6.build(self.p, self.ctx, out_dir=self.ctx.run_dir / "cases", seed=self._a6_seed(), incumbent=None)
         except BudgetExceeded as error:
             self.event("cases", "A6 skipped", why=f"baseline datasets: {error}")
+            return None
         except Exception as error:
             self.event("cases", "A6 failed", why=f"baseline datasets: {type(error).__name__}: {str(error)[:300]}")
-        return None
+            return None
+        return self.scale_train(built)
+
+    def scale_train(self, built: dict) -> dict:
+        """Reviewer item P1-b: before A2 builds, TRAIN must reach the problem's real sizes, not only the small cases of
+        [data] train. A6's saved training generator (no model call) adds the scale ladder (a6.scale_targets): the
+        medium and large tiers of its own size axis (level 1 = its SIZE_MAX, the statement's largest realistic
+        instance) and the sizes of the registry's regression cases of this key (the large, tight instances earlier
+        solvers failed; only their sizes are read). The cases are TRAIN of A6's lineage: recorded, checked disjoint
+        from every other dataset and registered in the suite store like the rest of TRAIN, so A5's validation and
+        final generators never draw them. [data] scale = false turns it off; [data] scale_regression bounds the
+        regression tiers (default 2). The largest witnessed one joins A2's feasibility gate (choose_gate, [data]
+        scale_gate). Never fatal."""
+        data = self.ctx.settings.data or {}
+        if built is None or data.get("scale", True) is False:
+            return built
+        try:
+            try:
+                references = registry.regression_cases(self.ctx.settings, self.key)
+            except Exception:  # noqa: BLE001 - no registry evidence: the size-axis tiers only
+                references = []
+            targets = a6.scale_targets(self.p, references, regression_tiers=int(data.get("scale_regression", 2)))
+            cases, problems = a6.scale_cases(self.p, self.ctx, out_dir=self.ctx.run_dir / "cases",
+                                             seed=self._a6_seed(), targets=targets)
+        except Exception as error:  # noqa: BLE001 - BudgetExceeded too: the small TRAIN cases stay usable
+            self.event("cases", "scale ladder failed", why=f"{type(error).__name__}: {str(error)[:300]}")
+            return built
+        built = dict(built)
+        built["train"] = [*built.get("train", []), *cases]
+        tiers = {c.name: (instances.records(self.ctx.run_dir / "cases" / "train").get(c.name) or {}).get("tier")
+                 for c in cases}
+        with self.lock:
+            self.st["scale"] = {"targets": [{"tier": t["tier"], "levels": t["levels"], "why": t["why"]} for t in targets],
+                                "cases": tiers, "problems": [str(x)[:300] for x in problems[:5]]}
+        sizes = ", ".join(f"{c.name} ({tiers.get(c.name)}, {Path(c.path).stat().st_size // 1024} KB)" for c in cases)
+        self.event("cases", "scale ladder", why=f"{len(cases)}/{len(targets)} representative TRAIN case(s) before A2 "
+                   f"builds: {sizes or 'none'}" + (f"; problems: {problems[:2]}" if problems else ""))
+        return built
 
     def record_datasets(self, train: list[Case], adversarial: dict) -> list[Case]:
         """Drop cases repeating another dataset (name or content), record TRAIN in state.json and in the suite store
@@ -2747,7 +2786,9 @@ class _Run:
 
     def choose_gate(self, train: list[Case]) -> None:
         """A2's feasibility gate: up to [data] gate witnessed TRAIN cases, those with every optional feature
-        active first (A6's records), then the smallest (they run at every A2 attempt, C1 and C2)."""
+        active first (A6's records), then the smallest (they run at every A2 attempt, C1 and C2). P1-b: then up to
+        [data] scale_gate (default 1) witnessed scale-ladder cases, the largest first, so every A2 build and repair
+        meets the representative size before review."""
         records = instances.records(self.ctx.run_dir / "cases" / "train")
 
         def rich(case: Case) -> bool:
@@ -2760,8 +2801,16 @@ class _Run:
             except OSError:
                 return 1 << 62
 
+        def scaled(case: Case) -> bool:
+            return bool((records.get(case.name) or {}).get("tier")) or case.name.startswith("scale-")
+
         witnessed = [c for c in train if feasibility.known_feasible(c)]
-        chosen = sorted(witnessed, key=lambda c: (not rich(c), size(c)))[:self.gate_size()]
+        chosen = sorted([c for c in witnessed if not scaled(c)], key=lambda c: (not rich(c), size(c)))[:self.gate_size()]
+        try:
+            extra = max(0, int((self.ctx.settings.data or {}).get("scale_gate", 1))) if self.gate_size() else 0
+        except (TypeError, ValueError):
+            extra = 1
+        chosen += sorted([c for c in witnessed if scaled(c)], key=size, reverse=True)[:extra]
         self.st["gate"] = [c.name for c in chosen]
         self.event("gate", "feasibility gate", why=f"{len(chosen)} feature-rich witnessed TRAIN case(s) for A2 before "
                    f"C1: {self.st['gate']}" if chosen else "no witnessed TRAIN case: A2 builds without the gate")

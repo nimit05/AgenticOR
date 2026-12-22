@@ -162,6 +162,15 @@ tiny_cases = 4                   # A5 hand-checkable cases
 # witnessed TRAIN cases with every optional feature active must get a feasible, non-empty answer from every A2
 # build and repair; they also run at C1 and C2. 0: off (A6 runs in the improve phase only).
 gate = 2
+# Scale ladder (reviewer item P1-b; a6.scale_targets / scale_cases): with the gate on, A6's saved training generator
+# (no model call) adds TRAIN cases at representative sizes before A2's first build: the medium and large tiers of its
+# size axis (levels 0.5 and 1, level 1 = its SIZE_MAX, the statement's largest realistic instance) and the sizes of the
+# registry's regression cases of the key (explicit multiples of the largest public instance; at most scale_regression
+# of them: the largest and the median). TRAIN of A6's lineage: disjoint from and never drawn by A5's validation or final
+# generators. scale_gate: the largest witnessed scale case(s) joining A2's feasibility gate (0: the ladder is TRAIN only).
+scale = true
+scale_regression = 2
+scale_gate = 1
 # Checker cost, a TEST-VALIDITY rule only (never a size rule): a generated case whose witness the published checker
 # cannot judge within this share of ITS OWN limits (the sandbox's 120 s checker timeout and 4 GB) cannot serve as a
 # measurement and is dropped (measured at generation, recorded per case; never shrunk or redrawn smaller). 1.0: as
