@@ -181,13 +181,16 @@ SUITE_KNOBS = {
     VALIDATION: [
         {"size": 0.0, "density": 0.5, "tightness": 0.5, "hardness": 0.3, "features": "none"},
         {"size": 0.15, "density": 0.6, "tightness": 0.6, "hardness": 0.4, "features": "all"},
-        {"size": 0.3, "density": 0.4, "tightness": 0.7, "hardness": 0.5, "features": "all"},
         {"size": 0.45, "density": 0.5, "tightness": 0.6, "hardness": 0.5, "features": "none"},
+        # plan task 3: one case at the relevant scale (level 1 = this generator's SIZE_MAX, the statement's largest
+        # realistic instance), drawn by A5's own generator: the scored suites see scale, not only small cases (the
+        # number of cases, which the paired planner's comparison estimate counts, is unchanged)
+        {"size": 1.0, "density": 0.4, "tightness": 0.7, "hardness": 0.5, "features": "all"},
     ],
     ADV_VALIDATION: [
         {"size": 0.5, "density": 0.8, "tightness": 0.95, "hardness": 0.9, "features": "all"},
         {"size": 0.3, "density": 1.0, "tightness": 1.0, "hardness": 1.0, "features": "all"},
-        {"size": 0.7, "density": 0.6, "tightness": 0.85, "hardness": 0.8, "features": "all"},
+        {"size": 1.0, "density": 0.6, "tightness": 0.85, "hardness": 0.8, "features": "all"},
     ],
 }
 FINAL_TYPICAL_KNOBS = [{"size": 0.25, "density": 0.5, "tightness": 0.65, "hardness": 0.5, "features": "all"}]

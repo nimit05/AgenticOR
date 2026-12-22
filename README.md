@@ -292,7 +292,10 @@ runs/<slug>/<run id>/
   reviews/C<k>-<n>.json   every review (written by A5; by the coordinator when A5 could not answer)
   reviews/C<k>-<n>.binding.json   the coordinator's binding: subject, author, reviewer, models, formulation
   solutions/<id>/         candidate.json, solve.py, reports and kept solutions per evaluation (C1-1, reference, ...)
-  cases/train/ cases/adversarial/   A6's instances (TRAIN), witnesses, generator and records.json (knobs, measures, checker cost)
+  cases/train/ cases/adversarial/   A6's instances (TRAIN), witnesses, generator and records.json (knobs, measures, dimensions,
+                                    bytes, checker and generator cost); rejected/records.json: why a draw was dropped
+  cases/scale/            the scale ladder's tiers.json (target vs achieved dimensions, probes, growth, gaps) and the
+                          revised scale generator with its cases, when a tier was missing (plan task 3)
   a5_private/suites/                A5's validation generators and draws (sealed; frozen in state/suites/<slug>/store.json)
   cases/a6/               A6's feature list (spec.json) and detector; cases/adversarial/: probes, outcomes, kept defeats
   coverage.json           features exercised per dataset, scale reached, witness rate, coverage gaps (counts only)
