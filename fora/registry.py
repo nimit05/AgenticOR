@@ -308,6 +308,7 @@ def view(settings, key: dict) -> dict:
             "known": (folder / ELIGIBILITY).is_file(),
             "fallback": designated.get("sha256") if designated.get("active", True) else None,
             "fallback_serial": int(designated.get("serial", 0) or 0),  # task 6: what a designation write must still see
+            "fallback_digest": designation_digest(designated),  # task 6: the designation's whole content
             "awaiting": sorted(s for s, c in cands.items() if c.get("status") == AWAITING),
             "qualified": sorted(s for s, c in cands.items() if c.get("status") == QUALIFIED)}
 
@@ -365,11 +366,23 @@ def _save_eligibility(folder: Path, data: dict, key: dict) -> None:
     _write_json(folder / ELIGIBILITY, data)
 
 
+def designation_digest(data) -> str | None:
+    """Task 6: the canonical digest of an ACTIVE designation's WHOLE content, as stored in fallback.json (hash, tier,
+    why with its quality warnings, unresolved cases, rank and evidence, serial, time, and every field a designation
+    gains later), None without one. Any rewrite, even of the same hash with another warning, changes it: snapshots,
+    package registrations and package verification bind it (fora.submission)."""
+    if not (isinstance(data, dict) and data.get("active", True) and data.get("sha256")):
+        return None
+    return _digest({k: v for k, v in data.items() if k != "digest"})
+
+
 def fallback(settings, key: dict) -> dict | None:
     """The key's active FALLBACK designation ({"sha256", "tier", "why", "unresolved", "rank", "time", "actor",
-    "serial"}), or None."""
+    "serial", ...} as stored, plus "digest": designation_digest of it), or None."""
     data = _read_json(home(settings, key) / FALLBACK, None)
-    return data if isinstance(data, dict) and data.get("active", True) and data.get("sha256") else None
+    if not (isinstance(data, dict) and data.get("active", True) and data.get("sha256")):
+        return None
+    return data | {"digest": designation_digest(data)}
 
 
 def set_fallback(settings, key: dict, sha: str, *, tier: str, why: str, unresolved: list | None = None,
@@ -410,9 +423,12 @@ def set_fallback(settings, key: dict, sha: str, *, tier: str, why: str, unresolv
             _write_json(folder / "key.json", key | {"key_id": key_id(key)})
         _write_json(folder / FALLBACK, data)
         _history(folder, "fallback", sha=sha, tier=tier, why=why, unresolved=len(data["unresolved"]), actor=actor,
-                 replaces=data["replaces"])
+                 replaces=data["replaces"], serial=data["serial"], digest=designation_digest(data))
     attach(settings, key, sha, "fallback", {k: data[k] for k in ("tier", "why", "unresolved", "rank", "actor")})
-    return data
+    # task 6: a package carrying this problem was built on the earlier designation (even of the same hash): stale
+    invalidate_problem_packages(settings, key["problem"], f"fallback designation changed: {sha[:12]} ({tier}, serial "
+                                f"{data['serial']}): {str(why)[:200]}")
+    return data | {"digest": designation_digest(data)}
 
 
 def _supersede_fallback(folder: Path, why: str) -> None:
@@ -1779,16 +1795,17 @@ def snapshot(settings, problems: dict[str, dict]) -> dict:
         required = package_regression_digest(settings, key)
         rows[slug] = {"key": key, "key_id": v["key_id"], "generation": v["generation"], "incumbent": v["incumbent"],
                       "token": v["token"], "suspended": sorted(v["suspended"]), "fallback": v["fallback"],
+                      "fallback_digest": v["fallback_digest"], "fallback_serial": v["fallback_serial"],
                       "regression": v["regression"], "regression_digest": required["digest"],
                       "regression_state": required["state"], "regression_evidence": required["evidence"]}
     return {"registry": str(location(settings)), "time": _now(), "problems": rows,
-            "digest": _digest({s: [r["key_id"], r["generation"], r["incumbent"], r["fallback"], r["regression_digest"]]
-                               for s, r in rows.items()})}
+            "digest": _digest({s: [r["key_id"], r["generation"], r["incumbent"], r["fallback"], r["regression_digest"],
+                                   r["fallback_digest"]] for s, r in rows.items()})}
 
 
 def stale(settings, snap: dict) -> list[str]:
-    """Problems whose eligibility or required regression evidence changed since `snap` was taken (empty: the
-    snapshot is current)."""
+    """Problems whose eligibility, fallback designation (task 6: its whole content, by designation_digest, even with
+    the same hash) or required regression evidence changed since `snap` was taken (empty: the snapshot is current)."""
     out = []
     for slug, row in (snap.get("problems") or {}).items():
         v = view(settings, row["key"])
@@ -1797,6 +1814,10 @@ def stale(settings, snap: dict) -> list[str]:
             out.append(f"{slug}: generation {row['generation']} -> {v['generation']}, incumbent "
                        f"{(row['incumbent'] or '-')[:12]} -> {(v['incumbent'] or '-')[:12]}, fallback "
                        f"{(row.get('fallback') or '-')[:12]} -> {(v['fallback'] or '-')[:12]}")
+        elif "fallback_digest" in row and v["fallback_digest"] != row["fallback_digest"]:
+            out.append(f"{slug}: the fallback designation of {(v['fallback'] or '-')[:12]} changed (serial "
+                       f"{row.get('fallback_serial')} -> {v['fallback_serial']}: its tier, evidence, unresolved cases "
+                       "or warnings)")
         elif row.get("regression_digest") is not None:
             now = package_regression_digest(settings, row["key"])
             if now["digest"] != row["regression_digest"]:
@@ -1810,15 +1831,17 @@ PACKAGE_PENDING, PACKAGE_READY = "pending", "ready"
 
 
 def register_package(settings, manifest: Path, entries: dict[str, str], digest: str, *,
-                     status: str = PACKAGE_READY) -> str:
+                     status: str = PACKAGE_READY, designations: dict[str, str] | None = None) -> str:
     """Register a staged package (issue 24: the builder registers it PENDING before its last freshness check, so an
-    invalidation that lands meanwhile marks it; package_ready then completes it). Returns the package id."""
+    invalidation that lands meanwhile marks it; package_ready then completes it). `designations`: problem ->
+    designation_digest of each designated fallback entry it carries (task 6; verification compares them). Returns the
+    package id."""
     pid = f"pkg-{int(time.time() * 1000)}-{os.getpid()}-{os.urandom(4).hex()}"
     with _flock(location(settings) / ".packages.lock"):
         path = location(settings) / PACKAGES
         rows = _read_json(path, [])
         rows.append({"id": pid, "manifest": str(manifest), "entries": entries, "snapshot": digest, "time": _now(),
-                     "valid": True, "status": status})
+                     "valid": True, "status": status, "designations": dict(designations or {})})
         _write_json(path, rows)
     return pid
 

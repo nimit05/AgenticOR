@@ -47,8 +47,9 @@ verify
   manifest's hashes; exactly one row and one algorithms/<slug>/solve.py per requested problem, matching the snapshot
   and the registered entries in both directions; fallback_entries exactly the flagged non-incumbent rows; the
   registration completed and valid with this manifest; each problem's key, generation, incumbent, fallback
-  designation and required regression digest unchanged since the snapshot, on evidence that is still verified or
-  empty. A stale package is invalidated: rebuild.
+  designation (task 6: its digest over the whole designation, so the same hash redesignated with another warning is
+  stale) and required regression digest unchanged since the snapshot, on evidence that is still verified or empty. A
+  stale package is invalidated: rebuild.
   Malformed data fails with its reason, never an exception.
 """
 
@@ -314,11 +315,17 @@ def choose(settings, slug: str, key: dict, snap_row: dict) -> tuple[dict, list[s
         return check_entry(settings, slug, key, incumbent)
     designated = registry.fallback(settings, key)
     if designated and designated["sha256"] == (snap_row or {}).get("fallback", designated["sha256"]):
+        if (snap_row or {}).get("fallback_digest", designated["digest"]) != designated["digest"]:
+            return {}, [f"{slug}: the fallback designation of {designated['sha256'][:12]} changed since the snapshot "
+                        "(the same hash, another content): take a fresh snapshot"]
         row, refusals = _row(settings, slug, key, designated["sha256"])
         if refusals:
             return row, refusals
+        # task 6: the designation is bound by its digest over its WHOLE content (tier, evidence, unresolved cases,
+        # warnings and any field it gains), kept in the row as it was designated
         row |= {"status": designated["tier"], "unresolved": list(designated.get("unresolved") or []),
-                "fallback": {k: designated.get(k) for k in ("tier", "why", "time", "actor", "serial", "rank")},
+                "fallback": {k: designated.get(k) for k in ("tier", "why", "time", "actor", "serial", "rank", "digest")},
+                "designation": {k: v for k, v in designated.items() if k != "digest"},
                 "quality_regression": quality_regression(designated.get("why"))}
         row["flags"] = [f"{designated['tier'].upper()}: no eligible incumbent; the registry's designated "
                         f"{designated['tier']} ({designated.get('why')})"] + row["flags"]
@@ -384,6 +391,9 @@ def build(settings, slugs: list[str], out: Path, *, data_dir: Path, snapshot: di
         elif row.get("regression_state") is None:  # its digest is of the form before the issue-07 seal binding
             reasons.append(f"{slug}: the snapshot predates the binding of packages to the regression seal (no "
                            "regression state): take a fresh snapshot")
+        elif "fallback_digest" not in row and (row.get("fallback") or registry.view(settings, keys[slug])["fallback"]):
+            reasons.append(f"{slug}: the snapshot predates the binding of fallback designations (no designation "
+                           "digest): take a fresh snapshot")
         else:
             held = evidence_held(registry.package_regression_digest(settings, keys[slug]))
             if held:
@@ -431,8 +441,9 @@ def build(settings, slugs: list[str], out: Path, *, data_dir: Path, snapshot: di
                     "data": str(Path(data_dir).resolve()),  # where verify recomputes each problem's key (issue 24)
                     "snapshot": {"digest": snap.get("digest"), "time": snap.get("time"),
                                  "problems": {s: {k: snap["problems"][s].get(k) for k in (
-                                     "key", "key_id", "generation", "incumbent", "fallback", "regression",
-                                     "regression_digest", "regression_state", "regression_evidence")} for s in slugs}},
+                                     "key", "key_id", "generation", "incumbent", "fallback", "fallback_digest",
+                                     "fallback_serial", "regression", "regression_digest", "regression_state",
+                                     "regression_evidence")} for s in slugs}},
                     "problems": [{k: v for k, v in r.items() if k != "key"} | {"key_of_entry": registry.key_id(r["key"])}
                                  for r in rows],
                     "fallback_entries": flagged,
@@ -455,7 +466,9 @@ def build(settings, slugs: list[str], out: Path, *, data_dir: Path, snapshot: di
         return registry.stale(settings, {"problems": {s: snap["problems"][s] for s in slugs}})
 
     package = registry.register_package(settings, path, {r["problem"]: r["sha256"] for r in rows}, snap.get("digest"),
-                                        status=registry.PACKAGE_PENDING)
+                                        status=registry.PACKAGE_PENDING, designations={
+                                            r["problem"]: r["fallback"]["digest"] for r in rows
+                                            if (r.get("fallback") or {}).get("digest")})
     manifest["package_id"] = package
     placed = False
     try:
@@ -686,10 +699,25 @@ def _verify(settings, out: Path, path: Path, raw: bytes, data_dir: Path | None) 
         # a fallback entry stays right while nothing became eligible and the designation did not move
         current = _key_of_row(settings, {"problem": slug, "key_id": (snap or {}).get("key_id") or row.get("key_id")})
         now = registry.view(settings, {"problem": slug, **current}) if current else view
+        designated = (row.get("fallback") or {}).get("serial") is not None
         if now["incumbent"]:
             stale.append(f"{slug}: stale: an eligible incumbent exists now ({now['incumbent'][:12]}); rebuild")
-        elif (row.get("fallback") or {}).get("serial") is not None and now["fallback"] != sha:
+        elif designated and now["fallback"] != sha:
             stale.append(f"{slug}: stale: the fallback designation is now {(now['fallback'] or '-')[:12]}")
+        elif designated:  # task 6: the designation's whole content, rechecked even when the hash is the same
+            digest = row["fallback"].get("digest")
+            if digest is None:
+                stale.append(f"{slug}: the manifest predates the binding of fallback designations (no designation "
+                             "digest): rebuild from a fresh snapshot")
+            elif now["fallback_digest"] != digest:
+                stale.append(f"{slug}: stale: the fallback designation of {sha[:12]} changed since the package was "
+                             "built (the same hash; its tier, evidence, unresolved cases or warnings): rebuild")
+            if digest is not None and isinstance(row.get("designation"), dict) \
+                    and registry.designation_digest(row["designation"]) != digest:
+                problems.append(f"{slug}: the manifest's designation of {sha[:12]} does not match its digest")
+            if digest is not None and registered is not None and "designations" in registered \
+                    and (registered.get("designations") or {}).get(slug) != digest:
+                problems.append(f"{slug}: the designation digest is not the one registered with the package")
     # --- freshness (issue 24): each requested problem's key, generation, incumbent, designation, required evidence
     data = Path(data_dir or manifest.get("data") or settings.data_dir)
     for slug in sorted(requested):
@@ -716,6 +744,12 @@ def _verify(settings, out: Path, path: Path, raw: bytes, data_dir: Path | None) 
         if view["fallback"] != snap.get("fallback"):
             stale.append(f"{slug}: stale: the fallback designation moved from {str(snap.get('fallback') or '-')[:12]} "
                          f"to {(view['fallback'] or '-')[:12]}")
+        elif "fallback_digest" in snap and view["fallback_digest"] != snap["fallback_digest"]:
+            stale.append(f"{slug}: stale: the fallback designation of {(view['fallback'] or '-')[:12]} changed since "
+                         "the snapshot (the same hash; its tier, evidence, unresolved cases or warnings)")
+        elif "fallback_digest" not in snap and snap.get("fallback"):
+            stale.append(f"{slug}: the snapshot predates the binding of fallback designations: rebuild from a fresh "
+                         "snapshot")
         if snap.get("regression_digest") is None:
             stale.append(f"{slug}: the snapshot records no required regression digest (built before issue 24)")
         elif snap.get("regression_state") is None:

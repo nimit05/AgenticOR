@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from fora import coordinator, registry, release, submission
+from fora import coordinator, registry, release, selection, submission
 from fora.types import OK, Candidate, Case
 from tests.support import FIXTURES
 from tests.test_coord_flow import Harness, tagged
@@ -369,6 +369,137 @@ class RegressionEvidenceStateTests(unittest.TestCase):
         result = submission.verify(self.settings, self.root / "pkg")
         self.assertFalse(result["ok"])
         self.assertTrue(any("predates" in p for p in result["problems"]), result)
+
+
+class DesignationBindingTests(unittest.TestCase):
+    """Task 6 (bullet 4): a fallback designation is bound by a digest over its whole content (tier, evidence,
+    unresolved cases, quality warnings) to the snapshot, the package registration and verification. Redesignating the
+    SAME hash with a different warning makes every staged copy stale (invalidated, and rejected even when the
+    invalidation is lost), refuses a build from an earlier snapshot or during registration; a rebuild passes."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="fora-pkg-designation-"))
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        self.settings = settings_at(self.root)
+        self.data = problem_data(self.root, ["toyknap", "toyknap2"])
+        self.problems = {s: registry._problem(self.data, s) for s in ("toyknap", "toyknap2")}
+        self.keys = {s: registry.key_of(p, self.settings) for s, p in self.problems.items()}
+        complete(self.settings, self.problems["toyknap"], "# toyknap\nprint(1)\n", self.root)
+        key = self.keys["toyknap2"]
+        self.fallback = registry.save_record(self.settings, key, b"# toyknap2 construction\n",
+                                             info={"origin": "A2 (construction)"},
+                                             evidence={"release.json": {"public": {"tiny_instance": 9.0}}})["sha256"]
+        self.designate("the best available solver", ["no Docker replay of its public cases"])
+
+    def designate(self, why: str, unresolved: list[str]) -> dict:
+        return registry.set_fallback(self.settings, self.keys["toyknap2"], self.fallback, tier="fallback", why=why,
+                                     unresolved=unresolved, rank={"public_native": True, "blocking_count": 0})
+
+    def warn(self) -> dict:
+        """The same hash designated again with a quality warning (paired finalize 5b) and another unresolved case."""
+        return self.designate(f"the best available solver; QUALITY REGRESSION ({selection.QUALITY_REGRESSION}): worse "
+                              "on ordinary validation than the suspended incumbent",
+                              ["no Docker replay of its public cases", "1 required case unmeasured"])
+
+    def build(self, name="pkg", **kw) -> dict:
+        return submission.build(self.settings, ["toyknap", "toyknap2"], self.root / name, data_dir=self.data,
+                                log=lambda m: None, **kw)
+
+    def copy(self, name: str) -> Path:
+        target = self.root / name
+        shutil.copytree(self.root / "pkg", target)
+        shutil.copyfile(submission.manifest_path(self.root / "pkg"), submission.manifest_path(target))
+        return target
+
+    def test_the_designation_digest_is_bound_to_snapshot_registration_and_row(self):
+        manifest = self.build()
+        row = {r["problem"]: r for r in manifest["problems"]}["toyknap2"]
+        designated = registry.fallback(self.settings, self.keys["toyknap2"])
+        self.assertEqual(row["fallback"]["digest"], designated["digest"])
+        self.assertEqual(row["fallback"]["digest"], registry.designation_digest(row["designation"]))
+        self.assertEqual(row["designation"]["unresolved"], ["no Docker replay of its public cases"])
+        self.assertEqual(manifest["snapshot"]["problems"]["toyknap2"]["fallback_digest"], designated["digest"])
+        registered = next(r for r in registry.packages(self.settings) if r["id"] == manifest["package_id"])
+        self.assertEqual(registered["designations"], {"toyknap2": designated["digest"]})
+        self.assertEqual(submission.verify(self.settings, self.root / "pkg"), {"ok": True, "problems": []})
+
+    def test_redesignating_the_same_hash_with_another_warning_makes_every_copy_stale(self):
+        self.build()
+        copy = self.copy("pkg-copy")
+        self.assertTrue(submission.verify(self.settings, copy)["ok"])
+        self.warn()
+        self.assertEqual(registry.view(self.settings, self.keys["toyknap2"])["fallback"], self.fallback)  # same hash
+        self.assertFalse(any(r.get("valid") for r in registry.packages(self.settings)))  # invalidated at once
+        for package in (self.root / "pkg", copy):
+            result = submission.verify(self.settings, package)
+            self.assertFalse(result["ok"], package)
+            self.assertTrue(any("toyknap2: stale: the fallback designation" in p for p in result["problems"]), result)
+        manifest = self.build("pkg-rebuilt")  # rebuilt from a fresh snapshot: the new warning is in the row
+        row = {r["problem"]: r for r in manifest["problems"]}["toyknap2"]
+        self.assertEqual(row["sha256"], self.fallback)
+        self.assertTrue(row["quality_regression"])
+        self.assertIn("1 required case unmeasured", row["unresolved"])
+        self.assertEqual(manifest["quality_regressions"], ["toyknap2"])
+        self.assertEqual(submission.verify(self.settings, self.root / "pkg-rebuilt"), {"ok": True, "problems": []})
+
+    def test_a_lost_invalidation_still_fails_verification(self):
+        self.build()
+        with mock.patch.object(registry, "invalidate_problem_packages", return_value=[]):
+            self.warn()
+        result = submission.verify(self.settings, self.root / "pkg")
+        self.assertFalse(result["ok"])
+        self.assertTrue(any("changed since the package was built" in p for p in result["problems"]), result)
+        self.assertTrue(any("changed since the snapshot" in p for p in result["problems"]), result)
+
+    def test_a_snapshot_taken_before_a_redesignation_is_refused(self):
+        snap = submission.take_snapshot(self.settings, ["toyknap", "toyknap2"], self.data)
+        self.warn()
+        with self.assertRaises(submission.Refused) as raised:
+            self.build(snapshot=snap)
+        self.assertIn("toyknap2: the fallback designation", str(raised.exception))
+        self.assertFalse((self.root / "pkg").exists())
+
+    def test_a_redesignation_while_the_package_is_registered_refuses_the_build(self):
+        register = registry.register_package
+        for lost in (False, True):
+            with self.subTest(invalidation_lost=lost):
+                def early(*args, **kw):
+                    out = register(*args, **kw)
+                    if lost:
+                        with mock.patch.object(registry, "invalidate_problem_packages", return_value=[]):
+                            self.warn()
+                    else:
+                        self.warn()
+                    return out
+
+                with mock.patch.object(registry, "register_package", side_effect=early):
+                    with self.assertRaises(submission.Refused):
+                        self.build("pkg-lost" if lost else "pkg")
+                self.assertFalse(any(r.get("valid") for r in registry.packages(self.settings)))
+        self.assertFalse((self.root / "pkg").exists())
+
+    def test_a_snapshot_or_manifest_from_before_the_binding_is_refused(self):
+        snap = submission.take_snapshot(self.settings, ["toyknap", "toyknap2"], self.data)
+        for row in snap["problems"].values():
+            row.pop("fallback_digest")
+        with self.assertRaises(submission.Refused) as raised:
+            self.build(snapshot=snap)
+        self.assertIn("toyknap2: the snapshot predates the binding of fallback designations", str(raised.exception))
+        self.assertNotIn("toyknap:", str(raised.exception))  # an incumbent-only problem is unaffected
+        self.build()
+        path = submission.manifest_path(self.root / "pkg")
+        manifest = json.loads(path.read_text())
+        row = next(r for r in manifest["problems"] if r["problem"] == "toyknap2")
+        row["fallback"].pop("digest")
+        manifest["snapshot"]["problems"]["toyknap2"].pop("fallback_digest")
+        text = json.dumps(manifest, indent=2)
+        path.write_text(text)
+        rows = registry.packages(self.settings)
+        next(r for r in rows if r["id"] == manifest["package_id"])["manifest_sha256"] = registry.sha256(text)
+        (registry.location(self.settings) / registry.PACKAGES).write_text(json.dumps(rows))
+        result = submission.verify(self.settings, self.root / "pkg")
+        self.assertFalse(result["ok"])
+        self.assertTrue(any("predates the binding of fallback designations" in p for p in result["problems"]), result)
 
 
 # ------------------------------------------------------------------------------------------------- issue 17

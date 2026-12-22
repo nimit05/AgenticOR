@@ -324,7 +324,9 @@ suspended incumbent that scores better on ordinary validation, `fora.paired` fin
 gets `quality_regression`, the manifest `quality_regressions` lists it and the build prints a `!!!` line.
 `fora.submission.verify` (issues 22 and 24) passes only a package with exactly one row and one staged solver per
 requested problem, matching its registered entries and its snapshot, whose registry state (key, generation,
-incumbent, fallback designation, required regression digest) has not moved since and whose required regression
+incumbent, fallback designation (task 6: by `registry.designation_digest`, a digest over the designation's WHOLE content:
+tier, evidence, unresolved cases, warnings and any field it gains; the same hash redesignated with another warning is
+stale), required regression digest) has not moved since and whose required regression
 evidence is still verified or empty (a removed, truncated or corrupt index, or a lost seal, fails it); malformed data
 fails, never raises.
 
@@ -357,7 +359,8 @@ failure keeps the eligible incumbent.
 | `authorship(settings, key, sha)` | `{"models", "families", "sources", "status"}` recorded at import; `status` `unknown` means a release review must hold |
 | `publish(..., publication=)`, `publication(settings, key, sha)`, `publications(settings, key, sha)` | issue 17: every publication appends its own record `<record>/publications/<id>/` (`publication`: `{"info", "evidence", "reviews", "parent", "defects"}` of THIS publication; `release.publish` passes them); `publication()` is the one that authorized the bytes (named by their eligibility entry, else their latest `publish` event; `restored_by` after a rollback), never a later attempt (`status` `recorded`, written when known bytes are recorded again); the original record never changes |
 | `package_regression_digest(settings, key)` | issue 24: `{"count", "digest", "state", "evidence", "seal", "problems", "cases"}` of the required regression evidence a package relies on (canonical input, input and feasible-solution bytes, checker version per case); the digest is the issue-07 seal's formula over the index rows (with every row sealed it equals `regression-seal.json`'s digest); `state` is `held` (no count, no cases) unless the evidence is `verified` or genuinely `empty`, and a held key refuses a build and fails `submission.verify`; snapshots carry the digest and `regression_state`/`regression_evidence` (a snapshot without them predates the seal binding: refused), `stale()` and `submission.verify` compare it |
-| `register_package(..., status="pending")`, `package_ready(settings, id, check=, manifest_sha256=)`, `invalidate_package` | issue 24: a package is registered pending before the builder's last freshness check and completed under the packages lock only when `check()` is empty and no invalidation marked it |
+| `register_package(..., status="pending", designations=)`, `package_ready(settings, id, check=, manifest_sha256=)`, `invalidate_package` | issue 24: a package is registered pending before the builder's last freshness check and completed under the packages lock only when `check()` is empty and no invalidation marked it; `designations` (task 6): problem -> designation digest of each designated fallback entry, compared by `submission.verify` |
+| `designation_digest(data)`, `fallback()["digest"]`, `view()["fallback_digest"]`, `view()["fallback_serial"]` | task 6: the canonical digest of the active designation's whole stored content (None without one). Snapshots carry `fallback_digest`/`fallback_serial` (in the snapshot digest; `stale()` compares it, so a snapshot without it is refused by the builder for a designated problem); a manifest row of a designated fallback carries `fallback.digest` and the whole `designation`; `set_fallback` invalidates every staged package of the problem |
 | regression `Case.expected` | `feasible`, `witness` (the feasible solution's path), `witness_objective`, `checker` (the version that judged it); `Case.time_limit` the limit |
 
 ## Data separation (design section 7; amendment P0·3, dataset hygiene)
