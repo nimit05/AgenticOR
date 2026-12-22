@@ -127,9 +127,10 @@ AUDIT_DEFAULT = "hold"  # [paired] audit: a confirmed defect in A5's tests holds
 # Feasibility-repair line (P1-a): feasibility turns it on; it starts when the problem has no eligible incumbent and one
 # known-feasible blocking regression case was failed by at least defeated_by DISTINCT solver hashes (the registry's
 # failed_by records, the fallback designation's unresolved failures, the failure history); attempts: A2 feasibility
-# repairs per line; lines: lines per run (each from a seed no earlier line used).
+# repairs per line; lines: lines per run (each from a seed no earlier line used); seed_records: registry parents
+# measured as seeds (plan task 2); retries: re-measurements of a line case without a measurement (plan task 4).
 REPAIR = {"history_runs": 6, "reuse_evidence": True, "reuse_reviews": True, "feasibility": True, "defeated_by": 2,
-          "attempts": 4, "lines": 2}
+          "attempts": 4, "lines": 2, "seed_records": 4, "retries": 2}
 HARDER = [{"size": 0.75, "density": 0.8, "tightness": 0.95, "hardness": 0.9, "features": "all"},
           {"size": 0.9, "density": 0.6, "tightness": 0.85, "hardness": 0.8, "features": "all"}]
 
