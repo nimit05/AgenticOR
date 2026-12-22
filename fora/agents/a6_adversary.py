@@ -48,7 +48,8 @@ from fora.types import (CRASH, INFEASIBLE, INVALID_JSON, MEMORY, NO_OUTPUT, OK, 
 
 ROLE = "a6"
 KINDS = ("constraint_family", "optional_field", "structural_variation", "value_range", "edge_case")
-SEEDS = {"train": 10_000_000, "holdout": 20_000_000, "probe": 30_000_000, "twin": 40_000_000, "scale": 60_000_000}
+# seed blocks, disjoint from A5's (fora/agents/a5_checker.py SEED_BLOCKS: 50M-120M)
+SEEDS = {"train": 10_000_000, "holdout": 20_000_000, "probe": 30_000_000, "twin": 40_000_000, "scale": 130_000_000}
 # The scale ladder (P1-b): size levels of the medium and large tiers (SIZE_MAX ** level x the largest public instance;
 # level 1 = the largest realistic instance the generator declares from the statement), and the other axes of every
 # scale case (feature-rich, tight, moderately hard: representative, not adversarial).
