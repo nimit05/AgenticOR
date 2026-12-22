@@ -39,7 +39,9 @@ build
   5. Each row names the publication that authorized its bytes and its evidence (issue 17: "publication", "gates",
      "provenance" release fields) beside their original generation ("generation", the "provenance" generating
      fields), and the evidence covering the problem's current required regression cases ("coverage"; missing coverage
-     is flagged).
+     is flagged). Task 6: "authorization" is the latest successful applicable authorization of the bytes
+     (registry.authorization: an incumbent's publication or rechecked rollback, a fallback's designation) with the
+     packaging revision; verify fails a row whose authorization is no longer the latest.
   A refusal stops the whole build (exit 1); nothing is left at DIR.
 
 verify
@@ -116,6 +118,27 @@ def quality_regression(note) -> str | None:
     return text[max(0, start):][:600]
 
 
+def authorization_of(settings, key: dict, sha: str, status: str, designated: dict | None = None) -> dict | None:
+    """Task 6: the manifest's summary of the LATEST SUCCESSFUL APPLICABLE authorization of a row's bytes
+    (registry.authorization): an incumbent's latest publication or rechecked rollback, a designated fallback's
+    designation of the current serial. None for a fallback the builder chose (nothing authorized it)."""
+    if status == "incumbent":
+        found = registry.authorization(settings, key, sha, kinds=registry.APPLICABLE["incumbent"])
+    elif designated:
+        found = registry.authorization(settings, key, sha, kinds=registry.APPLICABLE["fallback"],
+                                       serial=designated.get("serial")) or {
+            "id": None, "kind": "designation", "legacy": True, "sha256": sha,
+            "designation": {"serial": designated.get("serial"), "digest": designated.get("digest")}}
+    else:
+        return None
+    if not found:
+        return None
+    return {k: found.get(k) for k in ("id", "kind", "time", "generation", "token_before", "publication", "actor",
+                                      "generating", "authors", "parent", "candidate", "comparison", "protocol",
+                                      "native", "docker", "c5a", "review_status", "recheck", "designation", "legacy")
+            if k in found}
+
+
 def check_entry(settings, slug: str, key: dict, sha: str | None) -> tuple[dict, list[str]]:
     """(manifest row, reasons for refusal) of one problem's incumbent: refusals are missing or tampered bytes only;
     incomplete evidence is listed in the row's "flags"."""
@@ -129,6 +152,10 @@ def check_entry(settings, slug: str, key: dict, sha: str | None) -> tuple[dict, 
         return row, [f"{slug}: {sha[:12]} is not the eligible incumbent (now {(view['incumbent'] or '-')[:12]})"]
     row["status"] = "incumbent"
     row["quality_regression"] = quality_regression((row.get("publication") or {}).get("why"))
+    row["authorization"] = authorization_of(settings, key, sha, "incumbent")
+    if row["authorization"] is None:
+        row["flags"].append(f"incomplete: no recorded authorization of {sha[:12]} (published before authorizations "
+                            "and publication records were kept)")
     return row, []
 
 
@@ -326,7 +353,8 @@ def choose(settings, slug: str, key: dict, snap_row: dict) -> tuple[dict, list[s
         row |= {"status": designated["tier"], "unresolved": list(designated.get("unresolved") or []),
                 "fallback": {k: designated.get(k) for k in ("tier", "why", "time", "actor", "serial", "rank", "digest")},
                 "designation": {k: v for k, v in designated.items() if k != "digest"},
-                "quality_regression": quality_regression(designated.get("why"))}
+                "quality_regression": quality_regression(designated.get("why")),
+                "authorization": authorization_of(settings, key, designated["sha256"], designated["tier"], designated)}
         row["flags"] = [f"{designated['tier'].upper()}: no eligible incumbent; the registry's designated "
                         f"{designated['tier']} ({designated.get('why')})"] + row["flags"]
         return row, []
@@ -418,6 +446,10 @@ def build(settings, slugs: list[str], out: Path, *, data_dir: Path, snapshot: di
                                          if p.is_file()), None)
     if toml is None or not toml.is_file():
         raise Refused("no frontieror.toml to stage (pass --toml)")
+    packaging = packaging_revision(settings)
+    for row in rows:  # task 6: each authorization names the packaging revision that carried it
+        if isinstance(row.get("authorization"), dict):
+            row["authorization"]["packaging"] = packaging
     stage = out.with_name(f".{out.name}.staging-{os.getpid()}")
     shutil.rmtree(stage, ignore_errors=True)
     try:
@@ -437,7 +469,7 @@ def build(settings, slugs: list[str], out: Path, *, data_dir: Path, snapshot: di
         flagged = [r["problem"] for r in rows if r.get("status") != "incumbent"]
         manifest = {"package": str(out), "built": registry._now(), "registry": snap.get("registry"),
                     # the code that PACKAGED, kept apart from each solver's generating commit (row "provenance")
-                    "packaging": packaging_revision(settings),
+                    "packaging": packaging,
                     "data": str(Path(data_dir).resolve()),  # where verify recomputes each problem's key (issue 24)
                     "snapshot": {"digest": snap.get("digest"), "time": snap.get("time"),
                                  "problems": {s: {k: snap["problems"][s].get(k) for k in (
@@ -685,6 +717,14 @@ def _verify(settings, out: Path, path: Path, raw: bytes, data_dir: Path | None) 
             differ = sorted(k for k in set(lineage) | set(row.get("provenance") or {})
                             if (row.get("provenance") or {}).get(k) != json.loads(json.dumps(lineage.get(k), default=str)))
             problems.append(f"{slug}: the manifest's lineage of {sha[:12]} differs from its registry record ({differ})")
+        auth = row.get("authorization")
+        if isinstance(auth, dict) and auth.get("id") and not auth.get("legacy"):  # task 6 (older rows carry none)
+            kinds = registry.APPLICABLE["incumbent" if status == "incumbent" else "fallback"]
+            serial = (auth.get("designation") or {}).get("serial") if status != "incumbent" else None
+            latest = registry.authorization(settings, key, sha, kinds=kinds, serial=serial)
+            if latest is None or latest.get("id") != auth["id"]:
+                stale.append(f"{slug}: stale: the latest authorization of {sha[:12]} is now "
+                             f"{(latest or {}).get('id') or 'none'}, not the package's {auth['id']}: rebuild")
         failed = sorted(str(f.get("name")) for f in registry.failures(settings, key, sha))
         if failed != list(row.get("recorded_failures") or []):
             stale.append(f"{slug}: stale: the recorded failures of {sha[:12]} changed "

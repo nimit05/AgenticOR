@@ -421,6 +421,10 @@ class DesignationBindingTests(unittest.TestCase):
         self.assertEqual(manifest["snapshot"]["problems"]["toyknap2"]["fallback_digest"], designated["digest"])
         registered = next(r for r in registry.packages(self.settings) if r["id"] == manifest["package_id"])
         self.assertEqual(registered["designations"], {"toyknap2": designated["digest"]})
+        auth = row["authorization"]  # bullet 5: the designation's own authorization, of the current serial
+        self.assertEqual((auth["kind"], auth["designation"]["serial"], auth["designation"]["digest"]),
+                         ("designation", designated["serial"], designated["digest"]))
+        self.assertEqual(auth["packaging"], manifest["packaging"])
         self.assertEqual(submission.verify(self.settings, self.root / "pkg"), {"ok": True, "problems": []})
 
     def test_redesignating_the_same_hash_with_another_warning_makes_every_copy_stale(self):
@@ -440,6 +444,10 @@ class DesignationBindingTests(unittest.TestCase):
         self.assertTrue(row["quality_regression"])
         self.assertIn("1 required case unmeasured", row["unresolved"])
         self.assertEqual(manifest["quality_regressions"], ["toyknap2"])
+        designations = [a for a in registry.authorizations(self.settings, self.keys["toyknap2"], self.fallback)
+                        if a["kind"] == "designation"]
+        self.assertEqual(len(designations), 2)  # one authorization per designation, the earlier one kept
+        self.assertEqual(row["authorization"]["id"], designations[-1]["id"])
         self.assertEqual(submission.verify(self.settings, self.root / "pkg-rebuilt"), {"ok": True, "problems": []})
 
     def test_a_lost_invalidation_still_fails_verification(self):
@@ -585,6 +593,66 @@ class PublicationRecordTests(unittest.TestCase):
         self.assertEqual((row["generation"]["run"], row["generation"]["source"], row["generation"]["authorship"]),
                          ("old/run", "submission 2 archive", authorship))
         self.assertEqual(row["provenance"]["generating_run"], "old/run")
+        self.assertEqual(submission.verify(self.settings, out), {"ok": True, "problems": []})
+
+    def test_every_successful_publication_reapproval_and_recheck_appends_its_own_authorization(self):
+        """Task 6 (bullet 5): the generation record stays immutable; a publication, a same-byte reapproval and a
+        rechecked rollback each append a distinct authorization (generating phase and revision, authors, parent,
+        comparison, protocol, native and Docker evidence, C5A); a later failed attempt appends nothing; the manifest
+        points to the latest successful applicable one, with its packaging revision."""
+        old = "# archived solver\nprint(1)\n"
+        authorship = registry._authorship(["claude-opus-4"], ["submission 2: its author call records"])
+        sha = registry.import_candidate(self.settings, self.key, old.encode(), provenance={
+            "source": "submission 2 archive", "label": "submission 2", "run": "old/run", "candidate": "c-old",
+            "authorship": authorship})["sha256"]
+        original = registry.record(self.settings, self.key, sha)
+        registry.qualify(self.settings, self.key, sha, why="rechecked",
+                         recheck={"ok": True, "sha256": sha, "regression": 0, "regression_cases": []})
+        self.publish(old, sha, "protocol-1", "toyknap/r-p1")
+        newer = complete(self.settings, self.problem, "# newer\nprint(2)\n", self.root)
+        self.publish(old, sha, "protocol-2", "toyknap/r-p2")  # a same-byte reapproval under a new protocol
+        with self.assertRaises(release.Conflict):  # a later failed attempt (a stale comparison)
+            self.publish(old, sha, "protocol-3", "toyknap/r-p3", token="0:-", review="REVISE", docker="fail")
+        found = registry.authorizations(self.settings, self.key, sha)
+        self.assertEqual([(a["kind"], a.get("protocol")) for a in found],
+                         [("qualification", None), ("publication", "protocol-1"), ("publication", "protocol-2")])
+        self.assertEqual(len({a["id"] for a in found}), 3)
+        latest = registry.authorization(self.settings, self.key, sha)
+        self.assertEqual((latest["kind"], latest["protocol"], latest["c5a"], latest["docker"], latest["candidate"]),
+                         ("publication", "protocol-2", "PASS", "pass", "c-old"))
+        self.assertEqual(latest["publication"], registry.publication(self.settings, self.key, sha)["id"])
+        self.assertEqual((latest["authors"]["models"], latest["generating"]["run"]), (["claude-opus-4"], "old/run"))
+        self.assertTrue(latest["evidence"]["release.json"] and latest["evidence"]["docker.json"])
+        # a rechecked rollback is an authorization of its own, relying on the latest publication's evidence
+        registry.publish(self.settings, self.key, newer, expected=registry.view(self.settings, self.key)["token"],
+                         why="the newer version again")
+        check = {"ok": True, "sha256": sha, "regression": 0, "regression_cases": [], "inputs": []}
+        registry.rollback(self.settings, self.key, sha, expected=registry.view(self.settings, self.key)["token"],
+                          recheck=check, why="back to the archived solver")
+        rolled = registry.authorization(self.settings, self.key, sha)
+        self.assertEqual((rolled["kind"], rolled["publication"], rolled["protocol"], rolled["recheck"]["ok"]),
+                         ("rollback", latest["publication"], "protocol-2", True))
+        # later failed attempts append nothing: a stale token, a count-only recheck
+        token = registry.view(self.settings, self.key)["token"]
+        registry.publish(self.settings, self.key, newer, expected=token, why="newer once more")
+        for attempt in (lambda: registry.rollback(self.settings, self.key, sha, expected=token, recheck=check, why="x"),
+                        lambda: registry.rollback(self.settings, self.key, sha, why="x", recheck={
+                            "ok": True, "sha256": sha, "regression": 0},
+                            expected=registry.view(self.settings, self.key)["token"])):
+            with self.assertRaises((registry.Conflict, registry.Refused)):
+                attempt()
+        self.assertEqual(registry.authorization(self.settings, self.key, sha)["id"], rolled["id"])
+        registry.rollback(self.settings, self.key, sha, expected=registry.view(self.settings, self.key)["token"],
+                          recheck=check, why="back again")
+        again = registry.authorization(self.settings, self.key, sha)
+        self.assertNotEqual(again["id"], rolled["id"])
+        self.assertEqual(registry.record(self.settings, self.key, sha), original)  # the generation record never changed
+        out = self.root / "pkg"
+        manifest = submission.build(self.settings, ["toyknap"], out, data_dir=FIXTURES, log=lambda m: None)
+        row = manifest["problems"][0]
+        self.assertEqual((row["authorization"]["id"], row["authorization"]["kind"]), (again["id"], "rollback"))
+        self.assertEqual(row["authorization"]["packaging"], manifest["packaging"])
+        self.assertEqual((row["authorization"]["protocol"], row["publication"]["id"]), ("protocol-2", latest["publication"]))
         self.assertEqual(submission.verify(self.settings, out), {"ok": True, "problems": []})
 
     def test_a_solver_generated_after_a_revision_change_keeps_its_own_phase_revision(self):
