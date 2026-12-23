@@ -139,12 +139,17 @@ class SelectionTests(unittest.TestCase):
         cases = [case("p"), scored("v"), scored("w"), scored("a", ADV_VALIDATION)]
         policy = selection.Policy(min_ordinary=1, min_adversarial=1)
         plan = selection.plan(cases, policy)
+        # each profile carries its preselected repeat round (plan task 8: without one the noise is unknown)
         anchor = selection.profile([Report([row("p"), row("v", kind=VALIDATION), row("w", kind=VALIDATION),
-                                            row("a", kind=ADV_VALIDATION)])], cases, plan, "maximize", policy)
+                                            row("a", kind=ADV_VALIDATION)]),
+                                    Report([row("v", kind=VALIDATION), row("a", kind=ADV_VALIDATION)])],
+                                   cases, plan, "maximize", policy)
 
         def challenger(public, adv):
             return selection.profile([Report([row("p", objective=public), row("v", objective=13.0, kind=VALIDATION),
                                               row("w", objective=13.0, kind=VALIDATION),
+                                              row("a", objective=adv, kind=ADV_VALIDATION)]),
+                                      Report([row("v", objective=13.0, kind=VALIDATION),
                                               row("a", objective=adv, kind=ADV_VALIDATION)])],
                                      cases, plan, "maximize", policy) | {"blockers": []}
 

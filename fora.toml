@@ -53,6 +53,8 @@ certify_seconds = 60         # A4 exact certification, per instance
 #   A challenger replaces an eligible incumbent only when the ordinary gain exceeds max(min_gain, ordinary noise)
 #   AND the combined gain exceeds max(min_gain, combined noise), with no scored case dropping more than
 #   worst_drop. Noise per group: half the largest repeat range of either solver; combined with the same weights.
+#   A group without a repeated case has UNKNOWN noise: the decision holds (insufficient evidence), never zero.
+#   An ordinary gain is always required for a replacement (plan task 8).
 weights = { ordinary = 0.70, adversarial = 0.30 }
 min_gain = 2e-4        # the smallest gain that counts (ordinary and combined); also the ranking tie band
 worst_drop = 0.05      # largest allowed score drop on any scored case
