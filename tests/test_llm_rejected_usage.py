@@ -1,16 +1,22 @@
 """fora.llm keeps the usage of a response it rejects (22 December 2026 review: responses cut at the output cap, 39 of
 them and 1,312,000 completion tokens in the paired runs of 21 and 22 December, were missing from the usage totals
 because their call rows kept only the error). Their tokens count in every token total; they never count as answers."""
+import importlib
 import io
 import json
 import shutil
+import sys
 import tempfile
+import types
 import unittest
 import urllib.error
 from pathlib import Path
 from unittest import mock
 
-from fora import coordinator, llm, paired, run, tracks
+from fora import coordinator, instances, llm, paired, run, tracks
+from fora.agents import a1_text
+from fora.agents import a6_adversary as a6
+from tests.support import make_ctx, toy_problem
 
 OPUS = "claude-opus-5-5"
 CUT = {"finish_reason": "length", "prompt_tokens": 1000, "completion_tokens": 32000, "total_tokens": 33000}
@@ -150,6 +156,86 @@ class ConsumersCountTokensNotAnswers(Base):
         self.assertEqual(tracks.models_used(self.run_dir, ["a5"]), [])  # a rejected reviewer reply is no review
         self.assertEqual(coordinator.role_models(self.run_dir, "a5:release", since=0.0), [])
         self.assertEqual(coordinator.role_models(self.run_dir, "a2:build", since=0.0), [OPUS])
+
+
+PROGRAM = "```python\ndef generate(seed, scale):\n    return {'instance': {}, 'witness': None}\n```\n"
+RAW = "def generate(seed, scale):\n    return {'instance': {}, 'witness': None}\n"  # parses even when cut after it
+
+
+class TruncatedOutputNeverBecomesExecutable(Base):
+    """Plan task 7 acceptance: a reply cut at an output cap never becomes executable code, whoever asked for it."""
+
+    def test_a_cut_reply_yields_no_code_to_any_extractor(self):
+        for text in (PROGRAM, RAW):
+            reply, _model = self.chat(Post((text, CUT)), role="a6")  # a caller that does not need the whole reply
+            self.assertEqual(reply, text)
+            self.assertTrue(llm.cut(reply))
+            for extract in (llm.extract_code, a1_text.code_block, a6._python_blocks):
+                with self.subTest(text=text[:10], extract=extract.__name__), self.assertRaises(ValueError) as caught:
+                    extract(reply)
+                self.assertIn("output cap", str(caught.exception))
+        whole, _model = self.chat(Post((PROGRAM, DONE)), role="a6")
+        self.assertFalse(llm.cut(whole))
+        self.assertIn("def generate", llm.extract_code(whole))
+        self.assertIs(type(whole), str)  # an answer is a plain string
+
+    def test_a_generator_from_a_cut_reply_is_refused(self):
+        ctx = make_ctx(lambda role, messages, model: (PROGRAM, CUT))
+        self.addCleanup(llm.set_responder, None)
+        ctx.run_dir = self.folder / "gen"
+        with self.assertRaises(instances.GeneratorFailed):
+            instances.write_generator(toy_problem(), ctx, role="a6", purpose="training instances")
+        llm.set_responder(lambda role, messages, model: (PROGRAM, DONE))
+        self.assertIn("def generate", instances.write_generator(toy_problem(), ctx, role="a6", purpose="training"))
+
+    def test_the_evolution_client_needs_the_whole_reply(self):
+        """A3/A4's OpenEvolve replies are code edits: fora.evolve_llm asks with whole=True, so a reply cut at the cap
+        is asked again or rejected (fora.llm), never handed to OpenEvolve."""
+        base = types.ModuleType("openevolve.llm.base")
+        base.LLMInterface = object
+        fakes = {"openevolve": types.ModuleType("openevolve"), "openevolve.llm": types.ModuleType("openevolve.llm"),
+                 "openevolve.llm.base": base}
+        real = importlib.util.find_spec("openevolve") is not None
+        with mock.patch.dict(sys.modules, {} if real else fakes):
+            sys.modules.pop("fora.evolve_llm", None)
+            evolve_llm = importlib.import_module("fora.evolve_llm")
+            client = types.SimpleNamespace(job={"role": "a3", "models": [OPUS], "calls_file": str(self.record),
+                                                "max_calls": 5}, out=self.folder)
+            seen = {}
+
+            def chat(role, messages, **kw):
+                seen.update(kw)
+                return "diff", OPUS
+
+            with mock.patch.object(evolve_llm.evolve_store, "take_call", return_value=True), \
+                    mock.patch.object(evolve_llm.llm, "chat", side_effect=chat):
+                self.assertEqual(evolve_llm.ForaLLM._call(client, "system", [{"role": "user", "content": "x"}]),
+                                 "diff")
+            sys.modules.pop("fora.evolve_llm", None)
+        self.assertIs(seen.get("whole"), True)
+
+
+class EveryResponseChargedOnce(Base):
+    def test_each_received_response_is_one_ledger_row_and_counted_once(self):
+        stop = {"finish_reason": "stop", "completion_tokens": 7, "total_tokens": 7}
+        refused = urllib.error.HTTPError("http://proxy", 500, "error", {}, io.BytesIO(b"{}"))
+        self.chat(Post(("", CUT), refused, ("partial", CUT_64), ("code", DONE)), whole=True)  # 3 responses, 1 failure
+        self.chat(Post(("  ", stop), ("plan", DONE)), role="a1")  # 2 responses
+        ledger = rows(self.ledger)
+        self.assertEqual(len(ledger), 5)
+        self.assertEqual(sum(r["usage"]["total_tokens"] for r in ledger), 33000 + 65000 + 6000 + 7 + 6000)
+        shutil.copyfile(self.record, self.record.with_name("calls-worker.jsonl"))  # the same rows found twice
+        usage = run.usage(self.record.parent)
+        self.assertEqual(sum(u["total_tokens"] for u in usage.values()), 33000 + 65000 + 6000 + 7 + 6000)
+        self.assertEqual(sum(u["total_tokens"] for u in tracks.usage_by_model(self.record.parent).values()),
+                         33000 + 65000 + 6000 + 7 + 6000)
+
+    def test_spent_tokens_are_reported_apart_from_successful_calls(self):
+        self.chat(Post(("", CUT), ("partial", CUT_64), ("code", DONE)), whole=True)
+        a2 = run.usage(self.record.parent)["a2"]
+        self.assertEqual((a2["calls"], a2["total_tokens"], a2["rejected_tokens"]), (1, 104000, 98000))
+        by_model = tracks.usage_by_model(self.record.parent)[OPUS]
+        self.assertEqual((by_model["calls"], by_model["total_tokens"], by_model["rejected_tokens"]), (1, 104000, 98000))
 
 
 if __name__ == "__main__":

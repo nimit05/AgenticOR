@@ -281,15 +281,22 @@ retries = 2
 # and at every phase start the registry's disclosed failed_by diagnostics of hashes without a history of their own
 # (archived and legacy solvers; plan task 2).
 history_runs = 6
-# Evidence reuse (P2; fora/evidence.py): a case result is reused only when the exact solver bytes, the input's bytes,
-# the time limit, the published checker's bytes and the interpreter are identical (keyed on hashes; never across
-# different solver bytes). Stored in runs/<slug>/_evidence/, shared by the problem's runs, a paired run's tracks and its
-# final step; ok/infeasible (with the kept output), crash, no_output, invalid_json and too_large only (a timeout, a
-# memory kill, a host sleep or a checker error is measured again). Used at C1, C2, the repair checks, the feasibility-
-# repair line and the guaranteed chain; never at C5 or in a comparison. Every reused row is listed in the saved report.
+# Evidence reuse (P2, plan task 7; fora/evidence.py): a case result is reused only when everything its judged outcome
+# depends on is identical: the exact solver bytes, the seed, the input's raw bytes, the time limit, the published
+# checker's bytes, the environment (interpreter, pyvenv.cfg, requirements.lock, installed distributions, host) and the
+# canonical run settings (problem name, [run] workers, sandbox limits, the engine's own bytes): one sealed key over
+# their hashes, never across different solver bytes. Stored in runs/<slug>/_evidence/, shared by the problem's runs, a
+# paired run's tracks and its final step; ok/infeasible/invalid_json/too_large with the length and SHA-256 of the
+# output the checker judged, crash and no_output only (a timeout, a memory kill, a host sleep or a checker error is
+# measured again). A stored result is verified before it is adopted (its seal, key and the kept output's length and
+# SHA-256); missing, corrupt, changed or unverifiable evidence runs again and is replaced (the stale record is kept).
+# Used at C1, C2, the repair checks, the feasibility-repair line and the guaranteed chain; never at C5, in a comparison
+# or its repeats, or for a timing reference. Every reused row is listed in the saved report with the run that measured it.
 reuse_evidence = true
-# A5's previous C1/C2 REVISE is reused (recorded as its own review with "reused_from") when a repaired candidate fails
-# exactly as the reviewed one did (same cases, failure classes and checker messages): no new A5 call.
+# A5's own previous C1/C2 REVISE is reused (recorded as its own review with "reused_from") only when nothing it was
+# given changed: the same checkpoint, formulation, method assumptions, case digests, complete checker messages,
+# failure classes, exits and outputs, and the same bytes when a finding is about the code (A2/A3/A4). Never an
+# approval or an overruled PASS/HOLD. The coarse failure signature only counts loops (same_failure_limit).
 reuse_reviews = true
 
 [run]

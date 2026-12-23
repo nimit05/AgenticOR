@@ -691,7 +691,7 @@ def _ensure_solver(run, problem, base, record: dict, folders: list[Path], extra:
 def usage_by_model(run_dir: Path) -> dict[str, dict]:
     """Model calls and tokens per model from every calls*.jsonl below a folder (rows counted once). "calls" counts
     answers; a rejected response (a row with "error" and "rejected", fora.llm) counts in "errors" and "rejected", and
-    its tokens count with the others."""
+    its tokens count with the others (spent) and apart in "rejected_tokens" (plan task 7)."""
     models: dict[str, dict] = {}
     seen: set = set()
     for path in sorted(Path(run_dir).rglob("calls*.jsonl")):
@@ -714,6 +714,9 @@ def usage_by_model(run_dir: Path) -> dict[str, dict]:
                     if "rejected" not in row:
                         continue
                     entry["rejected"] = entry.get("rejected", 0) + 1  # not an answer, but its tokens were spent
+                    spent = row.get("usage") or {}
+                    entry["rejected_tokens"] = entry.get("rejected_tokens", 0) + (
+                        spent.get("total_tokens") or (spent.get("prompt_tokens") or 0) + (spent.get("completion_tokens") or 0))
                 else:
                     entry["calls"] += 1
                 usage = row.get("usage") or {}
@@ -853,7 +856,8 @@ def summarize(runs_dir: Path, slugs: list[str], run_ids: dict[str, str | None], 
         totals: dict[str, dict] = {}
         for part in [*names, CROSS]:
             for model, use in usage_by_model(folder / part).items():
-                bucket = totals.setdefault(model, {"calls": 0, "total_tokens": 0, "errors": 0, "rejected": 0})
+                bucket = totals.setdefault(model, {"calls": 0, "total_tokens": 0, "errors": 0, "rejected": 0,
+                                                   "rejected_tokens": 0})
                 for key in bucket:
                     bucket[key] += use.get(key, 0)
         entry["models"] = totals
@@ -875,7 +879,9 @@ def table(summary: dict) -> str:
                           "-" if row.get("quality") is None else f"{row['quality']:.4f}",
                           str(row.get("review") or "-"), str(calls), str(t.get("tokens", 0)),
                           "yes" if p.get("released") == name else "-"))
-        models = ", ".join(f"{m}: {u['calls']} calls/{u['total_tokens']} tok" for m, u in p.get("models", {}).items())
+        models = ", ".join(f"{m}: {u['calls']} calls/{u['total_tokens']} tok"
+                           + (f" ({u['rejected_tokens']} rejected)" if u.get("rejected_tokens") else "")
+                           for m, u in p.get("models", {}).items())
         lines.append((p["slug"], "(all)", "", "", "", "", "", "", models or "-"))
     widths = [max(len(row[i]) for row in lines) for i in range(len(head) - 1)] + [len(head[-1])]
     out = [" | ".join(cell.ljust(widths[i]) for i, cell in enumerate(row)).rstrip() for row in lines]

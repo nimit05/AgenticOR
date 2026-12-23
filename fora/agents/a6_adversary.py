@@ -240,6 +240,7 @@ def _ask(ctx: Context, role: str, messages: list[dict], parse, reasks: int = 1, 
 
 
 def _python_blocks(text: str) -> list[str]:
+    llm.refuse_cut(text)  # a reply cut at an output cap gives no code (ValueError: the caller asks again)
     return [body for lang, body in llm.blocks(text) if lang in ("python", "py", "python3")]
 
 

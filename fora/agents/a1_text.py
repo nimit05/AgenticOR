@@ -49,7 +49,9 @@ def _parses(code: str) -> bool:
 
 def code_block(text: str) -> str:
     """The solver code of a reply: the longest ```python block; else the longest untagged block that parses
-    as Python; else the whole reply if it parses. Raises ValueError when there is none."""
+    as Python; else the whole reply if it parses. Raises ValueError when there is none, and for a reply cut at an
+    output cap (llm.refuse_cut: a truncated program is never run)."""
+    llm.refuse_cut(text)
     tagged = [body for tag, body in blocks(text) if tag in PYTHON_TAGS and body.strip()]
     if not tagged:
         tagged = [body for tag, body in blocks(text) if not tag and body.strip() and _parses(body)]

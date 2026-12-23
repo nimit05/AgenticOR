@@ -303,7 +303,9 @@ runs/<slug>/<run id>/
   state.json              the coordinator's state: incumbent, baseline, references, history of every decision
   log.txt                 the coordinator's log ([slug] prefixed); baseline.out / improve.out: process output
   calls.jsonl             every model call (role, model, messages, reply, usage; or error, with the usage and
-                          "rejected" of a response that arrived but was not an answer; "truncated" if cut at the cap)
+                          "rejected" of a response that arrived but was not an answer; "truncated" if cut at the cap:
+                          no code is ever taken from a cut reply); summaries report spent tokens apart from successful
+                          calls, with "rejected_tokens"
   formulation.json        the latest reviewed formulation
   literature/             A1's literature dossier: dossier.json, dossier.md, retrieval.json (records and checks)
   a1/ a2/                 A1's formulations and method sources, A2's candidates; feedback-C1-<n>.json (A5's report)

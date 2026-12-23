@@ -482,7 +482,8 @@ def unique_path(folder: Path, stem: str, suffix: str = ".json") -> Path:
 def usage(run_dir: Path) -> dict[str, dict]:
     """Model calls and tokens per role from every calls*.jsonl record of a run (the coordinator's and the
     OpenEvolve workers'); duplicate rows are counted once. "calls" counts answers; a rejected response (a row with
-    "error" and "rejected", fora.llm) counts in "errors" and "rejected", and its tokens count with the others."""
+    "error" and "rejected", fora.llm) counts in "errors" and "rejected", and its tokens count with the others (the
+    token totals are what was SPENT) and apart in "rejected_tokens" (plan task 7)."""
     roles: dict[str, dict] = {}
     seen: set = set()
     for path in sorted(run_dir.rglob("calls*.jsonl")):
@@ -506,6 +507,7 @@ def usage(run_dir: Path) -> dict[str, dict]:
                     if "rejected" not in row:
                         continue
                     entry["rejected"] = entry.get("rejected", 0) + 1  # not an answer, but its tokens were spent
+                    entry["rejected_tokens"] = entry.get("rejected_tokens", 0) + _tokens(row.get("usage") or {})
                 else:
                     entry["calls"] += 1
                 for name, value in (row.get("usage") or {}).items():
@@ -516,6 +518,15 @@ def usage(run_dir: Path) -> dict[str, dict]:
             entry["total_tokens"] = entry.get("prompt_tokens", 0) + entry.get("completion_tokens", 0) \
                 or entry.get("input_tokens", 0) + entry.get("output_tokens", 0)
     return roles
+
+
+def _tokens(usage: dict) -> int:
+    """The total tokens of one response's usage (total_tokens, else prompt + completion, else input + output)."""
+    def number(name):
+        value = usage.get(name)
+        return value if isinstance(value, (int, float)) and not isinstance(value, bool) else 0
+    return number("total_tokens") or number("prompt_tokens") + number("completion_tokens") \
+        or number("input_tokens") + number("output_tokens")
 
 
 def summarize_problem(runs_dir: Path, slug: str, run_id: str | None, exits: dict | None = None) -> dict:
@@ -559,7 +570,8 @@ def summarize_problem(runs_dir: Path, slug: str, run_id: str | None, exits: dict
                                                       "version")} if incumbent else None
     row["published"] = _published(runs_dir, slug)
     row["calls"] = usage(run_dir)
-    row["tokens"] = sum(r.get("total_tokens", 0) for r in row["calls"].values())
+    row["tokens"] = sum(r.get("total_tokens", 0) for r in row["calls"].values())  # spent, rejected responses too
+    row["rejected_tokens"] = sum(r.get("rejected_tokens", 0) for r in row["calls"].values())
     spent = (state.get("clock") or {}).get("spent_s")
     row["minutes"] = round(spent / 60, 1) if isinstance(spent, (int, float)) else None
     row["unresolved"] = list(state.get("unresolved") or [])
