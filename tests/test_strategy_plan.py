@@ -607,9 +607,9 @@ class DisabledModeTest(unittest.TestCase):
         from tests.test_hybrid import PairedHybridRunTest
 
         test = PairedHybridRunTest("test_with_the_hybrid_switch_off_there_is_no_hr_and_no_ablation")
+        self.addCleanup(test.doCleanups)  # the harness's patches and folders go with this test
         with mock.patch.object(a4, "propose_decomposition", side_effect=AssertionError("never called")) as propose:
             h, _record, seen = test.run_paired(sets=[], selected="hybrid")
-        self.addCleanup(test.doCleanups)
         self.assertFalse(propose.called)
         self.assertEqual((seen["combine"], seen["integrate"]), ([], []))
         work = json.loads((h.run_dir / "budget.json").read_text())["work"]

@@ -27,7 +27,8 @@ from fora.agents import a5_checker as a5
 from fora.types import (ADV_VALIDATION, OK, STRESS, TINY, TRAIN, VALIDATION, Candidate, Case, Kit, Report, RunResult)
 from tests.support import FIXTURES, ROOT, Script, algo_python, make_ctx
 from tests.test_a1a2_samples import GREEDY, a2_reply
-from tests.test_relaxation import PARENT, parsed, umcf_formulation
+from tests.test_alns import KNAPSACK_ALNS  # an ALNS-layout body for the paired harness (toy knapsack)
+from tests.test_relaxation import parsed, umcf_formulation
 
 HERE = FIXTURES / "hybrid"
 UMCF = FIXTURES / "problems" / "toyumcf"
@@ -39,7 +40,6 @@ PRICING_LINES = ('    "pricing": {"enabled": True, "priced": ["contested_removal
                  '                "refresh": {"every": 40, "min_left": 0.25}, "iterations": 30, "step": 2.0},\n')
 UNPRICED = BODY.replace(PRICING_LINES, "")  # the same search without a pricing section (an ALNS body)
 ON = {"strategy": {"plan": True, "alns": True, "relaxation": True, "hybrid": True}}
-KINDS = {"R1": "constraint", "R2": "constraint", "R3": "objective", "R4": "output"}
 MAPPING = {"R1": "_validate", "R2": "_validate", "R3": "_objective", "R4": "_render"}
 
 
@@ -559,8 +559,6 @@ if __name__ == "__main__":
 
 
 # ------------------------------------------------------------------------- placement: plan, line, freeze
-
-from tests.test_alns import KNAPSACK_ALNS  # noqa: E402 - an ALNS-layout body for the paired harness (toy knapsack)
 
 KNAPSACK_PRICED = KNAPSACK_ALNS.replace(
     '"acceptance": {"rule": "greedy"}, "restart": 0}',

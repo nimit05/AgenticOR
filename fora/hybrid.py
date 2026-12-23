@@ -149,15 +149,6 @@ def c3_section(record: dict | None) -> str:
     return "# Hybrid integrated by this candidate (plan task 13)\n" + json.dumps(summary, default=str) + "\n" + C3_CHECK
 
 
-def alns_body(candidates) -> object | None:
-    """The first of `candidates` (A3's best first, then the parent) whose body has a valid ALNS layout: the unpriced
-    ALNS a hybrid combines (and falls back to). None without one."""
-    for cand in candidates:
-        if cand is not None and alns.layout(getattr(cand, "solver", "") or "")["ok"]:
-            return cand
-    return None
-
-
 def record(base, proposal: dict, code: str) -> dict:
     """metrics["hybrid"] of a hybrid candidate: the ALNS body it combines, the proposal it is priced by, its pricing
     section (fora.alns.layout) and whether the unpriced fallback switch exists."""
