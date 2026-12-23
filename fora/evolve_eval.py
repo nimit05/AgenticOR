@@ -21,6 +21,15 @@ solved, or scores below 1 - `tolerance`, is screened out without the full run. I
 paired screen score (below every program that reached the full run without failing), with the reason as an
 artifact. The seed's screen run is kept in <out>/evals/_screen_seed.json (rerun on demand if missing).
 
+ALNS development diagnostics (plan task 11): a job whose "strategy" carries an "alns" section with diagnostics on
+(fora.alns.wanted: an alns A3 search, [strategy] alns on) runs its full evaluations with fora.alns.develop(source): the
+composed program plus a tail that prints the solver's ALNS_STATS after the answer is written. fora.alns.collect turns
+the rows into per-case and summary diagnostics (time to the first feasible answer apart from the improvement after it,
+moves by operator), kept in the evaluation record ("alns", then in result.json's program and the candidate's
+metrics["alns"]) and shown to the model as the "alns" artifact. The fitness is unchanged; screens run the plain
+program. A child that breaks the layout its seed kept (fora.alns.rejected) is refused before running (fitness 0, the
+"alns_layout" artifact), like unsafe code. Every other job runs exactly engine.compose(...), as before.
+
 Host sleep: rows the engine marks HOST_SLEPT are left out of every fitness denominator; an evaluation with such
 rows is recorded (so it ranks) but not reused from the cache (it is measured again when met again). A row the
 published checker could not judge (CHECKER_ERROR) is not a measurement for release decisions (it holds there, never
@@ -36,7 +45,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from fora import engine, evolve_store, safety
+from fora import alns, engine, evolve_store, safety
 from fora.types import CHECKER_ERROR, HOST_SLEPT, INFEASIBLE, Case, Report, score
 
 SCREEN = {"enabled": True, "cases": 3, "share": 0.25, "min_s": 5, "tolerance": 0.02}
@@ -141,14 +150,23 @@ def evaluate_solver(job: dict, code: str) -> tuple[dict, dict, dict]:
         safety.check(code, entry="solve", arity=2)
     except safety.Unsafe as error:
         return _failed(job, f"Rejected before running: {error}", "safety")
+    broken = alns.rejected(job, code)  # plan task 11: an alns child keeps its parent's layout
+    if broken:
+        return _failed(job, broken, "alns_layout")
     source = engine.compose(code, job.get("fixed_strengthening"))
     screened = screen(job, code, source)
     if screened is not None and not screened["passed"]:
         return screened_out(job, screened)
-    report, total = run_cases(job, source)
+    diagnosed = alns.wanted(job)  # plan task 11: an alns search runs the development program (fora.alns.develop)
+    report, total = run_cases(job, alns.develop(source) if diagnosed else source)
     metrics, artifacts, extra = report_metrics(job, report, total)
     if screened is not None:
         extra["screen"] = {k: v for k, v in screened.items() if k not in ("rows", "crash_tail")}
+    if diagnosed:
+        found = alns.collect(report.results, job["direction"])
+        if found:
+            extra["alns"] = found
+            artifacts["alns"] = alns.artifact(found, ARTIFACT_CHARS)
     return metrics, artifacts, extra
 
 

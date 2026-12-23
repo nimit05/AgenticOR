@@ -96,6 +96,7 @@ from fora import evidence as evidence_reuse  # the P2 evidence store, by a name 
 from fora import problem as problem_loader
 from fora import release as releases
 from fora import required as required_list
+from fora import alns
 from fora import strategy as strategies
 from fora import track_lines
 from fora import wrappers
@@ -3915,7 +3916,9 @@ class _Run:
                          "sha256": self.sha_of(cand), "score": self.dev_score(report, refs, names),
                          "margin": prof["margin"], "failures": prof["failures"], "blockers": blockers}
                         | ({"strategy": (cand.metrics.get("strategy") or {}).get("variant", strategies.CONTROL)}
-                           if self.strategy_on else {}))
+                           if self.strategy_on else {})
+                        | ({"alns": alns.development_row(cand)}  # plan task 11: its training diagnostics (A3)
+                           if self.strategy_on and alns.development_row(cand) else {}))
         base = next((r for r in rows if r["variant"] == "B" and not r["skipped"]), None)
         line["variants"] = [dict(r) for r in rows]
         if dropped:

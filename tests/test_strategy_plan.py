@@ -312,7 +312,9 @@ class A2PlanTest(unittest.TestCase):
 
     def test_builds_and_repairs_get_the_plan_and_candidates_record_it(self):
         f = planned("alns")
-        messages, cand, ctx = self.build(ALL, f)
+        # plan task 11: GREEDY is no ALNS layout, so the alns build has layout gaps (fora.alns.gaps); with no repair
+        # budget it is kept as the fallback without an a2:fix call (tests.test_alns covers the gap repair itself)
+        messages, cand, ctx = self.build(ALL | {"budget": {"repairs": 0}}, f)
         prompt = messages[-1]["content"]
         self.assertIn("## Strategy plan for this method (A1; selected strategy: alns", prompt)
         self.assertIn("never import fora", prompt)
@@ -535,6 +537,50 @@ class DisabledModeTest(unittest.TestCase):
         self.assertFalse(entry["enabled"])
         self.assertEqual(entry["settings"], strategy.DEFAULTS)
         self.assertEqual(entry["families"]["allowed"], list(strategy.CONTROL_FAMILIES))
+        self.assertIn("no development diagnostics", entry["disabled"]["alns"])  # plan task 11
+
+    def test_no_alns_contract_reward_rules_or_diagnostics(self):
+        """Plan task 11 with every switch off, even for a method whose plan selects alns and an ALNS-shaped parent:
+        A2's prompt has no ALNS contract and its build no layout gap, the A3 job no rules or "alns" section, the
+        evaluator runs exactly engine.compose(...) and the selected candidates carry no diagnostics."""
+        from fora import alns, evolve_eval
+        from tests.test_alns import BODY
+
+        try:
+            f = planned("alns")
+            fake = Script({"a2": [a2_reply(GREEDY)]})
+            ctx = make_ctx(fake)
+            cand = a2.build(toy_problem(), f, f.methods[0], ctx)
+            self.assertEqual([r[0] for r in fake.requests], ["a2:build"])  # no layout gap, so no a2:fix
+            self.assertNotIn("ALNS", fake.requests[0][1][-1]["content"])
+            self.assertFalse(any("ALNS" in g for g in cand.metrics["gaps"]))
+        finally:
+            llm.set_responder(None)
+        problem = toy_problem()
+        cases = [Case(c.name, c.path, 2, kind=TRAIN) for c in problem.public]
+        base = parent(BODY)
+        job = a3.build_job(problem, base, f, cases, {}, ctx, out_dir=ctx.run_dir / "evo", iterations=2, top=1,
+                           max_calls=2)
+        self.assertNotIn("strategy", job)
+        self.assertFalse(alns.wanted(job))
+        self.assertNotIn("Adaptive large neighbourhood", json.dumps(job))
+        seen = []
+
+        def fake_run(source, batch, **kw):
+            seen.append(source)
+            return Report([RunResult(case=c.name, kind=c.kind, status=OK, message="", objective=1.0, claimed=1.0,
+                                     seconds=0.1, limit=c.time_limit) for c in batch])
+
+        job |= {"out": str(ctx.run_dir / "evo"), "screen": {"enabled": False}}
+        with mock.patch.object(engine, "evaluate", side_effect=fake_run):
+            metrics, artifacts, extra = evolve_eval.evaluate_solver(job, BODY)
+        self.assertEqual(set(seen), {engine.compose(BODY)})
+        self.assertNotIn("alns", artifacts)
+        self.assertNotIn("alns", extra)
+        result = {"seed": {"metrics": {"combined_score": 1.0}}, "status": "done", "programs": [
+            {"code": BODY.replace('"reaction": 0.3', '"reaction": 0.5'), "digest": "d", "phase": "parameters",
+             "metrics": {"combined_score": 1.5}, "alns": {"cases": {}, "summary": {}}}]}
+        self.assertNotIn("alns", a3.select(result, base, 1)[0].metrics)
 
 
 class ProtocolTest(unittest.TestCase):

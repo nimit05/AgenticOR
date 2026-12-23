@@ -31,7 +31,8 @@ design document.
 | Algorithm | `ctx.python` = `.envs/python-3.14-*/venv/bin/python` | candidate `solve.py`, published checkers, A5 verifier and brute force, generators, `cut_validator.py` | numpy, scipy, pandas, networkx, ortools, pulp, highspy, pyomo |
 
 Run tests from the worktree root: `starter/.venv/bin/python -m unittest discover -s tests -t . -p 'test_<x>*.py' -v`.
-Stdlib-only modules must also import under `.venv-evolve/bin/python` (`fora.strategy` among them).
+Stdlib-only modules must also import under `.venv-evolve/bin/python` (`fora.strategy`, `fora.alns` and
+`fora.ablation` among them).
 
 ## Module ownership
 
@@ -127,6 +128,11 @@ helpers and optional keyword arguments.
   (`boundaries`), the selection for a search (`select`, `job_record`, `candidate_plan`), the prompt sections
   (`a1_section`, `a2_section`, `a3_section`, `a4_section`, `plans_section`, `a5_section`) and the protocol entry
   (`protocol_entry`). See "Strategy plans" below.
+- `fora.alns` (plan task 11; standard library only): the alns variant's contract and reward rules (`A2_CONTRACT`,
+  `A3_EVOLUTION`, `a2_section`, `a3_section`, `job_section`), the static layout (`layout`, `gaps`, `rejected`),
+  development programs (`develop`, `configured`, `equal_weights`, `wanted`) and diagnostics (`diagnostics_of`,
+  `case_record`, `summarize`, `collect`, `artifact`, `development_row`, `improvement`). `fora.ablation`: the timed
+  development comparison (`compare`, `adaptive_vs_fixed`, `program`). See "ALNS" below.
 
 ## Generated solver contract (A2 writes it; A3 must preserve it)
 
@@ -192,7 +198,10 @@ A solver body is Python source that:
 - keeps `solve(instance, time_limit_s)`; a solver that draws random numbers may add ONE optional keyword parameter
   `seed` with a default (the existing seed convention: the released loader calls `solve(instance, limit)`, evaluation
   reruns pass `seed=` through `engine.compose(seed=)`, `selection.takes_seed`). A strategy (ALNS, relaxation, hybrid)
-  is written into the body itself: no runtime dependency on `fora` or a new package, under the same safety allowlist.
+  is written into the body itself: no runtime dependency on `fora` or a new package, under the same safety allowlist;
+- for the alns variant (plan task 11; "ALNS" below) also follows the ALNS contract and layout: `ALNS_CONFIG` in an
+  EVOLVE-BLOCK, `ALNS_STATS` outside, `solve(instance, time_limit_s, seed=0)`, and NO printing at all (not even the
+  optional `FORA_PROGRESS` line): its development diagnostics are read from `ALNS_STATS` by development runs only.
 
 Checks: `a2_static.clock_gaps` (no module-level monotonic start clock, one taken after a third-party import, or one
 never read) and `a2_programmer.late_gaps` (a run that answered but ended after `time_budget(limit)` + 1 s, i.e. 90% of
@@ -270,8 +279,9 @@ resumes use them (also through `ctx.settings`). With every switch off nothing is
   after the reply format, and the failure history as evidence; `parse_formulation(strategy=)` validates every plan and
   requires one on the rank-1 method; a revision that leaves a plan out keeps the method's earlier plan (checked again).
 - A2 (`build`, `repair`, `repair_feasibility`): `strategy.a2_section(method)`: the plan after the method section and
-  `A2_RULES` after the contract; the candidate records `metrics["strategy"]` (variant, method, plan_sha256, plan,
-  requirements, parent, origin).
+  `A2_RULES` after the contract (for the alns variant followed by `alns.A2_CONTRACT`, whose layout gaps A2 repairs:
+  "ALNS" below); the candidate records `metrics["strategy"]` (variant, method, plan_sha256, plan, requirements,
+  parent, origin).
 - A3: the coordinator selects per search (`_Run.strategy_selection` -> `strategy.select`: the plan of the parent's
   method in the line's formulation, then in the track's reviewed formulation, else the primary plan of the first with
   any; `"control"` without a plan, for a family disabled in this run, or for a parent without safe edit boundaries)
@@ -279,7 +289,8 @@ resumes use them (also through `ctx.settings`). With every switch off nothing is
   (the plan in full) in the components and strategy levels and records `job["strategy"]` (`strategy.job_record`:
   variant, parent (the job's seed program), line_parent, seed, configuration {selected, plan_sha256, method, source,
   phases, safe}, why); `a3.select` copies it with the phase and the plan into each candidate's `metrics["strategy"]`,
-  although the candidate inherits its parent's method name.
+  although the candidate inherits its parent's method name. An alns search also gets `alns.A3_EVOLUTION` in every
+  level and `job["strategy"]["alns"]` ("ALNS" below).
 - A4 (`seed_module`, `research`): `strategy.a4_section`: coupling and separable constraints and recovery, guidance
   only (cuts must still be valid; no pruning or optimality claim); `job["strategy"]` likewise.
 - A5: C0 `strategy.plans_section` (every method's plan; findings owned by A1); C1-C4 `strategy.a5_section` (the plan
@@ -295,8 +306,89 @@ plan; a migration is a separately reviewed child (A2, then C2), never an edit of
 **Protocol** (`strategy.protocol_entry`, the paired protocol's `"strategy"`): `settings`, `enabled`, `families`
 (all, control, allowed), `budgets` (the existing roles a1-a5 and their `[budget]` call limits; no new role, no extra
 call; `repeats`), `templates` (full SHA-256 of every model-facing strategy template and of the family table), `seeds`
-(variant seeds, the search seed rule, the solve seed convention), `disabled` (what every switch off leaves unchanged).
+(variant seeds, the search seed rule, the solve seed convention), `disabled` (what every switch off leaves unchanged,
+`alns` included); the template digests include the ALNS templates, layout and development tail (`alns.TEMPLATES`).
 Malformed settings are recorded under `invalid`, never raised.
+
+## ALNS (implementation plan task 11; `fora/alns.py`, `fora/ablation.py`, `[strategy] alns`)
+
+The framework writes no solver code: an ALNS solver is A2's reply and its evolution A3's replies. `fora.alns` is the
+framework's side of the **alns variant** (a method whose strategy plan selects `alns` while `[strategy] alns` is on;
+`alns.VARIANTS`, which plan task 13 may extend with `hybrid`). With `alns` off nothing below happens.
+
+**A2** (`build`, `repair`, `repair_feasibility` of an alns method; `a2_programmer._strategy`): `alns.A2_CONTRACT`
+follows the strategy rules after the solver contract. Its points: (A) an internal search state with fast incremental
+checks and one complete validator; three states apart (current, best partial repair, saved = best fully validated) and
+the saved answer never mutated during a trial; (B) feasibility first: missing mandatory decisions, then violations;
+related, random, high-cost and bottleneck removals; greedy, regret, ejection and time-bounded exact repairs; linked
+decisions removed and reinserted together; an escape path from a poor construction; (C) after the first feasible answer
+the statement's objective with a configurable acceptance rule and bounded diversification, the saved answer replaced
+only on a fully validated, recomputed improvement, a periodic full recomputation and drift rejection; (D) every local
+model, copy and restart bounded by the time left, an expensive neighbourhood shrunk or abandoned without losing the
+saved answer, every existing limit kept, and **no printing at all** (not even the optional `FORA_PROGRESS` line);
+(E) the layout below. `alns.gaps(code)` (the layout problems, and initial weights that are not all equal) are contract
+gaps A2 repairs like the others while `[budget] repairs` allows (`a2_programmer._alns_gaps`).
+
+**Layout** (`alns.layout(code)` -> {ok, problems, config, operators, control, seeded, blocks}; static):
+
+| Item | Rule |
+|---|---|
+| `ALNS_CONFIG` | one module-level dict literal INSIDE an EVOLVE-BLOCK with `CONFIG_KEYS`: `adaptive` (bool; False keeps the initial weights fixed), `weights` ({operator: positive number} for every removal and repair operator; all equal in A2's build = the equal-weight control), `floor` (exploration floor, in (0, 1)), `reaction` and `decay` (in [0, 1]), `segment` (update interval, moves >= 1), `remove` ([smallest, largest] share, 0 < smallest <= largest <= 1), `acceptance` ({"rule": ..., parameters}), `restart` (moves >= 0); read by solve() when it starts |
+| `ALNS_STATS` | a module-level name OUTSIDE every block, cleared and filled by solve(): `operators` {name: {attempted, accepted, repaired, improving, seconds}}, `first_feasible_s`, `first_objective`, `best_objective`, `last_improvement_s`, `moves`, `restarts`, `drift` (optionally `errors`) |
+| inside blocks | operator choice, rewards and weight update, neighbourhood size, acceptance, restart policy, the removal and repair operators |
+| outside blocks | `_START`, input parsing, construction, incremental checks, complete validator, objective recomputation, the main loop with the three states and the saved answer, the drift check, output |
+| `solve` | `solve(instance, time_limit_s, seed=0)` (the existing seed convention) |
+| never | `print` anywhere; the marker `FORA_ALNS_STATS` |
+
+**A3** (`a3.build_job` with an alns selection): `alns.A3_EVOLUTION` in EVERY level (what to evolve: operator choice,
+weights, neighbourhood size, acceptance, update interval, restart policy; the reward rules: feasibility progress per
+second before the first answer, direction-correct improvement per unit time after it, an exploration floor, stale
+rewards discounted, weights reset per instance; the start from the equal-weight control) and `job["strategy"]["alns"]`
+(`alns.job_section`: `diagnostics: true`, the levels, the seed program's layout and whether its weights are the
+control). The evaluator rejects before running a child of a parent with a valid layout whose own layout is broken
+(`alns_layout` artifact, fitness 0), as it rejects unsafe code. Existing role (`a3`) and call limits only; the fitness
+is unchanged.
+
+**Development diagnostics** (`alns.develop`, `alns.collect`). Only a development program reports them:
+`develop(source)` appends `DEVELOPMENT_TAIL` inside the composed program's `__main__` block AFTER `_fora_main()`; once
+solve() returned and the loader wrote the answer, it prints the solver's `ALNS_STATS` as one stdout line
+`FORA_ALNS_STATS <json>` (non-finite numbers as null, at most `STATS_CHARS` characters, operators trimmed to the
+busiest; it never raises). `alns.diagnostics_of(row)` reads the last such line from the run's log tail and
+`collect(rows, direction)` -> {version, cases: {case: case_record}, summary} keeps, per case, the time to the first
+feasible answer and its objective APART from the improvement after it (direction-correct, to the checker's final
+objective) and its duration, moves, restarts, drift, errors and the moves by operator. Who calls `develop`:
+`fora.evolve_eval` for the full evaluations of an alns A3 job (`alns.wanted(job)`; screens run the plain program),
+which stores the result in the evaluation record (`"alns"`, then result.json's programs and the candidate's
+`metrics["alns"]`) and shows `alns.artifact` to the model; and `fora.ablation`. Nothing else: C1-C5, references,
+comparisons, release, rollback, recheck, replay, the fallback ranking and the package run `engine.compose(body)` with
+the fixed loader, which never reads `ALNS_STATS`. The submitted bytes cannot carry diagnostics: the body may not
+print or contain the marker (layout), cannot read the environment or files (fora.safety), and `ALNS_STATS` is the
+adaptive mechanism's own memory (rewards need attempts, outcomes and seconds per operator) that nothing in the
+released program reports; the tail runs after the answer is written, so the answer cannot depend on it (the answer
+bytes of `compose(body)` and `develop(compose(body))` are identical). A paired line's development table (`nominate`
+rows) shows `alns.development_row(candidate)` for a candidate that carries `metrics["alns"]` (enabled runs).
+
+**Comparison** (`fora.ablation`, plan task 11; plan task 13 adds variants): `compare(variants, cases, *, slug, python,
+checker, direction, baseline, seeds=(), retries=1, workers=1, keep=None, evaluate=engine.evaluate)` with `variants`
+name -> {body, strengthening?, overrides? (an `ALNS_CONFIG` update, `alns.configured`)}. Every variant runs the same
+cases with the same limits (equal time), seeds and engine caps through `selection.measure` (round 0 without a seed,
+then one round per seed for a seeded solve(); alternating order; unmeasured rows rerun for every variant) as a
+development program (`ablation.program`). Result: `rows` (variant, round, seed, case, status, objective, seconds,
+peak_mb, output_bytes, first_feasible_s from ALNS_STATS or the solver's FORA_PROGRESS line, first_objective,
+improvement, improvement_s, moves, operators), `summary` per variant (feasibility rate, first feasible time apart from
+the improvement, objectives per case, runtime, memory, output size, operators), `paired` per variant against the
+baseline over every (round, case) both measured (matched official scores with the baseline's objective as reference,
+wins, losses, worst, feasibility only one reached, difference in time to first feasible), `limits`, `seeds`, `caps`,
+`order`, `retried`, `incomplete`, `attempts`. `adaptive_vs_fixed(body, cases, ..., fixed_weights="initial"|"equal")`
+is the plan task 11 question: `{"adaptive": True}` against `{"adaptive": False}` (optionally every weight 1.0) on the
+same body, the fixed variant the baseline. It is an API: no phase runs it yet (plan task 13 places the ablation in
+the development comparison and its budget).
+
+**Protocol**: `strategy.TEMPLATES` includes `a2_alns`, `a3_alns`, `alns_development` (the tail) and `alns_layout`, so
+the paired protocol's `strategy.templates` binds them; `strategy.DISABLED["alns"]` states the disabled behaviour.
+**Test assets**: `tests/fixtures/alns/pdp_alns.py` (a hand-written reference ALNS body: standard library only, safe,
+safe boundaries, valid layout) on `tests/fixtures/problems/toypdp` (minimize) and `toypdpmax` (maximize, optional
+requests), with a checker; `tests/test_alns.py`.
 
 ## Feasibility failures and repair (improvements 6 and 14)
 

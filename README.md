@@ -296,6 +296,13 @@ control): `plan = true` asks A1 for a strategy plan on the rank-1 method (constr
 A3 (its component and strategy levels, with the variant, parent and seed recorded in the job and every evolved
 candidate), A4 (as guidance) and A5; it uses the existing roles and call limits, is fixed in state.json `strategy` at
 the run's first enabled use, and is bound by the paired protocol. A parent without safe edit boundaries stays a control.
+With `alns = true` a method whose plan selects alns is built and evolved as a feasibility-first adaptive large
+neighbourhood search (plan task 11, `fora/alns.py`): A2 gets the ALNS contract and must lay the solver out with an
+evolvable `ALNS_CONFIG` and fixed `ALNS_STATS` (layout gaps go back to A2), A3 gets the reward rules in every level, and
+only development evaluations (the A3 evaluator, `fora.ablation`) read `ALNS_STATS` after the answer is written, so the
+released program never carries diagnostics. `fora.ablation.adaptive_vs_fixed` compares adaptive operator selection
+with the same operators at fixed weights under equal time, inputs, seeds and caps, with the time to the first
+feasible answer apart from the improvement after it.
 When A3 stops early with time and calls left (`fora/plateau.py`, `[plateau]`), the coordinator restarts it
 from the best program with a new seed at the level it has not tried, or, when every program tied the seed
 (the training cases do not discriminate), on harder TRAIN cases from A6's generator; otherwise it stops and

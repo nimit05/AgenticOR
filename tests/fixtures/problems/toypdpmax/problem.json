@@ -1,0 +1,6 @@
+{"slug": "toypdpmax", "name": "Toy pickup and delivery, maximize profit (test fixture, plan task 11)", "objective": "maximize",
+ "description": "Route at most `vehicles` vehicles from the depot. Each served request is a pickup and a delivery: both on the same route, the pickup first. Requests marked mandatory must be served; the others are optional. The load on board never exceeds `capacity`, and each route is at most `max_length` long, when those fields are present. Maximize the served prizes minus `cost_per_unit` times the total Euclidean length.",
+ "instance_schema": "{\"objective\": \"max_profit\", \"vehicles\": \"<int>\", \"depot\": \"[x, y]\", \"capacity\": \"<number, optional>\", \"max_length\": \"<number, optional>\", \"cost_per_unit\": \"<number>\", \"requests\": [{\"id\": \"<int >= 1>\", \"pickup\": \"[x, y]\", \"delivery\": \"[x, y]\", \"load\": \"<number>\", \"prize\": \"<number>\", \"mandatory\": \"<bool>\"}]}",
+ "solution_schema": "{\"objective_value\": \"<float> profit\", \"routes\": \"<list[list[int]]> one route per vehicle: +id pickup, -id delivery\"}",
+ "solution_json_schema": "{\"type\": \"object\", \"required\": [\"objective_value\", \"routes\"]}",
+ "checker": "../toypdp/checker/feasibility_check.py"}

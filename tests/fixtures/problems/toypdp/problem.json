@@ -1,0 +1,6 @@
+{"slug": "toypdp", "name": "Toy pickup and delivery, minimize distance (test fixture, plan task 11)", "objective": "minimize",
+ "description": "Route at most `vehicles` vehicles from the depot. Each request is a pickup and a delivery: both on the same route, the pickup first. Serve every request. The load on board never exceeds `capacity`, and each route is at most `max_length` long, when those fields are present. Minimize the total Euclidean length.",
+ "instance_schema": "{\"objective\": \"min_distance\", \"vehicles\": \"<int>\", \"depot\": \"[x, y]\", \"capacity\": \"<number, optional>\", \"max_length\": \"<number, optional>\", \"requests\": [{\"id\": \"<int >= 1>\", \"pickup\": \"[x, y]\", \"delivery\": \"[x, y]\", \"load\": \"<number>\"}]}",
+ "solution_schema": "{\"objective_value\": \"<float> total length\", \"routes\": \"<list[list[int]]> one route per vehicle: +id pickup, -id delivery\"}",
+ "solution_json_schema": "{\"type\": \"object\", \"required\": [\"objective_value\", \"routes\"]}",
+ "checker": "checker/feasibility_check.py"}

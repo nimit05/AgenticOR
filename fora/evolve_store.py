@@ -142,6 +142,7 @@ def summary(out: Path, job: dict, *, status: str, phases: list[dict], error: str
         "role": job.get("role"),
         "seed": {"digest": seed_digest, "metrics": seed["metrics"] if seed else None},
         "programs": [{k: r.get(k) for k in ("digest", "code", "metrics", "artifacts", "phase")}
+                     | ({"alns": r["alns"]} if r.get("alns") else {})  # an alns search's diagnostics (plan task 11)
                      for r in rows[:MAX_RANKED]],
         "evaluated": len(rows),
         "phases": phases,

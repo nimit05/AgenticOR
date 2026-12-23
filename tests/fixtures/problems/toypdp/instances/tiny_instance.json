@@ -1,0 +1,1 @@
+{"objective":"min_distance","vehicles":2,"depot":[10,10],"capacity":6,"requests":[{"id":1,"pickup":[2.69,16.95],"delivery":[15.28,5.1],"load":4},{"id":2,"pickup":[15.22,9.44],"delivery":[7.59,4.2],"load":4},{"id":3,"pickup":[0.57,16.72],"delivery":[8.66,15.25],"load":1},{"id":4,"pickup":[13.92,5.33],"delivery":[16.04,11.82],"load":1}]}
