@@ -417,7 +417,8 @@ def designation_evidence(settings, key: dict, sha: str) -> list[dict]:
 def _reconcile(settings, key: dict, rows: list[dict], found: list[dict], measured: set[str],
                evidence: list[dict]) -> tuple[dict, list[dict]]:
     """The inputs a record has (or lacks) an outcome on: every current regression row (its canonical input) and every
-    required input a designation's evidence measured, merged (a failure anywhere stays one); plus the failures that
+    required input a designation's evidence measured, matched to a row by canonical input only (by name only when
+    the evidence names no input), merged (a failure anywhere stays one); plus the failures that
     evidence adds to the failure records (fora.registry.failures). Returns ({identity: {"name", "outcome", "row"}},
     failures). The sealed cases of a designation's ranking become numbered inputs of that ranking (never named)."""
     from fora import registry
@@ -439,7 +440,9 @@ def _reconcile(settings, key: dict, rows: list[dict], found: list[dict], measure
         for case in evidence.get("cases") or []:
             if not isinstance(case, dict) or not case.get("required") or not case.get("case"):
                 continue
-            name = by_input.get(case.get("input")) or alias.get(str(case["case"]))
+            # by its canonical input when the evidence names one: a case of other content under a row's name is
+            # another input (the review of plan task 5); by name only for legacy evidence without an input digest
+            name = by_input.get(case["input"]) if case.get("input") else alias.get(str(case["case"]))
             identity = ident[name] if name else (case.get("input") or f"name:{case['case']}")
             entry = inputs.setdefault(identity, {"name": name or str(case["case"]), "row": bool(name),
                                                  "outcome": UNMEASURED})
