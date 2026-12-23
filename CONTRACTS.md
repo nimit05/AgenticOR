@@ -390,8 +390,9 @@ baseline over every (round, case) both measured (matched official scores with th
 wins, losses, worst, feasibility only one reached, difference in time to first feasible), `limits`, `seeds`, `caps`,
 `order`, `retried`, `incomplete`, `attempts`. `adaptive_vs_fixed(body, cases, ..., fixed_weights="initial"|"equal")`
 is the plan task 11 question: `{"adaptive": True}` against `{"adaptive": False}` (optionally every weight 1.0) on the
-same body, the fixed variant the baseline. It is an API: no phase runs it yet (plan task 13 places the ablation in
-the development comparison and its budget).
+same body, the fixed variant the baseline; it is an API no phase runs. Plan task 13's five-variant ablation
+(`ablation.five`, "Hybrid" below) runs in a paired line's development comparison with `[strategy] hybrid` on, its
+time in the launch plan.
 
 **Protocol**: `strategy.TEMPLATES` includes `a2_alns`, `a3_alns`, `alns_development` (the tail) and `alns_layout`, so
 the paired protocol's `strategy.templates` binds them; `strategy.DISABLED["alns"]` states the disabled behaviour.
@@ -532,6 +533,10 @@ nominee before independent validation.
 5. Freeze (`_Run.freeze_ablation`): `line.ablation.frozen` = `ablation.frozen(...)` (file, digest, the nominee's variant
    and full SHA-256); the nominee entry carries `ablation` {file, sha256}. Finalize never runs an ablation; the common
    comparison measures the frozen bytes. An HR nominee passes finalize's `paired.decomposition_reasons` exactly as R.
+
+HR and the ablation exist only in a paired line's development comparison; a standalone run with a hybrid plan gets
+the hybrid's A2, A3, A4 and A5 texts and variant R (its comparison runs scored validation cases, where no ablation may
+run), but neither HR nor an ablation.
 
 **Budget**: `_Run.nominate_reserve(..., hybrid=, tag=)` adds HR as a variant (`_Run.combinable(parent)`, like
 `decomposable`) and the line's ablation only when the launch plan reserved it (`ablation_plan`, `ablation_reserve`:
@@ -817,6 +822,7 @@ failure keeps the eligible incumbent.
 | `register_package(..., status="pending", designations=)`, `package_ready(settings, id, check=, manifest_sha256=)`, `invalidate_package` | issue 24: a package is registered pending before the builder's last freshness check and completed under the packages lock only when `check()` is empty and no invalidation marked it; `designations` (task 6): problem -> designation digest of each designated fallback entry, compared by `submission.verify` |
 | `designation_digest(data)`, `fallback()["digest"]`, `view()["fallback_digest"]`, `view()["fallback_serial"]` | task 6: the canonical digest of the active designation's whole stored content (None without one). Snapshots carry `fallback_digest`/`fallback_serial` (in the snapshot digest; `stale()` compares it, so a snapshot without it is refused by the builder for a designated problem); a manifest row of a designated fallback carries `fallback.digest` and the whole `designation`; `set_fallback` invalidates every staged package of the problem |
 | regression `Case.expected` | `feasible`, `witness` (the feasible solution's path), `witness_objective`, `checker` (the version that judged it); `Case.time_limit` the limit |
+| `regression_tally(folder)`, `regression_counts(settings, slugs=None, problems=)` | implementation plan task 14, read-only: per problem key `{"problem", "key_id", "current" (the problem's current key; None without its data), "count" (the cases the key REQUIRES, never fewer than ever recorded), "index", "restored" (rows `restore_failures` wrote: expected `why` starting with `RESTORED`), "added" (every other row), "restored_names", "added_names", "evidence" (the issue-07 state), "sealed"}`. `paired.declare_budget` records the problem's current key in `budget.json` `"regressions"` at launch; `python -m fora.registry counts [SLUG ...] [--json]` prints every key. Never writes |
 
 ## Data separation (design section 7; amendment P0·3, dataset hygiene)
 

@@ -1405,11 +1405,14 @@ def declare_budget(settings, problem, pin: dict, run_dir: Path, *, started: floa
         measured = max(values)
     names = track_names(settings)
     key, rotation, view = None, {}, {}
+    counts: dict = {"why": "no readable registry"}
     try:  # every distinct historical version that may join the common comparison: its time is reserved too
         key = registry.key_of(problem, settings)  # eligible, qualified and awaiting archived ones, each once (issue 03)
         view = registry.view(settings, key)
         historical = [sha for sha, _ in registry.contenders(settings, key, exclude={pin.get("sha256")}, awaiting=True)]
         regressions = int(view.get("regression") or 0)
+        # plan task 14: the problem's regression and restored-case counts recomputed at launch (additions included)
+        counts = {"key_id": registry.key_id(key)} | registry.regression_tally(registry.home(settings, key))
         rotation = deferred_record(settings, key)
     except Exception:  # noqa: BLE001 - no readable registry: nothing historical to reserve for
         historical, regressions = [], 0
@@ -1546,6 +1549,7 @@ def declare_budget(settings, problem, pin: dict, run_dir: Path, *, started: floa
               "reduction_rule": REDUCTION_RULE,
               "admission_rule": ADMISSION_RULE,
               "work": work,
+              "regressions": counts,  # plan task 14: recomputed at launch (fora.registry.regression_counts)
               "plan": {"dev_min_s": dev_min_s, "work_level": work["level"], "fallback_reserve_s": fallback_s,
                        "final_min_s": 60.0 * float(cfg.get("final_minutes", 20)),
                        "control": {"count": start["control"], "why": start["why"]}, "lines": start["lines"],

@@ -775,6 +775,21 @@ class PairedHybridRunTest(unittest.TestCase):
         self.assertEqual([e for e in record.get("held") or [] if e.get("variant") == "HR"], [])  # finalize admits HR
         self.assertEqual(list((h.run_dir / "final").rglob("ablation.json")), [])  # never an ablation at finalize
 
+    def test_without_ablation_evidence_the_hybrid_is_not_nominated(self):
+        from tests import test_paired as tp
+
+        with mock.patch.object(ablation, "five", side_effect=ValueError("the evaluator broke")):
+            h, _record, seen = self.run_paired()
+        self.assertEqual(len(seen["combine"]), 4)  # HR was still built and measured ...
+        for track in tp.NAMES:
+            for line in h.state(track)["paired"]["lines"].values():
+                self.assertEqual(line["ablation"]["ran"], False)
+                self.assertIn("the ablation failed: ValueError", line["ablation"]["why"])
+                self.assertNotIn("frozen", line["ablation"])
+                hr = next(v for v in line["variants"] if v["variant"] == "HR")
+                self.assertIn("no development ablation ran", hr["blockers"][0])  # ... but never nominated
+                self.assertEqual(line["nominee"]["variant"], "R")  # the stronger individual method stands
+
     def test_with_the_hybrid_switch_off_there_is_no_hr_and_no_ablation(self):
         from tests import test_paired as tp
 

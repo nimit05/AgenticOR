@@ -361,6 +361,12 @@ comparison opens and that the held release stays held in every report.
 starter/.venv/bin/python -B -m unittest tests.test_dry_pilot -v
 ```
 
+**Regression counts at launch** (plan task 14): `python -m fora.registry counts [SLUG ...] [--json]` prints, read-only,
+each problem key's required regression cases, its restored cases and the other additions; every paired run records its
+problem's counts in `budget.json` `"regressions"`. `tests/test_regression_counts.py` recomputes them on a disposable copy
+of the registry (repointed first, as below) and compares them with the plan's; `docs/evaluation-matrix.md` holds the
+plan's per-problem experiment matrix for pilot review (production code stays generic).
+
 **Dry build** on a disposable copy of the registry. `tests/test_dry_build.py` runs it, plus one tampered copy each for
 a missing, duplicate, substituted and stale row, and skips when `../registry` or `data/` is absent. By hand, every
 output in a temporary folder:

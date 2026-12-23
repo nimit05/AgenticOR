@@ -4183,11 +4183,21 @@ class _Run:
             self.event("ablation", "skipped", why=f"{tag}: {line['ablation']['why']}"[:600])
             return None
         started = time.time()
-        result = ablations.five(variants, cases, slug=self.p.slug, python=self.ctx.python, checker=self.p.checker,
-                                direction=self.p.direction, seeds=seeds, workers=self.ctx.workers,
-                                keep=self.ctx.run_dir / "development" / tag / "ablation",
-                                margin=float(self.policy.min_gain), missing=missing,
-                                evaluate=lambda source, batch, **kw: engine.evaluate(source, batch, **kw))
+        try:
+            result = ablations.five(variants, cases, slug=self.p.slug, python=self.ctx.python, checker=self.p.checker,
+                                    direction=self.p.direction, seeds=seeds, workers=self.ctx.workers,
+                                    keep=self.ctx.run_dir / "development" / tag / "ablation",
+                                    margin=float(self.policy.min_gain), missing=missing,
+                                    evaluate=lambda source, batch, **kw: engine.evaluate(source, batch, **kw))
+        except BudgetExceeded as error:
+            line["ablation"] = record | {"ran": False, "why": f"no time: {error}"}
+            self.event("ablation", "skipped", why=f"{tag}: {line['ablation']['why']}"[:600])
+            return None
+        except Exception as error:  # noqa: BLE001 - no evidence: an HR is then blocked, nothing else changes
+            line["ablation"] = record | {"ran": False, "why": f"the ablation failed: {type(error).__name__}: "
+                                                              f"{str(error)[:300]}"}
+            self.event("ablation", "failed", why=f"{tag}: {line['ablation']['why']}"[:600])
+            return None
         source = name if body is not None else hybrids.NAME  # without a tested ALNS body: the hybrid's, pricing off
         names = {ablations.PARENT: "B", ablations.FIXED: source, ablations.ALNS: source, ablations.RELAXATION: "R",
                  ablations.HYBRID: hybrids.NAME}

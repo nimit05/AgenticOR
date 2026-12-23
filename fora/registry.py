@@ -1200,6 +1200,47 @@ def regression_rows(settings, key: dict) -> list[dict]:
     return _regression_rows(home(settings, key))
 
 
+RESTORED = "restored regression"  # the expected "why" prefix restore_failures writes on a restored failure
+
+
+def regression_tally(folder: Path) -> dict:
+    """Implementation plan task 14 (read-only): what one key's regression suite holds now. "count": the cases it
+    REQUIRES (never fewer than ever recorded: the seal, the index and the history's additions, _regression_count);
+    "index": the index's rows; "restored": rows restore_failures wrote (their expected "why" starts with RESTORED);
+    "added": every other row (A6 defeats, later disclosures); their names; the evidence "state" (_evidence: verified,
+    empty, needs-backfill, missing, corrupt, inconsistent) and whether a seal exists."""
+    rows = _regression_rows(folder)
+    restored = [str(r.get("name")) for r in rows
+                if str((r.get("expected") or {}).get("why") or "").startswith(RESTORED)]
+    added = [str(r.get("name")) for r in rows if str(r.get("name")) not in set(restored)]
+    evidence = _evidence(folder)
+    return {"count": _regression_count(folder), "index": len(rows), "restored": len(restored), "added": len(added),
+            "restored_names": restored, "added_names": added, "evidence": evidence["state"],
+            "sealed": evidence["sealed"]}
+
+
+def regression_counts(settings, slugs=None, *, problems: dict | None = None) -> list[dict]:
+    """Implementation plan task 14: every problem key's regression and restored-case counts as the registry holds them
+    NOW (read-only: recompute at launch, additions included). `slugs`: the problems (default: every problem folder of
+    the registry); `problems`: {slug: fora.types.Problem} marks the problem's CURRENT key ("current" True or False;
+    None without the problem). One row per recorded key: {"problem", "key_id", "current"} | regression_tally."""
+    root = location(settings)
+    if slugs is None:
+        slugs = sorted(p.name for p in root.iterdir() if p.is_dir() and not p.name.startswith(".")) \
+            if root.is_dir() else []
+    out = []
+    for slug in slugs:
+        problem = (problems or {}).get(slug)
+        current = key_id(key_of(problem, settings)) if problem is not None else None
+        for key in keys(settings, slug):
+            if not all(k in key for k in ("problem", "spec", "checker", "env")):
+                continue
+            found = key_id(key)
+            out.append({"problem": slug, "key_id": found, "current": None if current is None else found == current}
+                       | regression_tally(home(settings, key)))
+    return out
+
+
 def failures(settings, key: dict | None, sha: str, *, _folder: Path | None = None,
              _rows: list[dict] | None = None) -> list[dict]:
     """Recorded failures of `sha` on the key's CURRENT regression suite: [{"name", "case", "why", "time",
@@ -2704,6 +2745,10 @@ def main(argv=None) -> None:
     p_hist.add_argument("slug")
     p_reg = sub.add_parser("regressions")
     p_reg.add_argument("slug")
+    p_cnt = sub.add_parser("counts", help="plan task 14: every problem key's regression and restored-case counts "
+                                          "(read-only)")
+    p_cnt.add_argument("slugs", nargs="*")
+    p_cnt.add_argument("--json", action="store_true", help="print the rows as JSON")
     p_seal = sub.add_parser("seal-regressions", help="issue 07 migration: seal regression indexes written before the seal")
     p_seal.add_argument("slugs", nargs="*")
     p_seal.add_argument("--dry-run", action="store_true", help="report what would be sealed; write nothing")
@@ -2793,6 +2838,28 @@ def main(argv=None) -> None:
     elif args.command == "history":
         for row in history(settings, current_key(args.slug)):
             print(json.dumps(row, default=str))
+    elif args.command == "counts":
+        root = location(settings)
+        slugs = list(args.slugs) or (sorted(p.name for p in root.iterdir() if p.is_dir() and not p.name.startswith("."))
+                                     if root.is_dir() else [])
+        known = {}
+        for slug in slugs:
+            try:
+                found = _problem(data_dir, slug)
+            except Exception:  # noqa: BLE001 - unreadable problem data: its current key stays unknown
+                found = None
+            if found is not None:
+                known[slug] = found
+        rows = regression_counts(settings, slugs, problems=known)
+        if args.json:
+            print(json.dumps(rows, indent=2))
+        else:
+            for row in rows:
+                print(f"{row['problem']} [{row['key_id']}]" + (" (current)" if row["current"] else "")
+                      + f": {row['count']} required (index {row['index']}: {row['restored']} restored, {row['added']} "
+                      f"other addition(s)); evidence {row['evidence']}")
+            print(f"total: {sum(r['count'] for r in rows)} required, {sum(r['restored'] for r in rows)} restored, "
+                  f"over {len(rows)} key(s)")
     elif args.command == "regressions":
         key = current_key(args.slug)
         suite = regression_suite(settings, key)
