@@ -70,11 +70,20 @@ model from `a1`..`a4`; every review record notes whether author and reviewer use
 **Independent review (issue 23).** Production comparisons use `--paired`: there every release needs an approval
 by the other model family. The default single-track mode keeps one model order for every role, so its releases are
 NOT independently verified: every release approval carries `review_status` (`independent`, `same-family` or
-`unverified`: no answered reviewer model, no recorded author models, or not bound to the full SHA-256 and the parent)
-in its review binding, the C5 record in `state.json`, the registry record's provenance and every manifest (flagged
-"NOT independently verified"). `[release] independent_review = "label"` (default) publishes such a release labelled,
-never over an independently verified incumbent; `"require"` holds it (the guaranteed chain still designates a
-flagged fallback).
+`unverified`: no answered reviewer model, no recorded author models, not bound to the full SHA-256 and the parent,
+and since plan task 8 a silent provider fallback answering the approval call, a parent other than the expected one or
+explicit root, or no authenticated protocol) in its review binding, the C5 record in `state.json`, the registry
+record's provenance and every manifest (flagged "NOT independently verified"). `[release] independent_review =
+"label"` (default) publishes such a release labelled, never over an independently verified incumbent nor as a weaker
+reapproval of the same bytes; `"require"` holds it (the guaranteed chain still designates a flagged fallback).
+
+**Promotion score (amendment section 4, plan task 8).** Only A5's ordinary and adversarial validation suites carry
+quality weight: Q = 0.70 V + 0.30 A, repeats averaged within cases, then cases within groups; public, tiny, TRAIN,
+regression, probe, stress and C5 cases are hard gates with zero weight. A challenger replaces an eligible incumbent
+only when the ordinary gain and the combined gain both exceed max(0.0002, noise), no scored case drops more than 0.05
+and every timed run keeps 5% of its limit; noise is half the largest within-case repeat range of either solver per
+group, and a group without a repeated case holds the decision (insufficient evidence, never zero noise). Every report
+derives its acceptance from that decision and shows results by scale and construction family.
 
 **Feasibility first, a time budget from process start, and failure-driven repair** (CONTRACTS.md,
 docs/ARCHITECTURE.md): generated solvers must reach a feasible solution that honours every hard constraint family

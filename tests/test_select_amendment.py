@@ -406,6 +406,26 @@ class OneEvaluatorFlowTests(SelectFlowBase):
         later = [d for d in state["decisions"] if d["kind"] == "promotion"][-1]
         self.assertFalse(set(later["suite_ids"]) & set(decision["suite_ids"]))
 
+    def test_scored_cases_never_reach_the_authors_and_retire_with_the_decision(self):
+        """Plan task 8: A3's search gets development cases only, the failure history fed to A2's prompts names no
+        scored case, and every scored suite the decision opened is retired by it."""
+        h = self.h
+        h.evolved = [self.cand("H1")]
+        h.outcome = lambda tag, c: (OK, 12.0) if tag == "H1" else (OK, 10.0)
+        state = coordinator.improve_phase(h.problem, h.ctx)
+        decision = [d for d in state["decisions"] if d["kind"] == "promotion"][-1]
+        scored = {c["name"] for c in decision["cases"] if c["group"]}
+        self.assertEqual(len(scored), 5)
+        given = {name for step in h.order if step[0] == "evolve" for name in step[3]}
+        self.assertTrue(given)
+        self.assertFalse(given & scored, given & scored)
+        history = h.ctx.run_dir / "failure-history.json"
+        if history.is_file():
+            text = history.read_text()
+            self.assertFalse([n for n in scored if n in text])
+        store = suites.Store.of(h.ctx.settings, "toyknap")
+        self.assertEqual({store.suite(sid)["status"] for sid in decision["suite_ids"]}, {"retired"})
+
     def test_no_decision_passes_with_fewer_than_three_ordinary_and_two_adversarial_cases(self):
         h = Harness(self)
         h.suite_names[VALIDATION] = ["validation-0", "validation-1"]  # every A5 draw falls short of the minimum
