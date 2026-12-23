@@ -1,0 +1,14 @@
+[
+ {
+  "id": "u1",
+  "name": "tiny_instance",
+  "file": "tiny_instance.json",
+  "time_limit_s": 10
+ },
+ {
+  "id": "u2",
+  "name": "small_instance",
+  "file": "small_instance.json",
+  "time_limit_s": 10
+ }
+]

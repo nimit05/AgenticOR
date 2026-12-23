@@ -1,0 +1,10 @@
+{
+ "slug": "toyumcf",
+ "name": "Toy unsplittable multicommodity flow (test fixture)",
+ "objective": "minimize",
+ "description": "A directed network has arcs with capacities. Each commodity has an origin, a destination and a demand. Route every commodity unsplit along exactly one directed path from its origin to its destination, or reject it. The total demand on an arc must not exceed its capacity. Rejecting a commodity costs its artificial_arc_cost times its demand; routed demand costs the arc costs times its demand. Minimize the total cost.",
+ "instance_schema": "{\"network\": {\"num_nodes\": \"<int>\", \"num_arcs\": \"<int>\", \"nodes\": \"<list[int]>\", \"arcs\": [{\"arc_id\": \"<int>\", \"from_node\": \"<int>\", \"to_node\": \"<int>\", \"capacity\": \"<int>\", \"cost\": \"<int> per unit of demand\"}]}, \"commodities\": {\"num_commodities\": \"<int>\", \"commodity_list\": [{\"commodity_id\": \"<int>\", \"origin\": \"<int>\", \"destination\": \"<int>\", \"demand\": \"<int>\", \"revenue\": \"<int>\", \"artificial_arc_cost\": \"<int> per unit of demand when rejected\"}]}, \"objective\": \"<str> minimize\"}",
+ "solution_schema": "{\"objective_value\": \"<float> total cost\", \"commodities\": [{\"commodity_id\": \"<int>\", \"rejected\": \"<bool>\", \"path_arcs\": [{\"from\": \"<int>\", \"to\": \"<int>\", \"arc_id\": \"<int>\"}]}]}",
+ "solution_json_schema": "{\"type\": \"object\", \"required\": [\"objective_value\", \"commodities\"]}",
+ "checker": "checker/feasibility_check.py"
+}

@@ -1,0 +1,129 @@
+{
+ "instance_id": 1,
+ "scale": "tiny",
+ "problem_description": "Toy unsplittable multicommodity flow (test fixture): route each commodity on one path or reject it; minimize the rejection cost.",
+ "network": {
+  "num_nodes": 6,
+  "num_arcs": 8,
+  "nodes": [
+   0,
+   1,
+   2,
+   3,
+   4,
+   5
+  ],
+  "arcs": [
+   {
+    "arc_id": 0,
+    "from_node": 0,
+    "to_node": 1,
+    "capacity": 4,
+    "cost": 0
+   },
+   {
+    "arc_id": 1,
+    "from_node": 1,
+    "to_node": 3,
+    "capacity": 4,
+    "cost": 0
+   },
+   {
+    "arc_id": 2,
+    "from_node": 0,
+    "to_node": 2,
+    "capacity": 3,
+    "cost": 0
+   },
+   {
+    "arc_id": 3,
+    "from_node": 2,
+    "to_node": 3,
+    "capacity": 3,
+    "cost": 0
+   },
+   {
+    "arc_id": 4,
+    "from_node": 1,
+    "to_node": 2,
+    "capacity": 2,
+    "cost": 0
+   },
+   {
+    "arc_id": 5,
+    "from_node": 3,
+    "to_node": 4,
+    "capacity": 5,
+    "cost": 0
+   },
+   {
+    "arc_id": 6,
+    "from_node": 2,
+    "to_node": 4,
+    "capacity": 2,
+    "cost": 0
+   },
+   {
+    "arc_id": 7,
+    "from_node": 4,
+    "to_node": 0,
+    "capacity": 6,
+    "cost": 0
+   }
+  ]
+ },
+ "commodities": {
+  "num_commodities": 6,
+  "commodity_list": [
+   {
+    "commodity_id": 0,
+    "origin": 0,
+    "destination": 3,
+    "demand": 3,
+    "revenue": 3,
+    "artificial_arc_cost": 3
+   },
+   {
+    "commodity_id": 1,
+    "origin": 0,
+    "destination": 3,
+    "demand": 2,
+    "revenue": 2,
+    "artificial_arc_cost": 2
+   },
+   {
+    "commodity_id": 2,
+    "origin": 1,
+    "destination": 3,
+    "demand": 2,
+    "revenue": 2,
+    "artificial_arc_cost": 2
+   },
+   {
+    "commodity_id": 3,
+    "origin": 2,
+    "destination": 4,
+    "demand": 2,
+    "revenue": 2,
+    "artificial_arc_cost": 2
+   },
+   {
+    "commodity_id": 4,
+    "origin": 5,
+    "destination": 0,
+    "demand": 1,
+    "revenue": 1,
+    "artificial_arc_cost": 1
+   },
+   {
+    "commodity_id": 5,
+    "origin": 0,
+    "destination": 4,
+    "demand": 4,
+    "revenue": 4,
+    "artificial_arc_cost": 4
+   }
+  ]
+ },
+ "objective": "minimize"
+}
