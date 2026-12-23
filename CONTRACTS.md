@@ -325,18 +325,34 @@ the solver sees it. Solvers keep calling `separate(instance, point, r)` unchange
   `lessons.section(run, "a2"|"a1")` renders a bounded summary (`lessons.CHARS`): the blocking cases that keep
   failing (distinct solvers, methods, classes, the checker's message), then the newest attempts; it is part of every
   A2 build, repair, construction, migration and feasibility-repair prompt and of A1's revision prompt. A5 never gets it.
-- **Evidence reuse** (reviewer item P2; `fora/evidence.py`, `[repair] reuse_evidence`, `reuse_reviews`): a case
-  result is reused only when the composed solver's bytes, the input's bytes, the time limit, the published checker's
-  bytes and the interpreter are identical (one key over their hashes; the case's name does not matter; never across
-  different solver bytes). The store is `runs/<slug>/_evidence/<key[:2]>/<key>.json` (written once), shared by the
-  problem's runs, a paired run's tracks and its final step. Only `ok`/`infeasible` with the kept output still present,
-  `crash`, `no_output`, `invalid_json` and `too_large` are stored; a timeout, a memory kill, a host sleep or a checker
-  error is measured again. `_Run.evaluate(..., reuse=True)` is used at C1, C2, the repair check and its ablations, the
-  feasibility-repair line and the guaranteed chain's constructions, and the fallback ranking's measurements reuse too;
-  C5, comparisons, screens and timing references never do. Every reused row is listed in the saved report
-  (`"reused": {case: {"from": {run, candidate, label, report, time}, "key"}}`; the fallback ranking writes
-  `fallback/<name>/<label>/reused.json`), its kept output and log are copied into the new folder, and state.json
-  `evidence_reused` counts them. A5's previous REVISE at C1/C2 (same develop loop) is reused instead of a new A5 call
+- **Evidence reuse** (reviewer item P2, plan task 7; `fora/evidence.py`, `[repair] reuse_evidence`, `reuse_reviews`):
+  a case result is reused only when everything its judged outcome depends on is identical. The key (`EVIDENCE_VERSION`
+  2) is the SHA-256 of its `material`: the composed solver's bytes, the seed the run passes, the input's raw bytes
+  (read at use; the case's name does not matter), the time limit, the published checker's bytes, the environment
+  (`evidence.environment`: interpreter path and resolved binary with size and time, `pyvenv.cfg`, the nearest
+  `requirements.lock`, the installed distributions, operating system and machine) and the canonical run settings
+  (`evidence.run_settings`: problem name, concurrent case runs, the sandbox's memory, open files and answer limit, the
+  solver process's environment variables, the checker's runner, timeout and memory, the message's violation lines,
+  the host-sleep rule, the bytes of `fora/engine.py` and `fora/infra_checkrun.py`). Never across different solver
+  bytes. The store is `runs/<slug>/_evidence/<key[:2]>/<key>.json`, shared by the problem's runs, a paired run's
+  tracks and its final step; a record holds `version`, `key`, `material`, `detail` (the environment and settings
+  themselves), `case`, `row`, `origin`, `stored`, optionally `supersedes`, and `seal` (SHA-256 of the rest);
+  version-1 records are never read. Only measured outcomes are stored: `ok`, `infeasible`, `invalid_json` and
+  `too_large` (judged on the output file: the row must carry its `output_bytes` and `output_sha256` and the kept copy
+  must match them), `crash` and `no_output`; a timeout, a memory kill, a host sleep or a checker error is measured
+  again, and so is a result whose input, checker, environment or settings changed while it ran. A stored result is
+  adopted only after verification (`Store.lookup`): seal, version, key and every material field, a reusable outcome,
+  and the kept output's length and SHA-256 against the judged output (again on the copy into the new run). Missing,
+  corrupt, changed or unverifiable evidence is a miss with its reason: the case runs again and the fresh result
+  replaces the record, which is kept as `<key>.stale-<n>.json` and named in `supersedes` with its original origin;
+  a record that verifies is never overwritten. `_Run.evaluate(..., reuse=True)` is used at C1, C2, the repair check
+  and its ablations, the feasibility-repair line and the guaranteed chain's constructions, and the fallback ranking's
+  measurements reuse too; C5, comparisons and their variability repeats, screens, timing references and approvals
+  never do. Every reused row is listed in the saved report (`"reused": {case: {"from": {run, candidate, label,
+  report, time}, "key", "output_sha256"}}`, `from` always the run that measured it; the fallback ranking writes
+  `fallback/<name>/<label>/reused.json`), each adoption is appended to `<key>.trail.jsonl`, its kept output and log
+  are copied into the new folder, and state.json `evidence_reused` counts them (`evidence_refreshed`: results that did
+  not verify and ran again, with why). A5's previous REVISE at C1/C2 (same develop loop) is reused instead of a new A5 call
   when the next candidate fails EXACTLY as the reviewed one (same case list, failing cases, failure classes and checker
   messages: `_Run.signature`); the reused review is written as its own `reviews/C<k>-<n>.json` (with `"reused"`) and
   binding (`reused_from`, the candidate's SHA-256, the signature digest), only ever as a REVISE, and A2's feedback says
@@ -529,7 +545,8 @@ runs/<slug>/<run id>/        a paired run (fora.paired): protocol.json (version 
                              admitted at finalize from spare time in rotation order, else taken first next run;
                              only a hash the comparison actually measured is stamped "compared" (a comparison that
                              held before measuring it defers it with the reason)
-runs/<slug>/_evidence/       P2: reusable case results keyed on (solver bytes, input bytes, limit, checker, interpreter)
+runs/<slug>/_evidence/       P2: reusable case results keyed on (solver bytes, seed, input bytes, limit, checker,
+                             environment, run settings); <key>.json sealed, <key>.trail.jsonl, <key>.stale-<n>.json
 algorithms/<slug>/solve.py   the released solver (composed source)
 state/memory/*.jsonl         shared research memory; state/memory_private/ (A5); state/usage.jsonl (tokens)
 state/literature/            literature HTTP cache, pacing files, reusable dossiers

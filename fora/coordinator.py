@@ -832,10 +832,14 @@ class _Run:
                 return engine.evaluate(texts[name], todo, slug=self.p.slug, python=self.ctx.python,
                                        checker=self.p.checker, workers=self.ctx.workers, keep=keep)
 
-            report, reused = evidence_reuse.evaluate(texts[name], batch, store=self.evidence_store(), run=run, keep=keep,
+            store = self.evidence_store()
+            stale = len(store.stale) if store is not None else 0
+            # the ranking runs each text as recorded (unseeded, whatever `seed` says): seed None is what runs
+            report, reused = evidence_reuse.evaluate(texts[name], batch, store=store, run=run, keep=keep, seed=None,
                                                origin={"run": self.run_key, "candidate": name, "time": _now(),
                                                        "label": f"fallback-{label}", "report": str(keep.relative_to(
                                                            self.ctx.run_dir))})
+            self.refreshed(store, stale, f"fallback-{label}", name)
             if reused:
                 keep.mkdir(parents=True, exist_ok=True)
                 (keep / "reused.json").write_text(json.dumps(reused, indent=1, default=str))
@@ -1388,8 +1392,9 @@ class _Run:
                                    workers=self.ctx.workers, keep=keep)
 
         store = self.evidence_store() if reuse else None
+        stale = len(store.stale) if store is not None else 0
         name = f"solutions/{cand.id}/{label}.json"
-        report, reused = evidence.evaluate(source, cases, store=store, run=run, keep=keep, origin={
+        report, reused = evidence.evaluate(source, cases, store=store, run=run, keep=keep, seed=seed, origin={
             "run": self.run_key, "candidate": cand.id, "label": label, "report": name, "time": _now()})
         self.ctx.save(name, report.to_dict() | ({"reused": reused} if reused else {}))
         self.ctx.log(f"{label} {cand.id}: {report.feasible}/{len(report.results)} feasible"
@@ -1399,6 +1404,7 @@ class _Run:
                 self.st.setdefault("evidence_reused", []).append(
                     {"time": _now(), "label": label, "candidate": cand.id, "cases": len(reused),
                      "from": sorted({f"{v['from'].get('run')}:{v['from'].get('label')}" for v in reused.values()})[:5]})
+        self.refreshed(store, stale, label, cand.id)
         self.exposed(cases, report, label=label, candidate=cand.id)
         return report
 
@@ -1644,13 +1650,27 @@ class _Run:
         return value if isinstance(value, bool) else str(value).strip().lower() in ("1", "true", "yes", "on")
 
     def evidence_store(self) -> evidence.Store | None:
-        """The problem's evidence store (fora.evidence, P2) when [repair] reuse_evidence is on, else None."""
+        """The problem's evidence store (fora.evidence, P2) when [repair] reuse_evidence is on, else None. Its key
+        covers the problem name and the concurrent case runs the engine is given here (canonical run settings)."""
         if not self._flag("reuse_evidence", True):
             return None
         if self._evidence is None:
             self._evidence = evidence.Store(evidence.folder_of(self.ctx.settings, self.p.slug), python=self.ctx.python,
-                                            checker=self.p.checker)
+                                            checker=self.p.checker, slug=self.p.slug, workers=self.ctx.workers)
         return self._evidence
+
+    def refreshed(self, store: evidence.Store | None, before: int, label: str, candidate: str) -> None:
+        """Plan task 7: stored results that no longer verified (missing, corrupt, changed or unverifiable evidence)
+        ran again; say so in the log and state.json "evidence_refreshed" (the store keeps the stale record aside)."""
+        if store is None or len(store.stale) <= before:
+            return
+        stale = store.stale[before:]
+        why = sorted({s["why"] for s in stale})
+        self.ctx.log(f"{label} {candidate}: {len(stale)} stored result(s) did not verify and ran again: "
+                     + "; ".join(why)[:300])
+        with self.lock:
+            self.st.setdefault("evidence_refreshed", []).append(
+                {"time": _now(), "label": label, "candidate": candidate, "cases": len(stale), "why": why[:5]})
 
     def history_start(self) -> None:
         """Copy the failure history of the EARLIER runs of this problem and registry key into this run's history file
