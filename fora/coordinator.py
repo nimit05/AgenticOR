@@ -1825,8 +1825,41 @@ class _Run:
             return "rolled-back"
         return "verified" if inc else "no-solver"
 
+    def protocol_gate(self) -> bool:
+        """Plan task 8: a paired track's phase authenticates the protocol frozen at launch before any work (protocol.json
+        against launch.json, pin.json, budget.json and its own run.protocol_digest) and checks that it runs under it
+        (fora.paired.worker_check; build_context gives a worker the frozen configuration). False: the phase HOLDS
+        (state "protocol", status "held", the track closed without a nominee); finalize then holds its nominees too
+        (fora.paired.track_protocol). Every other run passes."""
+        run = self.ctx.settings.run or {}
+        if not self.paired_mode or run.get("paired_final"):
+            return True
+        from fora import paired
+
+        phase = self.st.get("phase") or "phase"
+        try:
+            report = paired.worker_check(Path(str(run["paired"])).parent, self.ctx.settings, self.p)
+        except Exception as error:  # noqa: BLE001 - an unreadable protocol is a hold, never a pass
+            report = {"held": True, "integrity": [f"{type(error).__name__}: {error}"],
+                      "why": f"the protocol gate failed: {type(error).__name__}: {error}"}
+        self.st.setdefault("protocol", {})[phase] = {k: report.get(k) for k in ("time", "digest", "held", "why",
+                                                                                "integrity", "legacy")} \
+            | {"differences": (report.get("differences") or [])[:20]}
+        if not report.get("held"):
+            self.event("protocol", "authenticated", why=str(report.get("why"))[:300])
+            return True
+        self.st["status"] = "held"
+        rec = self.st.setdefault("paired", {})
+        rec.update(nominees=[], closed=_now(), held=str(report.get("why"))[:600])
+        self.event("protocol", "hold", why=str(report.get("why"))[:600])
+        self.save()
+        return False
+
     def baseline_phase(self) -> dict:
         self.begin("baseline")
+        if not self.protocol_gate():
+            self.end()
+            return self.st
         try:
             inc = self.st.get("incumbent")
             if inc:
@@ -2838,6 +2871,9 @@ class _Run:
 
     def improve_phase(self) -> dict:
         self.begin("improve")
+        if not self.protocol_gate():
+            self.end()
+            return self.st
         try:
             if not self.st.get("incumbent") and not (self.paired_mode and self.pin.get("sha256")):
                 self.unresolved("no verified baseline to improve")
@@ -5350,19 +5386,25 @@ class _Run:
         another run (a historical version) keep their original provenance under "original"."""
         run_key, code = self.generated_in(cand)
         now = code_revision(self.ctx.settings.root)
-        frozen = None  # a paired run judges by the protocol frozen at launch (fora.paired protocol.json, issue 14)
+        frozen = None  # a paired run judges by the protocol frozen at launch (fora.paired protocol.json, issue 14),
+        unauthenticated = None  # authenticated against its launch record before its digest is used (plan task 8)
         pin = (self.ctx.settings.run or {}).get("paired")
         if pin:
+            from fora import paired
+
             try:
-                frozen = json.loads((Path(str(pin)).parent / "protocol.json").read_text()).get("digest")
-            except (OSError, ValueError, AttributeError):
-                frozen = None
+                saved, problems = paired.authenticate(Path(str(pin)).parent)
+            except Exception as error:  # noqa: BLE001
+                saved, problems = None, [f"{type(error).__name__}: {error}"]
+            frozen = (saved or {}).get("digest") if not problems else None
+            unauthenticated = "; ".join(problems) or None
         out = {"generating_commit": code.get("commit"), "generating_dirty": code.get("dirty"),
                "generating_code_digest": code.get("code_digest"), "generating_run": run_key,
                "generating_phase": code.get("phase"),
                "run_mode": self.run_mode(), "release_commit": now.get("commit"), "release_run": self.run_key,
-               "protocol_digest": frozen or protocol_digest(self.ctx.settings),
-               "protocol_source": "frozen at launch (protocol.json)" if frozen else "the resolved settings",
+               "protocol_digest": frozen or (None if unauthenticated else protocol_digest(self.ctx.settings)),
+               "protocol_source": "frozen at launch (protocol.json)" if frozen else
+               f"unauthenticated: {unauthenticated[:300]}" if unauthenticated else "the resolved settings",
                "qualification": None, "reviews": []}
         if self.origin:  # bytes generated elsewhere: their own provenance, as recorded with them
             original = dict(self.origin.get("provenance") or {})
@@ -6642,6 +6684,10 @@ def phase_clock(state: dict, settings) -> dict:
 def build_context(slug: str, phase: str, *, run_id: str | None = None, data: str | None = None,
                   python: str | None = None, sets: list[str] | None = None) -> tuple[Problem, Context]:
     settings = config.load(overrides=parse_sets(sets))
+    if (settings.run or {}).get("paired") and not (settings.run or {}).get("paired_final"):
+        from fora import paired  # plan task 8: a paired track's worker runs under the configuration frozen at launch
+
+        settings = paired.worker_settings(settings, sets)
     data_dir = Path(data).resolve() if data else settings.data_dir
     problem = problem_loader.load(problem_dir(data_dir, slug))
     if run_id is None and phase in ("improve", "rescue"):

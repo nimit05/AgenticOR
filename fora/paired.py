@@ -11,9 +11,12 @@ one winner (fora.coordinator._Run.release).
 1. Freeze at run start (prepare; fora.run --paired at launch): the evaluation protocol (protocol.json, read-only: the
    resolved selection weights, thresholds, minimum case counts, repeat schedule and retries, the suite minimums and
    draw knobs, the reviewer and audit settings, the resource limits, the problem's registry key (specification,
-   checker, environment) and the code revision, with its digest, fora.config.protocol_digest, also in budget.json;
-   finalize authenticates it against that launch record (load_protocol: a lost, malformed or rewritten protocol
-   holds, issue 14) and uses it, or holds with a difference report when the code or the problem's key changed), the
+   checker, environment) and the code revision, and (version 3, plan task 8) the whole effective configuration, the
+   seeds and the reference rule, with its canonical digest, fora.config.protocol_digest, in the durable launch record
+   launch.json and repeated in pin.json and budget.json; every later step (a queued budget, a resume, each track
+   phase, the budget-hold rescue, finalize) authenticates it against those references before use (authenticate: a
+   lost, malformed, rewritten or stripped protocol holds, issue 14; only a run demonstrably older than freezing is
+   legacy) and runs under it, or holds with a difference report when the code or the problem's key changed), the
    experiment (the pinned model pair, fora.toml [paired]: Opus authors track
    opus-author and is A5 of gpt-author; one GPT model, pinned, authors gpt-author and is A5 of opus-author; no fallback
    list), the problem's ONE declared budget (budget.json), and the registry's eligible incumbent (pin.json): its exact
@@ -170,6 +173,9 @@ def pin_incumbent(settings, problem, run_dir: Path, *, python: str, log=print, q
     pin = {"time": _now(), "problem": problem.slug, "experiment": experiment, "key": key, "key_id": view["key_id"],
            "registry": str(registry.location(settings)), "token": view["token"], "sha256": view["incumbent"],
            "editable": False, "loader": None, "qualified": None}
+    launch = _read(run_dir / LAUNCH, None)
+    if isinstance(launch, dict) and launch.get("protocol_digest"):  # plan task 8: the pin repeats the launch digest
+        pin |= {"launch_version": LAUNCH_VERSION, "protocol_digest": launch["protocol_digest"]}
     if requalified:
         pin["requalified"] = [{k: r.get(k) for k in ("sha256", "outcome", "new_sha256", "loader_from", "why")}
                               for r in requalified]
@@ -239,17 +245,43 @@ def pin_incumbent(settings, problem, run_dir: Path, *, python: str, log=print, q
 # ------------------------------------------------------------------------------------------- protocol
 
 
-PROTOCOL_VERSION = 2  # 2: the problem section binds the whole registry key (specification, checker, environment)
-PROTOCOL_VERSIONS = (PROTOCOL_VERSION,)  # the versions finalize can authenticate (issue 14); any other holds
+PROTOCOL_VERSION = 3  # 3 (plan task 8): the whole effective configuration, the seed blocks and the reference rule
+#                       2: the problem section binds the whole registry key (specification, checker, environment)
+PROTOCOL_VERSIONS = (2, PROTOCOL_VERSION)  # the versions this code authenticates (issue 14); any other holds
+LAUNCH = "launch.json"  # the durable launch record (plan task 8): the protocol digest, written once at freezing
+LAUNCH_VERSION = 1
+# Legacy runs (plan task 8). Protocol freezing arrived with commit 617955b (21 December 2026, 01:14:44 +0530). A run is
+# finalized as LEGACY (the current settings apply, said so) only when it is DEMONSTRABLY older: no protocol.json, no
+# launch.json, no protocol digest in pin.json or budget.json, none of the fields every later budget.json carries
+# (MODERN_MARKERS), and its pin and budget both made before FREEZING_SINCE. Any other run whose protocol or digest is
+# missing HOLDS: a deleted file or a stripped digest never turns a modern run into a legacy one.
+FREEZING_SINCE = 1797795884.0
+MODERN_MARKERS = ("protocol_digest", "launch_version", "contenders", "reduction_rule", "admission_rule", "plan", "work",
+                  "calibration", "hold")
+# The configuration keys a paired track's worker receives from its own process (fora.paired.track_sets): per-track,
+# never compared with the frozen configuration (the budget's per-track calls are declared in budget.json).
+WORKER_KEYS = (*config.PROCESS_KEYS, "budget.calls")
+REFERENCE_RULE = ("every scored case (ordinary and adversarial validation) is scored against its checker-verified "
+                  "witness objective (expected feasible true and a finite witness_objective), fixed before any "
+                  "contender runs, with the official direction-aware score; a case without one is excluded with the "
+                  "reason (fora.selection.reference)")
+SEED_RULE = ("round 0 runs every case once; round k of the repeat subset passes seed k to a solve() that takes one; "
+             "a retry reruns the same round with the same seed for every contender (fora.selection.measure)")
 
 
 def resolved_protocol(settings, problem, *, code: dict | None = None) -> dict:
-    """The evaluation protocol a paired run is judged by (issue 14), resolved from the settings with every default
-    filled in: the selection policy (weights, thresholds, minimum case counts, repeat schedule, retries, screen), the
-    suite minimums and the knobs of fresh draws, the reviewer and audit settings, the resource limits, the release
-    settings, the problem's registry key (specification, checker and environment digests, fora.registry.key_of) and
-    the code revision (fora.config.code_revision)."""
+    """The evaluation protocol a paired run is judged by (issue 14, plan task 8), resolved from the settings with every
+    default filled in: the selection policy (weights, thresholds, minimum case counts, repeat schedule, retries, screen),
+    the suite minimums and the knobs of fresh draws, the reviewer and audit settings (the pinned model pair), the
+    resource limits, the release settings, the problem's registry key (specification, checker and environment digests,
+    fora.registry.key_of) and objective direction, the seed blocks and repeat seeds, the reference rule, the WHOLE
+    effective configuration (every fora.toml section with the launch's --set overrides, the process keys left out:
+    config.configuration; it binds the budgets, the strategy flags and any section added later without naming it)
+    and the code revision (fora.config.code_revision)."""
     from dataclasses import asdict
+
+    from fora.agents import a5_checker as a5
+    from fora.agents import a6_adversary as a6
 
     key = registry.key_of(problem, settings)
     policy = selection.Policy.from_settings(settings)
@@ -279,13 +311,22 @@ def resolved_protocol(settings, problem, *, code: dict | None = None) -> dict:
         "release": {"post_check": str(selection.section(settings, "release").get("post_check", "public")),
                     "fallback_reserve_minutes": float(selection.section(settings, "fallback").get("reserve_minutes", 10))},
         "problem": {"slug": problem.slug, "specification": key["spec"], "checker": key["checker"],
-                    "environment": key["env"], "key_id": registry.key_id(key)},
+                    "environment": key["env"], "key_id": registry.key_id(key), "direction": problem.direction},
+        "seeds": {"rule": SEED_RULE, "repeats": policy.repeats, "a5_blocks": dict(a5.SEED_BLOCKS),
+                  "a6_blocks": dict(a6.SEEDS), "draw_offsets": {"comparison": 100, "fallback": FALLBACK_DRAW}},
+        "references": {"rule": REFERENCE_RULE, "direction": problem.direction,
+                       "scored": dict(selection.GROUPS), "weights": dict(policy.weights)},
+        "configuration": config.configuration((settings.extra or {}).get("sections")),
         "code": dict(code) if code is not None else config.code_revision(),
     }
 
 
 def protocol_overrides(saved: dict) -> dict:
-    """The fora.toml sections (as --set overrides) that reproduce a saved protocol's settings."""
+    """The fora.toml sections (as config.load overrides) that reproduce a saved protocol's settings. A protocol of
+    version 3 carries the whole configuration: it replaces fora.toml (config.FROZEN). A version 2 protocol restores its
+    resolved sections only."""
+    if isinstance(saved.get("configuration"), dict):
+        return {config.FROZEN: saved["configuration"], "tracks": {"cross_reviewer": "opposite"}}
     review, limits, release = saved.get("review") or {}, saved.get("limits") or {}, saved.get("release") or {}
     out = {"selection": dict(saved.get("selection") or {}),
            "data": {"suites": dict(saved.get("suites") or {})}
@@ -303,42 +344,132 @@ def protocol_overrides(saved: dict) -> dict:
     return {k: v for k, v in out.items() if v}
 
 
+def _comparable(saved: dict, other: dict) -> dict:
+    """`other` restricted to what a saved protocol of an earlier version binds (its top-level fields, its version):
+    a version 2 protocol is compared on what it froze, never on what version 3 added."""
+    if int(saved.get("version") or 0) >= PROTOCOL_VERSION:
+        return other
+    return {k: v for k, v in other.items() if k in saved} | {"version": saved.get("version")}
+
+
+def launched(run_dir: Path) -> bool:
+    """Whether the run already launched: its launch record, pin or budget exists (then a protocol is authenticated,
+    never frozen again)."""
+    return any((Path(run_dir) / name).exists() for name in (LAUNCH, PIN, BUDGET))
+
+
 def freeze_protocol(settings, problem, run_dir: Path, *, sets: list[str] | None = None, log=print) -> dict:
     """Save the resolved evaluation protocol at launch (protocol.json, read-only, written once) with its digest
-    (fora.config.protocol_digest). Finalization uses it (apply_protocol)."""
-    path = Path(run_dir) / PROTOCOL
-    if path.is_file():
-        return _read(path, {}) or {}
+    (fora.config.protocol_digest) and the durable launch record naming that digest (launch.json, read-only), which
+    pin.json and budget.json repeat. Returns the protocol. A run that already launched (a resume) is never frozen
+    again: its saved protocol is authenticated (authenticate) and returned with "integrity" listing what failed
+    (empty: authentic); a protocol missing from a launched run stays missing (the run holds)."""
+    run_dir = Path(run_dir)
+    path = run_dir / PROTOCOL
+    if path.exists() or launched(run_dir):
+        saved, problems = authenticate(run_dir)
+        if problems:
+            log("protocol: HOLD, the protocol frozen at launch cannot be authenticated: " + "; ".join(problems))
+        return dict(saved or {}) | {"integrity": problems}
     protocol = resolved_protocol(settings, problem) | {"time": _now(), "sets": list(sets or [])}
     protocol["digest"] = config.protocol_digest(protocol)
     _write_once(path, json.dumps(protocol, indent=2, default=str).encode())
+    _write_once(run_dir / LAUNCH, json.dumps({"version": LAUNCH_VERSION, "time": protocol["time"],
+                                              "problem": problem.slug, "protocol_digest": protocol["digest"],
+                                              "protocol_version": protocol["version"]}, indent=2).encode())
     log(f"protocol: frozen {protocol['digest'][:12]} (code {protocol['code']['digest'][:12]}"
         + (f", commit {str(protocol['code']['commit'])[:12]}" if protocol["code"].get("commit") else "") + ")")
     return protocol
 
 
-def load_protocol(run_dir: Path, budget: dict) -> tuple[dict | None, list[str]]:
-    """The protocol frozen at launch, authenticated against the launch record (issue 14): (saved, problems), problems
-    non-empty -> finalize holds before anything opens. When budget.json (read first) records a protocol digest,
-    protocol.json must be readable, a JSON object of a version this code reads (PROTOCOL_VERSIONS), and its
-    recomputed digest must equal both its own recorded digest and the launch record's. (None, []) only for a run
-    demonstrably prepared before freezing existed: no digest in its launch record and no protocol file."""
-    path = Path(run_dir) / PROTOCOL
-    launch = budget.get("protocol_digest")
-    if not launch:
+def launch_digests(run_dir: Path, *, budget: dict | None = None, pin: dict | None = None,
+                   expected: str | None = None) -> dict[str, str | None]:
+    """The protocol digest each launch reference names: launch.json, pin.json and budget.json (read from the run
+    folder unless given), and `expected` (a worker's run.protocol_digest). launch.json always counts (None: unreadable
+    or without a digest). A pin or budget counts when it names a digest or carries the launch_version marker this code
+    writes with one (None then: its digest was stripped); one made without a frozen protocol (older code, a caller
+    that never froze one) is left out, and so is an absent one."""
+    run_dir = Path(run_dir)
+    out: dict[str, str | None] = {}
+    if (run_dir / LAUNCH).exists():
+        launch = _read(run_dir / LAUNCH, None)
+        out[LAUNCH] = (launch.get("protocol_digest") or None) if isinstance(launch, dict) else None
+    for name, given in ((PIN, pin), (BUDGET, budget)):
+        record = given if given is not None else (_read(run_dir / name, None) if (run_dir / name).exists() else None)
+        if record is None and not (run_dir / name).exists():
+            continue
+        if not isinstance(record, dict):
+            out[name] = None  # present but unreadable
+        elif record.get("protocol_digest") or "launch_version" in record:
+            out[name] = record.get("protocol_digest") or None
+    if expected:
+        out["worker (run.protocol_digest)"] = str(expected)
+    return out
+
+
+def legacy_run(run_dir: Path, *, budget: dict | None = None, pin: dict | None = None) -> str | None:
+    """Why a run with no protocol and no digest anywhere is DEMONSTRABLY older than protocol freezing (None: it is
+    not, so it must hold). See FREEZING_SINCE."""
+    run_dir = Path(run_dir)
+    budget = budget if budget is not None else _read(run_dir / BUDGET, None)
+    pin = pin if pin is not None else _read(run_dir / PIN, None)
+    if not isinstance(budget, dict):
+        return None
+    markers = [k for k in MODERN_MARKERS if k in budget]
+    if markers:
+        return None
+    stamps = [budget.get("declared"), *([pin.get("time")] if isinstance(pin, dict) else [])]
+    if not stamps or not all(isinstance(t, (int, float)) and not isinstance(t, bool) and t < FREEZING_SINCE
+                             for t in stamps):
+        return None
+    return ("a run prepared before protocol freezing existed (commit 617955b): its launch record names no protocol, "
+            "carries none of the fields of later launches and was declared before "
+            + time.strftime("%Y-%m-%d %H:%M", time.gmtime(FREEZING_SINCE)) + " UTC")
+
+
+def authenticate(run_dir: Path, *, budget: dict | None = None, pin: dict | None = None,
+                 expected: str | None = None) -> tuple[dict | None, list[str]]:
+    """The protocol frozen at launch, authenticated against every launch reference (issue 14, plan task 8): (saved,
+    problems); problems non-empty -> hold before anything is used. The references (launch_digests: launch.json, pin.json,
+    budget.json and a worker's run.protocol_digest) must agree; protocol.json must be readable, a JSON object of a
+    version this code reads (PROTOCOL_VERSIONS), and its recomputed canonical digest must equal its own recorded digest
+    and every reference. A key this code does not know is never rejected: the digest covers it. (None, []) only for a
+    run demonstrably older than freezing (legacy_run); a modern run whose protocol or digests are gone holds."""
+    run_dir = Path(run_dir)
+    path = run_dir / PROTOCOL
+    refs = launch_digests(run_dir, budget=budget, pin=pin, expected=expected)
+    named = {k: v for k, v in refs.items() if v}
+    if not named:
         if path.exists():
-            return None, [f"{PROTOCOL} exists but the launch record (budget.json) names no protocol digest: it cannot "
-                          "be authenticated"]
-        return None, []
+            return None, [f"{PROTOCOL} exists but no launch record (launch.json, pin.json, budget.json) names a protocol "
+                          "digest: it cannot be authenticated"]
+        if legacy_run(run_dir, budget=budget, pin=pin):
+            return None, []
+        made = (pin if pin is not None else _read(run_dir / PIN, None)) or {}
+        modern_pin = isinstance(made, dict) and isinstance(made.get("time"), (int, float)) and \
+            float(made["time"]) >= FREEZING_SINCE
+        if not refs and not (run_dir / BUDGET).exists() and budget is None and not modern_pin:
+            return None, []  # nothing launched here under freezing yet: nothing to authenticate
+        return None, [f"{PROTOCOL} and every launch reference to it are missing, on a run prepared after protocol "
+                      f"freezing existed (references found: {sorted(refs) or 'none'}): the protocol was lost or its "
+                      "digests were stripped"]
+    problems = []
+    if len(set(named.values())) > 1:
+        problems.append("the launch references disagree on the protocol: "
+                        + ", ".join(f"{k} {str(v)[:12]}" for k, v in sorted(named.items())))
+    stripped = sorted(k for k, v in refs.items() if not v)
+    if stripped:
+        problems.append(f"the launch reference(s) {stripped} name no protocol digest although {sorted(named)} do: "
+                        "a digest was stripped")
+    launch = next(iter(named.values()))
     if not path.is_file():
-        return None, [f"{PROTOCOL} is missing although the launch record names protocol {str(launch)[:12]}"]
+        return None, [*problems, f"{PROTOCOL} is missing although the launch record names protocol {str(launch)[:12]}"]
     try:
         saved = json.loads(path.read_text())
     except (OSError, ValueError) as error:
-        return None, [f"{PROTOCOL} is unreadable or malformed ({type(error).__name__})"]
+        return None, [*problems, f"{PROTOCOL} is unreadable or malformed ({type(error).__name__})"]
     if not isinstance(saved, dict):
-        return None, [f"{PROTOCOL} is malformed (a JSON {type(saved).__name__}, not an object)"]
-    problems = []
+        return None, [*problems, f"{PROTOCOL} is malformed (a JSON {type(saved).__name__}, not an object)"]
     if saved.get("version") not in PROTOCOL_VERSIONS:
         problems.append(f"{PROTOCOL} has version {saved.get('version')!r}; this code authenticates "
                         f"{list(PROTOCOL_VERSIONS)} only")
@@ -346,20 +477,27 @@ def load_protocol(run_dir: Path, budget: dict) -> tuple[dict | None, list[str]]:
     if saved.get("digest") != recomputed:
         problems.append(f"{PROTOCOL} changed after it was frozen: its recorded digest {str(saved.get('digest'))[:12]} "
                         f"does not match its content ({recomputed[:12]})")
-    if recomputed != launch:
-        problems.append(f"{PROTOCOL} is not the protocol frozen at launch: its content digest {recomputed[:12]} differs "
-                        f"from the launch record's {str(launch)[:12]}")
+    for name, digest in sorted(named.items()):
+        if digest != recomputed:
+            problems.append(f"{PROTOCOL} is not the protocol frozen at launch: its content digest {recomputed[:12]} "
+                            f"differs from the launch record's ({name}) {str(digest)[:12]}")
     return saved, problems
+
+
+def load_protocol(run_dir: Path, budget: dict) -> tuple[dict | None, list[str]]:
+    """Finalize's view of authenticate (the launch metadata, budget.json read first): (saved, problems)."""
+    return authenticate(run_dir, budget=budget)
 
 
 def apply_protocol(saved: dict | None, overrides: dict, problem, root, *,
                    integrity: list[str] | None = None) -> tuple[dict, dict]:
-    """(overrides, report) for finalize: the saved protocol's settings laid over `overrides` (the finalize process's
-    own --set items), and the difference report: every field changed since launch ("differences", reproduced from
-    the saved protocol), and what the saved protocol cannot restore ("unrestorable": the code revision, the problem's
-    registry key (specification, checker, environment) or limits, a setting no override reaches): then "held".
-    `integrity` (load_protocol's problems: a protocol the launch recorded is missing, malformed, of an unknown version
-    or rewritten) holds too, with nothing applied (issue 14)."""
+    """(overrides, report) for finalize and the budget-hold rescue: the saved protocol's settings (version 3: its
+    whole configuration in place of fora.toml, config.FROZEN) over `overrides` (the process's own --set items), and
+    the difference report: every field changed since launch ("differences", reproduced from the saved protocol), and
+    what the saved protocol cannot restore ("unrestorable": the code revision, the problem's registry key
+    (specification, checker, environment) or limits, a setting no override reaches): then "held". `integrity`
+    (authenticate's problems: a protocol the launch recorded is missing, malformed, of an unknown version, rewritten,
+    or its digests stripped) holds too, with nothing applied (issue 14)."""
     from fora import tracks
 
     code = config.code_revision()
@@ -367,24 +505,119 @@ def apply_protocol(saved: dict | None, overrides: dict, problem, root, *,
     if integrity:
         return overrides, {"frozen": True, "held": True, "integrity": list(integrity),
                            "digest": (saved or {}).get("digest"), "digest_now": config.protocol_digest(now),
-                           "differences": config.protocol_differences(saved, now) if saved else [],
+                           "differences": config.protocol_differences(saved, _comparable(saved, now)) if saved else [],
                            "applied": "nothing: the protocol frozen at launch cannot be authenticated",
                            "unrestorable": [], "code": {"launch": (saved or {}).get("code"), "now": code}}
     if not saved:
         return overrides, {"frozen": False, "held": False, "integrity": [], "digest_now": config.protocol_digest(now),
-                           "why": "no protocol digest in the launch record and no protocol.json (a run prepared before "
-                                  "protocol freezing): the current settings apply"}
-    merged = {section: dict(values) for section, values in overrides.items()}
-    for section, values in protocol_overrides(saved).items():
-        merged[section] = {**merged.get(section, {}), **values}
+                           "legacy": True,
+                           "why": "a run demonstrably older than protocol freezing (no protocol.json, no launch record "
+                                  "or digest, declared before it existed): the current settings apply"}
+    if isinstance(saved.get("configuration"), dict):  # version 3: the frozen configuration replaces fora.toml and the
+        merged = protocol_overrides(saved)            # process's own --set items; only its process keys pass
+        for dotted in config.PROCESS_KEYS:
+            section, _, name = dotted.partition(".")
+            if name in (overrides.get(section) or {}):
+                merged.setdefault(section, {})[name] = overrides[section][name]
+        merged["tracks"] = {**merged.get("tracks", {}), "cross_reviewer": "opposite"}
+    else:
+        merged = {section: dict(values) for section, values in overrides.items()}
+        for section, values in protocol_overrides(saved).items():
+            merged[section] = {**merged.get(section, {}), **values}
     effective = resolved_protocol(tracks._load(merged, None, root), problem, code=code)
-    changed = config.protocol_differences(saved, now)
-    left = config.protocol_differences(saved, effective)
-    return merged, {"frozen": True, "integrity": [], "digest": saved.get("digest"),
+    changed = config.protocol_differences(saved, _comparable(saved, now))
+    left = config.protocol_differences(saved, _comparable(saved, effective))
+    return merged, {"frozen": True, "integrity": [], "digest": saved.get("digest"), "version": saved.get("version"),
                     "digest_now": config.protocol_digest(now),
-                    "digest_used": config.protocol_digest(effective), "differences": changed,
+                    "digest_used": config.protocol_digest(_comparable(saved, effective)), "differences": changed,
                     "applied": "saved protocol" if changed else "unchanged", "unrestorable": left, "held": bool(left),
                     "code": {"launch": saved.get("code"), "now": code}}
+
+
+def _worker_items(sets: list[str] | None) -> list[tuple[list[str], object]]:
+    """The --set items of a worker that are its own (WORKER_KEYS), parsed as TOML values."""
+    import tomllib
+
+    out = []
+    for item in sets or []:
+        if "=" not in item:
+            continue
+        dotted, text = item.split("=", 1)
+        dotted = dotted.strip()
+        if not any(dotted == k or dotted.startswith(k + ".") for k in WORKER_KEYS):
+            continue
+        try:
+            value = tomllib.loads(f"v = {text}")["v"]
+        except tomllib.TOMLDecodeError:
+            value = text
+        out.append((dotted.split("."), value))
+    return out
+
+
+def worker_settings(settings, sets: list[str] | None):
+    """A paired track's worker settings (fora.coordinator.build_context, plan task 8): authenticated against the launch
+    references, the configuration frozen at launch replaces fora.toml (config.FROZEN) and only the worker's own keys
+    (WORKER_KEYS: its track, pin, deadline, launch digest and per-track calls) come from its --set items, so an edit of
+    fora.toml during the run never reaches a worker. A protocol that cannot be authenticated (or a version 2 one,
+    without a configuration) leaves the settings as given: the worker's protocol gate (worker_check) then holds or
+    compares."""
+    import copy
+
+    pin = (settings.run or {}).get("paired")
+    if not pin or (settings.run or {}).get("paired_final"):
+        return settings
+    run_dir = Path(str(pin)).parent
+    saved, problems = authenticate(run_dir, expected=(settings.run or {}).get("protocol_digest"))
+    if problems or not isinstance((saved or {}).get("configuration"), dict):
+        return settings
+    raw = copy.deepcopy(saved["configuration"])
+    for path, value in _worker_items(sets):
+        table = raw
+        for part in path[:-1]:
+            table = table.setdefault(part, {}) if isinstance(table.get(part, {}), dict) else table
+        table[path[-1]] = value
+    frozen = config.load(overrides={config.FROZEN: raw})
+    frozen.root = settings.root
+    frozen.extra["protocol_applied"] = saved.get("digest")
+    return frozen
+
+
+def worker_check(run_dir: Path, settings, problem) -> dict:
+    """The protocol gate of a paired track's phase (plan task 8: carried through the workers, authenticated before
+    use): the protocol authenticated against launch.json, pin.json, budget.json and the worker's own run.protocol_digest
+    (track_sets), then the worker's effective protocol (its settings resolved with the current code and problem key,
+    the per-track keys left out) compared with the frozen one. Any integrity problem or difference holds the phase:
+    {"held", "digest", "integrity", "differences", "why"}. A demonstrably legacy run (no protocol anywhere) passes,
+    labelled "legacy"."""
+    run_dir = Path(run_dir)
+    expected = (settings.run or {}).get("protocol_digest")
+    saved, problems = authenticate(run_dir, expected=expected)
+    out = {"time": _now(), "digest": (saved or {}).get("digest"), "integrity": list(problems), "differences": [],
+           "held": bool(problems)}
+    if problems:
+        out["why"] = "the protocol frozen at launch cannot be authenticated: " + "; ".join(problems)
+        return out
+    if saved is None:
+        out["legacy"] = True
+        out["why"] = "no protocol anywhere: a run demonstrably older than protocol freezing (legacy)"
+        return out
+    now = resolved_protocol(settings, problem)
+    keep = {k: v for k, v in now.items() if k != "configuration"}
+    if isinstance(saved.get("configuration"), dict):
+        mine = config.configuration((settings.extra or {}).get("sections"), leave_out=WORKER_KEYS)
+        theirs = config.configuration(saved["configuration"], leave_out=WORKER_KEYS)
+        keep["configuration"] = mine
+        frozen = saved | {"configuration": theirs}
+    else:
+        frozen = saved
+    out["differences"] = config.protocol_differences(frozen, _comparable(saved, keep))
+    if out["differences"]:
+        out["held"] = True
+        shown = "; ".join(f"{d['path']}: {str(d['launch'])[:60]} -> {str(d['now'])[:60]}" for d in out["differences"][:8])
+        out["why"] = f"this worker does not run under the protocol frozen at launch ({shown})"
+    else:
+        out["why"] = f"protocol {str(saved.get('digest'))[:12]} authenticated; the worker runs under it"
+    return out
 
 
 # ------------------------------------------------------------------------------------------- budget
@@ -1113,6 +1346,11 @@ def declare_budget(settings, problem, pin: dict, run_dir: Path, *, started: floa
     chosen = plan["chosen"]
     run_key = f"{problem.slug}/{Path(run_dir).name}"
     hold = None
+    # Plan task 8: the protocol frozen at launch is authenticated before the budget is declared (a queued run's
+    # protocol.json may have been edited while it waited for a slot); a failure holds: no track starts.
+    saved, protocol_problems = authenticate(run_dir)  # this run folder's own launch records
+    protocol_digest = (saved or {}).get("digest") if saved and not protocol_problems else \
+        launch_digests(run_dir).get(LAUNCH)
     if chosen is None:
         minimum = plan["minimum"]
         hold = {"why": f"even the minimum plan ({minimum['contenders']} contender(s): the control and one nominee per "
@@ -1133,6 +1371,13 @@ def declare_budget(settings, problem, pin: dict, run_dir: Path, *, started: floa
         used = chosen
         batch = historical[:chosen["historical"]]
         reserve, window = chosen["reserve_s"], chosen["window_s"]
+    if protocol_problems:  # plan task 8: never a track under a protocol that cannot be authenticated
+        hold = {"why": "the evaluation protocol frozen at launch cannot be authenticated: " + "; ".join(protocol_problems),
+                "protocol": list(protocol_problems), "eligible_incumbent": bool(view.get("incumbent")),
+                "fallback": "no track starts; the eligible incumbent stays" if view.get("incumbent") else
+                            "no track starts; nothing is designated under an unauthenticated protocol (the registry's "
+                            "existing designation, if any, stands)"}
+        batch = []
     left_out = {sha: ("the budget held: no comparison in this run" if hold else
                       f"rotation: the plan reserved {len(batch)} of {len(historical)} historical version(s) (at most "
                       f"{cap}, [paired] plan_historical, keeping {dev_min_s / 60:.0f} min of development); admissible "
@@ -1171,7 +1416,11 @@ def declare_budget(settings, problem, pin: dict, run_dir: Path, *, started: floa
                        "order": "at most plan_historical historical versions (rotation); reduced: historical versions "
                                 "first, then nominee slots down to one per author track; never the control"},
               "hold": hold,
-              "protocol_digest": (_read(Path(run_dir) / PROTOCOL, {}) or {}).get("digest"),
+              # plan task 8: the digest the launch recorded, authenticated before the tracks start (a queued run's
+              # protocol may have changed while it waited); a protocol that fails holds the budget (protocol_hold)
+              "launch_version": LAUNCH_VERSION, "protocol_digest": protocol_digest,
+              "protocol": {"authenticated": not protocol_problems and protocol_digest is not None,
+                           "integrity": protocol_problems},
               "estimate": used["estimate"], "incumbent_public_seconds": measured,
               "tracks": {n: {"window_s": round(window, 1), "calls": calls, "starting_points": list(start["lines"]),
                              "reserved_lines": [t for t, row in (work.get("lines") or {}).items() if row["reserved"]]
@@ -1239,6 +1488,8 @@ def track_sets(name: str, run_dir: Path, budget: dict) -> list[str]:
     (fora.coordinator.phase_clock, CLOCK_RULE): every phase and every resume ends by it."""
     items = [f"run.track={name}", f"run.paired={Path(run_dir).resolve() / PIN}",
              f"run.deadline_at={budget['tracks_deadline']}", "tracks.cross_reviewer=opposite"]
+    if budget.get("protocol_digest"):  # plan task 8: the worker authenticates the protocol against the launch digest
+        items.append(f"run.protocol_digest={json.dumps(str(budget['protocol_digest']))}")
     calls = (budget.get("tracks") or {}).get(name, {}).get("calls") or {}
     items += [f"budget.calls.{role}={n}" for role, n in calls.items()]
     return items
@@ -1260,6 +1511,23 @@ def _independence(binding: dict, pair: dict, author_family: str | None) -> str |
     a_fam = {config.family(m) for m in authors} or ({author_family} if author_family else set())
     if r_fam & a_fam:
         return f"self-review: reviewer {reviewer} shares the authors' model family"
+    return None
+
+
+def track_protocol(state: dict, digest: str | None) -> str | None:
+    """Why a track's work does not count under the protocol frozen at launch (plan task 8; None: it does): a phase
+    whose protocol gate held (fora.coordinator._Run.protocol_gate: the protocol could not be authenticated, or the
+    worker's settings differed from it), or a phase that ran under another protocol digest."""
+    if not digest:
+        return None
+    for phase, report in ((state or {}).get("protocol") or {}).items():
+        if not isinstance(report, dict):
+            continue
+        if report.get("held"):
+            return f"its track's {phase} phase held on the protocol: {str(report.get('why'))[:300]}"
+        if report.get("digest") and report["digest"] != digest:
+            return (f"its track's {phase} phase ran under protocol {str(report['digest'])[:12]}, not the protocol frozen "
+                    f"at launch {str(digest)[:12]}")
     return None
 
 
@@ -1387,6 +1655,10 @@ def held_budget(problem, run_dir: Path, pin: dict, budget: dict, *, overrides: d
 
     folder = Path(run_dir) / FINAL
     folder.mkdir(parents=True, exist_ok=True)
+    # Plan task 8: the rescue is authenticated before use like finalize: it runs under the protocol frozen at launch
+    # (its whole configuration), and not at all when that protocol cannot be authenticated or reproduced.
+    saved, integrity = load_protocol(run_dir, budget)
+    overrides, protocol = apply_protocol(saved, overrides, problem, root, integrity=integrity)
     base = tracks._load(overrides, None, root)
     hold = dict(budget["hold"])
     why = f"budget hold: {hold.get('why')}"
@@ -1399,7 +1671,7 @@ def held_budget(problem, run_dir: Path, pin: dict, budget: dict, *, overrides: d
                     "pin": {k: pin.get(k) for k in ("sha256", "version", "editable", "loader", "qualified", "token",
                                                     "why", "suspended")},
                     "budget_hold": hold, "tracks": {}, "shortlist": [], "held": [], "duplicates": [], "control": None,
-                    "historical": [], "archived": [], "reductions": [], "contenders": [],
+                    "historical": [], "archived": [], "reductions": [], "contenders": [], "protocol": protocol,
                     "outcome": {"outcome": selection.HOLD, "winner": None, "ranking": [], "why": why, "suspend": None},
                     "decision": {"released": None, "outcome": selection.HOLD, "kept": kept, "why": why}}
     state = coordinator.load_state(folder) or coordinator.new_state(problem.slug, FINAL)
@@ -1409,7 +1681,14 @@ def held_budget(problem, run_dir: Path, pin: dict, budget: dict, *, overrides: d
     coordinator.save_state(folder, state)
     (folder / RECORD).write_text(json.dumps(record, indent=2, default=str))
     log(f"paired: {why}")
-    if incumbent is None:  # decision 3: never without a solver
+    if incumbent is None and protocol.get("held"):  # plan task 8: nothing is designated under an unauthenticated
+        record["fallback"] = {"held": True, "why": (  # or unreproducible protocol; an existing designation stands
+            "the guaranteed chain did not run: the evaluation protocol frozen at launch cannot be authenticated or "
+            "reproduced (" + "; ".join([*(protocol.get("integrity") or []), *(d["path"] for d in
+                                        protocol.get("unrestorable") or [])][:8]) + ")")}
+        (folder / RECORD).write_text(json.dumps(record, indent=2, default=str))
+        log(f"paired: {record['fallback']['why']}")
+    elif incumbent is None:  # decision 3: never without a solver
         ctx = Context(run_dir=folder, settings=base, python=python, log=log, workers=int(base.run.get("workers", 2)),
                       budget=Budget(dict(base.budget.get("calls") or {}), None))
         try:
@@ -1638,7 +1917,9 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
                       for tag, line in (rec.get("lines") or {}).items()},
             "nominees": [{k: x.get(k) for k in ("id", "line", "variant", "sha256", "review_record", "why")}
                          for x in rec.get("nominees") or []],
-            "answered": answered_models(track_dir), "unresolved": state.get("unresolved") or []}
+            "answered": answered_models(track_dir), "unresolved": state.get("unresolved") or [],
+            "protocol": {phase: {k: (r or {}).get(k) for k in ("digest", "held", "why")}
+                         for phase, r in (state.get("protocol") or {}).items()}}
         if not rec.get("closed"):
             record["tracks"][n]["note"] = "the track did not close its shortlist (ended early): its nominees so far count"
     save()
@@ -1655,6 +1936,9 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
         for nominee in rec.get("nominees") or []:
             label = f"{short(n)}/{nominee.get('line')}"
             reasons = check_nominee(run_dir / n, nominee, pin=pin, settings=settings[n], track_rec=rec)
+            worker = track_protocol(states[n], (saved or {}).get("digest"))  # plan task 8: the workers' gates
+            if worker:
+                reasons.append(worker)
             audit = rec.get("audit") or {}
             entry = {"name": label, "track": n, "line": nominee.get("line"), "variant": nominee.get("variant"),
                      "candidate": nominee.get("id"), "sha256": nominee.get("sha256"), "origin": nominee.get("origin"),
@@ -2474,11 +2758,16 @@ def run_all(slugs: list[str], *, root: Path, settings, python: str, data: str | 
     data_dir = Path(data).resolve() if data else settings.data_dir
     run_ids = {slug: run_id for slug in slugs} if run_id else runner.reserve_run_ids(runs_dir, slugs, stamp)
     pinned: dict[str, tuple] = {}
+    protocol_held: dict[str, list[str]] = {}  # plan task 8: problems whose frozen protocol fails authentication
     for slug in list(slugs):
         problem = problem_loader.load(coordinator.problem_dir(data_dir, slug))
         folder = runs_dir / slug / run_ids[slug]
         try:
-            freeze_protocol(settings, problem, folder, sets=sets, log=lambda m, s=slug: runner._say(f"[{s}] {m}"))
+            # at launch: frozen with its launch record; on a resume: authenticated, never frozen again
+            frozen = freeze_protocol(settings, problem, folder, sets=sets,
+                                     log=lambda m, s=slug: runner._say(f"[{s}] {m}"))
+            if frozen.get("integrity"):
+                protocol_held[slug] = list(frozen["integrity"])
             kept = _read(folder / PIN, None) if (folder / BUDGET).is_file() else None
             if isinstance(kept, dict) and kept.get("experiment"):  # a resumed run: the pin its budget planned stands
                 runner._say(f"[{slug}] pin: resumed, the pin of {folder.name} stands "
@@ -2511,6 +2800,13 @@ def run_all(slugs: list[str], *, root: Path, settings, python: str, data: str | 
                             f"(declared {(time.time() - float(kept['declared'])) / 60:.1f} min ago)")
                 if kept.get("hold"):
                     exits[slug]["budget"] = "hold"
+                # plan task 8: a resume authenticates the protocol against every launch reference before any phase
+                _, problems = authenticate(folder, budget=kept)
+                if problems:
+                    protocol_held[slug] = problems
+                if protocol_held.get(slug):
+                    exits[slug]["protocol"] = "hold"
+                    runner._say(f"[{slug}] protocol: HOLD, no phase starts: " + "; ".join(protocol_held[slug]))
                 return True
             budgets[slug] = declare_budget(settings, problem, pin, folder)
         except Exception as error:  # noqa: BLE001 - one problem's failure never stops the others
@@ -2527,8 +2823,8 @@ def run_all(slugs: list[str], *, root: Path, settings, python: str, data: str | 
         budget = budgets[slug]
         folder = runs_dir / slug / run_ids[slug]
         track_dir = folder / name
-        if budget.get("hold"):  # issue 13: both tracks start with enough time or neither starts
-            exits[slug][f"{name}:{phase}"] = "held"
+        if budget.get("hold") or protocol_held.get(slug):  # issue 13: both tracks start with enough time or neither
+            exits[slug][f"{name}:{phase}"] = "held"       # starts; plan task 8: never under an unauthenticated protocol
             return "held"
         if float(budget["tracks_deadline"]) <= time.time():  # issue 13: an expired phase is never launched
             runner._say(f"[{slug}] the {phase} phase of track {name} is not launched: the tracks' window ended "

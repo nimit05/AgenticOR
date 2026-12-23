@@ -225,10 +225,15 @@ until A5's tests are corrected (`[paired] audit = "hold"`, the default). Both tr
 froze before search; C5 runs on the one winner; the registry publishes it (record:
 `runs/<slug>/<run id>/final/paired.json`; details in
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#paired-runs-amendment-p14-forapairedpy)). The evaluation protocol is
-frozen at launch (`protocol.json`, binding the specification, checker and environment): finalize uses it even when
-`fora.toml` or `--set` changed since (the differences are reported), and holds before anything opens when the code,
-the checker or the environment changed, or when the protocol the launch recorded is missing, malformed or rewritten
-(issue 14). The budget is planned before dispatch
+frozen at launch (`protocol.json`, binding the specification, checker and environment, the model pair, the code and,
+since plan task 8, the whole effective configuration with its budgets and any strategy switches, the seeds and the
+reference rule, under one canonical digest; `launch.json`, `pin.json` and `budget.json` name that digest). Every step
+authenticates it before use: a queued problem's budget declaration, a resume, each track's phase (which runs under the
+frozen configuration, never `fora.toml` as edited since), the budget-hold rescue and finalize. Finalize uses it even
+when `fora.toml` or `--set` changed since (the differences are reported); every step holds before anything opens when
+the code, the checker or the environment changed, or when the protocol the launch recorded is missing, malformed,
+rewritten or its digests stripped (issue 14); only a run demonstrably older than protocol freezing is finalized as
+legacy. The budget is planned before dispatch
 (issue 13): it counts each track's real starting points and an eligible control only, keeps the tracks' planned work
 (`[paired] plan_work`: the shared preparation and the fresh build as the problem's recent runs observed them, else
 `prepare_minutes` and `build_minutes`, the audit, A6's loop, and every reserved line's references, checks, protected

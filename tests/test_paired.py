@@ -158,6 +158,8 @@ class Paired:
         overrides = coordinator.parse_sets([*self.sets, *sets])
         settings = config.load(overrides=overrides, track=track)
         settings.root = self.tmp
+        # as fora.coordinator.build_context: the worker runs under the configuration frozen at launch (plan task 8)
+        settings = paired.worker_settings(settings, [*self.sets, *sets])
         folder = self.run_dir / track
         folder.mkdir(parents=True, exist_ok=True)
         return Context(run_dir=folder, settings=settings, python=algo_python(),

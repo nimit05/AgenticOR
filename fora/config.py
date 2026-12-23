@@ -136,10 +136,33 @@ def paired_models(paired: dict, name: str) -> dict[str, list[str]]:
 # ------------------------------------------------------------------------------------- evaluation protocol
 # A paired run freezes its evaluation protocol at launch (fora.paired.freeze_protocol, protocol.json): the resolved
 # selection weights, thresholds, minimum case counts, repeat schedule, reviewer and audit settings, resource limits,
-# the problem's specification and the code revision. Finalization uses the saved protocol, or holds with a
-# difference report when what cannot be restored (the code, the problem) changed (issue 14).
+# the problem's specification and the code revision, and (version 3, plan task 8) the WHOLE effective configuration,
+# the seed blocks and the reference rule. Its digest is a canonical digest over the whole content (every key, nested
+# or new, without naming it), so a section or key added later (e.g. a [strategy] section) is bound without a code
+# change here. Finalization uses the saved protocol, or holds with a difference report when what cannot be restored
+# (the code, the problem) changed (issue 14).
 
 PROTOCOL_VOLATILE = ("time", "digest", "code.commit", "code.dirty", "sets")  # recorded, never compared
+# Keys of the configuration that belong to one process of a paired run, never to the experiment: which track a
+# worker is (run.track), its pin and deadline (run.paired, run.deadline_at), the launch digest it authenticates against
+# (run.protocol_digest), the final step's marker (run.paired_final) and the paired run's forced reviewer mode. They are
+# left out of the frozen configuration and never compared.
+PROCESS_KEYS = ("run.track", "run.paired", "run.paired_final", "run.deadline_at", "run.protocol_digest",
+                "tracks.cross_reviewer")
+
+
+def configuration(sections: dict | None, *, leave_out=PROCESS_KEYS) -> dict:
+    """The effective configuration (every fora.toml section with its overrides: Settings.extra["sections"]) in
+    canonical JSON form, without the process keys (PROCESS_KEYS)."""
+    data = _canonical(dict(sections or {}))
+    for dotted in leave_out:
+        *path, last = dotted.split(".")
+        table = data
+        for part in path:
+            table = table.get(part) if isinstance(table, dict) else None
+        if isinstance(table, dict):
+            table.pop(last, None)
+    return data
 
 
 def code_revision(package: Path | None = None) -> dict:
@@ -225,9 +248,21 @@ def track_models(tracks: dict, name: str) -> dict[str, list[str]]:
     return models
 
 
+FROZEN = "__frozen_configuration__"  # an overrides entry: the configuration a paired run froze at launch (its
+#                                     protocol.json "configuration", fora.paired) replaces fora.toml as the base
+
+
 def load(path: Path | None = None, overrides: dict | None = None, *, track: str | None = None) -> Settings:
-    raw = tomllib.loads((path or ROOT / "fora.toml").read_text())
-    for section, values in (overrides or {}).items():
+    """Settings from fora.toml with `overrides` ({section: {key: value}}, e.g. from --set) laid over it. An overrides
+    entry FROZEN (a whole configuration, every section) replaces fora.toml itself: a paired run's workers, its
+    finalize and its budget-hold rescue judge by the configuration frozen at launch, never by fora.toml as edited
+    since (plan task 8)."""
+    import copy
+
+    overrides = dict(overrides or {})
+    frozen = overrides.pop(FROZEN, None)
+    raw = copy.deepcopy(frozen) if isinstance(frozen, dict) else tomllib.loads((path or ROOT / "fora.toml").read_text())
+    for section, values in overrides.items():
         raw.setdefault(section, {}).update(values)
     models = dict(raw["models"])
     reasoning = models.pop("reasoning", None)
