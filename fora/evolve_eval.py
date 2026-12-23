@@ -27,7 +27,8 @@ composed program plus a tail that prints the solver's ALNS_STATS after the answe
 the rows into per-case and summary diagnostics (time to the first feasible answer apart from the improvement after it,
 moves by operator), kept in the evaluation record ("alns", then in result.json's program and the candidate's
 metrics["alns"]) and shown to the model as the "alns" artifact. The fitness is unchanged; screens run the plain
-program. Every other job runs exactly engine.compose(...), as before.
+program. A child that breaks the layout its seed kept (fora.alns.rejected) is refused before running (fitness 0, the
+"alns_layout" artifact), like unsafe code. Every other job runs exactly engine.compose(...), as before.
 
 Host sleep: rows the engine marks HOST_SLEPT are left out of every fitness denominator; an evaluation with such
 rows is recorded (so it ranks) but not reused from the cache (it is measured again when met again). A row the
@@ -149,6 +150,9 @@ def evaluate_solver(job: dict, code: str) -> tuple[dict, dict, dict]:
         safety.check(code, entry="solve", arity=2)
     except safety.Unsafe as error:
         return _failed(job, f"Rejected before running: {error}", "safety")
+    broken = alns.rejected(job, code)  # plan task 11: an alns child keeps its parent's layout
+    if broken:
+        return _failed(job, broken, "alns_layout")
     source = engine.compose(code, job.get("fixed_strengthening"))
     screened = screen(job, code, source)
     if screened is not None and not screened["passed"]:

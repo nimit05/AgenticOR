@@ -122,7 +122,11 @@ harder = [
 # control. Existing roles and call limits only. Fixed in state.json "strategy" at the run's first enabled use; a
 # paired run's protocol binds fora.strategy.protocol_entry (settings, template digests, seed schedule, disabled mode).
 plan = false          # strategy plans on, with the control families only (constructive, exact, local-search)
-alns = false          # also "alns": adaptive large neighbourhood search (plan task 11); implies plan
+alns = false          # also "alns": feasibility-first adaptive large neighbourhood search (plan task 11, fora/alns.py);
+                      #   implies plan. A2 gets the ALNS contract and layout (ALNS_CONFIG evolvable in a block,
+                      #   ALNS_STATS fixed outside; layout gaps are repaired like contract gaps), A3 the reward rules
+                      #   in every level; only development runs (the A3 evaluator, fora.ablation) read ALNS_STATS,
+                      #   after the answer is written: released, replayed and packaged programs carry no diagnostics
 relaxation = false    # also "decomposition": Lagrangian relaxation with recovery (plan task 12); implies plan
 hybrid = false        # also "hybrid": price-guided ALNS (plan task 13); needs alns and relaxation
 seed = 1              # the first seed of the development variants' seed schedule (seed, seed + 1, ...)

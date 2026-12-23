@@ -413,6 +413,26 @@ class EvaluatorTest(unittest.TestCase):
         summary = evolve_store.summary(self.tmp, job, status="done", phases=[])
         self.assertEqual(summary["programs"][0]["alns"], record["alns"])
 
+    def test_a_child_that_breaks_its_parents_layout_is_rejected_before_running(self):
+        """A3 evolves inside the blocks only, but there it could add a print (diagnostics in the submitted solution) or
+        drop the exploration floor: such a child is rejected like unsafe code, before any run."""
+        job = self.job | {"strategy": {"variant": "alns", "alns": alns.job_section({"variant": "alns"}, BODY, [])}}
+        printing = BODY.replace("    total = sum(weights[n] for n in names) or 1.0\n",
+                                "    total = sum(weights[n] for n in names) or 1.0\n    print('weights', weights)\n")
+        for child, fragment in ((printing, "prints"), (configured_body(floor=0.0), '"floor"'),
+                                (BODY.replace('    "segment": 20,\n', ""), "segment")):
+            with self.subTest(fragment), mock.patch.object(engine, "evaluate") as never:
+                metrics, artifacts, extra = evolve_eval.evaluate_solver(job, child)
+                never.assert_not_called()
+                self.assertEqual(metrics["combined_score"], 0.0)
+                self.assertIn("Rejected before running", artifacts["alns_layout"])
+                self.assertIn(fragment, artifacts["alns_layout"])
+        # a parent without a valid layout (a migrated control) does not hold its children to one
+        loose = self.job | {"strategy": {"variant": "alns", "alns": alns.job_section({"variant": "alns"}, GREEDY, [])}}
+        with mock.patch.object(engine, "evaluate", return_value=Report([])) as ran:
+            evolve_eval.evaluate_solver(loose, printing)
+            self.assertTrue(ran.called)
+
     def test_every_other_job_runs_the_released_program(self):
         seen = []
 

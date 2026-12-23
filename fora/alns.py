@@ -8,7 +8,8 @@ the framework's side of the alns variant (a method whose strategy plan selects "
        rules of build, repair and feasibility-repair prompts (a2_section); layout gaps (gaps) go back to A2 like the
        other contract gaps while its repair budget allows.
   A3   A3_EVOLUTION, the reward rules (point 4), in every level of an alns search (a3_section), and job["strategy"]
-       ["alns"] (job_section): the parent's layout, the equal-weight control and the development diagnostics switch.
+       ["alns"] (job_section): the parent's layout, the equal-weight control and the development diagnostics switch;
+       the evaluator refuses a child that breaks a valid parent layout (rejected), like unsafe code.
   dev  development diagnostics: develop(source) appends DEVELOPMENT_TAIL to a COMPOSED program. After solve() returned
        and the answer was written, the tail prints the solver's module-level ALNS_STATS as one stdout line
        `FORA_ALNS_STATS <json>`; diagnostics_of reads it back from the run's log tail and collect() turns a report into
@@ -104,8 +105,8 @@ Evolve only inside the EVOLVE-BLOCKs: ALNS_CONFIG (weights, floor, reaction, dec
 restart) and the code of the operator choice, the rewards and weight update, the neighbourhood size, the acceptance \
 rule, the update interval, the restart policy and the removal and repair operators. The construction, the incremental \
 checks, the complete validator, the objective recomputation, the drift check, the saved answer, ALNS_STATS and the \
-output are fixed outside the blocks. The parent starts from the equal-weight control: every operator has the same \
-initial weight; change that only when the fitness confirms it. Reward rules:
+output are fixed outside the blocks. A2's build is the equal-weight control (every operator starts with the same \
+weight): keep other initial weights only when the fitness confirms them. Reward rules:
 - Before the first feasible answer, reward an operator for feasibility progress: fewer missing mandatory decisions, \
 then fewer violations, per second it used.
 - After it, reward direction-correct improvement per unit time: the objective change of the current state and, above \
@@ -114,9 +115,11 @@ by the operator's seconds; a worsening move earns nothing and no weight becomes 
 - Keep an exploration floor (each operator keeps at least "floor" of the selection probability), discount stale \
 rewards (scores decay by "decay" at every update, every "segment" moves) and reset the weights from ALNS_CONFIG at the \
 start of every instance: nothing carries over between solve() calls.
-The artifact "alns" reports, per training case, each operator's attempted, accepted, repaired and improving moves and \
-seconds, and the time to the first feasible answer apart from the improvement after it: drop or repair operators that \
-never help, and tune the rewards with it. The fitness is unchanged (the official score of the answers).
+The layout is checked before a change runs: a change that removes ALNS_CONFIG or one of its keys, sets the floor to \
+0 or prints anything is rejected. The artifact "alns" reports, per training case, each operator's attempted, \
+accepted, repaired and improving moves and seconds, and the time to the first feasible answer apart from the \
+improvement after it: drop or repair operators that never help, and tune the rewards with it. The fitness is \
+unchanged (the official score of the answers).
 
 """
 
@@ -180,10 +183,11 @@ def _config_problems(config: dict) -> list[str]:
     if "weights" in config and (not isinstance(weights, dict) or not weights
                                 or not all(isinstance(k, str) and _number(v) and v > 0 for k, v in weights.items())):
         problems.append(f'{CONFIG}["weights"] must map every operator name to a positive number')
-    for key, low, high in (("floor", 0.0, 1.0), ("reaction", 0.0, 1.0), ("decay", 0.0, 1.0)):
-        if key in config and not (_number(config[key]) and low <= config[key] <= high and not
-                                  (key == "floor" and config[key] >= 1.0)):
-            problems.append(f'{CONFIG}["{key}"] must be a number in [{low:g}, {high:g}' + (")" if key == "floor" else "]"))
+    if "floor" in config and not (_number(config["floor"]) and 0.0 < config["floor"] < 1.0):
+        problems.append(f'{CONFIG}["floor"] (the exploration floor) must be a number in (0, 1)')
+    for key in ("reaction", "decay"):
+        if key in config and not (_number(config[key]) and 0.0 <= config[key] <= 1.0):
+            problems.append(f'{CONFIG}["{key}"] must be a number in [0, 1]')
     if "segment" in config and not (isinstance(config["segment"], int) and not isinstance(config["segment"], bool)
                                     and config["segment"] >= 1):
         problems.append(f'{CONFIG}["segment"] must be an integer number of moves >= 1')
@@ -302,10 +306,30 @@ def job_section(selection: dict | None, seed_program: str, phases: list[str]) ->
             "control": "equal initial weights" if found["control"] else "the parent's initial weights (not equal)"}
 
 
+def _job_section(job: dict) -> dict | None:
+    record = job.get("strategy")
+    section = record.get("alns") if isinstance(record, dict) else None
+    return section if isinstance(section, dict) else None
+
+
 def wanted(job: dict) -> bool:
     """The evaluator runs this job's programs with the development tail (an alns A3 job only)."""
-    section = (job.get("strategy") or {}).get("alns") if isinstance(job.get("strategy"), dict) else None
-    return isinstance(section, dict) and section.get("diagnostics") is True
+    section = _job_section(job)
+    return section is not None and section.get("diagnostics") is True
+
+
+def rejected(job: dict, code: str) -> str | None:
+    """Why the evaluator refuses to run `code` in an alns A3 job: its seed program has a valid layout and `code` breaks
+    it (a print inside a block, the exploration floor gone, a missing key, ...). A model-facing message, or None (also
+    for every other job, and when the seed had no valid layout: a migrated control does not hold its children to one)."""
+    section = _job_section(job)
+    if section is None or not (section.get("layout") or {}).get("ok"):
+        return None
+    problems = layout(code)["problems"]
+    if not problems:
+        return None
+    return ("Rejected before running: the change breaks the ALNS layout the parent kept (fix every point, inside the "
+            "EVOLVE-BLOCKs):\n- " + "\n- ".join(problems))
 
 
 # -------------------------------------------------------------------------------- development programs
@@ -415,10 +439,11 @@ def parse_stats(stats) -> dict | None:
     if not isinstance(stats, dict):
         return None
     operators = {}
-    for name, row in (stats.get("operators") or {}).items() if isinstance(stats.get("operators"), dict) else ():
+    rows = stats.get("operators") if isinstance(stats.get("operators"), dict) else {}
+    for name, row in rows.items():
         if isinstance(row, dict):
-            operators[str(name)] = {k: (_count(row.get(k)) if k != "seconds" else round(max(0.0, _float(row.get(k)) or 0.0), 6))
-                                    for k in OPERATOR_KEYS}
+            counts = {k: _count(row.get(k)) for k in OPERATOR_KEYS if k != "seconds"}
+            operators[str(name)] = counts | {"seconds": round(max(0.0, _float(row.get("seconds")) or 0.0), 6)}
     out = {"operators": operators}
     for key in ("first_feasible_s", "first_objective", "best_objective", "last_improvement_s"):
         out[key] = _float(stats.get(key))
