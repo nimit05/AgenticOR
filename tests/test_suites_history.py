@@ -9,13 +9,15 @@ Offline, temporary folders only (the registry is a temporary folder too).
 """
 
 import json
+import os
 import shutil
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from fora import registry, suites
+from fora import config, registry, suites
+from fora import problem as problem_loader
 from fora.types import TRAIN, VALIDATION, Case, digest
 from tests.support import FIXTURES, toy_problem
 from tests.test_registry_evidence import knap
@@ -472,6 +474,97 @@ class CorruptExposureTests(Fixture):
                                                  generator=self.generator("other", GEN_OTHER))["cases"]), 3)
         with self.assertRaises(ValueError):  # readable records are never reset
             self.exposure.reset(why="again")
+
+
+LIVE = Path(__file__).resolve().parents[2]  # the folder holding the worktrees and the shared registry
+HISTORICAL_JOBS = ["AgenticOR-five/runs/*/20261220-*/evolution/job.json",
+                   "AgenticOR-five-select/runs/stocksim2026/20261220-153303/evolution/restart-1/job.json"]
+
+
+def historical_jobs() -> list[Path]:
+    found = []
+    for pattern in HISTORICAL_JOBS:
+        found += sorted(LIVE.glob(pattern))
+    return found
+
+
+@unittest.skipUnless(len(historical_jobs()) == 11 and (FIXTURES.parent.parent / "data" / "problems").is_dir(),
+                     "needs the live run snapshot of 20 December 2026 (11 archived evolution jobs) and data/")
+class HistoricalTrainingRowsTests(unittest.TestCase):
+    """Plan task 8 (issue 09): the 28 TRAIN rows of the eleven archived evolution jobs of 20 December 2026 (ten
+    runs/*/20261220-*/evolution/job.json and the StockSim restart of the -select worktree) are all accounted for in
+    the shared exposure records, each with resolved or quarantined (unresolved, every possible generator recorded)
+    lineage, and re-importing adds nothing. The live folders are only read: the jobs and the case files and
+    generators they name are copied into a temporary tree, and the registry is a temporary folder."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="fora-history-live-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        env = mock.patch.dict(os.environ, {"FORA_REGISTRY": str(self.tmp / "registry")})
+        env.start()
+        self.addCleanup(env.stop)
+        self.roots = {}
+        for job in historical_jobs():
+            relative = job.relative_to(LIVE)
+            worktree = relative.parts[0]
+            root = self.roots.setdefault(worktree, self.tmp / worktree)
+            target = root / Path(*relative.parts[1:])
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(job, target)
+            run = next(parent for parent in job.parents if parent.parent.parent.name == "runs")
+            for generator in [*run.glob("cases/*/generator.py"), *run.glob("cases/*/generator.json")]:
+                copy = root / generator.relative_to(LIVE / worktree)  # the run's own generators: possible lineage
+                copy.parent.mkdir(parents=True, exist_ok=True)
+                if not copy.exists():
+                    shutil.copyfile(generator, copy)
+            for row in json.loads(job.read_text()).get("cases") or []:
+                if row.get("kind") != "train" or not row.get("path"):
+                    continue
+                source = Path(row["path"])
+                inside = source.relative_to(LIVE / worktree)
+                for path in (source, *(folder / name for folder in (source.parent, source.parent.parent)
+                                       for name in ("generator.py", "generator.json"))):
+                    if path.is_file():
+                        copy = root / path.relative_to(LIVE / worktree)
+                        copy.parent.mkdir(parents=True, exist_ok=True)
+                        if not copy.exists():
+                            shutil.copyfile(path, copy)
+                self.assertTrue((root / inside).is_file())
+        self.settings = config.load(overrides={"run": {"docker": False}})
+        self.settings.root = self.tmp
+        data = FIXTURES.parent.parent / "data" / "problems"
+        slugs = {json.loads(j.read_text())["slug"] for j in historical_jobs()}
+        self.problems = {slug: problem_loader.load(data / slug) for slug in slugs}
+
+    def run_import(self, *, dry_run: bool) -> dict:
+        roots = sorted(self.roots.values())
+        return suites.import_history(self.settings, roots, problems=self.problems, dry_run=dry_run,
+                                     worktree_label=[r.name for r in roots], log=lambda m: None)
+
+    def test_all_28_rows_are_accounted_for_with_lineage_and_reimport_adds_nothing(self):
+        dry = self.run_import(dry_run=True)
+        self.assertFalse((self.tmp / "registry").exists(), "a dry run writes nothing")
+        report = self.run_import(dry_run=False)
+        for got in (dry, report):
+            totals = got["totals"]
+            self.assertEqual(totals["training"], 28, totals)
+            self.assertEqual(totals["unreadable"], 0, totals)
+            self.assertEqual(totals["added"] + totals["duplicates"], 28, totals)
+        training = [r for r in report["rows"] if r["status"] != "not a training row"]
+        self.assertEqual(len(training), 28)
+        for row in training:
+            self.assertTrue(row["status"] == "added" or row["status"].startswith("duplicate content of "), row)
+        # every row's input is known to the shared exposure records of its problem, with the train role
+        for slug, problem in self.problems.items():
+            shared = suites.Exposure.of(self.settings, slug, problem)._read()
+            history = list((shared or {}).get("history", {}).values())
+            self.assertTrue(history, slug)
+            for entry in history:
+                self.assertIn(entry["lineage"], ("resolved", "unresolved"))
+                if entry["lineage"] == "unresolved":  # quarantined: every possible training generator recorded
+                    self.assertTrue(entry.get("possible"), entry)
+        again = self.run_import(dry_run=False)
+        self.assertEqual((again["totals"]["added"], again["totals"]["history_added"]), (0, 0))
 
 
 if __name__ == "__main__":
