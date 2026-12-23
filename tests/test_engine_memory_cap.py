@@ -51,7 +51,7 @@ class MemoryCap(unittest.TestCase):
         self.assertGreater(run["peak_mb"], 15)
 
     def test_no_cap_no_watch(self):
-        with mock.patch.object(engine, "_group_rss_mb") as sampled:
+        with mock.patch.object(engine, "_group_memory_mb") as sampled:
             run, _ = self.run_script(mb=5, sleep=0.5, cap=None)
         sampled.assert_not_called()
         self.assertFalse(run["memory_killed"])
@@ -101,13 +101,13 @@ class MissingMonitor(unittest.TestCase):
         self.assertIsNone(self.run_script(mb=5, sleep=0.1, cap=None)["monitored"])  # no cap asked: nothing to watch
 
     def test_a_cap_that_could_not_be_watched_is_reported_not_assumed(self):
-        with mock.patch.object(engine, "_group_rss_mb", return_value=None):
+        with mock.patch.object(engine, "_group_memory_mb", return_value=None):
             run = self.run_script(mb=20, sleep=0.7, cap=500)
-        self.assertFalse(run["monitored"])  # `ps` gave nothing: the cap was not enforced live
+        self.assertFalse(run["monitored"])  # no footprint and no `ps` reading: the cap was not enforced live
         self.assertGreater(run["peak_mb"], 15)  # the process's own reading is still a reading
 
     def test_no_reading_at_all_is_unknown_never_zero(self):
-        with mock.patch.object(engine, "_group_rss_mb", return_value=None), \
+        with mock.patch.object(engine, "_group_memory_mb", return_value=None), \
                 mock.patch.object(engine, "_peak_mb", return_value=0.0):
             run = self.run_script(mb=5, sleep=0.5, cap=500)
             self.assertIsNone(run["peak_mb"])

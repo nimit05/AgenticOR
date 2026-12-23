@@ -19,6 +19,7 @@ is returned with status HOST_SLEPT, which is never a timeout or a defect and nev
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import math
@@ -34,11 +35,23 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Sequence
 
+from fora import memwatch
 from fora.types import (CHECKER_ERROR, CRASH, HOST_SLEPT, INFEASIBLE, INVALID_JSON, MEMORY, NO_OUTPUT, OK,
                         TIMEOUT, TOO_LARGE, BudgetExceeded, Case, Report, RunResult)
 
 MEMORY_MB = 4096
-MEMORY_POLL_S = 1.0  # how often a capped run's resident memory is sampled (the sandbox's 4 GB is enforced live)
+MEMORY_POLL_S = 0.25  # how often a capped run's memory footprint is sampled (in-process and cheap: fora.memwatch)
+# The host guard (23 December 2026, fora.memwatch: three checker runs on oversized instances grew to 235 GB of
+# compressed footprint and the kernel panicked): while the host's free memory share is at or below
+# HOST_DANGER_PERCENT, a capped run holding at least HOST_GUARD_MIN_MB is killed as a memory failure (reason "host"),
+# whatever its own cap, before the machine stops responding.
+HOST_DANGER_PERCENT = 10.0
+HOST_GUARD_MIN_MB = 512.0
+# Checks of large instances run one at a time per process (heavy_check): a checker's memory grows with its instance,
+# and several at once were what filled the host.
+HEAVY_CHECK_BYTES = 8 * 1024 * 1024
+HEAVY_CHECKS = 1
+_heavy = threading.BoundedSemaphore(HEAVY_CHECKS)
 MAX_SOLUTION_BYTES = 16 * 1024 * 1024  # the competition's 16 MiB answer limit (16,777,216 bytes; the official toolkit's
 #   frontieror.constants.MAX_SOLUTION_BYTES): a larger solution file is a measured failure (TOO_LARGE), never checked
 PROGRESS_MARK = "FORA_PROGRESS"  # optional solver progress line: "FORA_PROGRESS feasible <seconds> [<objective>]"
@@ -260,9 +273,34 @@ def _limits() -> None:  # runs in the child before exec: the sandbox's memory an
         pass
 
 
+def _group_memory_mb(pgid: int) -> float | None:
+    """The memory a capped run holds, MB: the summed PHYSICAL FOOTPRINT of its process group (fora.memwatch:
+    resident plus compressed plus swapped-out memory, read in-process), else the resident size from `ps` where no
+    footprint can be read; None when neither can. RLIMIT_AS is not enforced on macOS, so a capped run is sampled
+    instead: the official sandbox kills a container past 4 GB. Resident size alone is not enough: macOS compresses
+    mostly-zero pages, and a dense checker matrix once grew to 188 GB while its resident size stayed under the cap."""
+    found = memwatch.group_footprint_mb(pgid)
+    return found if found is not None else _group_rss_mb(pgid)
+
+
+@contextlib.contextmanager
+def heavy_check(instance) -> "contextlib.AbstractContextManager[None]":
+    """Run a checker on a large instance (HEAVY_CHECK_BYTES or more) only when no other large check of this process
+    runs (HEAVY_CHECKS at once); smaller checks never wait."""
+    try:
+        heavy = Path(instance).stat().st_size >= HEAVY_CHECK_BYTES
+    except OSError:
+        heavy = False
+    if not heavy:
+        yield
+        return
+    with _heavy:
+        yield
+
+
 def _group_rss_mb(pgid: int) -> float | None:
-    """Resident memory of every process in the group, MB (None when ps cannot tell). RLIMIT_AS is not enforced on
-    macOS, so a capped run is sampled instead: the official sandbox kills a container past 4 GB."""
+    """Resident memory of every process in the group, MB (None when ps cannot tell): the fallback where no footprint
+    can be read (fora.memwatch)."""
     try:
         out = subprocess.run(["ps", "-ax", "-o", "pgid=,rss="], capture_output=True, text=True, timeout=5).stdout
     except (OSError, subprocess.SubprocessError):
@@ -333,10 +371,12 @@ def run_process(command: list[str], *, cwd: Path, env: dict, limit: float, log: 
     """Run until exit or `limit` seconds (then kill the process group). Returns code, signal, seconds
     (monotonic), timed_out, peak_mb, slept (wall-clock minus monotonic seconds: > 0 when the host was
     suspended during the run), memory_killed and monitored.
-    `memory_mb`: the group's resident memory is sampled every MEMORY_POLL_S and the group is killed past it
-    (peak_mb then reports the sampled peak). Solver runs and framework helpers pass MEMORY_MB: on macOS nothing
-    else stops a program that grows past the sandbox's 4 GB, and one such run can exhaust the host
-    (22 December 2026: both paired runs were killed when the machine ran out of memory).
+    `memory_mb`: the group's memory footprint (_group_memory_mb) is sampled every MEMORY_POLL_S and the group is
+    killed past it, or, holding HOST_GUARD_MIN_MB or more, when the host's free memory falls to HOST_DANGER_PERCENT
+    (memory_reason "cap" or "host ..."; peak_mb then reports the sampled peak). Solver runs and framework helpers
+    pass MEMORY_MB: on macOS nothing else stops a program that grows past the sandbox's 4 GB, and one such run can
+    exhaust the host (22 December 2026: both paired runs were killed when the machine ran out of memory; 23 December:
+    three checker runs the resident-size cap could not see made the kernel panic).
     monitored (plan task 3): None without `memory_mb`; True when the cap was watched (a sample was read, or the
     run ended before the first sample was due); False when no sample could be read (`ps` unavailable): the cap was
     NOT enforced live and the group's peak is unknown beyond the process's own. peak_mb is None when no reading at
@@ -357,16 +397,19 @@ def run_process(command: list[str], *, cwd: Path, env: dict, limit: float, log: 
         timer = threading.Timer(limit, kill)
         timer.start()
         ended, over, sampled, readings, attempts = threading.Event(), threading.Event(), [0.0], [0], [0]
+        reason = [None]
 
         def watch():
             while not ended.wait(MEMORY_POLL_S):
                 attempts[0] += 1
-                mb = _group_rss_mb(process.pid)
+                mb = _group_memory_mb(process.pid)
                 if mb is None:
                     continue
                 readings[0] += 1
                 sampled[0] = max(sampled[0], mb)
-                if mb > memory_mb:
+                free = memwatch.host_free_percent() if mb >= HOST_GUARD_MIN_MB else None
+                if mb > memory_mb or (free is not None and free <= HOST_DANGER_PERCENT):
+                    reason[0] = "cap" if mb > memory_mb else f"host ({free:.0f}% of memory free)"
                     over.set()
                     try:
                         os.killpg(process.pid, signal.SIGKILL)
@@ -397,7 +440,7 @@ def run_process(command: list[str], *, cwd: Path, env: dict, limit: float, log: 
     return {"code": code if code >= 0 else None, "signal": -code if code < 0 else None, "seconds": seconds,
             "timed_out": (timed_out.is_set() or seconds >= limit) and not over.is_set(),
             "peak_mb": peak if peak > 0 else None, "slept": slept, "memory_killed": over.is_set(),
-            "monitored": monitored}
+            "memory_reason": reason[0], "monitored": monitored}
 
 
 def candidate_env(python: str, slug: str, limit: int, home: Path) -> dict:
@@ -451,9 +494,10 @@ def check_measured(python: str, checker: str, instance: str, solution: Path, *, 
         start = time.monotonic()
         timeout = _remaining(CHECKER_TIMEOUT_S, deadline)
         try:
-            done = subprocess.run(command, cwd=root, capture_output=True, text=True, errors="replace",
-                                  timeout=timeout,
-                                  env={"HOME": str(root), "LANG": "C.UTF-8", "PYTHONDONTWRITEBYTECODE": "1"})
+            with heavy_check(instance):  # large instances: one checker at a time in this process
+                done = subprocess.run(command, cwd=root, capture_output=True, text=True, errors="replace",
+                                      timeout=timeout,
+                                      env={"HOME": str(root), "LANG": "C.UTF-8", "PYTHONDONTWRITEBYTECODE": "1"})
         except subprocess.TimeoutExpired:
             if timeout < CHECKER_TIMEOUT_S:
                 raise BudgetExceeded("evaluation deadline reached during checker") from None

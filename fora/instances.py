@@ -850,13 +850,16 @@ def timed_check(python: str, checker: str, instance: str | Path, solution: str |
         command = [python, str(Path(checker).resolve()), "--instance_path", "in/instance.json",
                    "--solution_path", "in/solution.json", "--result_path", "out/result.json"]
         env = {"HOME": str(root), "LANG": "C.UTF-8", "PYTHONDONTWRITEBYTECODE": "1"}
-        run = engine.run_process(command, cwd=root, env=env, limit=max(1.0, float(timeout)), log=root / "log.txt",
-                                 memory_mb=memory_mb)
+        with engine.heavy_check(instance):  # large instances: one checker at a time in this process
+            run = engine.run_process(command, cwd=root, env=env, limit=max(1.0, float(timeout)),
+                                     log=root / "log.txt", memory_mb=memory_mb)
         out = {"seconds": round(run["seconds"], 3), "peak_mb": _rounded(run.get("peak_mb")),
                "timed_out": run["timed_out"], "objective": None, "memory_killed": bool(run.get("memory_killed")),
                "monitored": run.get("monitored")}
         if run.get("memory_killed"):
-            return out | {"status": CHECKER_ERROR, "message": f"The checker was stopped past {memory_mb:.0f} MB of memory."}
+            why = "" if run.get("memory_reason") in (None, "cap") else f" (stopped early: {run['memory_reason']})"
+            return out | {"status": CHECKER_ERROR,
+                          "message": f"The checker was stopped past {memory_mb:.0f} MB of memory{why}."}
         if run["timed_out"]:
             return out | {"status": CHECKER_ERROR, "message": f"The checker did not finish within {timeout:.0f} s."}
         if run.get("signal"):  # killed from outside (no verdict): a defective test, never a rejection
