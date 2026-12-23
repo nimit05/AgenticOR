@@ -274,6 +274,12 @@ available solver in the registry (`fallback`: it passes every public case; ranke
 feasibility failures, then validation score), keeps working until its deadline on A2's simple feasible construction
 while none passes the public cases, and as a last resort designates the best candidate anyway (`last-resort`). Both
 are flagged loudly in every package.
+Solver strategies (`[strategy]`, implementation plan task 10, all off by default so the current behaviour is the
+control): `plan = true` asks A1 for a strategy plan on the rank-1 method (constructive, exact or local-search), `alns`,
+`relaxation` and `hybrid` add the experimental families (hybrid needs both). The plan of the method in use reaches A2,
+A3 (its component and strategy levels, with the variant, parent and seed recorded in the job and every evolved
+candidate), A4 (as guidance) and A5; it uses the existing roles and call limits, is fixed in state.json `strategy` at
+the run's first enabled use, and is bound by the paired protocol. A parent without safe edit boundaries stays a control.
 When A3 stops early with time and calls left (`fora/plateau.py`, `[plateau]`), the coordinator restarts it
 from the best program with a new seed at the level it has not tried, or, when every program tied the seed
 (the training cases do not discriminate), on harder TRAIN cases from A6's generator; otherwise it stops and
