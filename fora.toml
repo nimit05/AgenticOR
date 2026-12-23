@@ -129,7 +129,13 @@ alns = false          # also "alns": feasibility-first adaptive large neighbourh
                       #   ALNS_STATS fixed outside; layout gaps are repaired like contract gaps), A3 the reward rules
                       #   in every level; only development runs (the A3 evaluator, fora.ablation) read ALNS_STATS,
                       #   after the answer is written: released, replayed and packaged programs carry no diagnostics
-relaxation = false    # also "decomposition": Lagrangian relaxation with recovery (plan task 12); implies plan
+relaxation = false    # also "decomposition": Lagrangian relaxation with recovery (plan task 12); implies plan.
+                      # A parent whose plan selects it reaches A4's DECOMPOSITION path (no MIP export or cut hook
+                      # needed): one or two "a4:decomposition" calls within A4's share give a reviewed proposal
+                      # (fora/relaxation.py: coupling ids, signs, retained set, multipliers, subproblems and accuracy,
+                      # recovery, steps, stops, claims); bound claims are checked on A5's tiny cases and need a sound
+                      # C4 review, else they are removed; A2 integrates the approved version ("a2:decomposition"),
+                      # variant R, reviewed at C3. A3 gets A4's share only when neither A4 path applies.
 hybrid = false        # also "hybrid": price-guided ALNS (plan task 13); needs alns and relaxation
 seed = 1              # the first seed of the development variants' seed schedule (seed, seed + 1, ...)
 repeats = 3           # seeds per development variant in the experiments' comparisons

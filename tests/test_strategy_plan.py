@@ -582,6 +582,23 @@ class DisabledModeTest(unittest.TestCase):
              "metrics": {"combined_score": 1.5}, "alns": {"cases": {}, "summary": {}}}]}
         self.assertNotIn("alns", a3.select(result, base, 1)[0].metrics)
 
+    def test_no_decomposition_path_even_with_a_decomposition_plan(self):
+        """Plan task 12: with every switch off a formulation whose plan selects decomposition changes nothing: no A4
+        proposal call, no "a4_paths" or "proposals" in the search record, no R variant, and A3 gets A4's share as
+        before. The relaxation templates are still bound by the protocol (their digests, like every template's)."""
+        h, calls, f = CoordinatorTest.harness(self)
+        f.methods[0].strategy = harness_plan("decomposition")
+        with mock.patch.object(a4, "propose_decomposition", side_effect=AssertionError("never called")) as propose:
+            coordinator.baseline_phase(h.problem, h.ctx)
+            coordinator.improve_phase(h.problem, h.ctx)
+        self.assertFalse(propose.called)
+        self.assertEqual(calls, [{}] * len(calls))
+        comparison = json.loads((h.ctx.run_dir / "comparison.json").read_text())
+        self.assertNotIn("R", {r["variant"] for r in comparison["rows"]})
+        self.assertNotIn("strategy", coordinator.load_state(h.ctx.run_dir))
+        templates = strategy.protocol_entry(make_ctx().settings)["templates"]
+        self.assertTrue({"relaxation_a4_proposal", "relaxation_a2_integration", "relaxation_a5_review"} <= set(templates))
+
 
 class ProtocolTest(unittest.TestCase):
     def test_the_entry_is_a_plain_dict_of_settings_budgets_templates_seeds_and_disabled_mode(self):

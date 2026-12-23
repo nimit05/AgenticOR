@@ -412,6 +412,24 @@ def cut_check_gaps(counts) -> list[str]:
     return gaps
 
 
+def cut_run_inconclusive(result) -> str:
+    """Plan task 12: why one cut-validator output (cut_validator.py) is evidence of nothing: separate() raised, or the
+    validator itself failed, before any family produced a cut on that instance (zero families checked). "" when the
+    output is evidence: a refutation, cuts that were generated and checked, or a clean run that produced no cut. Both
+    a4_research.certify (the family becomes "inconclusive") and the search's evaluator (fitness 0) read it."""
+    if not isinstance(result, dict) or not (result.get("separate_errors") or result.get("error")):
+        return ""
+    families = result.get("families") or {}
+    if isinstance(families, dict) and any(
+            isinstance(info, dict) and any(info.get(k) for k in ("cuts", "distinct", "refuted", "violated_known",
+                                                                 "unmapped", "malformed"))
+            for info in families.values()):
+        return ""
+    if result.get("separate_errors"):
+        return "separate() raised before any cut was generated: zero families checked"
+    return f"the validator failed before any family was checked ({str(result.get('error'))[:200]})"
+
+
 def fully_checked(row) -> bool:
     """An admission row whose recorded checks left no generated cut without a definitive verdict (no `incomplete`
     note; every instance's counts clean). Missing or unreadable checks fail closed."""

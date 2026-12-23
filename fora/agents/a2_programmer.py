@@ -452,3 +452,38 @@ def integrate(problem: Problem, solver: Candidate, strengthening: str, ctx: Cont
     candidate.notes = reason
     ctx.save(f"a2/candidate-{candidate.id}.json", candidate.to_dict())
     return verdict(candidate, reason, {"check": check})
+
+
+def integrate_decomposition(problem: Problem, formulation: Formulation, parent: Candidate, record: dict, ctx: Context,
+                            *, gate: list[Case] | tuple = ()) -> Candidate:
+    """Plan task 12: integrate an APPROVED A4 decomposition proposal (`record`, the version that passed C4 with every
+    rejected or unchecked claim removed: fora.agents.a4_research.proposal_record) into `parent`'s generated body through
+    a recorded reply (role a2:decomposition). Checked like build() (safe, runnable on the first public case under the
+    published checker, contract gaps, `gate`). Candidate.origin "A2+A4", parent = parent.id, the parent's method and
+    its reviewed cut module unchanged (strengthening);
+    metrics["decomposition"] binds the proposal's version, SHA-256, proof status and the claims a solver may act on
+    (fora.relaxation.claims_allowed); the edit boundaries are recorded (fora.strategy.boundaries)."""
+    from fora import relaxation
+
+    method = _method_of(formulation, parent)
+    proposal = record["proposal"]
+    texts = {r.id: f"[{r.kind}] {r.text}" for r in formulation.requirements}
+    messages = prompts.decomposition_messages(problem, formulation, method, parent, relaxation.render(proposal, texts),
+                                              relaxation.A2_RULES, public_stats(problem),
+                                              dossier.section(ctx.run_dir, "a2", method=method), gate=gate,
+                                              history=lessons.section(ctx.run_dir, "a2"))
+    candidate = _develop(problem, formulation, method, ctx, messages, role="a2:decomposition", origin="A2+A4",
+                         parent=parent.id, strengthening=parent.strengthening, previous=parent.solver,
+                         needs_mip=method.uses_mip, gate=list(gate))
+    candidate.metrics["decomposition"] = {
+        "sha256": record["sha256"], "version": record["version"], "proof": proposal.get("proof"),
+        "claims": [c["id"] for c in relaxation.claims_allowed(proposal)],
+        "removed": [{"id": c["id"], "status": c["status"]} for c in proposal.get("removed") or []],
+        "review": record.get("review"), "parent": parent.id, "boundaries": strategies.boundaries(candidate.solver)}
+    if strategies.valid(record.get("plan")):  # the plan the proposal followed, also for a parent whose method has none
+        candidate.metrics["strategy"] = {
+            "variant": "decomposition", "method": parent.method, "plan_sha256": record.get("plan_sha256"),
+            "plan": dict(record["plan"]), "requirements": dict(record.get("requirements") or {}), "parent": parent.id,
+            "origin": candidate.origin}
+    ctx.save(f"a2/candidate-{candidate.id}.json", candidate.to_dict())
+    return candidate

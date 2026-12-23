@@ -31,8 +31,8 @@ design document.
 | Algorithm | `ctx.python` = `.envs/python-3.14-*/venv/bin/python` | candidate `solve.py`, published checkers, A5 verifier and brute force, generators, `cut_validator.py` | numpy, scipy, pandas, networkx, ortools, pulp, highspy, pyomo |
 
 Run tests from the worktree root: `starter/.venv/bin/python -m unittest discover -s tests -t . -p 'test_<x>*.py' -v`.
-Stdlib-only modules must also import under `.venv-evolve/bin/python` (`fora.strategy`, `fora.alns` and
-`fora.ablation` among them).
+Stdlib-only modules must also import under `.venv-evolve/bin/python` (`fora.strategy`, `fora.alns`, `fora.ablation`
+and `fora.relaxation` among them).
 
 ## Module ownership
 
@@ -42,7 +42,7 @@ Stdlib-only modules must also import under `.venv-evolve/bin/python` (`fora.stra
 | INFRA | `fora/safety.py`, `fora/memory.py`, `fora/literature.py`, `fora/dossier.py`, `fora/docker_gate.py`, `fora/instances.py`, `tests/test_infra_*.py` |
 | A1A2 | `fora/agents/a1_formulation.py`, `fora/agents/a1_literature.py`, `fora/agents/a2_programmer.py`, `tests/test_a1a2_*.py` |
 | A5 | `fora/agents/a5_checker.py` (+ any `fora/agents/a5_*.py` helper scripts), `tests/test_a5_*.py` |
-| SEARCH | `fora/agents/a3_evolution.py`, `fora/agents/a4_research.py`, `fora/evolve_worker.py`, `fora/agents/cut_validator.py`, `tests/test_search_*.py` |
+| SEARCH | `fora/agents/a3_evolution.py`, `fora/agents/a4_research.py`, `fora/evolve_worker.py`, `fora/agents/cut_validator.py`, `fora/relaxation.py`, `fora/agents/relaxation_probe.py`, `tests/test_search_*.py`, `tests/test_relaxation.py` |
 | COORD | `fora/coordinator.py`, `fora/run.py`, `fora/track_lines.py` (a paired track's line schedule: primary line, protected search windows, shares), `docs/ARCHITECTURE.md`, `README.md`, `tests/test_coord_*.py`, `tests/test_paired_lines.py` |
 | TRACKS | `fora/tracks.py` (two-track runs, cross step, model bindings), track resolution in `fora/config.py`, `fora.toml [tracks]`, `tests/test_tracks.py` |
 
@@ -236,7 +236,11 @@ reports every family it sees; a module whose cuts on the checked instances carry
 family is refuted or not completely checked, is rejected before C4, and only a family with A5's reviewed proof
 (verdict "sound", assumptions covered, no gaps) is admitted. The validator's `checked` counts only certified or
 refuted cuts; a cut skipped for time or left without a certificate is `open`, one never certified `unchecked`, and
-either leaves the family not completely checked. At run time the admitted module is restricted to its
+either leaves the family not completely checked. A run that checked nothing because `separate()` raised, or the
+validator itself failed, before any family produced a cut (`fora.types.cut_run_inconclusive`; plan task 12) is
+INCONCLUSIVE: `a4_research.certify` marks every family `"inconclusive"` (rejected before C4, like `"refuted"` and
+`"incomplete"`: `coordinator.REJECTED_CHECKS`) and the search's evaluator gives the module fitness 0 with the reason as
+an artifact. At run time the admitted module is restricted to its
 admitted families: at admission the framework appends `_FORA_ADMITTED_FAMILIES = ("<family>", ...)` to the module
 (`a4_research.restrict`; A4 never writes it), and `engine.compose` then appends a fixed guard (`engine.FAMILY_GUARD`)
 that wraps `separate`: a cut that is not a 4-tuple/list with a `str` family among the admitted ones is dropped before
@@ -292,7 +296,8 @@ resumes use them (also through `ctx.settings`). With every switch off nothing is
   although the candidate inherits its parent's method name. An alns search also gets `alns.A3_EVOLUTION` in every
   level and `job["strategy"]["alns"]` ("ALNS" below).
 - A4 (`seed_module`, `research`): `strategy.a4_section`: coupling and separable constraints and recovery, guidance
-  only (cuts must still be valid; no pruning or optimality claim); `job["strategy"]` likewise.
+  only (cuts must still be valid; no pruning or optimality claim); `job["strategy"]` likewise. A plan that selects
+  `decomposition` opens A4's decomposition path (plan task 12, below).
 - A5: C0 `strategy.plans_section` (every method's plan; findings owned by A1); C1-C4 `strategy.a5_section` (the plan
   in the candidate's `metrics["strategy"]`, else its method's plan) with the safety rules; the review evidence keeps
   the plan digests.
@@ -389,6 +394,85 @@ the paired protocol's `strategy.templates` binds them; `strategy.DISABLED["alns"
 **Test assets**: `tests/fixtures/alns/pdp_alns.py` (a hand-written reference ALNS body: standard library only, safe,
 safe boundaries, valid layout) on `tests/fixtures/problems/toypdp` (minimize) and `toypdpmax` (maximize, optional
 requests), with a checker; `tests/test_alns.py`.
+
+## Lagrangian relaxation and recovery (implementation plan task 12; `fora/relaxation.py`, `[strategy] relaxation`)
+
+A4 has two interfaces that never mix: `Strengthening` with `separate(instance, point, round_index)` for certified valid
+inequalities (unchanged), and a DECOMPOSITION PROPOSAL for pricing, multiplier updates, primal recovery and any bound
+claim. A4 never writes solver code: A2 integrates an approved proposal into the generated body through a recorded reply.
+
+**Eligibility** (`a4.paths(parent, selection)`): `cuts` = `a4.applicable` (a MIP export and the `separate()` hook);
+`decomposition` = `a4.decomposition_applicable`: the parent's strategy selection follows a `decomposition` plan (the
+relaxation switch on, coupling constraints named, safe edit boundaries); no MIP export needed. `_Run.searches` runs the
+proposal and then the cut search (when it applies too) in A4's thread (`_Run.a4_paths`), all charged to A4's share;
+A3 gets A4's iterations and calls only when neither path applies. `nominate_reserve(decomposition=)` reserves `R`, and
+so does the launch-time work plan (`track_lines.work_plan(decomposition=)`, from `paired.track_work` when the
+relaxation switch is on).
+
+**Proposal** (`relaxation.parse_proposal`, `PROPOSAL_VERSION` 1; A4's reply to `relaxation.PROPOSAL_FORMAT`, role
+`a4:decomposition`, at most two attempts with feedback):
+
+| Field | Rule |
+|---|---|
+| `sense` | the problem's direction |
+| `coupling` | [{requirement, orientation `<=`/`>=`/`==`, expression, multiplier}]: constraint requirements of A1's plan `coupling`; normalized for minimization (`g(x) = a.x - b <= 0` or `b - a.x <= 0` with a nonnegative multiplier, `h(x) = a.x - b = 0` with a free one); a multiplier domain that contradicts the orientation is rejected |
+| `retained` | every other constraint requirement (kept in X) |
+| `feasible_set` | the retained set X |
+| `subproblems` | [{name, decomposes_by, method, accuracy `exact`/`approximate`/`heuristic`, pool `full`/`restricted`}] |
+| `recovery` | {algorithm: `repair`/`reroute`/`reject`/`reassign`/`restricted-master`, description, keeps_best: true} |
+| `steps` | {initial (finite), rule, bounded, gap_based} (gap-based only with a bound claim) |
+| `stop` | includes `time` and `numeric` (also `stagnation`, `zero-residual`, `iterations`) |
+| `claims` | [{kind `lower-bound` (minimize) / `upper-bound` (maximize) / `pruning` / `optimality`, statement, basis `exact-subproblems`/`independent`, justification}]; a claim on inexact subproblems is `guidance`; pruning or optimality needs a bound claim |
+| `argument` | the mathematical argument (required with claims) |
+
+Each version has its own `version` and full SHA-256 (`proposal_digest`); `proof` is `guidance`, `claimed`, `proved`,
+`rejected` or `refuted`. The artifact record (`a4.proposal_record`, `research/<line>/decomposition/proposal-v1.json`)
+adds the actual author (`author.models`: the models that answered A4's calls), the parent, the plan and its digest, and
+the optional model program (`relaxation_model(instance)` -> {model in export_model's shape, relaxed row indices,
+requirement ids}; optionally `claimed_bound(instance, prices)`), safety-checked with entry `relaxation_model`.
+
+**Admission** (`_Run.admit_decomposition`, `research/<line>/decomposition-<n>.json` with every version): a claim resting
+on inexact values is removed as `guidance`; the others are checked on A5's tiny cases with proven optima
+(`a4.check_bounds`: the model program runs in the algorithm runtime through `fora/agents/relaxation_probe.py`; the
+framework enumerates the declared model exactly with `relaxation.check`: `dual <= optimum <= feasible cost` for
+minimization, reversed for maximization, no claim beyond the exact dual at its prices, the model's optimum equal
+to the independent one, orientations as declared; tolerance `relaxation.TOLERANCE`, relative 1e-6); a refuted claim is
+removed as `refuted`, an unchecked one as `guidance` (fail closed). C4 (`a5.review_decomposition`, role
+`a5:decomposition`, `relaxation.REVIEW_TASK`) reviews the version left, through `_Run.review` with the opposite-family
+binding bound to that version's SHA-256 (`artifact_sha256`, `artifact` "decomposition proposal"). Not PASS: a
+hypothesis, no variant. PASS: a remaining claim becomes `proved` only with A5's verdict "sound", its assumptions covered
+and no gaps (`_proof_of`) on valid checks; otherwise it is removed as `rejected` before any variant is built. A2
+integrates the final version (`a2.integrate_decomposition`, role `a2:decomposition`, `relaxation.A2_RULES`: a price is
+never a hard constraint or an unverified pruning rule; only proved claims may prune, stop early or drive a gap-based
+step); the candidate (origin `A2+A4`, the parent's reviewed cut module kept unchanged) records
+`metrics["decomposition"]` (sha256, version, proof, claims allowed, removed claims, C4 record, boundaries) and
+`metrics["strategy"]` (variant `decomposition`).
+
+**Competition**: variant `R` in the development nomination and the standalone comparison; its C3 review carries the
+proposal as evidence and binds `proposal_sha256` and `proposal_review`, and `a5.review_candidate` shows any candidate
+with `metrics["decomposition"]` the integrated version and what to check in the code (`relaxation.c3_section`,
+template `C3_CHECK`: no price as a hard constraint, no removed claim acted on, full validation, bounded steps); a candidate claiming another proposal version
+is blocked. Finalize (`paired.decomposition_reasons`) admits an `R` nominee only with its line's admitted final
+version, every remaining claim proved and an independent C4 PASS bound to the reviewed version. The ablation
+(`_Run.attribute`) attributes a failure that disappears in the parent to A4. Only checker-accepted original decisions
+are scored, as for every candidate.
+
+**Offline checker** (`fora/relaxation.py`, standard library): `normalize(model, relaxed, requirements=)`,
+`prices_of`, `dual(norm, prices)` (exact; `Dual.bound(norm)` in the original sense), `optimum(norm)`, `feasible`,
+`check(model, relaxed, prices=, feasible_point=, claimed=, optimum_value=, orientation=)` -> {status valid / refuted /
+unchecked, duals, claims, violations, why}, `price_loop(norm, oracle=, prices=, step0=, max_step=, iterations=, seconds=,
+clock=, stagnation=, verified=)` (the reference projected subgradient: bounded scaled step, gap-based only with a
+verified objective and a valid bound, stops on time, iterations, stagnation, zero residual, an empty X or a numeric
+error, keeping the best valid bound; an inexact oracle iteration is guidance only). Enumeration is capped
+(`MAX_BLOCK_POINTS`, `MAX_POINTS`): beyond it a check is `unchecked`, never valid.
+
+**First experiment** (unsplittable multicommodity flow; test assets only): `tests/fixtures/problems/toyumcf` (two tiny
+instances in Barnhart's instance schema, its own checker), `tests/fixtures/relaxation/umcf_model.py` (the declared
+node-arc relaxation with `claimed_bound` and a restricted-pool `pool_bound`) and `umcf_lagrangian.py` (a hand-written
+reference arc-pricing solver: price loop, pool, capacity restoration by pool paths, rerouting, rejection and a
+restricted master; only validated answers kept). `tests/relaxation_compare.py` runs it and, given `--existing`, another
+solver's bytes (read-only) under `fora.engine.evaluate` on the fixture and, with `--public`, a problem's public instances,
+writing only `<out>/comparison.json`.
 
 ## Feasibility failures and repair (improvements 6 and 14)
 

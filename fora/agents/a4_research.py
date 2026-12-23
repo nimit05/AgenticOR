@@ -12,8 +12,11 @@ validator's checks on a few small instances, and even a certificate of every cut
 those cuts only, never the cuts the family will generate on other instances (issue 15). A module is rejected outright
 when the validator sees a family it did not declare, refutes one, or could not check every cut generated; an admitted
 module is restricted (restrict) so that only its admitted families' cuts reach the model at run time. Otherwise it is a
-research hypothesis and stays out. If the baseline has no useful relaxation (not MIP-based / no model
-export), A4 is not applicable and the coordinator gives its budget to A3.
+research hypothesis and stays out.
+
+Plan task 12 adds a second, separate path: a reviewed DECOMPOSITION PROPOSAL (propose_decomposition; schema and checks in
+fora.relaxation) for a parent whose strategy plan selects decomposition, MIP or not (decomposition_applicable). Only when
+neither path applies (paths()) does the coordinator give A4's budget to A3.
 
 Model replies:
 - seed_module: a ```json block {"families": [name, ...], "arguments": {name: validity argument}} and one
@@ -23,12 +26,16 @@ Model replies:
 """
 
 import ast
+import hashlib
 import json
+import tempfile
+import time
 from pathlib import Path
 
-from fora import dossier, engine, evolve_eval, evolve_run, evolve_store, llm, safety
+from fora import dossier, engine, evolve_eval, evolve_run, evolve_store, llm, relaxation, safety, tracks
 from fora import strategy as strategies
-from fora.types import BudgetExceeded, Candidate, Case, Context, Formulation, Problem, Strengthening, cut_check_gaps
+from fora.types import (BudgetExceeded, Candidate, Case, Context, Formulation, Problem, Strengthening,
+                        cut_check_gaps, cut_run_inconclusive)
 
 VALIDATOR = Path(__file__).resolve().with_name("cut_validator.py")
 SPEC_CHARS = 8000
@@ -405,7 +412,9 @@ def certify(problem: Problem, baseline: Candidate, module: Strengthening, cases:
     a row marked "undeclared" and rejects the module), a refutation reported by a run that then failed, and a family
     whose cuts were not all checked (the run failed, a cut was never certified because the run sampled, a cut was left
     "open" because the deadline came first or its certificate's time limit ran out, a cut was unmapped or malformed, or
-    the counts are missing: fora.types.cut_check_gaps) is "incomplete": no review can admit it."""
+    the counts are missing: fora.types.cut_check_gaps) is "incomplete": no review can admit it. Plan task 12: an
+    instance where separate() raised, or the validator failed, before any family was checked (inconclusive()) makes
+    every family "inconclusive" (row "inconclusive": true): the run is evidence of nothing, and no review admits it."""
     folder = ctx.run_dir / "research" / "certify" / evolve_store.digest(module.code)
     items = []
     for case in sorted(cases, key=lambda c: (Path(c.path).stat().st_size, c.name)):
@@ -420,12 +429,20 @@ def certify(problem: Problem, baseline: Candidate, module: Strengthening, cases:
             if family not in families:
                 families.append(family)
     admission: dict[str, dict] = {}
+    blind = {result.get("case"): inconclusive(result) for result in outputs}  # plan task 12: nothing was checked there
     for family in families:
         instances, checks, certificates, notes, witness, refuted_cuts = {}, {}, {}, [], None, []
         incomplete = []  # issue 15: why some cut generated on a checked instance was never checked
+        unseen = []  # plan task 12: instances where a failure came before any family was checked
         for result in outputs:
             case = result.get("case")
             info = (result.get("families") or {}).get(family)
+            if blind.get(case):
+                instances[case] = "inconclusive"
+                unseen.append(case)
+                incomplete.append(f"{case}: inconclusive: {blind[case]}")
+                notes.append(f"{case}: {blind[case]}")
+                continue
             if result.get("error"):
                 instances[case] = "error"
                 notes.append(f"{case}: validator error: {str(result['error'])[:300]}")
@@ -457,6 +474,8 @@ def certify(problem: Problem, baseline: Candidate, module: Strengthening, cases:
         statuses = [s for s in instances.values() if s not in ("no cuts",)]
         if "refuted" in statuses:
             status = "refuted"
+        elif unseen:
+            status = "inconclusive"  # plan task 12: a separator exception or a failed run before any family was checked
         elif incomplete:
             status = "incomplete"  # issue 15: a cut generated on a checked instance was never checked
         else:
@@ -475,6 +494,8 @@ def certify(problem: Problem, baseline: Candidate, module: Strengthening, cases:
             row["witness"] = witness
         if incomplete:
             row["incomplete"] = incomplete[:8]
+        if unseen:
+            row["inconclusive"] = True
         if family not in module.families:
             row["undeclared"] = True  # issue 15: rejects the module (Strengthening.admitted, _Run.admit)
             notes.append("family not declared by the module: the module is rejected")
@@ -485,6 +506,235 @@ def certify(problem: Problem, baseline: Candidate, module: Strengthening, cases:
     ctx.log("A4: validator checks " + ", ".join(f"{f}: {r['status']} ({len(r['certificates'])} instance certificate(s))"
                                               for f, r in admission.items()))
     return module
+
+
+# ---------------------------------------------------------------------------- decomposition (plan task 12)
+#
+# A4's second path, kept apart from the cut search above: a reviewed DECOMPOSITION PROPOSAL (fora.relaxation: coupling
+# constraints by requirement id, objective sense and constraint orientation, the retained feasible set, multiplier
+# domains, subproblems and their accuracy, the recovery, the step schedule, the stop conditions and the proof status of
+# any bound claim), never solver code. A2 integrates the approved proposal into the generated solver body through a
+# recorded reply (a2_programmer.integrate_decomposition); A5 reviews the mathematics at C4 and the changed solver at C3.
+# The cut path keeps Strengthening and separate(instance, point, round_index) unchanged.
+
+PROGRAM_ENTRY = "relaxation_model"  # the optional model program's entry: relaxation_model(instance) -> declared model
+PROBE = Path(__file__).resolve().with_name("relaxation_probe.py")
+PROBE_SECONDS = 60.0
+
+
+def cut_applicable(baseline: Candidate) -> bool:
+    """The cut-search path: applicable() (a MIP export and the separate() hook)."""
+    return applicable(baseline)
+
+
+def decomposition_applicable(baseline: Candidate, selection: dict | None) -> bool:
+    """The decomposition path: the parent's search follows A1's "decomposition" plan (fora.strategy.select: the
+    [strategy] relaxation switch is on, the plan names coupling constraints and the parent has safe edit boundaries).
+    Neither a MIP export nor a cut hook is needed: a decomposable non-MIP parent reaches A4 this way."""
+    if not selection or selection.get("variant") != "decomposition":
+        return False
+    plan = selection.get("plan") or {}
+    return bool(strategies.valid(plan) and plan.get("coupling") and (selection.get("boundaries") or {}).get("safe"))
+
+
+def paths(baseline: Candidate, selection: dict | None = None) -> dict:
+    """Which A4 paths apply to `baseline`: {"cuts": bool, "decomposition": bool, "why": {path: reason}}. Neither: the
+    coordinator gives A4's share to A3 (the only reassignment); either: A4 keeps its share."""
+    why = {}
+    try:
+        cuts = bool(applicable(baseline))
+    except Exception as error:  # noqa: BLE001 - eligibility is advice: a failure counts as "not applicable"
+        cuts = False
+        why["cuts"] = f"applicable() failed: {type(error).__name__}: {str(error)[:200]}"
+    why.setdefault("cuts", "MIP model export and cut hook" if cuts else "no MIP model export / cut hook")
+    decomposition = decomposition_applicable(baseline, selection)
+    if decomposition:
+        why["decomposition"] = ("A1's plan selects decomposition (coupling "
+                                + ", ".join(selection["plan"].get("coupling") or []) + ")")
+    elif not selection:
+        why["decomposition"] = "no strategy selection (the [strategy] relaxation switch is off or no plan applies)"
+    else:
+        why["decomposition"] = f"the search follows {selection.get('variant')!r}: {str(selection.get('why'))[:300]}"
+    return {"cuts": cuts, "decomposition": decomposition, "why": why}
+
+
+DECOMPOSITION_SYSTEM = relaxation.A4_SYSTEM  # model-facing: bound by the protocol's template digests
+
+
+def _proposal_prompt(problem: Problem, formulation: Formulation, baseline: Candidate, selection: dict,
+                     literature: str = "") -> str:
+    return (f"{_clip(problem.spec_text(), SPEC_CHARS)}\n\n# Formulation\n{_clip(formulation.text(), FORMULATION_CHARS)}\n\n"
+            + strategies.a4_section(selection) + literature_text(literature)
+            + f"# The current solver (fixed; A2 will integrate your approved proposal into its body)\n"
+            f"```python\n{_clip(baseline.solver, SOLVER_CHARS)}\n```\n\n"
+            + relaxation.proposal_prompt(problem.direction, (selection.get("plan") or {}).get("coupling") or []))
+
+
+def _program_problems(code: str) -> list[str]:
+    try:
+        safety.check(code, entry=PROGRAM_ENTRY, arity=1)
+    except safety.Unsafe as error:
+        return [f"The model program was rejected before running: {error}"]
+    return []
+
+
+def _python_blocks(reply: str) -> list[str]:
+    return [body for lang, body in llm.blocks(reply) if lang in ("python", "py", "python3")]
+
+
+def proposal_record(proposal: dict, *, parent: Candidate, selection: dict, author: dict, program: str | None,
+                    derived: dict | None = None, why: str = "") -> dict:
+    """The artifact record of one proposal version: its own version and full SHA-256, the actual author (the models
+    that answered A4's calls), the parent, the plan, the optional model program and, for a later version, the version
+    and digest it was derived from (claims removed) and why."""
+    record = {"kind": "decomposition proposal", "schema": relaxation.PROPOSAL_VERSION,
+              "version": int(proposal.get("version") or 1), "sha256": relaxation.proposal_digest(proposal),
+              "proof": proposal.get("proof"), "proposal": proposal, "author": dict(author),
+              "parent": parent.id, "method": parent.method, "plan_sha256": selection.get("plan_sha256"),
+              "plan": dict(selection.get("plan") or {}), "requirements": dict(selection.get("requirements") or {}),
+              "program": program, "program_sha256": hashlib.sha256(program.encode()).hexdigest() if program else None}
+    if derived is not None:
+        record["derived_from"] = {"version": derived.get("version"), "sha256": derived.get("sha256"), "why": why[:600]}
+    return record
+
+
+def propose_decomposition(problem: Problem, formulation: Formulation, baseline: Candidate, ctx: Context, *,
+                          strategy: dict, out_dir: Path, attempts: int = 2) -> dict | None:
+    """A4's decomposition proposal for `baseline` (plan task 12). Each attempt is one "a4:decomposition" call, charged to
+    A4's share; the reply's ```json block is parsed strictly (fora.relaxation.parse_proposal: the plan's coupling ids,
+    the problem's sense, orientations and multiplier domains, a retained set that keeps every other constraint, the
+    subproblems' accuracy, the recovery, the steps and stop conditions, the claims) and its optional ```python model
+    program (relaxation_model(instance), for the tiny-case bound checks) is safety-checked; defects go back to A4.
+    Returns the artifact record (proposal_record), saved as <out_dir>/proposal-v1.json, or None."""
+    if not decomposition_applicable(baseline, strategy):
+        return None
+    out_dir = Path(out_dir)
+    plan = strategy.get("plan") or {}
+    kinds = {r.id: r.kind for r in formulation.requirements}
+    messages = [{"role": "system", "content": DECOMPOSITION_SYSTEM},
+                {"role": "user", "content": _proposal_prompt(problem, formulation, baseline, strategy,
+                                                             dossier.section(ctx.run_dir, "a4"))}]
+    started = time.time()
+    for attempt in range(max(1, attempts)):
+        try:
+            reply = ctx.ask("a4:decomposition", list(messages))
+        except (BudgetExceeded, llm.LLMError) as error:
+            ctx.log(f"A4: decomposition proposal stopped: {error}")
+            return None
+        messages.append({"role": "assistant", "content": reply})
+        problems, proposal, program = [], None, None
+        try:
+            proposal = relaxation.parse_proposal(llm.extract_json(reply), direction=problem.direction,
+                                                 requirements=kinds, coupling=list(plan.get("coupling") or []))
+        except ValueError as error:
+            problems.append(str(error))
+        programs = _python_blocks(reply)
+        if len(programs) > 1:
+            problems.append("Send at most one ```python block (the model program).")
+        elif programs:
+            program = programs[0]
+            problems += _program_problems(program)
+        evolve_store.write_json(out_dir / f"attempt{attempt + 1}.json", {"reply": reply, "problems": problems})
+        if not problems:
+            author = {"role": "a4", "configured": list(ctx.settings.models("a4")),
+                      "models": tracks.models_used(ctx.run_dir, ["a4"], since=started)}
+            record = proposal_record(proposal, parent=baseline, selection=strategy, author=author, program=program)
+            record["attempts"] = attempt + 1
+            evolve_store.write_json(out_dir / "proposal-v1.json", record)
+            ctx.log(f"A4: decomposition proposal {record['sha256'][:12]} (proof status {proposal['proof']}) for "
+                    f"{baseline.id}")
+            return record
+        messages.append({"role": "user", "content": "The proposal was rejected:\n- " + "\n- ".join(problems)
+                         + "\nFix it and reply again with the ```json block (and at most one ```python block)."})
+    ctx.log("A4: no decomposition proposal passed the checks")
+    return None
+
+
+def revise_proposal(record: dict, proposal: dict, why: str) -> dict:
+    """A later version of a proposal record (claims removed or proved): same author, parent and program, its own
+    version and digest, and where it came from."""
+    out = proposal_record(proposal, parent=Candidate(solver="", origin="A2"), selection={}, author=record["author"],
+                          program=record.get("program"), derived=record, why=why)
+    out.update(parent=record.get("parent"), method=record.get("method"), plan_sha256=record.get("plan_sha256"),
+               plan=dict(record.get("plan") or {}), requirements=dict(record.get("requirements") or {}))
+    return out
+
+
+def _probe(ctx: Context, program: str, instance: str, prices: list | None = None) -> dict:
+    with tempfile.TemporaryDirectory(prefix="fora-relax-") as scratch:
+        folder = Path(scratch)
+        (folder / "program.py").write_text(program)
+        args = [str(folder / "program.py"), instance, str(folder / "out.json")]
+        if prices is not None:
+            (folder / "prices.json").write_text(json.dumps(prices))
+            args += ["--prices", str(folder / "prices.json")]
+        run = engine.run_helper(ctx.python, PROBE, args, timeout=PROBE_SECONDS)
+        try:
+            return json.loads((folder / "out.json").read_text())
+        except (OSError, ValueError):
+            return {"ok": False, "error": ("timed out" if run.get("timed_out") else f"exit {run.get('code')}")
+                                          + f": {(run.get('output') or '')[-400:]}"}
+
+
+def check_bounds(record: dict, cases: list[Case], optima: dict[str, float], ctx: Context) -> dict:
+    """The tiny-case checks of a proposal's bound claims (fora.relaxation.check). The model program runs in the
+    algorithm runtime (relaxation_probe.py): relaxation_model(instance) declares the model and its relaxed rows, and
+    claimed_bound(instance, prices), when defined, the bound the solver would claim; the framework enumerates the
+    declared model exactly and orders dual values and claims against the INDEPENDENTLY proven optimum of each case
+    (`optima`: A5's tiny expectations), at zero prices, seeded prices in the multipliers' domains and the reference
+    price loop's best prices. Returns {"status": "valid" | "refuted" | "unchecked", "cases": {name: check}, "why"}:
+    refuted on any violated ordering; valid only when at least one case was fully checked and none refuted."""
+    program = record.get("program")
+    proposal = record.get("proposal") or {}
+    if not program:
+        return {"status": "unchecked", "cases": {}, "why": "no model program: the bound claims cannot be checked"}
+    usable = [c for c in cases if c.name in optima]
+    if not usable:
+        return {"status": "unchecked", "cases": {}, "why": "no tiny case with an independently proven optimum"}
+    orientation = {row["requirement"]: row["orientation"] for row in proposal.get("coupling") or []}
+    found: dict[str, dict] = {}
+    for case in usable:
+        first = _probe(ctx, program, str(Path(case.path).resolve()))
+        declared = first.get("declared") if first.get("ok") else None
+        if not isinstance(declared, dict):
+            found[case.name] = {"status": "unchecked", "why": f"the model program failed: {str(first.get('error'))[:400]}"}
+            continue
+        model, relaxed = declared.get("model"), declared.get("relaxed")
+        requirements = {int(k): v for k, v in (declared.get("requirements") or {}).items()}
+        try:
+            norm = relaxation.normalize(model, relaxed, requirements=requirements)
+            vectors = relaxation.sample_prices(norm, seed=len(found))
+            loop = relaxation.price_loop(norm, iterations=60, stagnation=20)
+            if loop.get("prices"):
+                vectors.append(relaxation.prices_of(norm, loop["prices"]))
+        except relaxation.RelaxationError as error:
+            found[case.name] = relaxation.check(model, relaxed, requirements=requirements)
+            found[case.name].setdefault("why", str(error))
+            continue
+        prices = [relaxation.price_map(norm, v) for v in vectors]
+        claims = None
+        if first.get("claimed_bound"):
+            second = _probe(ctx, program, str(Path(case.path).resolve()), [{str(k): v for k, v in p.items()}
+                                                                          for p in prices])
+            values = second.get("claims") if second.get("ok") else None
+            if not isinstance(values, list) or len(values) != len(prices):
+                found[case.name] = {"status": "unchecked", "why": f"claimed_bound failed: {str(second.get('error'))[:400]}"}
+                continue
+            claims = list(zip(prices, values))
+        found[case.name] = relaxation.check(model, relaxed, requirements=requirements, prices=prices, claimed=claims,
+                                            optimum_value=optima[case.name], orientation=orientation)
+    statuses = [row.get("status") for row in found.values()]
+    if "refuted" in statuses:
+        status = "refuted"
+    elif "valid" in statuses and all(s == "valid" for s in statuses):
+        status = "valid"
+    else:
+        status = "unchecked"
+    why = "; ".join(f"{name}: {row.get('status')}: {str(row.get('why'))[:300]}" for name, row in found.items())
+    return {"status": status, "cases": found, "why": why[:2000], "tolerance": relaxation.TOLERANCE}
+
+
+inconclusive = cut_run_inconclusive  # plan task 12 (fora.types): a run that checked nothing
 
 
 FAMILIES_MARK = "# fora: the module's admitted families (issue 15): engine.compose drops every cut of another family"

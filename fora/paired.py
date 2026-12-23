@@ -1303,6 +1303,14 @@ def track_work(settings, problem, pin: dict, start: dict, *, measured: float | N
             cuts["incumbent"] = bool(a4_research.applicable(cand))
         except Exception:  # noqa: BLE001 - unreadable: conservative
             cuts["incumbent"] = True
+    relax = {}
+    try:  # plan task 12: with [strategy] relaxation on, either line may nominate A4's decomposition variant R
+        from fora import strategy as strategies
+
+        if strategies.settings(settings)["relaxation"]:
+            relax = {"fresh": True, "incumbent": True}
+    except Exception:  # noqa: BLE001 - malformed settings: the run start refuses them; no R reserved here
+        relax = {}
     adversary = dict(a6_adversary.ADVERSARY) | dict(data.get("adversary") or {})
     prepare = observed.get("prepare_s")
     build = observed.get("build_s")
@@ -1314,11 +1322,12 @@ def track_work(settings, problem, pin: dict, start: dict, *, measured: float | N
         prepare_s=prepare if prepare is not None else 60.0 * float(cfg.get("prepare_minutes",
                                                                            track_lines.PREPARE_MINUTES)),
         build_s=build if build is not None else 60.0 * float(cfg.get("build_minutes", track_lines.BUILD_MINUTES)),
-        probe_s=60.0 * float(adversary.get("minutes", 10)), migration_s=migration, level=level)
+        probe_s=60.0 * float(adversary.get("minutes", 10)), migration_s=migration, level=level,
+        **({"decomposition": relax} if relax else {}))
     plan["sources"] = {"prepare": "observed" if prepare is not None else "[paired] prepare_minutes",
                        "build": "observed" if build is not None else "[paired] build_minutes",
                        "cases": {"dev": len(dev), "train": train, "sealed": len(sealed), "checks": len(checks)},
-                       "cuts": cuts}
+                       "cuts": cuts, **({"decomposition": relax} if relax else {})}
     return plan
 
 
@@ -1651,7 +1660,8 @@ def track_protocol(state: dict, digest: str | None) -> str | None:
 
 def check_nominee(track_dir: Path, nominee: dict, *, pin: dict, settings, track_rec: dict) -> list[str]:
     """Why a track's nominee cannot enter the common comparison (empty: it can): its bytes, its review (PASS, bound
-    to these bytes, independent), the experiment, the audit of its track's A5 tests, its A4 module."""
+    to these bytes, independent), the experiment, the audit of its track's A5 tests, its A4 module, and its A4
+    decomposition (plan task 12: decomposition_reasons)."""
     reasons = []
     path = Path(track_dir) / str(nominee.get("path") or "")
     try:
@@ -1702,6 +1712,42 @@ def check_nominee(track_dir: Path, nominee: dict, *, pin: dict, settings, track_
             admitted |= module.code.strip() == cand.strengthening.strip() and module.admitted()
         if not admitted:
             reasons.append("its strengthening is not an admitted module of its line")
+    if (cand.metrics or {}).get("decomposition") or nominee.get("decomposition"):
+        authors = settings.models("a1")
+        reasons += decomposition_reasons(Path(track_dir), nominee, cand, pin=pin,
+                                         author_family=config.family(authors[0]) if authors else None)
+    return reasons
+
+
+def decomposition_reasons(track_dir: Path, nominee: dict, cand: Candidate, *, pin: dict,
+                          author_family: str | None = None) -> list[str]:
+    """Plan task 12: a nominee that integrates an A4 decomposition must carry exactly its line's ADMITTED proposal
+    version: the record file names it as final, its claims are all proved (every other claim removed before the variant
+    was built), and the version A5 reviewed at C4 has a PASS binding bound to that version's SHA-256 that is an
+    independent review of the pinned pair. Empty: it may enter the common comparison."""
+    bound = (cand.metrics or {}).get("decomposition") or {}
+    record = _read(Path(track_dir) / str(nominee.get("decomposition") or ""), None) if nominee.get("decomposition") else None
+    if not bound or not isinstance(record, dict):
+        return ["its decomposition record is missing (no admitted proposal)"]
+    versions = [v for v in record.get("versions") or [] if isinstance(v, dict)]
+    final = next((v for v in versions if v.get("sha256") == record.get("final")), None)
+    if not record.get("admitted") or final is None or final.get("sha256") != bound.get("sha256"):
+        return ["its decomposition is not its line's admitted proposal version"]
+    if any(c.get("status") != "proved" for c in (final.get("proposal") or {}).get("claims") or []):
+        return ["its decomposition carries a claim that was not proved"]
+    reviewed = next((v for v in versions if v.get("sha256") == final.get("reviewed_sha256")), None)
+    review_path = Path(track_dir) / str(final.get("review") or "")
+    binding = _read(review_path.with_name(review_path.stem + ".binding.json"), None) if final.get("review") else None
+    if reviewed is None or not isinstance(binding, dict):
+        return ["its decomposition's C4 review record or binding is missing"]
+    reasons = []
+    if binding.get("decision") != PASS:
+        reasons.append(f"its decomposition's C4 review is {binding.get('decision')}, not PASS")
+    if binding.get("artifact_sha256") != reviewed.get("sha256"):
+        reasons.append("its decomposition's C4 review is bound to another proposal version")
+    why = _independence(binding, pin["experiment"]["pair"], author_family)
+    if why:
+        reasons.append(f"its decomposition's C4 review: {why}")
     return reasons
 
 

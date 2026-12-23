@@ -294,10 +294,11 @@ def stage_s(limits, *, workers: int, seen: float | None = None, factor: float = 
 
 def work_plan(cfg: dict | None, *, lines, dev, sealed, checks, workers: int, seen: float | None, finalists: int,
               cuts: dict, prepare_s: float, build_s: float, probe_s: float, audit_s: float = AUDIT_ALLOWANCE_S,
-              migration_s: float = 0.0, level: str = "full") -> dict:
+              migration_s: float = 0.0, level: str = "full", decomposition: dict | None = None) -> dict:
     """The work a track's starting points `lines` need at `level` (WORK_RULE), on the case limits known at launch:
     `dev` (a line's development cases), `sealed` (the sealed C2 set), `checks` (the known-feasible blocking regression
-    cases), `seen` (the incumbent's observed seconds per case, or None), `cuts` ({line: whether C/HC may run}).
+    cases), `seen` (the incumbent's observed seconds per case, or None), `cuts` ({line: whether C/HC may run}),
+    `decomposition` ({line: whether A4's decomposition variant R may run}, plan task 12; None: never).
     Returns {"level", "minimum_s", "shared": {...}, "lines": {line: {"reserved", "references_s", "check_s",
     "search_min_s", "variants", "reserve_s", "claim_s", "why"}}, "reduced": [reasons], "variants_cap"}."""
     p = params(cfg)
@@ -312,7 +313,8 @@ def work_plan(cfg: dict | None, *, lines, dev, sealed, checks, workers: int, see
     out_lines: dict = {}
     for tag in lines:
         reserved = not (level == "incumbent" and both and tag == FRESH)
-        full_variants = 1 + int(finalists) + (2 if cuts.get(tag, True) else 0)
+        full_variants = 1 + int(finalists) + (2 if cuts.get(tag, True) else 0) + (1 if (decomposition or {}).get(tag)
+                                                                                 else 0)
         variants = full_variants if cap is None else min(full_variants, cap)
         if variants < full_variants:
             reduced.append(f"{tag}: the nomination reserves {variants} of {full_variants} variants (B and one finalist; "
