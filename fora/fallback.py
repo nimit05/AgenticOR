@@ -417,7 +417,8 @@ def designation_evidence(settings, key: dict, sha: str) -> list[dict]:
 def _reconcile(settings, key: dict, rows: list[dict], found: list[dict], measured: set[str],
                evidence: list[dict]) -> tuple[dict, list[dict]]:
     """The inputs a record has (or lacks) an outcome on: every current regression row (its canonical input) and every
-    required input a designation's evidence measured, merged (a failure anywhere stays one); plus the failures that
+    required input a designation's evidence measured, matched to a row by canonical input only (by name only when
+    the evidence names no input), merged (a failure anywhere stays one); plus the failures that
     evidence adds to the failure records (fora.registry.failures). Returns ({identity: {"name", "outcome", "row"}},
     failures). The sealed cases of a designation's ranking become numbered inputs of that ranking (never named)."""
     from fora import registry
@@ -439,7 +440,9 @@ def _reconcile(settings, key: dict, rows: list[dict], found: list[dict], measure
         for case in evidence.get("cases") or []:
             if not isinstance(case, dict) or not case.get("required") or not case.get("case"):
                 continue
-            name = by_input.get(case.get("input")) or alias.get(str(case["case"]))
+            # by its canonical input when the evidence names one: a case of other content under a row's name is
+            # another input (the review of plan task 5); by name only for legacy evidence without an input digest
+            name = by_input.get(case["input"]) if case.get("input") else alias.get(str(case["case"]))
             identity = ident[name] if name else (case.get("input") or f"name:{case['case']}")
             entry = inputs.setdefault(identity, {"name": name or str(case["case"]), "row": bool(name),
                                                  "outcome": UNMEASURED})
@@ -460,7 +463,28 @@ def _reconcile(settings, key: dict, rows: list[dict], found: list[dict], measure
     return inputs, extra
 
 
-def record_row(settings, key: dict, sha: str) -> dict:
+def public_names(settings, key: dict) -> list[str]:
+    """The public cases of a key's problem: the problem's own (from the data folder, when it holds the same
+    specification), together with every public case any record of the key has a result on (its C5 record, its
+    designations' evidence). Empty when nothing names one."""
+    from fora import registry
+
+    names: set[str] = set()
+    try:
+        problem = registry._problem(settings.data_dir, key["problem"])
+        if problem is not None and registry.spec_digest(problem) == key.get("spec"):
+            names |= {c.name for c in problem.public}
+    except Exception:  # noqa: BLE001 - the recorded names below still count
+        pass
+    for sha in registry.records(settings, key):
+        public = _json(registry.record_dir(settings, key, sha) / "evidence" / "release.json").get("public")
+        names |= set(public) if isinstance(public, dict) else set()
+        for evidence in designation_evidence(settings, key, sha):
+            names |= set(evidence.get("public") or {})
+    return sorted(names)
+
+
+def record_row(settings, key: dict, sha: str, *, public: list[str] | None = None) -> dict:
     """A recorded hash's fallback evidence from what the registry kept (no run): its C5 record's public results and
     Docker status, else the public results and Docker status its designations persisted; its distinct recorded
     failures; its recorded defects and attachments (suspension, post-release checks, replays); the per-case evidence
@@ -473,27 +497,32 @@ def record_row(settings, key: dict, sha: str) -> dict:
     identities. Tracked apart and never counted: "suspended" (the suspension's reason, or None), "defects"
     (record.json defects), "regression_measured" / "regression_unmeasured" (current regression rows with / without a
     recorded outcome for these bytes); "unknown" counts every input without one. Recorded selection scores come from
-    different comparisons: kept as "recorded_scores", never compared (Q withheld)."""
+    different comparisons: kept as "recorded_scores", never compared (Q withheld).
+
+    Every public case of the problem (`public`, else public_names) that nothing measured for these bytes is listed in
+    "public_unmeasured" (not shown to pass, sort_key criterion 1): a record never run on two public cases counts two,
+    never one placeholder (the review of plan task 5). Only when no public case is known at all does the placeholder
+    "(no recorded public run)" stand for them, the same for every record of the key."""
     from fora import registry
 
     entry = registry.record(settings, key, sha) or {}
     folder = registry.record_dir(settings, key, sha)
     c5 = _json(folder / "evidence" / "release.json")
     docker = (c5.get("docker") or {}).get("status") or _json(folder / "evidence" / "docker.json").get("status")
-    public = c5.get("public") if isinstance(c5.get("public"), dict) else {}
-    failed = sorted(n for n, v in public.items() if not isinstance(v, (int, float)) or isinstance(v, bool))
-    unmeasured_public = [] if public else ["(no recorded public run)"]
+    results = c5.get("public") if isinstance(c5.get("public"), dict) else {}
+    outcomes = {n: FAIL if not isinstance(v, (int, float)) or isinstance(v, bool) else PASS for n, v in results.items()}
     evidence = designation_evidence(settings, key, sha)
     docker_status = True if docker == "pass" else False if docker in ("fail", "failed", "block") else None
     docker_note = None
-    if not public and any(e.get("public") for e in evidence):  # the designations' own public runs
-        merged: dict[str, str] = {}
+    if not outcomes:  # the designations' own public runs
         for e in evidence:
             for name, outcome in (e.get("public") or {}).items():
-                merged[name] = _merge(merged.get(name, UNMEASURED), str(outcome))
-        public = merged
-        failed = sorted(n for n, v in merged.items() if v == FAIL)
-        unmeasured_public = sorted(n for n, v in merged.items() if v == UNMEASURED)
+                outcomes[name] = _merge(outcomes.get(name, UNMEASURED), str(outcome))
+    names = sorted(set(public_names(settings, key) if public is None else public) | set(outcomes))
+    failed = sorted(n for n in names if outcomes.get(n) == FAIL)
+    unmeasured_public = (sorted(n for n in names if outcomes.get(n, UNMEASURED) == UNMEASURED) if names
+                         else ["(no recorded public run)"])
+    public = names
     if docker_status is None and evidence:
         statuses = [(e.get("docker") or {}).get("status") for e in evidence]
         docker_status = False if False in statuses else True if True in statuses else None
@@ -561,7 +590,9 @@ def rank_records(settings, key: dict) -> list[dict]:
     """Every record of a key ranked by the fallback criteria from recorded evidence (best first)."""
     from fora import registry
 
-    return rank(matched([record_row(settings, key, sha) for sha in registry.records(settings, key)], key["problem"]))
+    names = public_names(settings, key)
+    return rank(matched([record_row(settings, key, sha, public=names) for sha in registry.records(settings, key)],
+                        key["problem"]))
 
 
 def designate(settings, key: dict, row: dict, *, why: str, actor: str = "coordinator",

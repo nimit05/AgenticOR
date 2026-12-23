@@ -431,6 +431,146 @@ class FallbackIdenticalConditionsTests(unittest.TestCase):
         self.assertEqual(len(decisions[0]["contenders"]), 2)
 
 
+class FallbackReviewFixTests(unittest.TestCase):
+    """The independent review of plan task 5 (fixes 2, 4 and 5): one ranked row per SHA-256 in the pool and the
+    rescue; a decision's ranking reused only for the registry evidence its measurement saw; a designation the
+    registry refused is reported as not designated."""
+
+    def setUp(self):
+        self.h = Harness(self)
+        coordinator.save_state(self.h.ctx.run_dir, coordinator.new_state("toyknap", "r1"))
+        self.run = coordinator._Run(self.h.problem, self.h.ctx)
+        self.run.kit = replace(self.h.kit, regression=[Case("block-r", self.h.variant("block-r"), 5, REGRESSION,
+                                                            expected=self.h.witnessed("block-r"))])
+        self.settings, self.key = self.h.ctx.settings, self.run.key
+
+    def entry(self, tag: str, source: str, name: str | None = None) -> dict:
+        text = engine.compose(coord_tagged(tag))
+        return {"name": name or tag, "sha256": releases.sha256(text), "text": text, "candidate": name or tag,
+                "origin": "A2", "source": source}
+
+    @staticmethod
+    def flaky(case_name: str):
+        """The first run of `case_name` by each solver times out; later runs pass (a nondeterministic solver)."""
+        seen: dict = {}
+
+        def outcome(tag, case):
+            if case.name == case_name:
+                seen[tag] = seen.get(tag, 0) + 1
+                return ("timeout", None) if seen[tag] == 1 else (OK, 10.0)
+            return (OK, 10.0)
+        return outcome
+
+    def test_the_same_bytes_are_one_ranked_row_whatever_name_they_join_under(self):
+        """Fix 2. Before: fallback_measure deduplicated by NAME, so the same bytes under a second name ran again and
+        ranked as a second row; its luckier run hid the timeout measured on those very bytes."""
+        self.h.outcome = self.flaky("block-r")
+        first = self.entry("x", "run")
+        evidence = self.run.fallback_evidence([first], scored=False)
+        self.assertEqual(self.run.fallback_measure(evidence, [self.entry("x", "construction", "construct-2")]), [])
+        ranked = self.run.fallback_ranking(evidence)
+        self.assertEqual([(r["name"], r["blocking_count"]) for r in ranked], [("x", 1)])  # the timeout is kept
+        self.assertEqual(evidence["aliases"], {"construct-2": "x"})
+        self.assertEqual([tag for tag, _cases in self.h.evaluations], ["x"])  # measured once
+
+    def test_a_rescue_construction_identical_to_a_pool_member_is_an_alias(self):
+        h = self.h
+        h.ctx.settings.extra["sections"]["fallback"] = {"reserve_minutes": 1, "calls": 1}
+        (h.ctx.run_dir / coordinator.FORMULATION).write_text(json.dumps(formulation().to_dict()))
+        run = coordinator._Run(h.problem, h.ctx)
+        run.set_kit(self.run.kit)
+        old = coordinator.Candidate(solver=coord_tagged("old"), origin="A2", method="m1")
+        run.note_candidate(old, "test")
+        h.outcome = self.flaky(h.problem.public[0].name)  # the pool's run of the public case times out
+        h.mock_construct.side_effect = lambda *a, **kw: coordinator.Candidate(
+            solver=coord_tagged("old"), origin="A2 (construction)", method="feasible construction (fallback)",
+            notes="the same bytes again")  # A2 returns the very code it was asked to repair
+        state = run.rescue("no verified finalist")
+        self.assertEqual([tag for tag, _cases in h.evaluations], ["old"])  # never measured twice
+        self.assertEqual(len({r["sha256"] for r in state["ranking"]}), len(state["ranking"]))
+        self.assertEqual(state["tier"], "last-resort")  # the measured public timeout of these bytes stays
+        self.assertTrue(state["ranking"][0]["public_failed"])
+        ledger = state["pool_ledger"]
+        self.assertEqual([i["sha256"] for i in ledger["included"]], [state["sha256"]])
+        self.assertTrue(ledger["aliases"])
+        self.assertTrue(all(a["sha256"] == state["sha256"] and a["source"] == "construction" and a["of"] == old.id
+                            for a in ledger["aliases"]))
+
+    def test_a_reused_ranking_never_misses_a_regression_case_added_after_its_measurement(self):
+        """Fix 4. Before: chain() checked the designation only against the token it read when it started, after the
+        decision had measured, so a regression case another worktree added in between was never run and the
+        designation was written from the reused ranking anyway."""
+        from tests.test_trust_writes import concurrent
+
+        pool = [self.entry("only", "paired contender")]
+        ranked = [{"name": "only", "sha256": pool[0]["sha256"], "tier": "fallback", "public_native": True,
+                   "public_docker": None, "public_failed": [], "blocking_count": 0, "unresolved": [], "Q": 1.0,
+                   "incomplete": [], "evidence_signature": "one-measurement"}]
+        concurrent("regression", self.h)(self.settings, self.key)  # after the decision measured, before the chain
+        chosen = self.run.chain(pool, "no eligible solver", ranked=ranked)
+        added = [r["name"] for r in registry.regression_rows(self.settings, self.key)]
+        self.assertIn("never ran the registry's regression case", chosen["reuse"]["why"])
+        measured = [c.name for tag, cases in self.h.evaluations for c in cases]
+        self.assertTrue(set(added) <= set(measured))  # measured again, on the case added meanwhile
+        self.assertTrue(chosen.get("registry"))  # and designated: re-measuring never holds the designation
+        # a ranking whose measurement ran the registry's current regression cases is reused as before
+        self.h.evaluations.clear()
+        cases = [*self.h.problem.public, *registry.regression_cases(self.settings, self.key)]
+        runs = [Report([RunResult(case=c.name, kind=c.kind, status=OK, message="", objective=10.0, claimed=None,
+                                  seconds=0.1, limit=c.time_limit) for c in cases])]
+        row = fallback.row_of("only", runs, cases, direction="maximize", sha256=pool[0]["sha256"],
+                              known_feasible=selection.required_feasible(cases)) | {"evidence_signature": "m2"}
+        chosen = self.run.chain(pool, "no eligible solver", ranked=[row])
+        self.assertEqual(self.h.evaluations, [])
+        self.assertTrue(chosen["reuse"]["why"].startswith("reused"))
+
+    def test_a_designation_the_registry_refused_is_reported_as_not_designated(self):
+        """Fix 5. Before: after a Conflict the state's fallback, final_status() and the reports still named the tier
+        and hash as designated."""
+        from unittest import mock
+
+        from tests.test_trust_writes import concurrent
+
+        pool = [self.entry("fb", "test")]
+        foreign = concurrent("regression", self.h)  # one write by another worktree, made once
+
+        def rank_pool(pool_, **kw):  # the first ranking is measured while the other worktree writes
+            foreign(self.settings, self.key)
+            return [{"name": "fb", "sha256": pool[0]["sha256"], "tier": "fallback", "unresolved": [],
+                     "public_native": True, "public_docker": None, "public_failed": [], "blocking_count": 0,
+                     "Q": None, "source": "test"}]
+
+        with mock.patch.object(self.run, "rank_pool", side_effect=rank_pool):
+            record = self.run.chain(pool, "test chain")
+        self.assertIs(record["designated"], False)
+        self.assertIn("Conflict", record["not_designated"])
+        self.assertIs(self.run.st["fallback"]["designated"], False)
+        self.assertEqual(self.run.final_status(), "held")
+        self.assertIsNone(registry.fallback(self.settings, self.key))
+        with mock.patch.object(self.run, "rank_pool", side_effect=rank_pool):
+            record = self.run.chain(pool, "test chain again")  # nothing moved this time: designated
+        self.assertIs(record["designated"], True)
+        self.assertEqual(self.run.final_status(), "fallback")
+
+    def test_paired_reports_a_refused_designation_as_not_designated(self):
+        from unittest import mock
+
+        h = Paired(self)
+        h.blocked = {"opus-author": {"o-tiny-a", "g-tiny-a"}, "gpt-author": {"o-tiny-a", "g-tiny-a"}}
+
+        def refuse(*args, **kwargs):
+            raise registry.Conflict("the registry moved since the ranking started (test)")
+
+        with mock.patch.object(fallback, "designate", side_effect=refuse):
+            record = h.run()
+        self.assertEqual(record["outcome"]["outcome"], "fallback")
+        self.assertIs(record["fallback"]["designated"], False)
+        self.assertIn("Conflict", record["fallback"]["not_designated"])
+        self.assertIs(record["decision"]["fallback"]["designated"], False)
+        self.assertIn("not designated", record["decision"]["fallback"]["why"])
+        self.assertIsNone(registry.fallback(h.base, registry.key_of(h.problem, h.base)))
+
+
 class SubmissionQualityFlagTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(tempfile.mkdtemp(prefix="fora-qr-"))

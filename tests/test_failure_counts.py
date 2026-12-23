@@ -19,7 +19,7 @@ import time
 import unittest
 from pathlib import Path
 
-from fora import fallback, registry, selection
+from fora import fallback, registry, selection, suites
 from fora.types import CRASH, HOST_SLEPT, INFEASIBLE, OK, PUBLIC, REGRESSION, Case, Report, RunResult
 from tests.support import ROOT, toy_problem
 from tests.test_registry_submission import settings_at
@@ -442,6 +442,81 @@ class DesignationRoundTripTests(unittest.TestCase):
         by = {r["sha256"]: r for r in ranked}
         self.assertEqual((by[unknown]["blocking_count"], by[unknown]["unknown"]), (0, 2))
         self.assertEqual((by[designated]["blocking_count"], by[designated]["unknown"]), (1, 0))
+
+
+class RecordReviewFixTests(unittest.TestCase):
+    """The independent review of plan task 5 (fixes 1 and 3): a record never measured on the public cases counts
+    EVERY public case as not shown to pass, and a designation's evidence case lands on a registry row only by its
+    canonical input (by name only for legacy evidence that names no input)."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="fora-review5-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.f = Fixture(self.tmp)
+        self.settings, self.key = self.f.settings, self.f.key
+        self.public = sorted(c.name for c in self.f.problem.public)
+        self.assertGreaterEqual(len(self.public), 2)
+
+    def save(self, label: str, evidence: dict | None = None) -> str:
+        text = f"# {label}\nprint({label!r})\n"
+        registry.save_record(self.settings, self.key, text.encode(), info={"candidate": label}, evidence=evidence)
+        return registry.sha256(text)
+
+    def test_a_record_without_public_evidence_counts_every_public_case_as_not_shown_to_pass(self):
+        """Before: one "(no recorded public run)" placeholder, so a record never measured (1 public case not shown
+        to pass) outranked one whose C5 measured every public case and found two failures (2 not shown to pass, but
+        complete): by sort_key's own rule both have 2, and the complete row wins."""
+        results = {n: ("infeasible" if i < 2 else 10.0) for i, n in enumerate(self.public)}
+        measured = self.save("measured", {"release.json": {"public": results}})
+        unmeasured = self.save("unmeasured")
+        ranked = fallback.rank_records(self.settings, self.key)
+        self.assertEqual([r["sha256"] for r in ranked], [measured, unmeasured])
+        by = {r["sha256"]: r for r in ranked}
+        self.assertEqual(by[unmeasured]["public_unmeasured"], self.public)
+        self.assertEqual((by[unmeasured]["public"], by[unmeasured]["public_native"]), (len(self.public), False))
+        self.assertEqual(fallback.record_row(self.settings, self.key, unmeasured)["public_unmeasured"], self.public)
+        self.assertEqual(by[measured]["public_unmeasured"], [])
+
+    def test_the_problems_own_public_cases_count_when_no_record_measured_any(self):
+        shutil.copytree(Path(self.f.problem.public[0].path).parent.parent,
+                        self.settings.data_dir / "problems" / "toyknap")  # the problem's data beside the worktree
+        unmeasured = self.save("unmeasured")
+        row = fallback.record_row(self.settings, self.key, unmeasured)
+        self.assertEqual((row["public_unmeasured"], row["public"]), (self.public, len(self.public)))
+
+    def test_a_designation_case_with_another_input_never_lands_on_a_row_by_name(self):
+        """Before: a designation's case that failed input B under the kit name "block-x" was charged to the
+        registry row "block-x" holding input A, which these bytes never ran (and its pass would have marked A
+        measured)."""
+        other = self.f.record("other")  # its failure on input A puts A in the registry suite, source "block-x"
+        registry.add_regressions(self.settings, self.key, [self.f.case("block-x", A)], failed_by=other, why="t",
+                                 actor="t")
+        row = self.f.rows()[0]
+        sha = self.f.record("designated")
+        b_input = suites.hashes(self.f.case("block-x-b", B).path)[0]
+        self.assertNotEqual(b_input, row["canonical"])
+
+        def evidence(case_input: str | None, outcome: str, of: str = sha) -> dict:
+            return {"version": 1, "sha256": of, "checker": self.key["checker"], "time": 1.0, "signature": "s",
+                    "public": {}, "docker": {"status": None},
+                    "cases": [{"case": "block-x", "kind": "regression", "required": True, "input": case_input,
+                               "outcome": outcome, "statuses": [outcome]}],
+                    "sealed": {"cases": 0, "fail": 0, "unmeasured": 0}}
+
+        registry.attach(self.settings, self.key, sha, "fallback", {"tier": "last-resort",
+                                                                   "evidence": evidence(b_input, "fail")})
+        reread = fallback.record_row(self.settings, self.key, sha)
+        self.assertEqual(reread["inputs"][row["canonical"]]["outcome"], "unmeasured")  # A: never run by these bytes
+        self.assertEqual(reread["inputs"][b_input]["outcome"], "fail")  # the failure stays with input B
+        self.assertEqual(reread["regression_unmeasured"], [row["name"]])
+        self.assertEqual(reread["blocking_count"], 1)
+        # legacy evidence that names no input still lands on the row by name
+        legacy = self.f.record("legacy")
+        registry.attach(self.settings, self.key, legacy, "fallback", {"tier": "last-resort",
+                                                                      "evidence": evidence(None, "pass", legacy)})
+        reread = fallback.record_row(self.settings, self.key, legacy)
+        self.assertEqual(reread["inputs"][row["canonical"]]["outcome"], "pass")
+        self.assertEqual(reread["regression_unmeasured"], [])
 
 
 LIVE_REGISTRY = ROOT.parent / "registry"

@@ -284,6 +284,23 @@ class PoolLedger:
         return self.out
 
     @staticmethod
+    def add(ledger: dict, item: dict, *, of: str | None = None) -> None:
+        """A solver that joined the pool later (a rescue construction): an alias of `of` (or of an included hash
+        with the same SHA-256), else included; an earlier exclusion of the same hash becomes an alias of it."""
+        sha = item["sha256"]
+        row = {"name": item.get("name"), "sha256": sha, "source": item.get("source")}
+        included = {i["sha256"]: i["name"] for i in ledger.setdefault("included", [])}
+        if of is not None or sha in included:
+            ledger.setdefault("aliases", []).append(row | {"of": of or included[sha]})
+            return
+        ledger["included"].append(row)
+        moved = [e for e in ledger.get("excluded") or [] if e.get("sha256") == sha]
+        if moved:
+            ledger["excluded"] = [e for e in ledger["excluded"] if e.get("sha256") != sha]
+            ledger.setdefault("aliases", []).extend({k: v for k, v in e.items() if k != "why"} | {"of": item.get("name")}
+                                                    for e in moved)
+
+    @staticmethod
     def of(pool: list[dict]) -> dict:
         """The ledger of a pool given without one: every member included, no limit recorded."""
         return {"limits": None, "included": [{"name": c["name"], "sha256": c["sha256"], "source": c.get("source")}
@@ -685,7 +702,10 @@ class _Run:
     def reusable(self, ranked: list[dict], items: dict[str, dict]) -> str | None:
         """Why a decision's fallback ranking can NOT stand in for the pool (None: it can). Plan task 5: only when it
         ranks every pool member, under the same bytes, in ONE recorded measurement (its rows share one
-        evidence_signature: cases, limits, seeds, retries, protocol) with complete evidence."""
+        evidence_signature: cases, limits, seeds, retries, protocol) with complete evidence, and only for the registry
+        evidence that measurement saw: every known-feasible regression case the registry holds NOW must be among the
+        cases it ran (unmeasured_regressions; a case another worktree added after the comparison means measuring the
+        pool again, never designating from rows that never ran it)."""
         names = {r["name"] for r in ranked}
         unranked = sorted(set(items) - names)
         if unranked:
@@ -703,7 +723,34 @@ class _Run:
         partial = sorted(r["name"] for r in ranked if r.get("incomplete"))
         if partial:
             return f"incomplete measurement of {partial[:8]}"
+        missing = self.unmeasured_regressions(ranked)
+        if missing:
+            return (f"its measurement never ran the registry's regression case(s) {missing[:8]} (added since, or "
+                    "outside its cases): it is not valid for the registry as it is now")
         return None
+
+    def unmeasured_regressions(self, ranked: list[dict]) -> list[str]:
+        """The registry's current known-feasible regression rows (not known infeasible) that some ranked row has no
+        outcome on: matched by canonical input against the row's per-case "outcomes" (fora.fallback.row_of), by name
+        only for an outcome that names no input. Empty for a run that does not answer to the shared registry."""
+        if not self.shared:
+            return []
+        try:
+            rows = registry.regression_rows(self.ctx.settings, self.key)
+        except Exception:  # noqa: BLE001 - an unreadable index: nothing is known to be missing here (C5 refuses it)
+            return []
+        missing = set()
+        for ranked_row in ranked:
+            outcomes = [o for o in ranked_row.get("outcomes") or [] if isinstance(o, dict)]
+            inputs = {o["input"] for o in outcomes if o.get("input")}
+            names = {str(o.get("case")) for o in outcomes if not o.get("input")}
+            for row in rows:
+                if (row.get("expected") or {}).get("feasible") is False or row.get("canonical") in inputs:
+                    continue
+                if {str(n) for n in (row.get("name"), row.get("source"), *(row.get("aliases") or [])) if n} & names:
+                    continue
+                missing.add(str(row.get("name")))
+        return sorted(missing)
 
     def chain(self, pool: list[dict], why: str, *, ranked: list[dict] | None = None,
               notes: dict[str, str] | None = None, validation=None, ledger: dict | None = None) -> dict:
@@ -822,9 +869,22 @@ class _Run:
     def fallback_measure(self, evidence: dict, entries: list[dict]) -> list[dict]:
         """Measure more solvers on an open fallback ranking's OWN cases (the same public, regression and validation
         cases, limits and retries as every row already in it) and add their rows; a name already measured is not
-        measured again. A measurement still missing after the retries (under the same conditions, selection.measure)
+        measured again, and neither are bytes already measured under another name (one row per SHA-256: the name is
+        recorded in evidence "aliases" -> the measured name, so every observation of those bytes stays on one row and
+        a luckier rerun can never hide a failure measured on them). A measurement still missing after the retries
+        (under the same conditions, selection.measure)
         stays on its row: "incomplete", "unknown", Q withheld (plan task 5). Returns the new rows."""
-        new = [e for e in entries if e["name"] not in evidence["texts"]]
+        by_sha = evidence.setdefault("by_sha", {})
+        aliases = evidence.setdefault("aliases", {})
+        new = []
+        for e in entries:
+            if e["name"] in evidence["texts"] or e["name"] in aliases:
+                continue
+            if e["sha256"] in by_sha:  # the same bytes under another name: an alias, never a second row
+                aliases[e["name"]] = by_sha[e["sha256"]]
+                continue
+            by_sha[e["sha256"]] = e["name"]
+            new.append(e)
         if not new:
             return []
         texts = evidence["texts"]
@@ -900,7 +960,8 @@ class _Run:
                              incumbent=None, cases=cases, extra={
                                  "ranking": [r["name"] for r in ranked], "signature": evidence.get("signature"),
                                  # plan task 5: what each solver could not be measured on, after the retries
-                                 "incomplete": {r["sha256"]: r["incomplete"] for r in ranked if r.get("incomplete")}})
+                                 "incomplete": {r["sha256"]: r["incomplete"] for r in ranked if r.get("incomplete")},
+                                 "aliases": dict(evidence.get("aliases") or {})})
         if evidence["sealed"]:
             comparison_reports = self.reports
             self.reports = {n: rep[0] for n, rep in runs.items()}
@@ -1042,13 +1103,16 @@ class _Run:
                 text = engine.compose(cand.solver, cand.strengthening)
                 entry = {"name": cand.id, "sha256": releases.sha256(text), "text": text, "candidate": cand.id,
                          "origin": cand.origin, "method": cand.method, "source": "construction", "_cand": cand}
-                ledger.setdefault("included", []).append({"name": cand.id, "sha256": entry["sha256"],
-                                                          "source": "construction"})
                 if evidence is None:  # nothing ranked before it: the constructions' own ranking (public, regression)
                     evidence = self.fallback_evidence([entry], scored=False)
                 else:  # the very cases every row ranked so far ran (the pool's validation suites included)
                     self.fallback_measure(evidence, [entry])
-                report = evidence["runs"][cand.id][0]  # A2 sees only its visible rows (construct: self.visible)
+                measured_as = (evidence.get("aliases") or {}).get(cand.id, cand.id)  # one row per SHA-256
+                PoolLedger.add(ledger, entry, of=None if measured_as == cand.id else measured_as)
+                if measured_as != cand.id:
+                    self.event("fallback", "construction repeats ranked bytes", why=f"{cand.id} is byte-identical to "
+                               f"{measured_as} ({entry['sha256'][:12]}): ranked once, as {measured_as}")
+                report = evidence["runs"][measured_as][0]  # A2 sees only its visible rows (construct: self.visible)
                 self.made.setdefault(cand.id, "construction")
                 self.learn(cand, report, stage="construction", label=f"construction-{attempts}")
                 self.ctx.save(f"solutions/{cand.id}/construction-{attempts}.json", report.to_dict())
@@ -1069,7 +1133,11 @@ class _Run:
         (sha256 -> text): a note about the chosen solver appended to the designation's "why" (chain). Plan task 5: the
         designation carries the chosen row ("rank": its incomplete flags, unknowns, distinct blockers, Docker status)
         and its per-case evidence (fora.fallback.designation_record) with the pool's accounting (`ledger`,
-        PoolLedger.compact) and whether a decision's ranking was reused (`reuse`); state keeps the full ledger."""
+        PoolLedger.compact) and whether a decision's ranking was reused (`reuse`); state keeps the full ledger.
+        "designated": True once the choice is in effect (the registry designation of a shared run, the track's own
+        state inside a track); False when the registry refused the write (a Conflict: it moved since the ranking
+        started; any other error), with the reason in "not_designated": the state, final_status() ("held") and every
+        report then say so, never naming the tier and hash as designated (the review of plan task 5)."""
         if not ranked:
             record = {"tier": None, "sha256": None, "why": f"no solver exists: {why}; no model produced runnable code "
                       "before the deadline", "time": _now()}
@@ -1092,6 +1160,7 @@ class _Run:
             record["reuse"] = reuse
         if cand is not None:
             record["entry"] = self.entry(cand, source=best.get("source"))
+        record["designated"] = not self.shared  # a track's choice is its own state; a shared run's, the registry's
         if self.shared:
             settings = self.ctx.settings
             try:
@@ -1127,8 +1196,11 @@ class _Run:
                                         "ranking": {"size": len(ranked), "reuse": (reuse or {}).get("why")}}),
                                     expected=seen.get("token"), serial=seen.get("fallback_serial"))
                 record["registry"] = True
+                record["designated"] = True
             except registry.Conflict as error:  # the registry moved during the ranking: held, never retried against
                 record["registry_error"] = f"Conflict: {error}"  # a newer token; the newer decision stays
+                record["not_designated"] = (f"the registry refused the designation (Conflict: {error}); it keeps its "
+                                            "current designation and a new ranking is required")[:600]
                 before = (self.designation_seen or {}).get("token")
                 moved = registry_changes(settings, self.key, before) if before else {"token": None, "events": []}
                 self.comparison_required("fallback designation", before, moved | {"foreign": [
@@ -1136,13 +1208,18 @@ class _Run:
                     why=f"the designation of {best['sha256'][:12]} was not written: {error}"[:600])
             except Exception as error:  # noqa: BLE001 - recorded; the run's state keeps the choice
                 record["registry_error"] = f"{type(error).__name__}: {error}"
+                record["not_designated"] = f"the designation was not written ({type(error).__name__}: {error})"[:600]
         record["pool"] = self.pool_signature()  # after the record is saved: unchanged until a new solver appears
         self.st["fallback"] = record
         loud = "LAST RESORT (fails a public case)" if best["tier"] == fallbacks.LAST_RESORT else "FALLBACK"
-        self.event("fallback", best["tier"], why=f"{loud}: {best['name']} ({best.get('source')}) "
-                   f"{best['sha256'][:12]}; unresolved: {'; '.join(best['unresolved'])[:400]}")
+        if not record["designated"]:
+            loud = f"NOT DESIGNATED ({record.get('not_designated')}): {loud}"
+        self.event("fallback", best["tier"] if record["designated"] else "not designated",
+                   why=f"{loud}: {best['name']} ({best.get('source')}) "
+                   f"{best['sha256'][:12]}; unresolved: {'; '.join(best['unresolved'])[:400]}"[:1200])
         self.remember("experiments", {"event": "fallback", "candidate": best.get("candidate"), "tier": best["tier"],
-                                      "decision": "designated", "reason": why[:300]})
+                                      "decision": "designated" if record["designated"] else "not designated",
+                                      "reason": why[:300]})
         return record
 
     def designation_lineage(self, best: dict, cand: Candidate | None) -> dict:
@@ -1834,7 +1911,8 @@ class _Run:
 
     def final_status(self) -> str:
         """Never "unresolved" (decision 3): "released" (published), the tier the guaranteed chain designated
-        ("fallback", "last-resort"), "rolled-back" (the chain restored an earlier eligible release), "verified" (a
+        ("fallback", "last-resort"), "held" (the chain chose a solver but the registry refused its designation: state
+        "fallback" "designated" False), "rolled-back" (the chain restored an earlier eligible release), "verified" (a
         verified incumbent whose release is pending while the registry holds an eligible one), or "no-solver" (no
         model produced runnable code before the deadline)."""
         inc = self.st.get("incumbent") or {}
@@ -1847,6 +1925,8 @@ class _Run:
                 pass
         if released:
             return "released"
+        if chain.get("tier") and chain.get("designated") is False:
+            return "held"
         if chain.get("tier"):
             return chain["tier"]
         if chain.get("why", "").startswith("an earlier eligible"):
