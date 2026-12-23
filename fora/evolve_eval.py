@@ -9,8 +9,10 @@ mode "solver" (A3): the program is a solver body. Fitness = engine.evaluate(comp
     training cases, mean official score against the fixed references, failures 0 (Report.quality).
 mode "strengthening" (A4): the program is a separate() module; the job's baseline solver is fixed.
     First the fixed cut validator runs on the validation instances against known feasible solutions:
-    a violated known solution gives fitness 0 and the witness as an artifact. Otherwise fitness is the
-    quality of compose(solver, module) on the training cases, with the validator's proxy measures.
+    a violated known solution gives fitness 0 and the witness as an artifact. A run that checked nothing
+    because separate() raised or the validator failed first (fora.types.cut_run_inconclusive; plan task 12)
+    is inconclusive: fitness 0 with the reason as an artifact. Otherwise fitness is the quality of
+    compose(solver, module) on the training cases, with the validator's proxy measures.
 Artifacts (checker violations, crash tails, witnesses) go back to the model in the next prompt.
 
 Progressive evaluation (job "screen", from fora.selection.Policy.screen_config; on by default): before the
@@ -37,7 +39,7 @@ import time
 from pathlib import Path
 
 from fora import engine, evolve_store, safety
-from fora.types import CHECKER_ERROR, HOST_SLEPT, INFEASIBLE, Case, Report, score
+from fora.types import CHECKER_ERROR, HOST_SLEPT, INFEASIBLE, Case, Report, cut_run_inconclusive, score
 
 SCREEN = {"enabled": True, "cases": 3, "share": 0.25, "min_s": 5, "tolerance": 0.02}
 SCREEN_SEED = "_screen_seed.json"
@@ -287,8 +289,12 @@ def evaluate_strengthening(job: dict, code: str) -> tuple[dict, dict, dict]:
     allowed = set(job.get("families") or [])
     problems, notes = [], []
     gains, per_round, sep_seconds = [], [], 0.0
+    blind = []  # plan task 12: a run that checked nothing (separate() raised, or the validator failed, first)
     for result in outputs:
         case = result.get("case")
+        why = cut_run_inconclusive(result)
+        if why:
+            blind.append(f"{case}: inconclusive: {why}: the cuts' validity is unknown")
         if result.get("error"):
             notes.append(f"{case}: validator: {str(result['error'])[:400]}")
         for err in result.get("separate_errors") or []:
@@ -313,6 +319,12 @@ def evaluate_strengthening(job: dict, code: str) -> tuple[dict, dict, dict]:
              "cuts_per_round": round(sum(per_round) / len(per_round), 3) if per_round else 0.0,
              "separation_seconds": round(sep_seconds, 3)}
     validation = [{k: v for k, v in r.items() if k != "cuts"} for r in outputs]
+    if blind and not problems:  # never scored: validity unknown (a refutation found elsewhere still wins below)
+        metrics = {"combined_score": 0.0, "inconclusive": 1.0, "violated_known": 0.0, **proxy}
+        artifacts = {"validity": "\n".join(blind)[:ARTIFACT_CHARS]}
+        if notes:
+            artifacts["validator_notes"] = "\n".join(notes)[:ARTIFACT_CHARS]
+        return metrics, artifacts, {"validation": validation}
     if problems:
         metrics = {"combined_score": 0.0, "violated_known": 1.0, **proxy}
         artifacts = {"validity": "\n".join(problems)[:ARTIFACT_CHARS]}

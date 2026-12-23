@@ -4693,8 +4693,10 @@ class _Run:
         certified), then A5 reviews the general proof of every family that was not refuted (C4). Only a module whose
         every family is "proved" enters the comparison (issue 15): the validator's sample checks and per-instance
         certificates are recorded as evidence apart from the proof and never approve a family on their own. A module
-        with an undeclared, refuted or incompletely checked family is rejected without review; an admitted one is
-        restricted to its families (a4.restrict: engine.compose drops any other cut at run time)."""
+        with an undeclared, refuted or incompletely checked family is rejected without review, and so is one whose
+        checks were inconclusive (plan task 12: separate() raised or the validator failed before any family was
+        checked); an admitted one is restricted to its families (a4.restrict: engine.compose drops any other cut at run
+        time)."""
         small = [self.p.public[0], *self.kit.tiny]
         small_known = {k: v for k, v in known.items() if k in {c.name for c in small}}
         for index, module in enumerate(modules):
@@ -4707,14 +4709,14 @@ class _Run:
                 continue
             for family, row in list(module.admission.items()):  # a cut left open (time) or unchecked: never reviewed
                 status = row.get("status", "open") if isinstance(row, dict) else None
-                if status is not None and status not in ("refuted", "incomplete") and not fully_checked(row):
+                if status is not None and status not in REJECTED_CHECKS and not fully_checked(row):
                     module.admission[family] = {**row, "status": "incomplete", "validator_status": status}
             statuses = {f: module.admission.get(f, {}).get("status", "open") for f in module.families}
             # Issue 15: a family the validator saw that the module did not declare (refuted or not), a refuted family
             # and an incompletely checked one each reject the module before any review.
             undeclared = {f: f"undeclared, {row.get('status', 'open')}" for f, row in module.admission.items()
                           if f not in module.families}
-            if not undeclared and not {"refuted", "incomplete"} & set(statuses.values()):
+            if not undeclared and not set(REJECTED_CHECKS) & set(statuses.values()):
                 for family, status in statuses.items():
                     if status == "proved":
                         continue
@@ -6437,6 +6439,10 @@ def _disjoint(cases: list[Case], others: list[Case]) -> tuple[list[Case], list[s
         names.add(case.name)
         hashes.add(digest_)
     return kept, dropped
+
+
+# Validator statuses that reject an A4 module before any C4 review (issue 15; plan task 12 adds "inconclusive").
+REJECTED_CHECKS = ("refuted", "incomplete", "inconclusive")
 
 
 def a4_applicable_safe(candidate: Candidate) -> bool:

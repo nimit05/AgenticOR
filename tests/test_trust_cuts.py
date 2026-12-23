@@ -109,6 +109,25 @@ class CertifiedFamilies(SearchCase, unittest.TestCase):
             bare = replace(module, admission={"pack": {**row, "status": "proved", "proof": proof}})
             self.assertFalse(bare.admitted(), proof)
 
+    def test_an_exception_before_the_first_cut_is_inconclusive(self):
+        """Plan task 12: separate() raises before any cut, so the validator saw no family at all. Before: the declared
+        family was "open" with no checks (fully_checked over nothing) and a sound C4 review admitted it."""
+        module = self.certify(module_of(VALID_EIGHT, extra="    raise RuntimeError('separator failed')\n"))
+        row = module.admission["pack"]
+        self.assertEqual(row["status"], "inconclusive", row)
+        self.assertTrue(row["inconclusive"])
+        self.assertIn("separate() raised", " ".join(row["incomplete"]))
+        self.assertFalse(accept(module).admitted())
+
+    def test_an_invalid_cut_after_eight_valid_ones_and_a_later_exception_still_refutes(self):
+        """The ninth cut is refuted although separate() raises in the next round: checks of what was generated count."""
+        late = "    if round_index == 1:\n        raise RuntimeError('late failure')\n"
+        code = module_of(VALID_EIGHT + [NINTH], extra=late).code.replace("    if round_index > 0:\n        return []\n", "")
+        module = self.certify(Strengthening(code=code, families=["pack"], arguments={"pack": ARGUMENT}))
+        self.assertEqual(module.admission["pack"]["status"], "refuted")
+        self.assertEqual(module.admission["pack"]["refuted_cuts"][0]["index"], 8)
+        self.assertFalse(accept(module).admitted())
+
     def test_a_fully_declared_module_with_a_reviewed_proof_is_admitted(self):
         module = self.certify(module_of(VALID_EIGHT))
         self.assertEqual(set(module.admission), {"pack"})
@@ -133,6 +152,18 @@ def crashed_output(case: str) -> dict:
                                                      "witness": {"source": "mip", "violation": 1.0}}
     return {"ok": False, "error": "RuntimeError: the solver failed\n", "case": case, "separate_errors": [],
             "known_errors": [], "families": {"pack": row}}
+
+
+def raised_output(case: str) -> dict:
+    """A validator run in which separate() raised in its first round: no cut, no family, ok otherwise."""
+    return {"ok": True, "error": None, "case": case, "separate_errors": ["RuntimeError: separator failed"],
+            "known_errors": [], "known_checked": 2, "families": {}}
+
+
+def failed_output(case: str) -> dict:
+    """A validator run that failed (timed out) before any family was reported."""
+    return {"ok": False, "error": "validator timed out", "case": case, "separate_errors": [], "known_errors": [],
+            "families": {}}
 
 
 class CoordinatorAdmission(unittest.TestCase):
@@ -207,6 +238,22 @@ class CoordinatorAdmission(unittest.TestCase):
         self.assertEqual(state["hypotheses"][0]["families"], {"pack": "refuted"})
         self.assertEqual(self.module_record()["admission"]["pack"]["refuted_cuts"][0]["index"], 8)
 
+    def assert_inconclusive(self, output, status: str):
+        with mock.patch.object(a4_research, "_validate",
+                               side_effect=lambda ctx, source, items, **kw: [output(i["case"]) for i in items]):
+            state = self.run_with(module_of(VALID_EIGHT), REAL_CERTIFY, [sound_review()])
+        self.assert_excluded(state)
+        self.assertNotIn("review_validity", self.h.names())
+        self.assertEqual(state["hypotheses"][0]["families"], {"pack": status})
+
+    def test_a_separator_exception_before_the_first_cut_rejects_the_module_before_c4(self):
+        """Plan task 12: the real certify on validator outputs where separate() raised before any family was checked.
+        Before: "open" with no checks, reviewed at C4 and admitted."""
+        self.assert_inconclusive(raised_output, "inconclusive")
+
+    def test_a_validator_failure_with_no_family_checked_rejects_the_module_before_c4(self):
+        self.assert_inconclusive(failed_output, "inconclusive")
+
     def test_a_fully_declared_module_with_reviewed_proofs_is_admitted(self):
         state = self.run_with(module_of(VALID_EIGHT), self.rows({"pack": checked("open")}), [sound_review()])
         self.assertEqual(state["hypotheses"], [])
@@ -227,6 +274,30 @@ class CoordinatorAdmission(unittest.TestCase):
         separate = runpy.run_path(str(released), run_name="released")["separate"]
         self.assertEqual(len(separate({}, {}, 0)), 8)
         self.assertEqual([cut[3] for cut in separate({}, {}, 1)], ["pack"])
+
+
+class EvaluatorInconclusive(unittest.TestCase):
+    """Plan task 12: the search's evaluator (fora.evolve_eval, run by the OpenEvolve workers) never scores a module
+    whose checks saw nothing because separate() raised or the validator failed: fitness 0, "inconclusive" as an
+    artifact for the next prompt. A clean run that produced no cut is still evidence (scored as before)."""
+
+    JOB = {"fixed_solver": read("knapsack_mip.py"), "families": ["pack"], "validate": [{"case": "tiny_instance"}],
+           "cases": [], "direction": "maximize"}
+
+    def evaluate(self, outputs):
+        from fora import evolve_eval
+
+        with mock.patch.object(evolve_eval, "validate_module", return_value=outputs), \
+                mock.patch.object(evolve_eval, "run_cases", side_effect=AssertionError("must not run")), \
+                mock.patch.object(evolve_eval, "screen", return_value=None):
+            return evolve_eval.evaluate_strengthening(dict(self.JOB), module_of(VALID_EIGHT).code)
+
+    def test_a_separator_exception_or_a_failed_validator_with_no_family_scores_zero(self):
+        for output in (raised_output, failed_output):
+            with self.subTest(output.__name__):
+                metrics, artifacts, _extra = self.evaluate([output("tiny_instance")])
+                self.assertEqual((metrics["combined_score"], metrics["inconclusive"]), (0.0, 1.0))
+                self.assertIn("inconclusive", artifacts["validity"])
 
 
 if __name__ == "__main__":

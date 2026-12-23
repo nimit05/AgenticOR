@@ -28,7 +28,8 @@ from pathlib import Path
 
 from fora import dossier, engine, evolve_eval, evolve_run, evolve_store, llm, safety
 from fora import strategy as strategies
-from fora.types import BudgetExceeded, Candidate, Case, Context, Formulation, Problem, Strengthening, cut_check_gaps
+from fora.types import (BudgetExceeded, Candidate, Case, Context, Formulation, Problem, Strengthening,
+                        cut_check_gaps, cut_run_inconclusive)
 
 VALIDATOR = Path(__file__).resolve().with_name("cut_validator.py")
 SPEC_CHARS = 8000
@@ -405,7 +406,9 @@ def certify(problem: Problem, baseline: Candidate, module: Strengthening, cases:
     a row marked "undeclared" and rejects the module), a refutation reported by a run that then failed, and a family
     whose cuts were not all checked (the run failed, a cut was never certified because the run sampled, a cut was left
     "open" because the deadline came first or its certificate's time limit ran out, a cut was unmapped or malformed, or
-    the counts are missing: fora.types.cut_check_gaps) is "incomplete": no review can admit it."""
+    the counts are missing: fora.types.cut_check_gaps) is "incomplete": no review can admit it. Plan task 12: an
+    instance where separate() raised, or the validator failed, before any family was checked (inconclusive()) makes
+    every family "inconclusive" (row "inconclusive": true): the run is evidence of nothing, and no review admits it."""
     folder = ctx.run_dir / "research" / "certify" / evolve_store.digest(module.code)
     items = []
     for case in sorted(cases, key=lambda c: (Path(c.path).stat().st_size, c.name)):
@@ -420,12 +423,20 @@ def certify(problem: Problem, baseline: Candidate, module: Strengthening, cases:
             if family not in families:
                 families.append(family)
     admission: dict[str, dict] = {}
+    blind = {result.get("case"): inconclusive(result) for result in outputs}  # plan task 12: nothing was checked there
     for family in families:
         instances, checks, certificates, notes, witness, refuted_cuts = {}, {}, {}, [], None, []
         incomplete = []  # issue 15: why some cut generated on a checked instance was never checked
+        unseen = []  # plan task 12: instances where a failure came before any family was checked
         for result in outputs:
             case = result.get("case")
             info = (result.get("families") or {}).get(family)
+            if blind.get(case):
+                instances[case] = "inconclusive"
+                unseen.append(case)
+                incomplete.append(f"{case}: inconclusive: {blind[case]}")
+                notes.append(f"{case}: {blind[case]}")
+                continue
             if result.get("error"):
                 instances[case] = "error"
                 notes.append(f"{case}: validator error: {str(result['error'])[:300]}")
@@ -457,6 +468,8 @@ def certify(problem: Problem, baseline: Candidate, module: Strengthening, cases:
         statuses = [s for s in instances.values() if s not in ("no cuts",)]
         if "refuted" in statuses:
             status = "refuted"
+        elif unseen:
+            status = "inconclusive"  # plan task 12: a separator exception or a failed run before any family was checked
         elif incomplete:
             status = "incomplete"  # issue 15: a cut generated on a checked instance was never checked
         else:
@@ -475,6 +488,8 @@ def certify(problem: Problem, baseline: Candidate, module: Strengthening, cases:
             row["witness"] = witness
         if incomplete:
             row["incomplete"] = incomplete[:8]
+        if unseen:
+            row["inconclusive"] = True
         if family not in module.families:
             row["undeclared"] = True  # issue 15: rejects the module (Strengthening.admitted, _Run.admit)
             notes.append("family not declared by the module: the module is rejected")
@@ -485,6 +500,9 @@ def certify(problem: Problem, baseline: Candidate, module: Strengthening, cases:
     ctx.log("A4: validator checks " + ", ".join(f"{f}: {r['status']} ({len(r['certificates'])} instance certificate(s))"
                                               for f, r in admission.items()))
     return module
+
+
+inconclusive = cut_run_inconclusive  # plan task 12 (fora.types): a run that checked nothing
 
 
 FAMILIES_MARK = "# fora: the module's admitted families (issue 15): engine.compose drops every cut of another family"

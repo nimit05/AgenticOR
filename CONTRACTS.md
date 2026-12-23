@@ -213,7 +213,11 @@ reports every family it sees; a module whose cuts on the checked instances carry
 family is refuted or not completely checked, is rejected before C4, and only a family with A5's reviewed proof
 (verdict "sound", assumptions covered, no gaps) is admitted. The validator's `checked` counts only certified or
 refuted cuts; a cut skipped for time or left without a certificate is `open`, one never certified `unchecked`, and
-either leaves the family not completely checked. At run time the admitted module is restricted to its
+either leaves the family not completely checked. A run that checked nothing because `separate()` raised, or the
+validator itself failed, before any family produced a cut (`fora.types.cut_run_inconclusive`; plan task 12) is
+INCONCLUSIVE: `a4_research.certify` marks every family `"inconclusive"` (rejected before C4, like `"refuted"` and
+`"incomplete"`: `coordinator.REJECTED_CHECKS`) and the search's evaluator gives the module fitness 0 with the reason as
+an artifact. At run time the admitted module is restricted to its
 admitted families: at admission the framework appends `_FORA_ADMITTED_FAMILIES = ("<family>", ...)` to the module
 (`a4_research.restrict`; A4 never writes it), and `engine.compose` then appends a fixed guard (`engine.FAMILY_GUARD`)
 that wraps `separate`: a cut that is not a 4-tuple/list with a `str` family among the admitted ones is dropped before
