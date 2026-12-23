@@ -37,7 +37,8 @@ A2's builds on Bodur and Cordeau answered nothing after 5 minutes at 32000 token
 A reply cut where the cap cannot grow (at the ceiling, at a cap the caller set, or from a model whose cap is not ours:
 gpt-* replies carry the proxy's finish_reason too, though none said "length" in the December runs) is never returned
 to a `whole` caller: it is a rejected response that uses up an attempt, like an empty one. Any other caller gets a cut
-reply that has text, marked truncated.
+reply that has text, marked truncated (a Reply, plan task 7): no code is ever taken from it (extract_code and every
+other code extractor call refuse_cut), so truncated output never becomes executable.
 """
 
 from __future__ import annotations
@@ -67,6 +68,27 @@ class LLMError(RuntimeError):
 
 class _CutAtCap(LLMError):
     """A reply stopped at the output cap without the answer the caller needs: ask again with a higher cap."""
+
+
+class Reply(str):
+    """A reply cut at an output cap that chat() still returns to a caller that does not need the whole reply (plan task
+    7): the text is marked, so no code is ever taken from it (extract_code, refuse_cut). An answer that was not cut is
+    a plain str."""
+
+    truncated = True
+
+
+def cut(text) -> bool:
+    """The reply was cut at an output cap (a Reply)."""
+    return bool(getattr(text, "truncated", False))
+
+
+def refuse_cut(text) -> None:
+    """Plan task 7: truncated output never becomes executable. Raises ValueError for a reply cut at an output cap
+    (every code extractor calls this first; the callers treat it as a malformed reply and ask again)."""
+    if cut(text):
+        raise ValueError("the reply was cut at the output cap: its code is incomplete and is never run. Reply again, "
+                         "complete and shorter")
 
 
 def set_responder(fn: Callable[[str, list[dict], str], str] | None) -> None:
@@ -255,7 +277,7 @@ def chat(role: str, messages: list[dict], *, models: list[str], record: Path | N
             if record:
                 _append(record, row)
             _spent(row, record)
-            return text, model
+            return (Reply(text) if _cut(usage) else text), model
     raise LLMError(f"{role}: no model answered: " + " | ".join(errors[-4:]))
 
 
@@ -302,7 +324,8 @@ def extract_json(text: str) -> dict:
 
 def extract_code(text: str) -> str:
     """The longest ```python block of a reply (untagged blocks that parse as Python if none is tagged),
-    else the whole reply if it parses as Python."""
+    else the whole reply if it parses as Python. Never from a reply cut at an output cap (refuse_cut)."""
+    refuse_cut(text)
     found = blocks(text)
     tagged = [b for lang, b in found if lang in ("python", "py", "python3")]
     if not tagged:

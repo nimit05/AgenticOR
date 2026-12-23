@@ -545,7 +545,13 @@ review by the authoring model, even through an alias or a fallback".
 cooling model is tried after the others in later calls; a `Retry-After` longer than 90 s moves to the next
 model at once, a shorter one is waited (at most 90 s, never past the deadline). Claude requests carry an
 explicit output cap (`max_tokens` 32,000; `FORA_CLAUDE_MAX_TOKENS`) and every call records its
-`finish_reason`. When a track's author model stays unavailable, its agents fail and the track ends
+`finish_reason`. Every response that arrived is charged once to the usage ledger (`state/usage.jsonl`) and the run's
+`calls.jsonl`, a rejected one (empty, too large, or cut at the cap for a caller that needs the whole reply) with its
+usage and `rejected`; token totals are what was spent, reported apart from successful calls (`calls`) and with the
+rejected responses' share (`rejected_tokens`: `run.usage`, `tracks.usage_by_model`, the summaries). Plan task 7: a reply
+cut at the cap reaches a caller only as a marked `llm.Reply`, and no code is ever taken from it (`llm.refuse_cut` in
+`extract_code`, `a1_text.code_block`, `a6._python_blocks`; A2 and the OpenEvolve client `fora.evolve_llm` ask for the
+whole reply), so truncated output never becomes executable. When a track's author model stays unavailable, its agents fail and the track ends
 without a finalist (no verified baseline, or the incumbent kept; its own guaranteed chain records its best
 candidate as a track-local fallback); the cross step then works
 with the other track's finalist. Limit: each model plays a role in both tracks (Opus authors O and checks

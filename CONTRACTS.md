@@ -556,7 +556,8 @@ runs/<slug>/<run id>/        a paired run (fora.paired): protocol.json (version 
 runs/<slug>/_evidence/       P2: reusable case results keyed on (solver bytes, seed, input bytes, limit, checker,
                              environment, run settings); <key>.json sealed, <key>.trail.jsonl, <key>.stale-<n>.json
 algorithms/<slug>/solve.py   the released solver (composed source)
-state/memory/*.jsonl         shared research memory; state/memory_private/ (A5); state/usage.jsonl (tokens)
+state/memory/*.jsonl         shared research memory; state/memory_private/ (A5); state/usage.jsonl (tokens: one
+                             row per response received, rejected ones included)
 state/literature/            literature HTTP cache, pacing files, reusable dossiers
 ```
 
