@@ -24,6 +24,7 @@ from typing import Any, Callable
 
 from fora import dossier as dossiers
 from fora import lessons
+from fora import strategy as strategies
 from fora.agents import a1_literature as literature_stage
 from fora.agents import a1_prompts as prompts
 from fora.agents.a1_literature import paper_hint
@@ -279,12 +280,39 @@ def _literature(data: dict) -> list[dict]:
     return out
 
 
+def _plans(data: dict, methods: list[Method], requirements: list[Requirement], values: dict,
+           previous: Formulation | None) -> None:
+    """Plan task 10: each method's optional "strategy" plan (fora.strategy.parse_plan), set on `methods` in place. A
+    revision that leaves a method's "strategy" out keeps the earlier plan of the method of the same name, checked again
+    against the revised requirements. The rank-1 method (built first, and the parent A3 searches) must have one."""
+    kinds = {r.id: r.kind for r in requirements}
+    rows = {str(r.get("name", "")).strip(): r for r in data.get("methods") or [] if isinstance(r, dict)}
+    before = {m.name: m.strategy for m in previous.methods} if previous is not None else {}
+    families = strategies.allowed(values)
+    for method in methods:
+        given = rows.get(method.name, {}).get("strategy")
+        if given in (None, {}, ""):
+            if not strategies.valid(before.get(method.name)):
+                continue
+            try:
+                method.strategy = strategies.parse_plan(before[method.name], method=method.name, requirements=kinds,
+                                                        allowed_families=families)
+            except ValueError as error:
+                raise ValueError(f"the earlier strategy plan of method \"{method.name}\" no longer fits the revised "
+                                 f"formulation ({error}); give it a corrected \"strategy\"") from None
+            continue
+        method.strategy = strategies.parse_plan(given, method=method.name, requirements=kinds, allowed_families=families)
+    if methods and not methods[0].strategy:
+        raise ValueError(f'the rank-1 method "{methods[0].name}" has no "strategy" plan; give it one (STRATEGY PLAN)')
+
+
 def parse_formulation(data: dict, *, version: int, author: str = "A1",
                       previous: Formulation | None = None, sources: list[str] | None = None,
-                      require_sources: bool = False) -> Formulation:
+                      require_sources: bool = False, strategy: dict | None = None) -> Formulation:
     """Validate a formulation JSON object (prompts.FORMAT) strictly; ValueError names the first defect.
     `sources`: dossier ids that methods may cite (None: not checked); `require_sources`: at least one method
-    must cite one."""
+    must cite one. `strategy` (plan task 10): the effective [strategy] settings when plans are on; then each method's
+    "strategy" plan is validated (_plans). None (every switch off): a "strategy" key in the reply is ignored."""
     if not isinstance(data, dict):
         raise ValueError("the reply must be one JSON object")
     requirements = _requirements(data, previous)
@@ -295,19 +323,26 @@ def parse_formulation(data: dict, *, version: int, author: str = "A1",
         cited = list(previous.literature)
     else:
         cited = _literature(data)
+    methods = _methods(data, sources, require_sources, [r.id for r in requirements if r.kind == "constraint"],
+                       {m.name: m.feasibility for m in previous.methods} if previous is not None else None,
+                       {m.name: m.anytime for m in previous.methods} if previous is not None else None)
+    if strategy is not None:
+        _plans(data, methods, requirements, strategy, previous)
     return Formulation(
         version=version, author=author, problem_class=_text(data, "problem_class"),
         sets=_text(data, "sets"), parameters=_text(data, "parameters"), variables=_variables(data),
         objective=_text(data, "objective"), constraints=_constraints(data, requirements),
         output_reconstruction=_text(data, "output_reconstruction"), requirements=requirements,
-        model_kind=model_kind,
-        methods=_methods(data, sources, require_sources, [r.id for r in requirements if r.kind == "constraint"],
-                         {m.name: m.feasibility for m in previous.methods} if previous is not None else None,
-                         {m.name: m.anytime for m in previous.methods} if previous is not None else None),
+        model_kind=model_kind, methods=methods,
         cut_families=_strings(data, "cut_families"),
         variant_differences=_strings(data, "variant_differences"), literature=cited,
         notes=_text(data, "notes", required=False),
     )
+
+
+def strategy_settings(ctx: Context) -> dict | None:
+    """The effective [strategy] settings when plans are on (plan task 10), else None (the control)."""
+    return strategies.settings(ctx.settings) if strategies.enabled(ctx.settings) else None
 
 
 # --------------------------------------------------------------------------------- research inputs
@@ -401,11 +436,14 @@ def formulate(problem: Problem, ctx: Context) -> Formulation:
     recalled = _recall(problem, plan, ctx)
 
     lit_text = dossiers.for_a1(dossier) if dossier else ""
-    messages = prompts.formulation_messages(problem, public_stats(problem), hint, plan, "", recalled,
-                                            dossier=lit_text)
+    values = strategy_settings(ctx)  # plan task 10: None (every [strategy] switch off) leaves the prompt unchanged
+    messages = prompts.formulation_messages(
+        problem, public_stats(problem), hint, plan, "", recalled, dossier=lit_text,
+        strategy=strategies.a1_section(values, strategies.time_text(problem, ctx.settings)) if values else "",
+        history=lessons.section(ctx.run_dir, "a1") if values else "")
     formulation = _ask_json(ctx, "a1:formulate", messages,
                             lambda data: parse_formulation(data, version=1, author="A1", sources=known,
-                                                           require_sources=bool(known)))
+                                                           require_sources=bool(known), strategy=values))
     if dossier:
         cited_ids = [(dossier.get("source") or {}).get("id")] + [s for m in formulation.methods for s in m.sources]
         formulation.literature = dossiers.cited(dossier, list(dict.fromkeys(i for i in cited_ids if i)))
@@ -432,9 +470,11 @@ def revise(problem: Problem, formulation: Formulation, review: Review, ctx: Cont
 
     dossier = dossiers.load(ctx.run_dir)
     known = dossiers.ids(dossier) if dossier else None
+    values = strategy_settings(ctx)  # plan task 10: None (every [strategy] switch off) leaves the prompt unchanged
 
     def parse(data: dict) -> Formulation:
-        revised = parse_formulation(data, version=version, author="A1", previous=formulation, sources=known)
+        revised = parse_formulation(data, version=version, author="A1", previous=formulation, sources=known,
+                                    strategy=values)
         before = {m.name: m.sources for m in formulation.methods}
         given = {str(r.get("name", "")).strip() for r in data.get("methods") or []
                  if isinstance(r, dict) and "sources" in r}
@@ -456,7 +496,9 @@ def revise(problem: Problem, formulation: Formulation, review: Review, ctx: Cont
         return revised
 
     messages = prompts.revision_messages(problem, formulation, review, findings, feedback,
-                                         history=lessons.section(ctx.run_dir, "a1"))
+                                         history=lessons.section(ctx.run_dir, "a1"),
+                                         strategy=strategies.a1_section(values, strategies.time_text(problem, ctx.settings))
+                                         if values else "")
     revised = _ask_json(ctx, "a1:revise", messages, parse)
     ctx.save(f"a1/formulation-v{version}.json", revised.to_dict())
     _remember(problem, revised, ctx)
