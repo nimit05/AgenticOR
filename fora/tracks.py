@@ -680,9 +680,12 @@ def _ensure_solver(run, problem, base, record: dict, folders: list[Path], extra:
     why = f"cross step: no eligible solver ({(record.get('decision') or {}).get('why')})"
     chosen = run.chain(run.external_pool(folders, extra=extra), why[:600], ranked=ranked)
     record["fallback"] = {k: chosen.get(k) for k in ("tier", "sha256", "name", "source", "candidate", "unresolved",
-                                                     "ranking", "why", "registry", "registry_error")}
-    if chosen.get("tier"):
-        record["decision"]["fallback"] = {"tier": chosen["tier"], "sha256": chosen["sha256"], "name": chosen["name"]}
+                                                     "ranking", "why", "registry", "registry_error", "designated",
+                                                     "not_designated")}
+    if chosen.get("tier"):  # a designation the registry refused is reported as such (the review of plan task 5)
+        record["decision"]["fallback"] = {"tier": chosen["tier"], "sha256": chosen["sha256"], "name": chosen["name"],
+                                          "designated": chosen.get("designated") is not False} | (
+            {"why": f"not designated: {chosen.get('not_designated')}"} if chosen.get("designated") is False else {})
 
 
 # ------------------------------------------------------------------------------------- accounting

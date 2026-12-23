@@ -2237,9 +2237,11 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
                                                               log=log))
         record["fallback"] = {k: chosen.get(k) for k in ("tier", "sha256", "name", "source", "candidate", "unresolved",
                                                          "ranking", "why", "registry", "registry_error", "reuse",
-                                                         "pool_ledger")}
-        if chosen.get("tier"):
-            record["decision"]["fallback"] = {"tier": chosen["tier"], "sha256": chosen["sha256"], "name": chosen["name"]}
+                                                         "pool_ledger", "designated", "not_designated")}
+        if chosen.get("tier"):  # the chain's choice; a designation the registry refused is reported as such
+            record["decision"]["fallback"] = {"tier": chosen["tier"], "sha256": chosen["sha256"], "name": chosen["name"],
+                                              "designated": chosen.get("designated") is not False} | (
+                {"why": f"not designated: {chosen.get('not_designated')}"} if chosen.get("designated") is False else {})
             flagged = next((n for n, a in against.items() if a[selection.QUALITY_REGRESSION]
                             and shas.get(n) == chosen["sha256"]), None)
             if flagged is not None:

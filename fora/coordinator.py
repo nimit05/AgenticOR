@@ -717,8 +717,8 @@ class _Run:
             return f"incomplete measurement of {partial[:8]}"
         missing = self.unmeasured_regressions(ranked)
         if missing:
-            return (f"its measurement never ran the registry's regression case(s) {missing[:8]} (added since, or outside "
-                    "its cases): it is not valid for the registry as it is now")
+            return (f"its measurement never ran the registry's regression case(s) {missing[:8]} (added since, or "
+                    "outside its cases): it is not valid for the registry as it is now")
         return None
 
     def unmeasured_regressions(self, ranked: list[dict]) -> list[str]:
@@ -863,7 +863,8 @@ class _Run:
         cases, limits and retries as every row already in it) and add their rows; a name already measured is not
         measured again, and neither are bytes already measured under another name (one row per SHA-256: the name is
         recorded in evidence "aliases" -> the measured name, so every observation of those bytes stays on one row and
-        a luckier rerun can never hide a failure measured on them). A measurement still missing after the retries (under the same conditions, selection.measure)
+        a luckier rerun can never hide a failure measured on them). A measurement still missing after the retries
+        (under the same conditions, selection.measure)
         stays on its row: "incomplete", "unknown", Q withheld (plan task 5). Returns the new rows."""
         by_sha = evidence.setdefault("by_sha", {})
         aliases = evidence.setdefault("aliases", {})
@@ -1120,7 +1121,11 @@ class _Run:
         (sha256 -> text): a note about the chosen solver appended to the designation's "why" (chain). Plan task 5: the
         designation carries the chosen row ("rank": its incomplete flags, unknowns, distinct blockers, Docker status)
         and its per-case evidence (fora.fallback.designation_record) with the pool's accounting (`ledger`,
-        PoolLedger.compact) and whether a decision's ranking was reused (`reuse`); state keeps the full ledger."""
+        PoolLedger.compact) and whether a decision's ranking was reused (`reuse`); state keeps the full ledger.
+        "designated": True once the choice is in effect (the registry designation of a shared run, the track's own
+        state inside a track); False when the registry refused the write (a Conflict: it moved since the ranking
+        started; any other error), with the reason in "not_designated": the state, final_status() ("held") and every
+        report then say so, never naming the tier and hash as designated (the review of plan task 5)."""
         if not ranked:
             record = {"tier": None, "sha256": None, "why": f"no solver exists: {why}; no model produced runnable code "
                       "before the deadline", "time": _now()}
@@ -1143,6 +1148,7 @@ class _Run:
             record["reuse"] = reuse
         if cand is not None:
             record["entry"] = self.entry(cand, source=best.get("source"))
+        record["designated"] = not self.shared  # a track's choice is its own state; a shared run's, the registry's
         if self.shared:
             settings = self.ctx.settings
             try:
@@ -1178,8 +1184,11 @@ class _Run:
                                         "ranking": {"size": len(ranked), "reuse": (reuse or {}).get("why")}}),
                                     expected=seen.get("token"), serial=seen.get("fallback_serial"))
                 record["registry"] = True
+                record["designated"] = True
             except registry.Conflict as error:  # the registry moved during the ranking: held, never retried against
                 record["registry_error"] = f"Conflict: {error}"  # a newer token; the newer decision stays
+                record["not_designated"] = (f"the registry refused the designation (Conflict: {error}); it keeps its "
+                                            "current designation and a new ranking is required")[:600]
                 before = (self.designation_seen or {}).get("token")
                 moved = registry_changes(settings, self.key, before) if before else {"token": None, "events": []}
                 self.comparison_required("fallback designation", before, moved | {"foreign": [
@@ -1187,13 +1196,18 @@ class _Run:
                     why=f"the designation of {best['sha256'][:12]} was not written: {error}"[:600])
             except Exception as error:  # noqa: BLE001 - recorded; the run's state keeps the choice
                 record["registry_error"] = f"{type(error).__name__}: {error}"
+                record["not_designated"] = f"the designation was not written ({type(error).__name__}: {error})"[:600]
         record["pool"] = self.pool_signature()  # after the record is saved: unchanged until a new solver appears
         self.st["fallback"] = record
         loud = "LAST RESORT (fails a public case)" if best["tier"] == fallbacks.LAST_RESORT else "FALLBACK"
-        self.event("fallback", best["tier"], why=f"{loud}: {best['name']} ({best.get('source')}) "
-                   f"{best['sha256'][:12]}; unresolved: {'; '.join(best['unresolved'])[:400]}")
+        if not record["designated"]:
+            loud = f"NOT DESIGNATED ({record.get('not_designated')}): {loud}"
+        self.event("fallback", best["tier"] if record["designated"] else "not designated",
+                   why=f"{loud}: {best['name']} ({best.get('source')}) "
+                   f"{best['sha256'][:12]}; unresolved: {'; '.join(best['unresolved'])[:400]}"[:1200])
         self.remember("experiments", {"event": "fallback", "candidate": best.get("candidate"), "tier": best["tier"],
-                                      "decision": "designated", "reason": why[:300]})
+                                      "decision": "designated" if record["designated"] else "not designated",
+                                      "reason": why[:300]})
         return record
 
     def designation_lineage(self, best: dict, cand: Candidate | None) -> dict:
@@ -1869,7 +1883,8 @@ class _Run:
 
     def final_status(self) -> str:
         """Never "unresolved" (decision 3): "released" (published), the tier the guaranteed chain designated
-        ("fallback", "last-resort"), "rolled-back" (the chain restored an earlier eligible release), "verified" (a
+        ("fallback", "last-resort"), "held" (the chain chose a solver but the registry refused its designation: state
+        "fallback" "designated" False), "rolled-back" (the chain restored an earlier eligible release), "verified" (a
         verified incumbent whose release is pending while the registry holds an eligible one), or "no-solver" (no
         model produced runnable code before the deadline)."""
         inc = self.st.get("incumbent") or {}
@@ -1882,6 +1897,8 @@ class _Run:
                 pass
         if released:
             return "released"
+        if chain.get("tier") and chain.get("designated") is False:
+            return "held"
         if chain.get("tier"):
             return chain["tier"]
         if chain.get("why", "").startswith("an earlier eligible"):

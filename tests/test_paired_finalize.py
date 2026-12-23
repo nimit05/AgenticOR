@@ -524,6 +524,52 @@ class FallbackReviewFixTests(unittest.TestCase):
         self.assertEqual(self.h.evaluations, [])
         self.assertTrue(chosen["reuse"]["why"].startswith("reused"))
 
+    def test_a_designation_the_registry_refused_is_reported_as_not_designated(self):
+        """Fix 5. Before: after a Conflict the state's fallback, final_status() and the reports still named the tier
+        and hash as designated."""
+        from unittest import mock
+
+        from tests.test_trust_writes import concurrent
+
+        pool = [self.entry("fb", "test")]
+        foreign = concurrent("regression", self.h)  # one write by another worktree, made once
+
+        def rank_pool(pool_, **kw):  # the first ranking is measured while the other worktree writes
+            foreign(self.settings, self.key)
+            return [{"name": "fb", "sha256": pool[0]["sha256"], "tier": "fallback", "unresolved": [],
+                     "public_native": True, "public_docker": None, "public_failed": [], "blocking_count": 0,
+                     "Q": None, "source": "test"}]
+
+        with mock.patch.object(self.run, "rank_pool", side_effect=rank_pool):
+            record = self.run.chain(pool, "test chain")
+        self.assertIs(record["designated"], False)
+        self.assertIn("Conflict", record["not_designated"])
+        self.assertIs(self.run.st["fallback"]["designated"], False)
+        self.assertEqual(self.run.final_status(), "held")
+        self.assertIsNone(registry.fallback(self.settings, self.key))
+        with mock.patch.object(self.run, "rank_pool", side_effect=rank_pool):
+            record = self.run.chain(pool, "test chain again")  # nothing moved this time: designated
+        self.assertIs(record["designated"], True)
+        self.assertEqual(self.run.final_status(), "fallback")
+
+    def test_paired_reports_a_refused_designation_as_not_designated(self):
+        from unittest import mock
+
+        h = Paired(self)
+        h.blocked = {"opus-author": {"o-tiny-a", "g-tiny-a"}, "gpt-author": {"o-tiny-a", "g-tiny-a"}}
+
+        def refuse(*args, **kwargs):
+            raise registry.Conflict("the registry moved since the ranking started (test)")
+
+        with mock.patch.object(fallback, "designate", side_effect=refuse):
+            record = h.run()
+        self.assertEqual(record["outcome"]["outcome"], "fallback")
+        self.assertIs(record["fallback"]["designated"], False)
+        self.assertIn("Conflict", record["fallback"]["not_designated"])
+        self.assertIs(record["decision"]["fallback"]["designated"], False)
+        self.assertIn("not designated", record["decision"]["fallback"]["why"])
+        self.assertIsNone(registry.fallback(h.base, registry.key_of(h.problem, h.base)))
+
 
 class SubmissionQualityFlagTests(unittest.TestCase):
     def setUp(self):
