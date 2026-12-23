@@ -531,8 +531,10 @@ class ReserveCountsArchivedOnce(unittest.TestCase):
         h, shas = six_solvers(self, "paired.plan_historical=5")  # uncapped: every version the reserve may count
         key = registry.key_of(h.problem, h.base)
         archived = engine.compose(GREEDY + "\n# an earlier submission\n")
+        known = registry._authorship(["gpt-6.3-astra"], ["its call records"])  # plan task 9: known authors only
         for source in ("submission 1", "submission 2"):  # the same bytes in two archives
-            registry.import_candidate(h.base, key, archived.encode(), provenance={"source": source, "label": source})
+            registry.import_candidate(h.base, key, archived.encode(), provenance={"source": source, "label": source,
+                                                                                  "authorship": known})
         sha = release.sha256(archived)
         self.assertEqual([s for s, _ in registry.contenders(h.base, key)], [shas["old"]])
         listed = [s for s, _ in registry.contenders(h.base, key, awaiting=True)]

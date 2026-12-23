@@ -92,12 +92,26 @@ helpers and optional keyword arguments.
   own detail, else a run attached to its record, else the class the case was recorded with) and whose editable
   source reproduces its exact bytes (its recorded candidate, else the mechanically recovered body) is recomposed
   with the current loader into NEW bytes, recorded as a candidate AWAITING QUALIFICATION with its provenance
-  (`recomposed_from`, `loader`, `loader_from`, why; evidence `recomposition.json`; the bytes before the loader
-  identical; authorship inherited from the original). Never eligible, qualified or the incumbent there; the
+  (`recomposed_from`, `loader`, `loader_from`, why; evidence `recomposition.json` with `format`, `prefix_sha256`,
+  `identical_before_loader`, `prepended`; authorship inherited from the original). Only fixed framework text
+  changes: a fora format keeps every byte before its loader; a foreign one (plan task 9: `legacy-generate-cuts-1`,
+  `fora.wrappers.recompose`) keeps its own hook and body verbatim after fora's `DEFAULT_HOOKS`; and no name the
+  changed text binds may be one the solver reads (`wrappers.rebound`: e.g. the earlier loaders' module globals),
+  else "not recoverable". Never eligible, qualified or the incumbent there; the
   original keeps its record, failures and suspension; the token does not move. Only a comparison qualifies it
   (every hard gate, authorship established) and only a win with C5's independent review publishes it. Idempotent;
   a recomposition already recorded keeps its own standing (a suspended one is never offered again); `dry_run` reads
-  only.
+  only. StockSim (live registry, on a copy): `14e906614129...` (fora-legacy-1) -> `9ac89cd0acfb1725b428c1ba7e48ca57
+  be0df6d82795ea4519209198c8d78611`; `f3246e824cc7...` (legacy-generate-cuts-1) -> `6fba55fb0641ca2ca8215b5c0386376c
+  c62edd241c4d8159bfb68d48c5e18e84`.
+- `fora.registry.released(settings, key, sha)` and `repaired_release(settings, key, sha)` (plan task 9): whether
+  bytes were ever a release (a publish, eligible or rollback event, else a publication record), and whether a
+  recomposition is a reproducibly repaired release candidate (above, `deferred.json`); read only.
+- `fora.registry.verify_recomposition(settings, key, sha)` (plan task 9): the exact-byte check of a recorded
+  recomposition: its bytes derived again from the ORIGINAL's stored bytes (hash-checked) by the same route and the
+  loader it recorded, compared byte for byte with its stored bytes; its recorded candidate must compose to them.
+  `coordinator.archived_versions` excludes a recomposition that fails it (no comparison measures it) and records
+  `recomposed_from` and `exact` on the entry it offers.
 - `fora.engine`: `compose(solver, strengthening=None)` → exact `solve.py` text;
   `evaluate(source, cases, slug=, python=, checker=, workers=, keep=)` → `Report` (kept solutions under
   `keep/<case>.json` when `keep` is given); `run_helper(python, script, args, timeout=)` for scripts run in
@@ -626,7 +640,20 @@ runs/<slug>/<run id>/        a paired run (fora.paired): protocol.json (version 
                              [paired] plan_historical (default 1) of them, the rotation's first; deferred hashes are
                              admitted at finalize from spare time in rotation order, else taken first next run;
                              only a hash the comparison actually measured is stamped "compared" (a comparison that
-                             held before measuring it defers it with the reason)
+                             held before measuring it defers it with the reason), or one whose exact bytes a measured
+                             contender carried (a duplicate, `same_as`). Plan task 9: before the plan, each historical
+                             version gets ONE route (`fora.dispositions.route`: eligible, qualified, awaiting,
+                             diagnostic-only, ineligible; budget.json plan "routes", "route_rule", "recovered");
+                             missing authorship is first recovered from original evidence and attached ([paired]
+                             recover_authors); diagnostic-only and ineligible versions never take a reserved slot and
+                             are deferred with their reason; finalize admits diagnostic-only ones after every other
+                             waiting version (`paired.admission_order`). A reproducibly repaired release candidate
+                             (`registry.repaired_release`: the recomposition, passing `verify_recomposition`, of a
+                             version the registry once released (`registry.released`) whose every recorded failure on
+                             the current regression suite is class too_large) not yet compared gets a PREDECLARED slot
+                             ([paired] plan_repaired, default 1; budget.json plan "repaired": hashes, slots, rule,
+                             evidence), planned before the plan_historical slots and reduced after them, admitted
+                             first at finalize; `paired.historical_plan` computes routes, held and priority
 runs/<slug>/_evidence/       P2: reusable case results keyed on (solver bytes, seed, input bytes, limit, checker,
                              environment, run settings); <key>.json sealed, <key>.trail.jsonl, <key>.stale-<n>.json
 algorithms/<slug>/solve.py   the released solver (composed source)

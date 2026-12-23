@@ -17,6 +17,11 @@ slug) and every inventory row with disposition "excluded" (it never got a candid
                 (budget.json "contenders"."historical_hashes") and recorded no common comparison including it; else
                 NEVER_OFFERED (run None)
 
+Each row also carries its ROUTE to a comparison now (plan task 9, route(): eligible, qualified, awaiting,
+diagnostic-only, suspended, ineligible), the separation the paired rotation plans by (fora.paired.historical_routes):
+an archive whose authorship stays unknown is diagnostic-only (measured only, never qualified, never a reserved slot);
+recover() recovers missing authorship from original evidence before a slot is given.
+
 Run records come from evidence roots (worktrees, only read): ROOT/runs/<slug>/<run>/{budget.json, state.json,
 final/state.json, final/paired.json, <track>/state.json} and ROOT/state/releases/<slug>/ledger.json.
 
@@ -299,6 +304,121 @@ def authorship(settings, key: dict | None, sha: str, slug: str, sightings: list[
     return unknown, None
 
 
+def recover(settings, key: dict, shas: list[str], *, evidence=(), apply: bool = False) -> list[dict]:
+    """Plan task 9: the authorship of archived records recovered from ORIGINAL evidence before one may take a scarce
+    qualification slot (fora.paired.historical_routes): the record (registry.authorship, an attachment,
+    coordinator.recorded_authors), else its sightings (inventory rows and provenance.json: a ledger's bindings and its
+    run's author calls, an archive manifest's source folder), the ledgers under the evidence roots, else the run that
+    generated it when the record names a candidate (fora.lineage). With `apply` the recovered authorship is attached
+    (registry._ensure_authorship: an append-only attachment, never a verdict, eligibility or qualification change).
+    One row per hash: {"sha256", "status": "known" (already recorded) | "recovered" | "would attach" | "unknown",
+    "models", "sources", "why"}."""
+    slug = key["problem"]
+    roots = _roots(list(evidence or []) or [settings.root])
+    idx = None
+    rows = []
+    for sha in shas:
+        if idx is None:
+            idx = _index(roots, slug)
+        sightings = _unique([r for r in registry.inventory(settings) or []
+                             if r.get("problem") == slug and r.get("sha256") == sha]
+                            + registry.provenance(settings, key, sha))
+        found, attach = authorship(settings, key, sha, slug, sightings, idx, roots)
+        if found.get("status") == "known" and not attach:
+            rows.append({"sha256": sha, "status": "known", "models": found.get("models"),
+                         "sources": found.get("sources"), "why": "authorship recorded"})
+            continue
+        if not attach:
+            info = (registry.record(settings, key, sha) or {}).get("info") or {}
+            if info.get("candidate"):
+                from fora import lineage
+
+                traced = lineage.lineage_of(settings, slug, sha, info["candidate"], hint=info.get("run"))
+                authors = traced.get("authors") or {}
+                if authors.get("status") == "known":
+                    attach = _clean(registry._authorship(list(authors["models"]),
+                                                         [f"lineage: {s}" for s in authors.get("sources") or []]))
+        if attach:
+            if apply:
+                registry._ensure_authorship(settings, key, sha, attach)
+            rows.append({"sha256": sha, "status": "recovered" if apply else "would attach",
+                         "models": attach.get("models"), "sources": attach.get("sources"),
+                         "why": "recovered from original evidence: " + "; ".join(attach.get("sources") or [])})
+            continue
+        rows.append({"sha256": sha, "status": "unknown", "models": [], "sources": [],
+                     "why": _cut(found.get("reason") or "nothing names its authors", 600)})
+    return rows
+
+
+# ---------------------------------------------------------------------------------------------- routes
+
+ROUTES = ("eligible", "qualified", "awaiting", "diagnostic-only", "suspended", "ineligible")
+HELD = ("diagnostic-only", "ineligible")  # never a reserved slot of the rotation (fora.paired.historical_routes)
+DIAGNOSTIC = ("diagnostic-only: its authorship cannot be established, so no opposite-family review can be chosen: a "
+              "comparison can measure it, never qualify it (coordinator.UNKNOWN_AUTHORS)")
+
+
+def route(settings, key: dict, sha: str, *, authorship: dict | None = None, view: dict | None = None,
+          qualified: set | None = None) -> dict:
+    """Plan task 9: the ONE route a historical hash of `key` has to a comparison now, {"route", "why"}:
+        suspended        the registry suspended it (a repair parent, diagnostic reference or flagged fallback at most)
+        eligible         the incumbent or an eligible version (a historical contender without qualification)
+        ineligible       never offered: a recorded failure on the current regression suite, no record under the key,
+                         unreadable or damaged bytes, not an archived candidate, or a recomposition failing its
+                         exact-byte check (registry.verify_recomposition)
+        qualified        qualified against the current regression suite (registry.contenders lists it)
+        diagnostic-only  awaiting, but its authorship is unknown: measured only, never qualified (never a reserved slot)
+        awaiting         an archived candidate awaiting qualification (or requalification) whose authors are known
+    `authorship`: the authorship to judge by (a recovered one), else coordinator.recorded_authors. Read only."""
+    view = view if view is not None else registry.view(settings, key)
+    folder = registry.home(settings, key)
+    entry = registry._candidates(folder).get(sha) or {}
+    status = entry.get("status")
+    if sha in view["suspended"] or status == "suspended":
+        info = view["suspended"].get(sha) or entry.get("suspended") or {}
+        return {"route": "suspended", "why": _cut(f"suspended: {info.get('why')}", 400)}
+    if sha == view["incumbent"] or sha in view["eligible"]:
+        return {"route": "eligible", "why": "the eligible incumbent" if sha == view["incumbent"] else
+                "an eligible version: a historical contender without qualification"}
+    failed = registry.failures(settings, key, sha)
+    if failed:
+        return {"route": "ineligible", "why": _cut(f"recorded failure(s) on the current regression suite "
+                                                   f"{[f['name'] for f in failed]}: it can never qualify", 400)}
+    record = registry.record(settings, key, sha)
+    if record is None:
+        return {"route": "ineligible", "why": "no record of these bytes under this key (an exclusion, or another "
+                                              "specification, checker or environment)"}
+    try:
+        registry.solver_bytes(settings, key, sha)
+    except (OSError, registry.Refused) as error:
+        return {"route": "ineligible", "why": _cut(f"its stored bytes cannot be read or do not match the hash: "
+                                                   f"{type(error).__name__}: {error}", 400)}
+    if status not in (registry.AWAITING, registry.QUALIFIED):
+        return {"route": "ineligible", "why": f"not an archived candidate ({status or 'a record only'}): no route "
+                                              "to a comparison"}
+    if (record.get("info") or {}).get("recomposed_from"):
+        check = registry.verify_recomposition(settings, key, sha)
+        if not check["ok"]:
+            return {"route": "ineligible", "why": _cut(f"its recomposition fails the exact-byte check: {check['why']}",
+                                                       400)}
+    if qualified is None:
+        qualified = {s for s, info in registry.contenders(settings, key) if info.get("status") == registry.QUALIFIED}
+    if sha in qualified:
+        q = entry.get("qualification") or {}
+        return {"route": "qualified", "why": _cut(f"qualified against the current regression suite: {q.get('why')}",
+                                                  400)}
+    if authorship is not None:
+        models = authorship.get("models") if authorship.get("status") == "known" else []
+    else:
+        from fora import coordinator
+
+        models = coordinator.recorded_authors(settings, key, sha).get("models")
+    if not models:
+        return {"route": "diagnostic-only", "why": DIAGNOSTIC}
+    stale = " (qualified against an older regression suite: requalification needed)" if status == "qualified" else ""
+    return {"route": "awaiting", "why": f"awaiting qualification in a comparison{stale}; authors {list(models)}"}
+
+
 # ---------------------------------------------------------------------------------------------- dispositions
 
 
@@ -443,17 +563,21 @@ def collect(settings, slugs=None, *, evidence=(), inventory=None, data_dir=None)
             elig = registry._eligibility(folder)
             deferred = read_deferred(_read(folder / DEFERRED_FILE, None))
             recorded |= set(registry.records(settings, key))
+            now = registry.view(settings, key)
+            qualified = {s for s, info in registry.contenders(settings, key) if info.get("status") == registry.QUALIFIED}
             for sha, entry in sorted(registry._candidates(folder).items()):
                 archived.add(sha)
                 disposition, why, proof, run = _disposition(settings, key, sha, entry, elig, idx, deferred)
                 decision = _latest(idx["decisions"].get(sha) or [])
                 seen = [r for r in mine if r.get("sha256") == sha] + registry.provenance(settings, key, sha)
                 found, attach = authorship(settings, key, sha, slug, _unique(seen), idx, roots)
+                way = route(settings, key, sha, authorship=found, view=now, qualified=qualified)
                 rows.append({"problem": slug, "key_id": registry.key_id(key), "sha256": sha,
                              "status": entry.get("status"), "label": entry.get("label"), "disposition": disposition,
                              "why": why, "evidence": proof, "run": run or (decision or {}).get("run"),
                              "decision": {k: decision.get(k) for k in ("id", "kind", "outcome", "run")} if decision
-                             else None, "authorship": found, "_key": key, "_attach": attach})
+                             else None, "authorship": found, "route": way["route"], "route_why": way["why"],
+                             "_key": key, "_attach": attach})
         excluded: dict[str, list[dict]] = {}
         for r in mine:
             if r.get("disposition") == "excluded" and r["sha256"] not in archived and r["sha256"] not in recorded:
@@ -467,7 +591,8 @@ def collect(settings, slugs=None, *, evidence=(), inventory=None, data_dir=None)
                    "label": found_rows[0].get("label"), "disposition": "excluded", "why": _cut("; ".join(reasons)),
                    "evidence": {"source": "inventory", "sightings": [
                        {k: r.get(k) for k in ("source", "label", "reason")} for r in found_rows]},
-                   "run": None, "decision": None, "authorship": found, "_key": key, "_attach": None}
+                   "run": None, "decision": None, "authorship": found, "route": "ineligible",
+                   "route_why": _cut("never stored: " + "; ".join(reasons), 400), "_key": key, "_attach": None}
             if unrecorded:
                 row["unrecorded"] = unrecorded
             rows.append(row)
@@ -564,6 +689,9 @@ def cli(settings, args, *, data_dir=None, log=print) -> list[dict]:
     log(f"{len(rows)} archived hash(es): " + ", ".join(f"{n} {d}" for d, n in counts.items() if n)
         + f"; authorship known {sum(r['authorship'].get('status') == 'known' for r in rows)}, unknown "
           f"{sum(r['authorship'].get('status') != 'known' for r in rows)}")
+    ways = {w: sum(r.get("route") == w for r in rows) for w in ROUTES}
+    log("routes: " + ", ".join(f"{ways[w]} {w}" for w in ("awaiting", "qualified", "suspended", "diagnostic-only",
+                                                           "ineligible", "eligible") if ways[w] or w != "eligible"))
     if args.record or args.dry_run:
         record(settings, rows, dry_run=bool(args.dry_run), log=log)
     if args.report:

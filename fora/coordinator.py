@@ -6570,6 +6570,14 @@ def archived_versions(settings, key: dict, exclude: set[str], *, prefix: str = "
         except (OSError, UnicodeDecodeError, registry.Refused) as error:
             out.append(row | {"excluded": f"its bytes cannot be read: {type(error).__name__}: {error}"})
             continue
+        if meta.get("recomposed_from"):  # plan task 9: a recomposition is measured only after its exact-byte check
+            check = registry.verify_recomposition(settings, key, sha)
+            row |= {"recomposed_from": meta["recomposed_from"],
+                    "exact": {k: check.get(k) for k in ("ok", "original", "loader", "format", "source", "why")}}
+            if not check["ok"]:
+                out.append({k: v for k, v in row.items() if k != "text"}
+                           | {"excluded": f"its recomposition fails the exact-byte check: {check['why']}"[:600]})
+                continue
         row["authors"] = recorded_authors(settings, key, sha)
         out.append(row)
     return out
