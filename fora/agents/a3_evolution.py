@@ -19,7 +19,7 @@ program exactly, edits outside the EVOLVE-BLOCKs are reverted):
 
 from pathlib import Path
 
-from fora import dossier, evolve_run, evolve_store, safety
+from fora import alns, dossier, evolve_run, evolve_store, safety
 from fora import strategy as strategies
 from fora.types import Candidate, Case, Context, Formulation, Problem
 
@@ -139,7 +139,9 @@ def build_job(problem: Problem, baseline: Candidate, formulation: Formulation, t
     10; fora.strategy.select, passed by the coordinator only when [strategy] is on): the selected plan reaches the
     component and strategy levels in full (a3_section) and the job records job["strategy"] (fora.strategy.job_record:
     the actual variant, configuration, parent and seed; a control search when the variant is "control"). None: the
-    control's job, unchanged."""
+    control's job, unchanged. Plan task 11: an alns search (fora.alns.applies) also gets the reward rules
+    (fora.alns.A3_EVOLUTION) in EVERY level and job["strategy"]["alns"] (fora.alns.job_section: the development
+    diagnostics switch fora.evolve_eval reads, the levels and the seed program's layout and equal-weight control)."""
     levels = [name for name, *_ in PHASES]
     first = levels.index(start_level) if start_level in levels else 0
     budget = ctx.settings.budget
@@ -147,6 +149,7 @@ def build_job(problem: Problem, baseline: Candidate, formulation: Formulation, t
     workers = max(1, int(ctx.workers))
     ideas = dossier.section(ctx.run_dir, "a3")
     plan = strategies.a3_section(strategy)
+    rules = alns.a3_section(strategy)  # plan task 11: "" unless the search follows the alns variant
     job = {
         "mode": "solver", "role": "a3", "slug": problem.slug, "direction": problem.direction,
         "python": ctx.python, "checker": problem.checker,
@@ -156,7 +159,7 @@ def build_job(problem: Problem, baseline: Candidate, formulation: Formulation, t
         "phases": [{"name": name, "share": share, "when": when,
                     "system": system_message(problem, formulation, baseline, cases, text, i,
                                              ideas if name in LITERATURE_PHASES else "",
-                                             plan if name in STRATEGY_PHASES else "")}
+                                             (plan if name in STRATEGY_PHASES else "") + rules)}
                    for i, (name, share, when, text) in enumerate(PHASES) if i >= first],
         "iterations": int(iterations), "patience": int(budget.get("patience", 6)),
         "threshold": float(budget.get("threshold", 0.0)),
@@ -173,6 +176,9 @@ def build_job(problem: Problem, baseline: Candidate, formulation: Formulation, t
         job["strategy"] = strategies.job_record(
             strategy, seed=job["seed"], parent=baseline.id,
             phases=[p["name"] for p in job["phases"] if plan and p["name"] in STRATEGY_PHASES])
+        section = alns.job_section(strategy, baseline.solver, [p["name"] for p in job["phases"]] if rules else [])
+        if section is not None:
+            job["strategy"]["alns"] = section
     return job
 
 
@@ -224,7 +230,8 @@ def select(result: dict, baseline: Candidate, top: int, min_gain: float = 0.0, *
     """Distinct programs better than the baseline's own training score (measured in the same search) by
     more than max(min_gain, 1e-9), safety-checked, best first. `strategy` (strategy_record): recorded in each
     candidate's metrics["strategy"] with the phase that produced it, although the candidate inherits its parent's
-    method name."""
+    method name; a program of an alns search keeps its development diagnostics (fora.alns.collect, recorded by
+    fora.evolve_eval) in metrics["alns"]."""
     seed = (result.get("seed") or {}).get("metrics") or {}
     base = seed.get("combined_score")
     if not isinstance(base, (int, float)):
@@ -254,6 +261,8 @@ def select(result: dict, baseline: Candidate, top: int, min_gain: float = 0.0, *
         )
         if strategy is not None:
             candidate.metrics["strategy"] = dict(strategy) | {"phase": program.get("phase")}
+            if isinstance(program.get("alns"), dict):  # plan task 11: its development diagnostics on training
+                candidate.metrics["alns"] = dict(program["alns"])
         if candidate.id in seen:
             continue
         seen.add(candidate.id)

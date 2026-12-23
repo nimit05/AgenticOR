@@ -26,7 +26,7 @@ import dataclasses
 import json
 from pathlib import Path
 
-from fora import dossier, engine, feasibility, lessons, safety
+from fora import alns, dossier, engine, feasibility, lessons, safety
 from fora import strategy as strategies
 from fora.agents import a2_prompts as prompts
 from fora.agents import a2_static as static
@@ -167,7 +167,7 @@ def _attempt(reply: str, *, problem: Problem, formulation: Formulation, method: 
     result = report.results[0]
     if result.status not in RUNNABLE:
         return _Attempt(prompts.failure_message(result), candidate, report)
-    gaps = static.contract_gaps(facts, needs_mip=needs_mip) + late_gaps(report)
+    gaps = static.contract_gaps(facts, needs_mip=needs_mip) + late_gaps(report) + _alns_gaps(ctx, method, code)
     candidate.metrics = {"first_run": _first_run(result), "gaps": gaps,
                          "unmapped": [r.id for r in formulation.requirements if r.id not in mapping]}
     failures: list = []
@@ -234,11 +234,23 @@ def _develop(problem: Problem, formulation: Formulation, method: Method, ctx: Co
 
 def _strategy(ctx: Context, method: Method) -> tuple:
     """Plan task 10: (plan section, rules) of `method`'s strategy plan for A2's prompt when [strategy] is on; () else
-    (the control's prompt, unchanged)."""
+    (the control's prompt, unchanged). Plan task 11: for the alns variant (its plan selects alns and [strategy] alns is
+    on) the rules end with the ALNS contract (fora.alns.A2_CONTRACT)."""
     if not strategies.enabled(ctx.settings):
         return ()
     section = strategies.a2_section(method)
-    return section if section[0] else ()
+    if not section[0]:
+        return ()
+    contract = alns.a2_section(method, strategies.settings(ctx.settings))
+    return (section[0], section[1] + "\n\n" + contract) if contract else section
+
+
+def _alns_gaps(ctx: Context, method: Method, code: str) -> list[str]:
+    """Plan task 11: the ALNS layout gaps (fora.alns.gaps) of a build of the alns variant, repaired like the other
+    contract gaps while the budget allows; [] for every other method and with [strategy] alns off."""
+    if not strategies.enabled(ctx.settings) or not alns.method_applies(method, strategies.settings(ctx.settings)):
+        return []
+    return alns.gaps(code)
 
 
 def _accept(candidate: Candidate, history: list[dict], ctx: Context, *, method: Method | None = None,

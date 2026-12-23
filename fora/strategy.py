@@ -41,6 +41,8 @@ import hashlib
 import json
 import re
 
+from fora import alns as _alns
+
 PLAN_VERSION = 1
 FAMILIES = ("constructive", "exact", "local-search", "alns", "decomposition", "hybrid")
 CONTROL_FAMILIES = ("constructive", "exact", "local-search")  # always selectable when plans are on
@@ -556,7 +558,8 @@ validation, the objective recomputation and the output outside the EVOLVE-BLOCKs
 full validation; a seed only as an optional keyword of solve. A violation is a defect of the code's author."""
 
 TEMPLATES = {"a1": STRATEGY_FORMAT, "a2": A2_RULES, "a3": A3_RULES, "a4": A4_RULES, "a5_plans": A5_PLANS,
-             "a5_candidate": A5_CANDIDATE}
+             "a5_candidate": A5_CANDIDATE,
+             **_alns.TEMPLATES}  # plan task 11: the ALNS contract, reward rules, layout and development tail
 
 
 def templates() -> dict[str, str]:
@@ -650,6 +653,7 @@ DISABLED = {
     "a5": "no plan section in its reviews",
     "selection": "unchanged: development comparison, nomination and the common comparison ignore strategies",
     "state": "nothing recorded (no \"strategy\" entry in state.json)",
+    "alns": "no ALNS contract or layout gaps (A2), no reward rules (A3), no development diagnostics in any evaluation",
 }
 
 
