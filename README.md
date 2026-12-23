@@ -312,6 +312,11 @@ sign conventions, the retained set, the multipliers, the subproblems and their a
 stop conditions and the status of any bound claim), A5 reviews its mathematics at C4, any bound claim must pass the
 exact tiny-case checks (`fora.relaxation.check`: dual bound <= optimum <= feasible cost) and a sound review or it is
 removed, and A2 integrates the approved version into the solver body (variant `R`, reviewed at C3 like any change).
+With `hybrid` on as well, a plan that selects `hybrid` (plan task 13, `fora/hybrid.py`) is built as the unpriced ALNS
+first and priced by the same reviewed proposal; A2 then combines the tested ALNS body with the approved prices (priced
+removal operators mixed with unpriced ones, prices refreshed only with time left, the unpriced search kept as the
+fallback), and `fora.ablation.five` compares the unchanged parent, fixed weights, ALNS, relaxation and the hybrid on
+development cases with each method's contribution reported apart.
 When A3 stops early with time and calls left (`fora/plateau.py`, `[plateau]`), the coordinator restarts it
 from the best program with a new seed at the level it has not tried, or, when every program tied the seed
 (the training cases do not discriminate), on harder TRAIN cases from A6's generator; otherwise it stops and

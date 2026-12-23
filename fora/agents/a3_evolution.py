@@ -19,7 +19,7 @@ program exactly, edits outside the EVOLVE-BLOCKs are reverted):
 
 from pathlib import Path
 
-from fora import alns, dossier, evolve_run, evolve_store, safety
+from fora import alns, dossier, evolve_run, evolve_store, hybrid, safety
 from fora import strategy as strategies
 from fora.types import Candidate, Case, Context, Formulation, Problem
 
@@ -150,6 +150,7 @@ def build_job(problem: Problem, baseline: Candidate, formulation: Formulation, t
     ideas = dossier.section(ctx.run_dir, "a3")
     plan = strategies.a3_section(strategy)
     rules = alns.a3_section(strategy)  # plan task 11: "" unless the search follows the alns variant
+    rules += hybrid.a3_section(strategy, baseline.solver)  # plan task 13: "" unless a hybrid parent carries prices
     job = {
         "mode": "solver", "role": "a3", "slug": problem.slug, "direction": problem.direction,
         "python": ctx.python, "checker": problem.checker,

@@ -319,7 +319,8 @@ Malformed settings are recorded under `invalid`, never raised.
 
 The framework writes no solver code: an ALNS solver is A2's reply and its evolution A3's replies. `fora.alns` is the
 framework's side of the **alns variant** (a method whose strategy plan selects `alns` while `[strategy] alns` is on;
-`alns.VARIANTS`, which plan task 13 may extend with `hybrid`). With `alns` off nothing below happens.
+`alns.VARIANTS` = alns and, plan task 13, hybrid: "Hybrid" below, `alns.SWITCHES` names the switches each needs). With
+`alns` off nothing below happens.
 
 **A2** (`build`, `repair`, `repair_feasibility` of an alns method; `a2_programmer._strategy`): `alns.A2_CONTRACT`
 follows the strategy rules after the solver contract. Its points: (A) an internal search state with fast incremental
@@ -344,6 +345,8 @@ gaps A2 repairs like the others while `[budget] repairs` allows (`a2_programmer.
 | outside blocks | `_START`, input parsing, construction, incremental checks, complete validator, objective recomputation, the main loop with the three states and the saved answer, the drift check, output |
 | `solve` | `solve(instance, time_limit_s, seed=0)` (the existing seed convention) |
 | never | `print` anywhere; the marker `FORA_ALNS_STATS` |
+| `ALNS_CONFIG["pricing"]` | plan task 13, optional in an alns body (validated when present), required and enabled in a hybrid that integrates prices (`layout(code, priced=True)`, `gaps(code, priced=True)`): `enabled` (bool), `priced` (operator names of `weights`, never all of them), `share` (the priced operators' largest joint selection probability, in (0, 1)), `refresh` ({`every`: moves >= 1, `min_left`: share of the search window in [0, 1)}); `alns.unpriced(code)` is the override that switches it off |
+| `ALNS_STATS["pricing"]` | plan task 13: `enabled`, `priced`, `refreshes`, `skipped` (for lack of time), `failures`, `fallback`, `seconds`, `contested`; `alns.parse_pricing`, and `summarize` reports `pricing`: refreshes, skips, failures, fallbacks and the priced operators' moves apart from the unpriced ones |
 
 **A3** (`a3.build_job` with an alns selection): `alns.A3_EVOLUTION` in EVERY level (what to evolve: operator choice,
 weights, neighbourhood size, acceptance, update interval, restart policy; the reward rules: feasibility progress per
@@ -473,6 +476,43 @@ reference arc-pricing solver: price loop, pool, capacity restoration by pool pat
 restricted master; only validated answers kept). `tests/relaxation_compare.py` runs it and, given `--existing`, another
 solver's bytes (read-only) under `fora.engine.evaluate` on the fixture and, with `--public`, a problem's public instances,
 writing only `<out>/comparison.json`.
+
+## Hybrid: price-guided ALNS (implementation plan task 13; `fora/hybrid.py`, `fora/ablation.py`, `[strategy] hybrid`)
+
+Combine methods only after testing each one. A hybrid solver is an ALNS solver (the contract and layout above) into
+which A2 integrates the prices of an APPROVED A4 decomposition proposal (the version variant R integrates: C4-reviewed,
+every unproved claim removed; the prices are guidance only). The framework still writes no solver code: `fora.hybrid`
+holds prompt contracts, the layout check is `alns.layout(code, priced=True)`, and the rest is job configuration and
+evaluation. The **hybrid variant** is a method whose plan selects `hybrid` while `[strategy] hybrid` (which needs alns
+and relaxation) is on. With `hybrid` off nothing below happens.
+
+| Who | What |
+|---|---|
+| A2 build (`a2_programmer._strategy`) | `alns.A2_CONTRACT`, then `hybrid.A2_BUILD`: the method is built as the UNPRICED ALNS first, the independently tested search the hybrid falls back to; no price is invented before A4's proposal is approved; the ALNS layout gaps apply (pricing optional) |
+| A3 (`a3.build_job`) | a hybrid search follows the ALNS contract (`alns.applies`: reward rules, diagnostics, layout rejection); a parent that carries a pricing section also gets `hybrid.A3_PRICING` in every level (the priced operators, `share` and `refresh` evolve; the section, the unpriced operators and the fallback stay), and the evaluator rejects a child that drops the section (`alns.rejected`) |
+| A4 (`a4.decomposition_applicable`, `a4.DECOMPOSITION_VARIANTS`) | a hybrid selection opens the same decomposition path as `decomposition` (proposal, tiny-case checks, C4, removal of unproved claims); the proposal prompt ends with `hybrid.A4_NOTE` |
+| A2 combine (`a2.integrate_hybrid`, role `a2:hybrid`, charged to A2; `a2_prompts.hybrid_messages`) | the tested unpriced ALNS body plus the approved proposal under `relaxation.A2_RULES`, `hybrid.INTEGRATION` and the ALNS contract (`hybrid.TASK`): the prices identify contested resources (priced coupling constraints weighted by use); priced removal operators free the decisions contributing most to them, the existing repairs rebuild the neighbourhood and the complete validator and the recomputed ORIGINAL objective decide what is kept; priced and unpriced operators are mixed (the priced ones take at most `share` < 1 of the choice); prices are refreshed every `refresh.every` moves only with `refresh.min_left` of the search window and twice the last pricing pass left; a pricing failure (exception, non-finite value) switches pricing off and the unpriced search continues with the saved answer. The priced layout is part of the contract (`alns.gaps(priced=True)`, repaired like other gaps). Candidate: origin `A2+A4`, parent = the ALNS body, `metrics["decomposition"]` exactly as R's (so C3's binding to the proposal, `decomposition_blockers` and `paired.decomposition_reasons` apply unchanged), `metrics["hybrid"]` (`hybrid.record`: ALNS body, proposal digest and version, pricing section, the unpriced override), `metrics["strategy"]` variant `hybrid` |
+| A5 C3 (`a5.review_candidate`) | a candidate with `metrics["hybrid"]` also gets `hybrid.c3_section` (`C3_CHECK`: mixing and the cap, refresh only with time left, fallback with the saved answer kept, no price as a hard constraint or in a kept answer's objective, full validation) beside the decomposition's C3 section |
+| diagnostics | the hybrid's `ALNS_STATS["pricing"]` travels in the development tail; `alns.collect`/`summarize`/`artifact`/`development_row` report the priced operators' use apart |
+
+**Five-variant ablation** (`fora.ablation`): `five_variants(parent, alns_body=, relaxation=, hybrid=)` -> (variants,
+{name: why missing}) and `five(variants, cases, *, slug, python, checker, direction, seeds=(), retries=1, workers=1,
+keep=None, margin=0.0, missing=None, evaluate=engine.evaluate)`. Variants: `parent` (unchanged), `fixed` (the tested
+unpriced ALNS body, `{"adaptive": False}` and pricing off), `alns` (the same, adaptive), `relaxation` (R), `hybrid` (HR);
+without a separate ALNS body the hybrid's own body with pricing off stands in (labelled `from`). `development_only`
+refuses validation, adversarial-validation and sealed stress cases and any case of a scored A5 suite (`suite_id`).
+Result: `compare()`'s (rows, summary with the objective `distribution` per case, wall time, first feasible time,
+feasibility rate, memory, output size, operator use with `pricing`; paired against the parent with `worst_case`) plus
+`contributions` (`QUESTIONS`: `moves` fixed vs parent, `adaptation` alns vs fixed, `pricing` relaxation vs parent,
+`combination` hybrid vs the stronger of alns and relaxation; each with its own matched pairs and a `verdict`: helps,
+hurts, no measurable difference, unmeasured, unavailable), `gaps` (to an independently proven optimum where a case has
+one; to a solver-reported bound only for a variant flagged `bound_verified`, i.e. proved claims, else "guidance only"),
+`unavailable`, `questions`. `digest(result)` and `frozen(result, nominee, file=, time=)` freeze a line's ablation and its
+nominee before independent validation.
+
+**Test assets**: `tests/fixtures/hybrid/umcf_hybrid.py` (a hand-written price-guided ALNS on `toyumcf`: valid priced
+layout, safe, safe boundaries, standard library only), `umcf_greedy.py` (the parent's construction), and
+`instances/contested_instance.json` (two contested arcs; enumerated optimum 45, greedy 94); `tests/test_hybrid.py`.
 
 ## Feasibility failures and repair (improvements 6 and 14)
 
