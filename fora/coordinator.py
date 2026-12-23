@@ -283,6 +283,23 @@ class PoolLedger:
         return self.out
 
     @staticmethod
+    def add(ledger: dict, item: dict, *, of: str | None = None) -> None:
+        """A solver that joined the pool later (a rescue construction): an alias of `of` (or of an included hash
+        with the same SHA-256), else included; an earlier exclusion of the same hash becomes an alias of it."""
+        sha = item["sha256"]
+        row = {"name": item.get("name"), "sha256": sha, "source": item.get("source")}
+        included = {i["sha256"]: i["name"] for i in ledger.setdefault("included", [])}
+        if of is not None or sha in included:
+            ledger.setdefault("aliases", []).append(row | {"of": of or included[sha]})
+            return
+        ledger["included"].append(row)
+        moved = [e for e in ledger.get("excluded") or [] if e.get("sha256") == sha]
+        if moved:
+            ledger["excluded"] = [e for e in ledger["excluded"] if e.get("sha256") != sha]
+            ledger.setdefault("aliases", []).extend({k: v for k, v in e.items() if k != "why"} | {"of": item.get("name")}
+                                                    for e in moved)
+
+    @staticmethod
     def of(pool: list[dict]) -> dict:
         """The ledger of a pool given without one: every member included, no limit recorded."""
         return {"limits": None, "included": [{"name": c["name"], "sha256": c["sha256"], "source": c.get("source")}
@@ -814,9 +831,21 @@ class _Run:
     def fallback_measure(self, evidence: dict, entries: list[dict]) -> list[dict]:
         """Measure more solvers on an open fallback ranking's OWN cases (the same public, regression and validation
         cases, limits and retries as every row already in it) and add their rows; a name already measured is not
-        measured again. A measurement still missing after the retries (under the same conditions, selection.measure)
+        measured again, and neither are bytes already measured under another name (one row per SHA-256: the name is
+        recorded in evidence "aliases" -> the measured name, so every observation of those bytes stays on one row and
+        a luckier rerun can never hide a failure measured on them). A measurement still missing after the retries (under the same conditions, selection.measure)
         stays on its row: "incomplete", "unknown", Q withheld (plan task 5). Returns the new rows."""
-        new = [e for e in entries if e["name"] not in evidence["texts"]]
+        by_sha = evidence.setdefault("by_sha", {})
+        aliases = evidence.setdefault("aliases", {})
+        new = []
+        for e in entries:
+            if e["name"] in evidence["texts"] or e["name"] in aliases:
+                continue
+            if e["sha256"] in by_sha:  # the same bytes under another name: an alias, never a second row
+                aliases[e["name"]] = by_sha[e["sha256"]]
+                continue
+            by_sha[e["sha256"]] = e["name"]
+            new.append(e)
         if not new:
             return []
         texts = evidence["texts"]
@@ -888,7 +917,8 @@ class _Run:
                              incumbent=None, cases=cases, extra={
                                  "ranking": [r["name"] for r in ranked], "signature": evidence.get("signature"),
                                  # plan task 5: what each solver could not be measured on, after the retries
-                                 "incomplete": {r["sha256"]: r["incomplete"] for r in ranked if r.get("incomplete")}})
+                                 "incomplete": {r["sha256"]: r["incomplete"] for r in ranked if r.get("incomplete")},
+                                 "aliases": dict(evidence.get("aliases") or {})})
         if evidence["sealed"]:
             comparison_reports = self.reports
             self.reports = {n: rep[0] for n, rep in runs.items()}
@@ -1030,13 +1060,16 @@ class _Run:
                 text = engine.compose(cand.solver, cand.strengthening)
                 entry = {"name": cand.id, "sha256": releases.sha256(text), "text": text, "candidate": cand.id,
                          "origin": cand.origin, "method": cand.method, "source": "construction", "_cand": cand}
-                ledger.setdefault("included", []).append({"name": cand.id, "sha256": entry["sha256"],
-                                                          "source": "construction"})
                 if evidence is None:  # nothing ranked before it: the constructions' own ranking (public, regression)
                     evidence = self.fallback_evidence([entry], scored=False)
                 else:  # the very cases every row ranked so far ran (the pool's validation suites included)
                     self.fallback_measure(evidence, [entry])
-                report = evidence["runs"][cand.id][0]  # A2 sees only its visible rows (construct: self.visible)
+                measured_as = (evidence.get("aliases") or {}).get(cand.id, cand.id)  # one row per SHA-256
+                PoolLedger.add(ledger, entry, of=None if measured_as == cand.id else measured_as)
+                if measured_as != cand.id:
+                    self.event("fallback", "construction repeats ranked bytes", why=f"{cand.id} is byte-identical to "
+                               f"{measured_as} ({entry['sha256'][:12]}): ranked once, as {measured_as}")
+                report = evidence["runs"][measured_as][0]  # A2 sees only its visible rows (construct: self.visible)
                 self.made.setdefault(cand.id, "construction")
                 self.learn(cand, report, stage="construction", label=f"construction-{attempts}")
                 self.ctx.save(f"solutions/{cand.id}/construction-{attempts}.json", report.to_dict())
