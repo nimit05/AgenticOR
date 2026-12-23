@@ -329,8 +329,12 @@ def boundaries(code: str) -> dict:
     starts = [n.lineno for n in tree.body]
 
     def holder(line: int):
-        """The top-level statement an INDENTED marker line belongs to (the last one starting before it: a marker after
-        a function's last statement is still in its body); None for a marker at column 0 (between statements)."""
+        """The top-level statement a marker line belongs to: the one whose lines contain it, else for an INDENTED
+        marker the last one starting before it (a marker after a function's last statement is still in its body);
+        None for a marker at column 0 between statements."""
+        within = next((n for n in tree.body if n.lineno <= line <= (n.end_lineno or n.lineno)), None)
+        if within is not None:
+            return within
         text = lines[line - 1] if 0 < line <= len(lines) else ""
         if not text[:1].isspace():
             return None
@@ -375,31 +379,34 @@ def boundaries(code: str) -> dict:
 # ----------------------------------------------------------------------------------------------- selection
 
 
-def select(parent, formulations, source, *, why_none: str = "") -> dict:
+def select(parent, formulations, source, *, why_none: str = "", labels=None) -> dict:
     """What a search from `parent` follows (enabled runs only). The plan of the parent's method in the first of
     `formulations` that has one (the line's formulation first, then the track's reviewed one), else the PRIMARY plan
     (the best-ranked method with a plan) of the first formulation that has any: a compatible pinned parent whose own
     formulation predates plans gets the track's plan. The variant is the plan's selected family, or CONTROL (no plan, a
     family disabled in this run, or a parent without safe edit boundaries; `why` says which). Record fields: version,
-    variant, selected, plan, plan_sha256, method, source, requirements (id -> text), parent, boundaries, why."""
+    variant, selected, plan, plan_sha256, method, source, requirements (id -> text), parent, boundaries, why. `labels`:
+    a name per formulation for "source" (e.g. the line's own, the track's reviewed one)."""
     values = settings(source) if not (isinstance(source, dict) and set(DEFAULTS) <= set(source)) else source
     record = {"version": PLAN_VERSION, "variant": CONTROL, "selected": None, "plan": {}, "plan_sha256": None,
               "method": getattr(parent, "method", None), "source": None, "requirements": {},
               "parent": getattr(parent, "id", None), "boundaries": boundaries(getattr(parent, "solver", "") or ""),
               "why": ""}
     found = None
-    usable = [f for f in formulations or [] if f is not None]
-    for f in usable:
+    names = list(labels or [])
+    usable = [(f, f" ({names[k]})" if k < len(names) and names[k] else "")
+              for k, f in enumerate(formulations or []) if f is not None]
+    for f, label in usable:
         plan = plan_for(f, record["method"])
         if plan:
-            found = (plan, f, f"the plan of method {record['method']!r} in formulation v{f.version}")
+            found = (plan, f, f"the plan of method {record['method']!r} in formulation v{f.version}{label}")
             break
     if found is None:
-        for f in usable:
+        for f, label in usable:
             m = primary(f)
             if m is not None:
                 found = (dict(m.strategy), f, f"the primary plan (method {m.name!r}, rank {m.rank}) of formulation "
-                                              f"v{f.version}: the parent's method {record['method']!r} has none")
+                                              f"v{f.version}{label}: the parent's method {record['method']!r} has none")
                 break
     if found is None:
         record["why"] = why_none or "no strategy plan for this parent (a formulation without plans): the control search"

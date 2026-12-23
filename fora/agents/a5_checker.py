@@ -39,6 +39,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from fora import coverage, engine, feasibility, instances, llm, safety
+from fora import strategy as strategies
 from fora.problem import instance_stats
 from fora.types import (ADV_VALIDATION, CHECKER_ERROR, CRASH, HOLD, INFEASIBLE, INVALID_JSON, MEMORY, NO_OUTPUT, OK,
                         PASS, PUBLIC, REGRESSION, REVISE, STRESS, TIMEOUT, TINY, TOO_LARGE, TRAIN, VALIDATION, BudgetExceeded,
@@ -2029,6 +2030,11 @@ def review_formulation(problem: Problem, kit: Kit, formulation: Formulation, ctx
     issues, extra = _formulation_issues(problem, formulation)
     note = ("Requirements not referenced in the constraints, variables or objective: " + ", ".join(extra["untagged_requirements"])
             if extra["untagged_requirements"] else "")
+    plans = strategies.plans_section(formulation) if strategies.enabled(ctx.settings) else ""  # plan task 10
+    if plans:
+        note = (note + "\n\n" if note else "") + plans
+        extra = extra | {"strategy": {m.name: strategies.plan_digest(m.strategy) for m in formulation.methods
+                                      if strategies.valid(m.strategy)}}
     context = _context(problem, kit, formulation=formulation, extra=note)
     critique, unavailable = _critique_or_none(ctx, "C0", context, issues, owners=(author, "A5"), required=(author,),
                                               task=TASKS["C0"].format(author=author))
@@ -2058,6 +2064,9 @@ def _run_review(problem: Problem, kit: Kit, formulation: Formulation | None, can
     extra = _raw_decisions(rows, issues)
     if minimized:
         extra += "\n\n# Minimization of the first failing example\n" + json.dumps(minimized, default=str)[:3000]
+    plan = _strategy_section(ctx, candidate, formulation)  # plan task 10 ("" with every [strategy] switch off)
+    if plan:
+        extra = (extra + "\n\n" if extra else "") + plan
     show_verifier = any(i.kind == "dispute" or (i.kind == "defect" and not i.locked) for i in issues)
     context = _scrub(_context(problem, kit, formulation=formulation, candidate=candidate, rows=rows, extra=extra,
                               verifier=show_verifier), aliases)
@@ -2080,6 +2089,14 @@ def _run_review(problem: Problem, kit: Kit, formulation: Formulation | None, can
                    unavailable=unavailable, required=required, evidence=evidence, aliases=aliases, untested=untested,
                    private={"rows": rows, "issues": [_brief(i) | {"case": i.case} for i in issues]},
                    reproduction=reproduction)
+
+
+def _strategy_section(ctx: Context, candidate: Candidate, formulation: Formulation | None) -> str:
+    """Plan task 10: the strategy plan the candidate follows (its search's record, else its method's plan), for C1-C4;
+    "" when [strategy] is off or it follows none."""
+    if not strategies.enabled(ctx.settings):
+        return ""
+    return strategies.a5_section(candidate, formulation)
 
 
 def review_first_run(problem: Problem, kit: Kit, formulation: Formulation, candidate: Candidate,
@@ -2163,6 +2180,9 @@ def review_candidate(problem: Problem, kit: Kit, incumbent: Candidate, candidate
              + "\n\n# Solver diff (incumbent -> candidate)\n```diff\n" + _clip(diff, 30_000) + "\n```")
     if incumbent.strengthening != candidate.strengthening and candidate.strengthening:
         extra += "\n\nThe candidate adds or changes the strengthening module shown with the candidate."
+    plan = _strategy_section(ctx, candidate, formulation)  # plan task 10 ("" with every [strategy] switch off)
+    if plan:
+        extra += "\n\n" + plan
     context = _scrub(_context(problem, kit, formulation=formulation, candidate=candidate, rows=rows, extra=extra), aliases)
     scrubbed = [replace(i, finding=replace(i.finding, observation=_scrub(i.finding.observation, aliases))) for i in issues]
     critique, unavailable = _critique_or_none(ctx, checkpoint, context, scrubbed,

@@ -246,17 +246,21 @@ def _constraint_ids(formulation: Formulation) -> str:
 
 
 def _context(problem: Problem, formulation: Formulation, method: Method, stats: list[str],
-             literature: str = "", gate=(), history: str = "") -> list[str]:
+             literature: str = "", gate=(), history: str = "", strategy=()) -> list[str]:
     """The shared prompt context. `history`: the failure history section (fora.lessons.section; reviewer item P1-c),
     placed last so that it sits right before the current solver and the task: what earlier attempts (other methods,
-    fresh builds, earlier runs) tried and how they failed."""
+    fresh builds, earlier runs) tried and how they failed. `strategy` (plan task 10; fora.strategy.a2_section, only
+    when [strategy] is on and the method has a plan): (the plan section, placed after the method; the strategy's
+    rules, placed after the contract). Empty: the control's context, unchanged."""
+    plan, rules = tuple(strategy) if strategy else ("", "")
     return [_spec(problem, stats), gate_text(gate), "## Reviewed formulation\n" + formulation.text(),
-            method_text(method), literature_text(literature), contract(method), _checker(problem), history]
+            method_text(method), plan, literature_text(literature), contract(method) + ("\n\n" + rules if rules else ""),
+            _checker(problem), history]
 
 
 def build_messages(problem: Problem, formulation: Formulation, method: Method, stats: list[str],
-                   literature: str = "", gate=(), history: str = "") -> list[dict]:
-    parts = _context(problem, formulation, method, stats, literature, gate, history)
+                   literature: str = "", gate=(), history: str = "", strategy=()) -> list[dict]:
+    parts = _context(problem, formulation, method, stats, literature, gate, history, strategy)
     parts.append("## Task\nImplement the method above as a complete solver that follows the contract. Feasibility "
                  f"first (point 4a): the first phase must reach a solution that satisfies {_constraint_ids(formulation)} "
                  "on every instance that has one, optional constraint families included, with a repair or "
@@ -328,8 +332,8 @@ def report_text(report: Report | None, findings=None) -> str:
 
 def repair_messages(problem: Problem, formulation: Formulation, method: Method, candidate: Candidate,
                     review: Review, report: Report | None, stats: list[str], literature: str = "",
-                    gate=(), history: str = "") -> list[dict]:
-    parts = _context(problem, formulation, method, stats, literature, gate, history)
+                    gate=(), history: str = "", strategy=()) -> list[dict]:
+    parts = _context(problem, formulation, method, stats, literature, gate, history, strategy)
     parts.append("## Current solver (candidate " + candidate.id + ")\n```python\n" + candidate.solver.rstrip()
                  + "\n```\nIts requirement mapping: " + (str(candidate.mapping) if candidate.mapping else "(none)"))
     lines = []
@@ -390,14 +394,14 @@ def attempts_text(attempts: list[dict]) -> str:
 
 def feasibility_messages(problem: Problem, formulation: Formulation, method: Method, candidate: Candidate,
                          report: Report | None, failing: list[Case], stats: list[str], literature: str = "",
-                         gate=(), history: str = "", seed: str = "", attempts=(), attribution: dict | None = None
-                         ) -> list[dict]:
+                         gate=(), history: str = "", seed: str = "", attempts=(), attribution: dict | None = None,
+                         strategy=()) -> list[dict]:
     """The feasibility-repair line (reviewer item P1-a): the strongest available solver (`seed` says where it came
     from) and the known-feasible cases it fails (blocking regression cases first, then any public, tiny or gate case it
     fails), each with its size and structure, the run's outcome and the published checker's message; the visible test
     results with log tails; the failure history of earlier attempts. The ONLY goal: a feasible answer on those cases in
     time, without breaking what passes."""
-    parts = _context(problem, formulation, method, stats, literature, gate, history)
+    parts = _context(problem, formulation, method, stats, literature, gate, history, strategy)
     parts.append(f"## Current solver (candidate {candidate.id}{'; ' + seed if seed else ''})\n```python\n"
                  + candidate.solver.rstrip() + "\n```\nIts requirement mapping: "
                  + (str(candidate.mapping) if candidate.mapping else "(none)"))

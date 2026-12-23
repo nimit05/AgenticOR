@@ -251,6 +251,8 @@ def resolved_protocol(settings, problem, *, code: dict | None = None) -> dict:
     the code revision (fora.config.code_revision)."""
     from dataclasses import asdict
 
+    from fora import strategy  # plan task 10: the [strategy] entry below
+
     key = registry.key_of(problem, settings)
     policy = selection.Policy.from_settings(settings)
     data = settings.data or {}
@@ -281,6 +283,8 @@ def resolved_protocol(settings, problem, *, code: dict | None = None) -> dict:
         "problem": {"slug": problem.slug, "specification": key["spec"], "checker": key["checker"],
                     "environment": key["env"], "key_id": registry.key_id(key)},
         "code": dict(code) if code is not None else config.code_revision(),
+        # plan task 10: [strategy] settings, budgets, template digests, seed schedule and disabled-mode behaviour
+        "strategy": strategy.protocol_entry(settings),
     }
 
 

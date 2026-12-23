@@ -9,13 +9,19 @@ import subprocess
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from unittest import mock
 
-from fora import llm, strategy
+from fora import config, coordinator, engine, llm, paired, safety, selection, strategy
 from fora.agents import a1_formulation as a1
 from fora.agents import a1_prompts
-from fora.types import REVISE, Finding, Formulation, Review
-from tests.support import ROOT, Script, as_json, make_ctx, toy_problem
-from tests.test_a1a2_samples import FORMULATION, formulation_json
+from fora.agents import a2_programmer as a2
+from fora.agents import a2_prompts
+from fora.agents import a3_evolution as a3
+from fora.agents import a4_research as a4
+from fora.agents import a5_checker as a5
+from fora.types import OK, PASS, REVISE, TRAIN, Candidate, Case, Finding, Formulation, Kit, Report, Review, RunResult
+from tests.support import ROOT, Script, algo_python, as_json, make_ctx, toy_problem
+from tests.test_a1a2_samples import FORMULATION, GREEDY, MIP_SOLVER, a2_reply, formulation_json
 
 ON = {"strategy": {"plan": True}}
 ALNS = {"strategy": {"plan": True, "alns": True}}
@@ -192,6 +198,17 @@ class FormulationRoundTripTest(unittest.TestCase):
             a1.parse_formulation(broken, version=3, previous=v2, strategy=strategy.settings(ALNS["strategy"]))
         self.assertIn("no longer fits", str(caught.exception))
 
+    def test_a_legacy_formulation_revised_with_plans_on_gains_a_plan(self):
+        old = Formulation.from_dict(a1.parse_formulation(formulation_json(), version=1).to_dict())
+        reply = with_plans(**{"greedy-ratio": plan_json()}) | {
+            "responses": [{"finding": "F1", "action": "changed", "detail": "added the plan"}]}
+        fake = Script({"a1": [as_json(reply)]})
+        ctx = make_ctx(fake, overrides=ON)
+        review = Review("C0", REVISE, "formulation v1", findings=[Finding(observation="no plan", owner="A1")])
+        v2 = a1.revise(toy_problem(), old, review, ctx)
+        self.assertEqual(v2.methods[0].strategy["selected"], "local-search")
+        self.assertNotIn('"strategy"', fake.requests[0][1][-1]["content"].split("## Independent review")[0])
+
     def test_the_control_prompt_is_unchanged(self):
         """Every [strategy] switch off: the formulate prompt is the one formulation_messages builds without the new
         arguments (byte for byte), and a volunteered plan is ignored."""
@@ -206,6 +223,487 @@ class FormulationRoundTripTest(unittest.TestCase):
         self.assertNotIn("STRATEGY", fake.requests[0][1][-1]["content"])
         self.assertTrue(all(not m.strategy for m in f.methods))
         self.assertNotIn("strategy", json.dumps(json.loads((ctx.run_dir / "a1" / "formulation-v1.json").read_text())))
+
+
+RELAX = {"strategy": {"relaxation": True}}
+SAFE = ("import time\n_START = time.monotonic()\n# EVOLVE-BLOCK-START\nK = 1\n# EVOLVE-BLOCK-END\n\n\n"
+        "def solve(instance, time_limit_s):\n    return {'objective_value': 0.0 * K * _START, 'chosen': []}\n")
+
+
+def planned(greedy: str = "local-search", mip: str | None = None, overrides=ALL) -> Formulation:
+    """The toy formulation with a plan on greedy-ratio (rank 1) and optionally on mip-cuts."""
+    plans = {"greedy-ratio": plan_json(greedy)} | ({"mip-cuts": plan_json(mip)} if mip else {})
+    return a1.parse_formulation(with_plans(**plans), version=1, strategy=strategy.settings(overrides["strategy"]))
+
+
+def legacy() -> Formulation:
+    return a1.parse_formulation(formulation_json(), version=1)
+
+
+def parent(code: str = GREEDY, method: str = "greedy-ratio", **kw) -> Candidate:
+    return Candidate(solver=code, origin="A2", method=method, formulation_version=1, **kw)
+
+
+def mip_parent() -> Candidate:
+    return parent(MIP_SOLVER, "mip-cuts", uses_mip=True, exports_model=True)
+
+
+def harness_plan(selected: str = "alns") -> dict:
+    """A plan for tests.test_coord_flow.formulation(), whose only requirement is R1 (constraint)."""
+    return strategy.parse_plan(plan_json(selected, requirements=["R1"]), method="m1", requirements={"R1": "constraint"},
+                               allowed_families=strategy.FAMILIES)
+
+
+class BoundariesTest(unittest.TestCase):
+    def test_safe_and_unsafe_parents(self):
+        self.assertTrue(strategy.boundaries(GREEDY)["safe"])  # a top-level block (non-MIP parent)
+        self.assertTrue(strategy.boundaries(MIP_SOLVER)["safe"])  # a parameter block inside solve (exported MIP)
+        cases = {
+            "no EVOLVE-BLOCK": GREEDY.replace("# EVOLVE-BLOCK-START\n", "").replace("# EVOLVE-BLOCK-END\n", ""),
+            "start clock": GREEDY.replace("_START = time.monotonic()", "_START = 0.0"),
+            "solve() (input parsing": GREEDY.replace("def solve(", "# EVOLVE-BLOCK-START\ndef solve(") + "# EVOLVE-BLOCK-END\n",
+            "returns inside": MIP_SOLVER.replace('    return {"objective_value"', '    # EVOLVE-BLOCK-START\n    return {"objective_value"')
+            + "    # EVOLVE-BLOCK-END\n",
+            "`_validate`": GREEDY.replace("# EVOLVE-BLOCK-END", "def _validate(s):\n    return True\n# EVOLVE-BLOCK-END"),
+            "crosses": GREEDY.replace("    return sorted(", "# EVOLVE-BLOCK-END\n    return sorted(", 1)
+            .replace("# EVOLVE-BLOCK-END\n\n\ndef solve", "\n\n\ndef solve"),
+            "does not parse": "def solve(:\n",
+        }
+        for fragment, code in cases.items():
+            with self.subTest(fragment):
+                found = strategy.boundaries(code)
+                self.assertFalse(found["safe"])
+                self.assertTrue(any(fragment in p for p in found["problems"]), found)
+
+
+class SelectionTest(unittest.TestCase):
+    def test_method_primary_control_and_disabled_family(self):
+        f, values = planned("alns", "exact"), strategy.settings(ALL["strategy"])
+        sel = strategy.select(parent(), [f], values)
+        self.assertEqual((sel["variant"], sel["method"]), ("alns", "greedy-ratio"))
+        self.assertIn("method 'greedy-ratio'", sel["source"])
+        self.assertEqual(sel["plan_sha256"], strategy.plan_digest(f.methods[0].strategy))
+        self.assertEqual(sel["requirements"]["R1"], "[constraint] " + FORMULATION["requirements"][0]["text"])
+        mip = strategy.select(mip_parent(), [f], values)  # an exported MIP parent gets its own method's plan
+        self.assertEqual(mip["variant"], "exact")
+        # a compatible pinned parent whose own (legacy) formulation has no plan: the track's primary plan
+        pinned = strategy.select(parent(method="incumbent (migrated)"), [legacy(), f], values)
+        self.assertEqual(pinned["variant"], "alns")
+        self.assertIn("primary plan", pinned["source"])
+        none = strategy.select(parent(), [legacy()], values)
+        self.assertEqual((none["variant"], none["plan"]), (strategy.CONTROL, {}))
+        unsafe = strategy.select(parent(GREEDY.replace("_START = time.monotonic()", "_START = 0.0")), [f], values)
+        self.assertEqual(unsafe["variant"], strategy.CONTROL)
+        self.assertIn("separately reviewed child", unsafe["why"])
+        off = strategy.select(parent(), [f], strategy.settings(ON["strategy"]))  # alns disabled in this run
+        self.assertEqual(off["variant"], strategy.CONTROL)
+        self.assertIn("disables", off["why"])
+
+
+class A2PlanTest(unittest.TestCase):
+    def tearDown(self):
+        llm.set_responder(None)
+
+    def build(self, overrides, f):
+        fake = Script({"a2": [a2_reply(GREEDY)]})
+        ctx = make_ctx(fake, overrides=overrides)
+        cand = a2.build(toy_problem(), f, f.methods[0], ctx)
+        return fake.requests[0][1], cand, ctx
+
+    def test_builds_and_repairs_get_the_plan_and_candidates_record_it(self):
+        f = planned("alns")
+        messages, cand, ctx = self.build(ALL, f)
+        prompt = messages[-1]["content"]
+        self.assertIn("## Strategy plan for this method (A1; selected strategy: alns", prompt)
+        self.assertIn("never import fora", prompt)
+        self.assertLess(prompt.index("## Strategy plan for this method"), prompt.index("SOLVER CONTRACT"))
+        self.assertLess(prompt.index("SOLVER CONTRACT"), prompt.index("Rules for this strategy"))
+        record = cand.metrics["strategy"]
+        self.assertEqual((record["variant"], record["method"]), ("alns", "greedy-ratio"))
+        self.assertEqual(record["plan_sha256"], strategy.plan_digest(f.methods[0].strategy))
+        saved = json.loads((ctx.run_dir / "a2" / f"candidate-{cand.id}.json").read_text())
+        self.assertEqual(saved["metrics"]["strategy"]["variant"], "alns")
+        fake = Script({"a2": [a2_reply(GREEDY.replace("max(it[\"weight\"], 1)", "max(it[\"weight\"], 2)"))]})
+        llm.set_responder(fake)
+        review = Review("C1", REVISE, cand.id, findings=[Finding(observation="slow", owner="A2")], feedback={"A2": "x"})
+        repaired = a2.repair(toy_problem(), f, cand, review, ctx)
+        self.assertIn("## Strategy plan for this method", fake.requests[0][1][-1]["content"])
+        self.assertEqual(repaired.metrics["strategy"]["variant"], "alns")
+
+    def test_the_control_prompt_ignores_a_plan(self):
+        f = planned("local-search")
+        with_plan, cand, _ = self.build({}, f)
+        without, _, _ = self.build({}, legacy())
+        self.assertEqual(with_plan, without)
+        self.assertNotIn("strategy", cand.metrics)
+
+
+class A3JobTest(unittest.TestCase):
+    def setUp(self):
+        self.problem = toy_problem()
+        self.cases = [Case(c.name, c.path, 2, kind=TRAIN) for c in self.problem.public]
+        self.ctx = make_ctx(overrides=ALL)
+
+    def job(self, f, base, sel, **kw):
+        return a3.build_job(self.problem, base, f, self.cases, {}, self.ctx, out_dir=self.ctx.run_dir / "evo",
+                            iterations=4, top=2, max_calls=4, strategy=sel, **kw)
+
+    def test_two_plans_distinguished_only_by_strategy_reach_different_jobs(self):
+        base = parent()
+        f1, f2 = planned("local-search"), planned("alns")
+        self.assertEqual(f1.text(), f2.text())  # the formulation section cannot tell them apart
+        s1, s2 = (strategy.select(base, [f], self.ctx.settings) for f in (f1, f2))
+        j1, j2 = self.job(f1, base, s1), self.job(f2, base, s2)
+        self.assertEqual({k for k in j1 if j1[k] != j2[k]}, {"phases", "strategy"})
+        self.assertEqual((j1["strategy"]["variant"], j2["strategy"]["variant"]), ("local-search", "alns"))
+        self.assertNotEqual(j1["strategy"]["configuration"]["plan_sha256"], j2["strategy"]["configuration"]["plan_sha256"])
+        systems = {p["name"]: p["system"] for p in j2["phases"]}
+        self.assertNotIn("# Strategy plan", systems["parameters"])
+        for level in ("components", "strategy"):
+            self.assertIn("# Strategy plan (A1's selected strategy for this parent, in full", systems[level])
+            self.assertIn("Variant alns", systems[level])
+        self.assertEqual(j2["strategy"]["configuration"]["phases"], ["components", "strategy"])
+        self.assertEqual((j2["strategy"]["parent"], j2["strategy"]["seed"]), (base.id, j2["seed"]))
+        # a restart from an evolved child records the actual parent and seed
+        child = Candidate(solver=GREEDY.replace("max(it[\"weight\"], 1)", "max(it[\"weight\"], 3)"), origin="A3",
+                          method=base.method, parent=base.id)
+        again = self.job(f2, child, s2, seed_offset=1, start_level="components")
+        self.assertEqual((again["strategy"]["parent"], again["strategy"]["line_parent"]), (child.id, base.id))
+        self.assertEqual(again["strategy"]["seed"], again["seed"])
+        self.assertNotEqual(again["seed"], j2["seed"])
+
+    def test_evolved_candidates_record_variant_configuration_parent_and_seed(self):
+        base, f = parent(), planned("alns")
+        sel = strategy.select(base, [f], self.ctx.settings)
+        job = self.job(f, base, sel)
+        result = {"seed": {"metrics": {"combined_score": 1.0}}, "status": "done", "programs": [
+            {"code": GREEDY.replace("max(it[\"weight\"], 1)", "max(it[\"weight\"], 4)"), "digest": "d1",
+             "metrics": {"combined_score": 1.3}, "phase": "components"}]}
+        picked = a3.select(result, base, 3, strategy=a3.strategy_record(job, sel))
+        record = picked[0].metrics["strategy"]
+        self.assertEqual(picked[0].method, base.method)  # inherited method name ...
+        self.assertEqual((record["variant"], record["parent"], record["seed"], record["phase"]),
+                         ("alns", base.id, job["seed"], "components"))  # ... but the actual search is recorded
+        self.assertEqual(record["configuration"]["plan_sha256"], strategy.plan_digest(f.methods[0].strategy))
+        self.assertEqual(record["plan"], f.methods[0].strategy)
+        self.assertNotIn("strategy", a3.select(result, base, 3)[0].metrics)
+
+    def test_an_unsafe_parent_stays_a_control_and_the_control_job_is_unchanged(self):
+        f = planned("alns")
+        unsafe = parent(GREEDY.replace("_START = time.monotonic()", "_START = 0.0"))
+        sel = strategy.select(unsafe, [f], self.ctx.settings)
+        job = self.job(f, unsafe, sel)
+        self.assertEqual(job["strategy"]["variant"], strategy.CONTROL)
+        self.assertEqual(job["strategy"]["configuration"]["phases"], [])
+        self.assertFalse(any("# Strategy plan" in p["system"] for p in job["phases"]))
+        control = self.job(f, parent(), None)
+        self.assertEqual(control, self.job(legacy(), parent(), None))
+        self.assertNotIn("strategy", control)
+
+
+class A4PromptTest(unittest.TestCase):
+    def setUp(self):
+        self.problem = toy_problem()
+        self.f = planned("local-search", "decomposition")
+        self.sel = strategy.select(mip_parent(), [self.f], strategy.settings(ALL["strategy"]))
+
+    def test_an_exported_mip_parent_gets_coupling_and_recovery_as_guidance(self):
+        self.assertTrue(a4.applicable(mip_parent()))
+        self.assertEqual(self.sel["variant"], "decomposition")
+        section = strategy.a4_section(self.sel)
+        prompt = a4._seed_prompt(self.problem, self.f, mip_parent(), "", section)
+        self.assertIn("Coupling constraints: R1 [constraint]", prompt)
+        self.assertIn("guidance only", prompt)
+        seed = a4.Strengthening(code="", families=["cover"], arguments={"cover": "a valid argument"})
+        self.assertIn("Coupling constraints: R1", a4.research_system(self.problem, self.f, mip_parent(), seed, "", section))
+        self.assertEqual(a4._seed_prompt(self.problem, self.f, mip_parent(), "", strategy.a4_section(None)),
+                         a4._seed_prompt(self.problem, self.f, mip_parent(), ""))
+        ctx = make_ctx(overrides=ALL)
+        cases = [Case(c.name, c.path, 2, kind=TRAIN) for c in self.problem.public]
+        with mock.patch.object(a4, "seed_module", return_value=None) as seeded:
+            a4.research(self.problem, self.f, mip_parent(), cases, {}, {}, ctx, out_dir=ctx.run_dir / "r", iterations=2,
+                        strategy=self.sel)
+            self.assertIs(seeded.call_args.kwargs["strategy"], self.sel)
+            a4.research(self.problem, self.f, mip_parent(), cases, {}, {}, ctx, out_dir=ctx.run_dir / "r", iterations=2)
+            self.assertNotIn("strategy", seeded.call_args.kwargs)  # the control's call, unchanged
+            self.assertEqual(a4.research(self.problem, self.f, parent(), cases, {}, {}, ctx, out_dir=ctx.run_dir / "r",
+                                         iterations=2, strategy=self.sel), [])  # a non-MIP parent: A4 not applicable
+            self.assertEqual(seeded.call_count, 2)
+
+
+class A5ReviewTest(unittest.TestCase):
+    KIT = Kit(invariants=["I1: total weight within capacity"], verifier="", tiny=[], stress=[])
+
+    def context(self, overrides, review) -> str:
+        seen = []
+
+        def critique(ctx, checkpoint, context, issues, **kw):
+            seen.append(context)
+            return None, "no model in this test"
+
+        ctx = make_ctx(overrides=overrides)
+        with mock.patch.object(a5, "_critique_or_none", side_effect=critique):
+            review(ctx)
+        return seen[0]
+
+    def test_c0_sees_every_plan_and_c1_to_c4_the_candidate_plan(self):
+        problem, f = toy_problem(), planned("alns", "exact")
+        c0 = self.context(ALL, lambda ctx: a5.review_formulation(problem, self.KIT, f, ctx))
+        self.assertIn("# Strategy plans (A1; part of the formulation under review)", c0)
+        self.assertIn("## Method greedy-ratio (rank 1)", c0)
+        self.assertIn("## Method mip-cuts (rank 2)", c0)
+        cand = parent()
+        c2 = self.context(ALL, lambda ctx: a5.review_baseline(problem, self.KIT, f, cand, Report([]), ctx))
+        self.assertIn("# Strategy plan of the candidate (variant alns", c2)
+        # an A3 child of a pinned parent: its plan comes from its search record, although the formulation has none
+        sel = strategy.select(parent(method="old"), [legacy(), f], strategy.settings(ALL["strategy"]))
+        job = {"strategy": strategy.job_record(sel, seed=7, phases=["components"])}
+        child = Candidate(solver=GREEDY + "\n", origin="A3", method="old", parent=cand.id,
+                          metrics={"strategy": a3.strategy_record(job, sel)})
+        c3 = self.context(ALL, lambda ctx: a5.review_candidate(problem, self.KIT, cand, child, {}, ctx, checkpoint="C3",
+                                                              formulation=legacy()))
+        self.assertIn("# Strategy plan of the candidate (variant alns", c3)
+        self.assertIn("A violation is a defect of the code's author", c3)
+
+    def test_the_control_reviews_are_unchanged(self):
+        problem = toy_problem()
+        self.assertEqual(self.context({}, lambda ctx: a5.review_formulation(problem, self.KIT, planned(), ctx)),
+                         self.context({}, lambda ctx: a5.review_formulation(problem, self.KIT, legacy(), ctx)))
+        self.assertEqual(
+            self.context({}, lambda ctx: a5.review_baseline(problem, self.KIT, planned(), parent(), Report([]), ctx)),
+            self.context({}, lambda ctx: a5.review_baseline(problem, self.KIT, legacy(), parent(), Report([]), ctx)))
+
+
+class CoordinatorTest(unittest.TestCase):
+    """The standalone coordinator (tests.test_coord_flow.Harness) with safe solver bodies."""
+
+    def harness(self, overrides=None):
+        from tests import test_coord_flow as flow
+
+        body = mock.patch.object(flow, "BODY", SAFE)
+        body.start()
+        self.addCleanup(body.stop)
+        h = flow.Harness(self, overrides=overrides)
+        f = flow.formulation(1)
+        f.methods[0].strategy = harness_plan()
+        h.mock_formulate.side_effect = lambda problem, ctx: f
+        calls = []
+
+        def evolve(problem, baseline, formulation, train, refs, ctx, *, out_dir, iterations, top=3, **kw):
+            calls.append(kw)
+            return list(h.evolved)
+
+        h.mock_evolve.side_effect = evolve
+        return h, calls, f
+
+    def test_the_selected_plan_reaches_a3_and_survives_a_resume_with_other_settings(self):
+        h, calls, f = self.harness(ALL)
+        self.assertEqual(coordinator.baseline_phase(h.problem, h.ctx)["status"], "released")
+        saved = json.loads((h.ctx.run_dir / coordinator.FORMULATION).read_text())
+        self.assertEqual(saved["methods"][0]["strategy"], f.methods[0].strategy)  # resume reads it back
+        h.ctx.settings.extra["sections"]["strategy"] = {}  # every switch off for the next phase: the frozen ones win
+        coordinator.improve_phase(h.problem, h.ctx)
+        self.assertTrue(calls)
+        sel = calls[0]["strategy"]
+        self.assertEqual((sel["variant"], sel["plan_sha256"]), ("alns", strategy.plan_digest(f.methods[0].strategy)))
+        self.assertIn("method 'm1'", sel["source"])
+        state = coordinator.load_state(h.ctx.run_dir)
+        self.assertTrue(state["strategy"]["settings"]["alns"])
+        self.assertEqual(state["strategy"]["searches"][-1]["variant"], "alns")
+        self.assertTrue(any(e.get("stage") == "strategy" for e in state["history"]))
+        self.assertTrue(h.ctx.settings.extra["sections"]["strategy"]["alns"])
+
+
+class DisabledModeTest(unittest.TestCase):
+    """Every [strategy] switch off (the fora.toml default): no new argument, job field, record or protocol effect
+    anywhere, even with plans present in the formulation. A1, A2 and A5 prompts: FormulationRoundTripTest,
+    A2PlanTest and A5ReviewTest; A3/A4 jobs and prompts: A3JobTest and A4PromptTest."""
+
+    def test_the_coordinator_passes_no_strategy_and_records_none(self):
+        h, calls, _ = CoordinatorTest.harness(self)
+        coordinator.baseline_phase(h.problem, h.ctx)
+        coordinator.improve_phase(h.problem, h.ctx)
+        self.assertTrue(calls)
+        self.assertEqual(calls, [{}] * len(calls))  # a3.evolve is called exactly as before
+        state = coordinator.load_state(h.ctx.run_dir)
+        self.assertNotIn("strategy", state)
+        self.assertFalse(any(e.get("stage") == "strategy" for e in state["history"]))
+        self.assertFalse(strategy.enabled(h.ctx.settings))
+
+    def test_the_protocol_entry_says_disabled(self):
+        entry = strategy.protocol_entry(make_ctx().settings)
+        self.assertFalse(entry["enabled"])
+        self.assertEqual(entry["settings"], strategy.DEFAULTS)
+        self.assertEqual(entry["families"]["allowed"], list(strategy.CONTROL_FAMILIES))
+
+
+class ProtocolTest(unittest.TestCase):
+    def test_the_entry_is_a_plain_dict_of_settings_budgets_templates_seeds_and_disabled_mode(self):
+        entry = strategy.protocol_entry(make_ctx(overrides=ALL).settings)
+        self.assertEqual(json.loads(json.dumps(entry)), entry)
+        self.assertTrue(entry["enabled"])
+        self.assertEqual(entry["settings"], strategy.DEFAULTS | ALL["strategy"])
+        self.assertEqual(entry["families"]["allowed"], list(strategy.FAMILIES))
+        self.assertEqual(set(entry["templates"]), set(strategy.TEMPLATES) | {"families"})
+        self.assertTrue(all(len(v) == 64 for v in entry["templates"].values()))
+        self.assertEqual(entry["seeds"]["variant_seeds"], [1, 2, 3])
+        self.assertEqual((entry["budgets"]["new_roles"], entry["budgets"]["extra_calls"]), ([], 0))
+        self.assertIn("control", entry["disabled"])
+        broken = strategy.protocol_entry({"hybrid": True})  # recorded, never raised (the run start refuses it)
+        self.assertFalse(broken["enabled"])
+        self.assertIn("needs alns and relaxation", broken["invalid"])
+
+    def test_resolved_protocol_binds_the_entry(self):
+        problem = toy_problem()
+        off, on = make_ctx().settings, make_ctx(overrides=ALNS).settings
+        code = config.code_revision()
+        a, b = (paired.resolved_protocol(s, problem, code=code) for s in (off, on))
+        self.assertEqual(a["strategy"], strategy.protocol_entry(off))
+        self.assertEqual(b["strategy"], strategy.protocol_entry(on))
+        self.assertNotEqual(config.protocol_digest(a), config.protocol_digest(b))
+        paths = {d["path"] for d in config.protocol_differences(a, b)}
+        self.assertIn("strategy.settings.alns", paths)
+        self.assertTrue(all(p.startswith("strategy.") for p in paths), paths)
+
+    def test_a_strategy_edit_after_launch_holds_finalize_and_an_unchanged_one_does_not(self):
+        problem, launch = toy_problem(), make_ctx(overrides=ALNS).settings
+        saved = paired.resolved_protocol(launch, problem)
+        saved["digest"] = config.protocol_digest(saved)
+        _, same = paired.apply_protocol(saved, {"strategy": {"plan": True, "alns": True}}, problem, None)
+        self.assertFalse(same["held"], same)
+        _, edited = paired.apply_protocol(saved, {}, problem, None)  # every switch back off at finalize
+        self.assertTrue(edited["held"])
+        self.assertIn("strategy.settings.alns", {d["path"] for d in edited["unrestorable"]})
+
+
+class PairedStrategyTest(unittest.TestCase):
+    """A paired run (tests.test_paired.Paired) with [strategy] alns: both tracks, both starting points (the pinned
+    incumbent copy, whose own formulation predates plans, and the fresh build), every phase a new process."""
+
+    def test_both_lines_of_both_tracks_follow_the_plan_and_finalize_authenticates_it(self):
+        from tests import test_coord_flow as flow
+        from tests import test_paired as tp
+
+        body = mock.patch.object(tp, "BODY", SAFE)
+        body.start()
+        self.addCleanup(body.stop)
+        h = tp.Paired(self, sets=["strategy.alns=true"])
+        h.seed_incumbent("inc")
+        plan = harness_plan()
+        calls = []
+
+        def formulate(problem, ctx):
+            ctx.ask("a1", [{"role": "user", "content": "formulate"}])
+            f = flow.formulation(1)
+            f.methods[0].strategy = dict(plan)
+            return f
+
+        def evolve(problem, baseline, f, train, refs, ctx, *, out_dir, iterations, top=3, seed_offset=0,
+                   start_level=None, **kw):
+            calls.append((ctx.run_dir.name, Path(out_dir).name, kw.get("strategy")))
+            return h.evolve(problem, baseline, f, train, refs, ctx, out_dir=out_dir, iterations=iterations, top=top,
+                            seed_offset=seed_offset, start_level=start_level)
+
+        with mock.patch.object(a1, "formulate", side_effect=formulate), \
+                mock.patch.object(a3, "evolve", side_effect=evolve):
+            record = h.run()
+        protocol = json.loads((h.run_dir / "protocol.json").read_text())
+        self.assertEqual(protocol["strategy"], strategy.protocol_entry(h.base))
+        self.assertTrue(protocol["strategy"]["settings"]["alns"])
+        self.assertFalse(record["protocol"]["held"], record["protocol"])
+        lines = set()
+        for track in tp.NAMES:
+            state = h.state(track)
+            self.assertTrue(state["strategy"]["settings"]["alns"])
+            for row in state["strategy"]["searches"]:
+                lines.add((track, row["line"]))
+                self.assertEqual((row["variant"], row["plan_sha256"]), ("alns", strategy.plan_digest(plan)), row)
+                self.assertIn("method 'm1'", row["source"])
+                if row["line"] == "incumbent":  # the pinned copy's own formulation predates plans: the track's plan
+                    self.assertIn("the track's reviewed formulation", row["source"])
+            for tag, line in state["paired"]["lines"].items():
+                if line.get("strategy"):
+                    self.assertEqual(line["strategy"]["variant"], "alns")
+                    measured = [v for v in line.get("variants") or [] if not v.get("skipped") and v.get("candidate")]
+                    self.assertTrue(all("strategy" in v for v in measured), measured)
+        self.assertEqual(lines, {(t, line) for t in tp.NAMES for line in ("incumbent", "fresh")})
+        self.assertTrue(calls)
+        self.assertTrue(all(sel is not None and sel["variant"] == "alns" for _run, _out, sel in calls), calls)
+
+
+STRATEGY_SOLVER = '''import time
+_START = time.monotonic()
+
+import random
+
+
+# EVOLVE-BLOCK-START
+REMOVE = 2
+
+
+def _destroy(chosen, items, rng):
+    keep = list(chosen)
+    for _ in range(min(REMOVE, len(keep))):
+        keep.pop(rng.randrange(len(keep)))
+    return keep
+
+
+def _repair(keep, items, capacity, rng):
+    out, load = list(keep), sum(items[i]["weight"] for i in keep)
+    rest = [i for i in items if i not in set(keep)]
+    rng.shuffle(rest)
+    for i in rest:
+        if load + items[i]["weight"] <= capacity:
+            out.append(i)
+            load += items[i]["weight"]
+    return out
+# EVOLVE-BLOCK-END
+
+
+def _valid(chosen, items, capacity):
+    return len(set(chosen)) == len(chosen) and all(i in items for i in chosen) and \\
+        sum(items[i]["weight"] for i in chosen) <= capacity
+
+
+def _objective(chosen, items):
+    return sum(items[i]["value"] for i in chosen)
+
+
+def solve(instance, time_limit_s, seed=0):
+    deadline = _START + max(0.5 * time_limit_s, 0.9 * time_limit_s - 1.0)
+    items = {it["id"]: it for it in instance["items"]}
+    capacity = instance["capacity"]
+    rng = random.Random(seed)
+    best = ()
+    for step in range(200):
+        if time.monotonic() > deadline:
+            break
+        try:
+            trial = _repair(_destroy(best, items, rng), items, capacity, rng)
+        except Exception:
+            continue
+        if _valid(trial, items, capacity) and _objective(trial, items) > _objective(best, items):
+            best = tuple(trial)
+    return {"objective_value": _objective(best, items), "chosen": list(best)}
+'''
+
+
+class AlgorithmRuntimeTest(unittest.TestCase):
+    def test_a_strategy_solver_is_standalone_seeded_and_keeps_its_boundaries(self):
+        safety.check(STRATEGY_SOLVER)
+        self.assertTrue(strategy.boundaries(STRATEGY_SOLVER)["safe"])
+        self.assertTrue(selection.takes_seed(STRATEGY_SOLVER))  # the existing optional seed convention
+        for dependency in ("import fora.strategy\\n", "import alns\\n"):  # no runtime dependency on fora or a package
+            with self.assertRaises(safety.Unsafe):
+                safety.check(dependency + STRATEGY_SOLVER)
+        problem = toy_problem()
+        released, rerun = engine.compose(STRATEGY_SOLVER), engine.compose(STRATEGY_SOLVER, seed=5)
+        self.assertNotIn("seed=", released.split("def _fora_main")[1])
+        self.assertIn("seed=5)", rerun)
+        for source in (released, rerun):
+            report = engine.evaluate(source, list(problem.public), slug=problem.slug, python=algo_python(),
+                                     checker=problem.checker)
+            self.assertTrue(report.all_ok(), report.summary())
 
 
 class Python312Test(unittest.TestCase):

@@ -27,6 +27,7 @@ import json
 from pathlib import Path
 
 from fora import dossier, engine, feasibility, lessons, safety
+from fora import strategy as strategies
 from fora.agents import a2_prompts as prompts
 from fora.agents import a2_static as static
 from fora.agents.a1_text import code_block, json_block, public_stats
@@ -210,7 +211,7 @@ def _develop(problem: Problem, formulation: Formulation, method: Method, ctx: Co
                         "problem": (outcome.problem or "")[:400]})
         last = outcome.report or last
         if outcome.runnable and outcome.problem is None:
-            return _accept(outcome.candidate, history, ctx)
+            return _accept(outcome.candidate, history, ctx, method=method, formulation=formulation)
         if outcome.runnable and (fallback is None or outcome.rank <= fallback.rank):
             fallback = outcome
         ctx.log(f"A2 {role} attempt {attempt}: {status}")
@@ -225,15 +226,31 @@ def _develop(problem: Problem, formulation: Formulation, method: Method, ctx: Co
                 raise
             break
     if fallback is not None:
-        return _accept(fallback.candidate, history, ctx)
+        return _accept(fallback.candidate, history, ctx, method=method, formulation=formulation)
     first_line = (history[-1]["problem"] or "").splitlines()[0] if history else ""
     raise BuildFailed(f"A2: no runnable solver for method {method.name!r} after {len(history)} attempt(s); "
                       f"last: {first_line}", last)
 
 
-def _accept(candidate: Candidate, history: list[dict], ctx: Context) -> Candidate:
+def _strategy(ctx: Context, method: Method) -> tuple:
+    """Plan task 10: (plan section, rules) of `method`'s strategy plan for A2's prompt when [strategy] is on; () else
+    (the control's prompt, unchanged)."""
+    if not strategies.enabled(ctx.settings):
+        return ()
+    section = strategies.a2_section(method)
+    return section if section[0] else ()
+
+
+def _accept(candidate: Candidate, history: list[dict], ctx: Context, *, method: Method | None = None,
+            formulation: Formulation | None = None) -> Candidate:
     candidate.metrics["attempts"] = len(history)
     candidate.metrics["history"] = history
+    plan = getattr(method, "strategy", None)
+    if strategies.valid(plan) and strategies.enabled(ctx.settings):  # plan task 10: the plan it was built from
+        candidate.metrics["strategy"] = {
+            "variant": plan["selected"], "method": method.name, "plan_sha256": strategies.plan_digest(plan),
+            "plan": dict(plan), "requirements": strategies.requirement_texts(formulation, plan) if formulation else {},
+            "parent": candidate.parent, "origin": candidate.origin}
     ctx.save(f"a2/candidate-{candidate.id}.json", candidate.to_dict())
     first = candidate.metrics.get("first_run", {})
     gate = candidate.metrics.get("gate") or {}
@@ -271,7 +288,7 @@ def build(problem: Problem, formulation: Formulation, method: Method, ctx: Conte
     Saves a2/candidate-<id>.json."""
     messages = prompts.build_messages(problem, formulation, method, public_stats(problem),
                                       dossier.section(ctx.run_dir, "a2", method=method), gate=gate,
-                                      history=lessons.section(ctx.run_dir, "a2"))
+                                      history=lessons.section(ctx.run_dir, "a2"), strategy=_strategy(ctx, method))
     return _develop(problem, formulation, method, ctx, messages, role="a2:build", origin="A2",
                     needs_mip=method.uses_mip, gate=list(gate))
 
@@ -284,7 +301,7 @@ def repair(problem: Problem, formulation: Formulation, candidate: Candidate, rev
     method = _method_of(formulation, candidate)
     messages = prompts.repair_messages(problem, formulation, method, candidate, review, report, public_stats(problem),
                                        dossier.section(ctx.run_dir, "a2", method=method), gate=gate,
-                                       history=lessons.section(ctx.run_dir, "a2"))
+                                       history=lessons.section(ctx.run_dir, "a2"), strategy=_strategy(ctx, method))
     return _develop(problem, formulation, method, ctx, messages, role="a2:repair",
                     origin=candidate.origin if candidate.strengthening else "A2", parent=candidate.id,
                     strengthening=candidate.strengthening, previous=candidate.solver, needs_mip=method.uses_mip,
@@ -305,7 +322,8 @@ def repair_feasibility(problem: Problem, formulation: Formulation, candidate: Ca
     messages = prompts.feasibility_messages(problem, formulation, method, candidate, report, list(failing),
                                             public_stats(problem), dossier.section(ctx.run_dir, "a2", method=method),
                                             gate=gate, history=lessons.section(ctx.run_dir, "a2"), seed=seed,
-                                            attempts=list(attempts), attribution=attribution)
+                                            attempts=list(attempts), attribution=attribution,
+                                            strategy=_strategy(ctx, method))
     return _develop(problem, formulation, method, ctx, messages, role="a2:feasibility", origin="A2",
                     parent=candidate.id, strengthening=candidate.strengthening, previous=candidate.solver,
                     needs_mip=method.uses_mip, gate=list(gate))

@@ -27,6 +27,7 @@ import json
 from pathlib import Path
 
 from fora import dossier, engine, evolve_eval, evolve_run, evolve_store, llm, safety
+from fora import strategy as strategies
 from fora.types import BudgetExceeded, Candidate, Case, Context, Formulation, Problem, Strengthening, cut_check_gaps
 
 VALIDATOR = Path(__file__).resolve().with_name("cut_validator.py")
@@ -137,13 +138,14 @@ def literature_text(literature: str) -> str:
             + literature + "\n\n") if literature else ""
 
 
-def _seed_prompt(problem: Problem, formulation: Formulation, baseline: Candidate, literature: str = "") -> str:
+def _seed_prompt(problem: Problem, formulation: Formulation, baseline: Candidate, literature: str = "",
+                 strategy: str = "") -> str:
     families = "\n".join(f"- {f}" for f in formulation.cut_families) or (
         "- (none listed: use well-established families that apply to the exported model's constraints)")
     return (
         f"{_clip(problem.spec_text(), SPEC_CHARS)}\n\n# Formulation\n{_clip(formulation.text(), FORMULATION_CHARS)}\n\n"
         f"# Known valid-inequality families (from the formulation)\n{families}\n\n"
-        + literature_text(literature) +
+        + strategy + literature_text(literature) +
         "# The solver (fixed)\nIt exports its model with export_model(instance) and maps solutions with "
         "to_variables(instance, solution). After each LP solve of its root loop it calls "
         "separate(instance, point, round_index) and adds the returned cuts as rows.\n"
@@ -214,11 +216,13 @@ def _validation_problems(outputs: list[dict], families: list[str]) -> tuple[list
 
 def seed_module(problem: Problem, formulation: Formulation, baseline: Candidate, ctx: Context, *,
                 known: dict[str, list[str]] | None = None, cases: list[Case] | None = None,
-                attempts: int = 2) -> Strengthening | None:
+                attempts: int = 2, strategy: dict | None = None) -> Strengthening | None:
     """The first separate() module implementing the formulation's known families, with a validity
     argument per family; must pass the validator on known solutions. None if no family survives.
     `known`/`cases` give known feasible solutions; without them the baseline's checked solutions on the
-    smallest public cases are used. Each attempt is one "a4" model call; failures are fed back."""
+    smallest public cases are used. Each attempt is one "a4" model call; failures are fed back. `strategy` (plan task
+    10; fora.strategy.select, only when [strategy] is on): the plan's coupling and separable constraints and recovery
+    join the prompt as guidance (fora.strategy.a4_section)."""
     if not applicable(baseline):
         return None
     pool = list(cases or problem.public)
@@ -231,7 +235,8 @@ def seed_module(problem: Problem, formulation: Formulation, baseline: Candidate,
     seconds = float(ctx.settings.budget.get("validator_seconds", 60))
     messages = [{"role": "system", "content": SEED_SYSTEM},
                 {"role": "user", "content": _seed_prompt(problem, formulation, baseline,
-                                                         dossier.section(ctx.run_dir, "a4"))}]
+                                                         dossier.section(ctx.run_dir, "a4"),
+                                                         strategies.a4_section(strategy))}]
     folder = ctx.run_dir / "research" / "seed"
     for attempt in range(max(1, attempts)):
         try:
@@ -271,7 +276,7 @@ def seed_module(problem: Problem, formulation: Formulation, baseline: Candidate,
 
 
 def research_system(problem: Problem, formulation: Formulation, baseline: Candidate, seed: Strengthening,
-                    literature: str = "") -> str:
+                    literature: str = "", strategy: str = "") -> str:
     arguments = "\n".join(f"- {f}: {seed.arguments.get(f, '')}" for f in seed.families)
     return (
         "You are A4, the operations-research researcher. You evolve a cut-separation module for a fixed "
@@ -292,7 +297,7 @@ def research_system(problem: Problem, formulation: Formulation, baseline: Candid
         "numpy only; no I/O.\n\nReply format: a short explanation, then one or more SEARCH/REPLACE blocks "
         "exactly as described in the task; each SEARCH part must match the current module exactly.\n\n"
         f"# Families and validity arguments\n{arguments}\n\n"
-        + literature_text(literature) +
+        + strategy + literature_text(literature) +
         f"# The solver's model interface (fixed)\n```python\n{_clip(model_interface(baseline.solver), 12000)}\n```\n\n"
         f"# Problem\n{_clip(problem.spec_text(), SPEC_CHARS)}\n\n# Formulation (fixed)\n"
         f"{_clip(formulation.text(), FORMULATION_CHARS)}\n")
@@ -300,19 +305,23 @@ def research_system(problem: Problem, formulation: Formulation, baseline: Candid
 
 def research(problem: Problem, formulation: Formulation, baseline: Candidate, train: list[Case],
              references: dict[str, float], known: dict[str, list[str]], ctx: Context, *, out_dir: Path,
-             iterations: int, top: int = 2, seed: Strengthening | None = None) -> list[Strengthening]:
+             iterations: int, top: int = 2, seed: Strengthening | None = None,
+             strategy: dict | None = None) -> list[Strengthening]:
     """OpenEvolve over the strengthening module (its EVOLVE-BLOCKs) with the baseline solver fixed.
     Fitness: 0 if the validator finds a violated known solution (the witness is returned as an artifact);
     otherwise the mean official score of compose(baseline.solver, module) on `train` against `references`,
     with proxy measures (bound improvement per second, violated cuts per round, separation time) as extra
     metrics. `known` = {case name: [checker-accepted solution paths]}. Returns the best modules (metrics
-    filled, admission empty), best first. Charges ctx.budget ("a4"). `seed` defaults to seed_module()."""
+    filled, admission empty), best first. Charges ctx.budget ("a4"). `seed` defaults to seed_module(). `strategy`
+    (plan task 10, only when [strategy] is on): seed_module's guidance, also in the research level, and the job's
+    "strategy" record (fora.strategy.job_record). None: the control's prompts and job, unchanged."""
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     if not train or iterations <= 0 or not applicable(baseline):
         return []
     if seed is None:
-        seed = seed_module(problem, formulation, baseline, ctx, known=known, cases=train)
+        seed = seed_module(problem, formulation, baseline, ctx, known=known, cases=train,
+                           **({"strategy": strategy} if strategy is not None else {}))
         if seed is None:
             return []
     evolve_store.write_json(out_dir / "seed.json", seed.to_dict())
@@ -341,7 +350,7 @@ def research(problem: Problem, formulation: Formulation, baseline: Candidate, tr
         "validator_seconds": validator_seconds,
         "phases": [{"name": "separation", "share": 1.0, "when": "always",
                     "system": research_system(problem, formulation, baseline, seed,
-                                              dossier.section(ctx.run_dir, "a4"))}],
+                                              dossier.section(ctx.run_dir, "a4"), strategies.a4_section(strategy))}],
         "iterations": int(iterations), "patience": int(budget.get("patience", 6)),
         "threshold": float(budget.get("threshold", 0.0)),
         "models": ctx.settings.models("a4"), "reasoning": ctx.settings.reasoning,
@@ -351,6 +360,9 @@ def research(problem: Problem, formulation: Formulation, baseline: Candidate, tr
         "eval_timeout": evolve_run.eval_timeout(cases, workers, extra=len(items) * (validator_seconds + 60)),
         "max_code_length": 60_000, "out": str(out_dir.resolve()), "top": int(top),
     }
+    if strategy is not None:
+        job["strategy"] = strategies.job_record(strategy, seed=job["seed"], parent=baseline.id,
+                                                phases=["separation"] if strategies.a4_section(strategy) else [])
     result = evolve_run.run_job(job, ctx, timeout=seconds)
     seed_metrics = (result.get("seed") or {}).get("metrics") or {}
     modules, seen = [], set()

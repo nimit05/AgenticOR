@@ -20,6 +20,7 @@ program exactly, edits outside the EVOLVE-BLOCKs are reverted):
 from pathlib import Path
 
 from fora import dossier, evolve_run, evolve_store, safety
+from fora import strategy as strategies
 from fora.types import Candidate, Case, Context, Formulation, Problem
 
 SPEC_CHARS = 8000
@@ -89,6 +90,7 @@ def contract_text(mip: bool) -> str:
 
 
 LITERATURE_PHASES = ("components", "strategy")  # levels that get the dossier's algorithmic ideas
+STRATEGY_PHASES = ("components", "strategy")  # plan task 10: levels that get the selected strategy plan in full
 
 
 def literature_text(literature: str) -> str:
@@ -99,7 +101,9 @@ def literature_text(literature: str) -> str:
 
 
 def system_message(problem: Problem, formulation: Formulation, baseline: Candidate, cases: list[Case],
-                   level: str, index: int, literature: str = "") -> str:
+                   level: str, index: int, literature: str = "", strategy: str = "") -> str:
+    """One level's system message. `strategy` (plan task 10; fora.strategy.a3_section): the selected plan in full,
+    after the clipped formulation, at the component and strategy levels of a strategy-guided search; "" otherwise."""
     return (
         "You are A3, the algorithm-evolution agent of an operations-research team. You improve a Python "
         "solver for the optimization problem below by editing only its EVOLVE-BLOCKs. The mathematical "
@@ -116,6 +120,7 @@ def system_message(problem: Problem, formulation: Formulation, baseline: Candida
         "the task; each SEARCH part must match the current program exactly (whitespace included).\n\n"
         f"# Problem\n{_clip(problem.spec_text(), SPEC_CHARS)}\n\n"
         f"# Formulation (fixed)\n{_clip(formulation.text(), FORMULATION_CHARS)}\n\n"
+        + strategy
         + literature_text(literature)
         + f"# Training cases\n{_case_summary(cases)}\n"
     )
@@ -127,16 +132,22 @@ def _exports(code: str) -> bool:
 
 def build_job(problem: Problem, baseline: Candidate, formulation: Formulation, train: list[Case],
               references: dict[str, float], ctx: Context, *, out_dir: Path, iterations: int, top: int,
-              max_calls: int, seed_offset: int = 0, start_level: str | None = None) -> dict:
+              max_calls: int, seed_offset: int = 0, start_level: str | None = None,
+              strategy: dict | None = None) -> dict:
     """The evolve-worker job for A3 (see fora.evolve_worker for the fields). A restart (the coordinator's
-    plateau decision) passes a `seed_offset` and may start at a later level (`start_level`)."""
+    plateau decision) passes a `seed_offset` and may start at a later level (`start_level`). `strategy` (plan task
+    10; fora.strategy.select, passed by the coordinator only when [strategy] is on): the selected plan reaches the
+    component and strategy levels in full (a3_section) and the job records job["strategy"] (fora.strategy.job_record:
+    the actual variant, configuration, parent and seed; a control search when the variant is "control"). None: the
+    control's job, unchanged."""
     levels = [name for name, *_ in PHASES]
     first = levels.index(start_level) if start_level in levels else 0
     budget = ctx.settings.budget
     cases = sorted(train, key=lambda c: (Path(c.path).stat().st_size, c.name))
     workers = max(1, int(ctx.workers))
     ideas = dossier.section(ctx.run_dir, "a3")
-    return {
+    plan = strategies.a3_section(strategy)
+    job = {
         "mode": "solver", "role": "a3", "slug": problem.slug, "direction": problem.direction,
         "python": ctx.python, "checker": problem.checker,
         "cases": [c.to_dict() for c in cases], "references": dict(references),
@@ -144,7 +155,8 @@ def build_job(problem: Problem, baseline: Candidate, formulation: Formulation, t
         "seed_program": baseline.solver, "fixed_strengthening": baseline.strengthening,
         "phases": [{"name": name, "share": share, "when": when,
                     "system": system_message(problem, formulation, baseline, cases, text, i,
-                                             ideas if name in LITERATURE_PHASES else "")}
+                                             ideas if name in LITERATURE_PHASES else "",
+                                             plan if name in STRATEGY_PHASES else "")}
                    for i, (name, share, when, text) in enumerate(PHASES) if i >= first],
         "iterations": int(iterations), "patience": int(budget.get("patience", 6)),
         "threshold": float(budget.get("threshold", 0.0)),
@@ -157,17 +169,24 @@ def build_job(problem: Problem, baseline: Candidate, formulation: Formulation, t
         "max_code_length": max(100_000, 3 * len(baseline.solver)),
         "out": str(Path(out_dir).resolve()), "top": int(top),
     }
+    if strategy is not None:
+        job["strategy"] = strategies.job_record(
+            strategy, seed=job["seed"], parent=baseline.id,
+            phases=[p["name"] for p in job["phases"] if plan and p["name"] in STRATEGY_PHASES])
+    return job
 
 
 def evolve(problem: Problem, baseline: Candidate, formulation: Formulation, train: list[Case],
            references: dict[str, float], ctx: Context, *, out_dir: Path, iterations: int,
-           top: int = 3, seed_offset: int = 0, start_level: str | None = None) -> list[Candidate]:
+           top: int = 3, seed_offset: int = 0, start_level: str | None = None,
+           strategy: dict | None = None) -> list[Candidate]:
     """Fitness = mean official score on `train` (public + TRAIN cases) against the fixed `references`
     (the baseline's objectives), a failure scores 0; checker messages return to the model as artifacts.
     Early stop after settings.budget["patience"] children without a gain above settings.budget["threshold"].
     Returns up to `top` distinct candidates better than the baseline on training (origin "A3",
     parent baseline.id, metrics with training quality/time share), best first. Never returns code that
-    failed fora.safety.check. Charges ctx.budget for every model call ("a3")."""
+    failed fora.safety.check. Charges ctx.budget for every model call ("a3"). `strategy`: build_job; each candidate
+    of a strategy record keeps it in metrics["strategy"] (variant, configuration, parent, seed, phase, plan)."""
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     max_calls = ctx.budget.left("a3")
@@ -178,9 +197,10 @@ def evolve(problem: Problem, baseline: Candidate, formulation: Formulation, trai
         return []
     job = build_job(problem, baseline, formulation, train, references, ctx, out_dir=out_dir,
                     iterations=iterations, top=top, max_calls=max_calls, seed_offset=seed_offset,
-                    start_level=start_level)
+                    start_level=start_level, **({"strategy": strategy} if strategy is not None else {}))
     result = evolve_run.run_job(job, ctx, timeout=seconds)
-    picked = select(result, baseline, top, min_gain=float(ctx.settings.budget.get("threshold", 0.0)))
+    picked = select(result, baseline, top, min_gain=float(ctx.settings.budget.get("threshold", 0.0)),
+                    strategy=strategy_record(job, strategy))
     evolve_store.write_json(out_dir / "candidates.json", [c.to_dict() for c in picked])
     ctx.log(f"A3: {len(picked)} candidate(s) better than the baseline on training"
             + (f" (best {picked[0].metrics['train_quality']:.4f} vs {picked[0].metrics['baseline_quality']:.4f})"
@@ -188,9 +208,23 @@ def evolve(problem: Problem, baseline: Candidate, formulation: Formulation, trai
     return picked
 
 
-def select(result: dict, baseline: Candidate, top: int, min_gain: float = 0.0) -> list[Candidate]:
+def strategy_record(job: dict, selection: dict | None) -> dict | None:
+    """What an evolved candidate records of its search (plan task 10): the job's "strategy" (variant, configuration,
+    parent, seed) with the plan it followed (for A5's C3 review); None for the control's job."""
+    if "strategy" not in job:
+        return None
+    record = dict(job["strategy"])
+    if selection and record.get("variant") != strategies.CONTROL:
+        record |= {"plan": dict(selection.get("plan") or {}), "requirements": dict(selection.get("requirements") or {})}
+    return record
+
+
+def select(result: dict, baseline: Candidate, top: int, min_gain: float = 0.0, *,
+           strategy: dict | None = None) -> list[Candidate]:
     """Distinct programs better than the baseline's own training score (measured in the same search) by
-    more than max(min_gain, 1e-9), safety-checked, best first."""
+    more than max(min_gain, 1e-9), safety-checked, best first. `strategy` (strategy_record): recorded in each
+    candidate's metrics["strategy"] with the phase that produced it, although the candidate inherits its parent's
+    method name."""
     seed = (result.get("seed") or {}).get("metrics") or {}
     base = seed.get("combined_score")
     if not isinstance(base, (int, float)):
@@ -218,6 +252,8 @@ def select(result: dict, baseline: Candidate, top: int, min_gain: float = 0.0) -
                      "phase": program.get("phase"), "search_status": result.get("status")},
             notes=f"A3 evolution, phase {program.get('phase')}",
         )
+        if strategy is not None:
+            candidate.metrics["strategy"] = dict(strategy) | {"phase": program.get("phase")}
         if candidate.id in seen:
             continue
         seen.add(candidate.id)
