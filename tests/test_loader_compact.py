@@ -373,6 +373,11 @@ STOCKSIM_RECOMPOSED = {
 }
 
 
+STOCKSIM_14 = "14e906614129880f8aeadf234f6b8dc32f51d7a7dfbdc0dc145cf74feeeaa738"
+STOCKSIM_F3 = "f3246e824cc76e873535835c51711829461042a1ee7837f66d6b6ee5d38a0b01"
+STOCKSIM_UNKNOWN = "013e294bbeb17aa1a9a1fbd170235f5702fbfe56b37be1e5282d994dd94c1587"  # submission 1: authors unknown
+
+
 def copy_key(test: unittest.TestCase, slug: str) -> Path:
     """A writable COPY of the live registry's folders of `slug` under a temporary root (the regression inputs and
     witnesses left out: their index is kept), for FORA_REGISTRY inside this process only. Returns the copy's root."""
@@ -431,6 +436,20 @@ class LiveStockSimRecomposition(unittest.TestCase):
             self.assertEqual(view["suspended"], view0["suspended"])  # never un-suspended
             self.assertEqual((view["generation"], view["token"], view["eligible"], view["incumbent"]),
                              (view0["generation"], view0["token"], view0["eligible"], view0["incumbent"]))
+            # the rotation alone put the repaired release fifth; the plan gives it its predeclared slot (task 9)
+            from fora import paired
+
+            new14 = STOCKSIM_RECOMPOSED[STOCKSIM_14][0]
+            listed = [sha for sha, _ in registry.contenders(settings, key, awaiting=True)]
+            alone = paired.rotation_order(paired.deferred_record(settings, key), listed)
+            self.assertEqual(alone.index(new14), 4)
+            plan = paired.historical_plan(settings, key, alone, paired.deferred_record(settings, key), settings.paired)
+            self.assertEqual(plan["priority"], [new14])
+            self.assertEqual(plan["reservable"][0], new14)
+            self.assertEqual(plan["routes"][STOCKSIM_RECOMPOSED[STOCKSIM_F3][0]]["route"], "awaiting")  # rotates
+            self.assertEqual(plan["routes"][STOCKSIM_UNKNOWN]["route"], "diagnostic-only")  # never a reserved slot
+            self.assertNotIn(STOCKSIM_UNKNOWN, plan["reservable"])
+            self.assertEqual(plan["repaired"][new14]["original"], STOCKSIM_14)
 
 
 class Registry:
@@ -697,6 +716,68 @@ class PairedRequalificationTests(unittest.TestCase):
         actions = [(e["action"], e.get("sha")) for e in registry.history(h.base, key)]
         self.assertIn(("qualified", new), actions)
         self.assertNotEqual(inc, view["incumbent"])
+
+
+    def test_both_recomposed_kinds_face_every_check_before_a_winner_reaches_independent_release(self):
+        """Plan task 9 acceptance: a repaired prior release (fora-legacy-2, its recorded candidate) and an archived
+        legacy-generate-cuts-1 submission, both over the size limit under spaced loaders. Each recomposition passes
+        its exact-byte check, the required regression replay and the fresh suites in ONE comparison with the
+        unchanged eligible control; the repaired release is planned in its predeclared slot; only the winner's C5
+        with the opposite-model approval publishes it; both originals stay suspended."""
+        h = Paired(self)
+        key = registry.key_of(h.problem, h.base)
+        too_large = {"failure": {"status": TOO_LARGE, "output": {"bytes": 20709117, "over_limit": True}}}
+        case = Case("adv-big", h.variant("adv-big"), 5, REGRESSION, expected=h.witnessed("adv-big"))
+        big = h.seed_incumbent("big", loader="legacy-2")  # a release; authors: OPUS (its kept review binding)
+        registry.suspend(h.base, key, big, why="answer over the 16 MiB limit", actor="test",
+                         witnesses=[case.to_dict() | too_large])
+        old = legacy(tagged("old").rstrip())
+        registry.import_candidate(h.base, key, old.encode(), provenance={
+            "source": "submission 2", "authorship": registry._authorship([ASTRA], ["its call records"])})
+        registry.suspend(h.base, key, sha(old), why="answer over the 16 MiB limit", actor="test",
+                         witnesses=[case.to_dict() | too_large])
+        h.seed_incumbent("inc")  # the unchanged eligible control, composed with the current loader
+        view0 = registry.view(h.base, key)
+        regression = {c.name for c in registry.regression_cases(h.base, key)}
+        fake = engine.evaluate  # the fixture's fake engine; a spaced loader's answer is too large on the regression
+
+        def evaluate(source, cases, **kw):
+            report = fake(source, cases, **kw)
+            if 'separators=(",", ":")' not in source:
+                for r in report.results:
+                    if r.case in regression:
+                        r.status, r.objective, r.message = TOO_LARGE, None, "over the 16 MiB limit"
+            return report
+
+        h.values = {"big": 12.0, "old": 11.0}
+        with mock.patch.object(engine, "evaluate", side_effect=evaluate):
+            record = h.run()
+        made = {r["sha256"]: r["new_sha256"] for r in h.pin["requalified"] if r.get("outcome") == "recorded"}
+        repaired, archived = made[big], made[sha(old)]
+        budget = json.loads((h.run_dir / "budget.json").read_text())
+        self.assertEqual(budget["plan"]["repaired"]["hashes"], [repaired])  # predeclared before the rotation's slot
+        self.assertEqual(budget["contenders"]["historical_hashes"][0], repaired)
+        self.assertIn("control", record["contenders"])  # the unchanged eligible control in the same comparison
+        for new in (repaired, archived):
+            name = f"arch/{new[:12]}"
+            self.assertEqual(record["contenders"].count(name), 1)
+            row = next(r for r in record["historical"] if r.get("name") == name and "exact" in r)
+            self.assertTrue(row["exact"]["ok"], row["exact"])  # exact bytes, checked before it was measured
+            verdict = record["head_to_head"][record["contenders"].index(name)]
+            self.assertEqual(verdict["blockers"], [], verdict)  # the required regression replay among the gates
+            self.assertIsNotNone(verdict["Q"])  # measured on the fresh suites
+            self.assertEqual(row_of(record, new)["outcome"], "qualified", row_of(record, new)["why"])
+        winner = f"arch/{repaired[:12]}"
+        self.assertEqual((record["outcome"]["winner"], record["decision"]["released"]), (winner, winner))
+        approved = bindings(h.run_dir / "final" / "historical" / repaired[:12], a5.APPROVAL)[0]
+        self.assertEqual((approved["decision"], approved["author_models_used"], approved["reviewer_models_used"],
+                          approved["artifact_sha256"]), (PASS, [OPUS], [ASTRA], repaired))
+        view = registry.view(h.base, key)
+        self.assertEqual(view["incumbent"], repaired)  # only the win and C5 with the independent approval publish it
+        self.assertIn(archived, view["qualified"])
+        self.assertNotIn(archived, view["eligible"])  # qualified by the comparison, never eligible by recomposition
+        self.assertEqual(set(view["suspended"]) & {big, sha(old)}, {big, sha(old)})  # the originals stay suspended
+        self.assertEqual(set(view0["suspended"]) - set(view["suspended"]), set())
 
 
 if __name__ == "__main__":

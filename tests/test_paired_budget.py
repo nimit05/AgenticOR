@@ -1253,3 +1253,135 @@ class HistoricalRoutes(unittest.TestCase):
                                          unplanned={}, decision={"runs": {}, "observed": {}},
                                          duplicates={dup: "G/fresh"})
         self.assertEqual(unmeasured["compared"], [])  # a contender that measured nothing stamps nothing
+
+
+# --------------------------------------------- plan task 9: a fair route back for a reproducibly repaired release
+
+
+def repaired_release(s: Scratch, tag: str = "big", *, also_infeasible: bool = False) -> tuple[str, str]:
+    """A RELEASE (published, then suspended) whose only recorded failure is an answer over the 16 MiB limit under the
+    spaced legacy-2 loader, and its recomposition with the compact loader (registry.requalify_loader): (original, new).
+    `also_infeasible`: a second, infeasible failure too (no longer solely the framework's serialization)."""
+    cand = Candidate(solver=tagged(tag), origin="A2", method="m1")
+    text = engine.compose(cand.solver, None, loader="legacy-2")
+    seed = s.tmp / "seed" / tag
+    seed.mkdir(parents=True, exist_ok=True)
+    (seed / "candidate.json").write_text(json.dumps(cand.to_dict()))
+    registry.save_record(s.settings, s.key, text.encode(), parent={"candidate.json": seed / "candidate.json"},
+                         info={"origin": "A2", "candidate": cand.id, "run": "old/run",
+                               "authorship": registry._authorship(["claude-opus-5-5"], ["its review binding"])})
+    sha = registry.sha256(text)
+    registry.publish(s.settings, s.key, sha, expected=registry.view(s.settings, s.key)["token"], why="released")
+    witnesses = []
+    for k, status in enumerate(["too_large", *(["infeasible"] if also_infeasible else [])]):
+        data = json.loads(Path(s.problem.public[-1].path).read_text())
+        path = s.tmp / "cases" / f"{tag}-{k}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(dict(data, capacity=data["capacity"] + 11 + k)))
+        witnesses.append(Case(f"adv-{tag}-{k}", str(path), 5, "regression", expected={"feasible": True}).to_dict()
+                         | {"failure": {"status": status, "output": {"bytes": 20709117 if status == "too_large" else 9}}})
+    registry.suspend(s.settings, s.key, sha, why="a confirmed failure", witnesses=witnesses, actor="test")
+    rows = {r["sha256"]: r for r in registry.requalify_loader(s.settings, s.key)}
+    return sha, rows[sha]["new_sha256"]
+
+
+class RepairedReleaseSlot(unittest.TestCase):
+    """Plan task 9, bullet 2 and its acceptance: a one-slot rotation with five histories, a duplicate, an unknown
+    author and a repaired prior release. The repaired release (a previous incumbent that failed solely on the
+    framework's serialization, recomposed reproducibly) takes a PREDECLARED slot first; the rotation keeps its own slot
+    for the others, covers each of them in turn, repeatably; the unknown author never takes a slot."""
+
+    def backlog(self, *sets: str) -> tuple[Scratch, dict]:
+        s = Scratch(self, *sets)
+        big, new = repaired_release(s)
+        h = {"big": big, "new": new}
+        h |= {f"old{i}": s.eligible(f"old{i}") for i in range(3)}
+        h |= {f"arch{i}": s.archived(f"arch{i}") for i in range(2)}
+        again = registry.import_candidate(s.settings, s.key, engine.compose(tagged("arch0")).encode(), provenance={
+            "source": "another archive", "authorship": registry._authorship([ASTRA], ["its call records"])})
+        self.assertEqual(again["disposition"], "duplicate")  # the same bytes from a second source: one entry
+        h["anon"] = s.archived("anon", authors=())
+        h["inc"] = s.incumbent()
+        twin = registry.import_candidate(s.settings, s.key, engine.compose(tagged("inc")).encode(),
+                                         provenance={"source": "a copy of the incumbent"})
+        self.assertEqual(twin["status"], "incumbent")  # a duplicate of the control is never a historical version
+        return s, h
+
+    def test_the_repaired_release_takes_its_slot_first_and_the_rotation_covers_every_other_version(self):
+        s, h = self.backlog()
+        five = {h[k] for k in ("old0", "old1", "old2", "arch0", "arch1")}
+        check = registry.repaired_release(s.settings, s.key, h["new"])
+        self.assertTrue(check["repaired"], check["why"])
+        self.assertEqual((check["original"], check["released"]["action"]), (h["big"], "publish"))
+        batches, view0 = [], registry.view(s.settings, s.key)
+        with flat_estimate(1000.0):  # room for two historical versions: the repaired slot and the rotation's one
+            for run in range(6):
+                budget = s.declare(s.pin(h["inc"]), run=f"R{run}")
+                batch = budget["contenders"]["historical_hashes"]
+                plan = budget["plan"]
+                self.assertEqual(sorted(plan["routes"]), sorted(five | {h["new"], h["anon"]}))  # each once
+                self.assertEqual(plan["routes"][h["anon"]], "diagnostic-only")
+                self.assertNotIn(h["anon"], batch)
+                self.assertIn("diagnostic-only", {d["sha256"]: d["reason"] for d in plan["deferred"]}[h["anon"]])
+                if run == 0:
+                    self.assertEqual(plan["repaired"]["hashes"], [h["new"]])
+                    self.assertEqual(batch[0], h["new"])  # the predeclared slot, before the rotation's
+                    self.assertEqual(len(batch), 2)
+                    self.assertEqual(plan["repaired"]["evidence"][h["new"]]["original"], h["big"])
+                else:  # compared once: from then on it rotates like the others
+                    self.assertEqual(plan["repaired"]["hashes"], [])
+                    self.assertEqual(len(batch), 1)
+                paired.note_rotation(s.settings, s.key, run=f"toyknap/R{run}", compared=batch)
+                batches.append(batch)
+        seen = [sha for batch in batches[:5] for sha in batch]
+        self.assertEqual(sorted(seen), sorted(five | {h["new"]}))  # eventual coverage: each once in five runs
+        self.assertEqual(batches[5], [h["new"]])  # then the least recently compared again
+        view = registry.view(s.settings, s.key)  # planning changed no standing
+        for field in ("generation", "token", "incumbent", "eligible", "suspended", "awaiting", "qualified"):
+            self.assertEqual(view[field], view0[field], field)
+        self.assertIn(h["big"], view["suspended"])
+        self.assertNotIn(h["new"], view["eligible"])  # a recomposition alone never restores eligibility
+        rows = {r["sha256"]: r for r in dispositions.collect(s.settings, evidence=[s.tmp])}
+        self.assertEqual({k: rows[h[k]]["route"] for k in ("new", "arch0", "arch1", "anon")},
+                         {"new": "awaiting", "arch0": "awaiting", "arch1": "awaiting", "anon": "diagnostic-only"})
+        self.assertEqual(dispositions.route(s.settings, s.key, h["big"])["route"], "suspended")  # the original release
+        other, h2 = self.backlog()  # repeatable: the same registry gives the same first plan
+        with flat_estimate(1000.0):
+            self.assertEqual(other.declare(other.pin(h2["inc"]))["contenders"]["historical_hashes"], batches[0])
+
+    def test_when_one_historical_version_fits_the_repaired_release_keeps_it_and_the_rotation_waits(self):
+        s, h = self.backlog()
+        with flat_estimate(1300.0):  # 12000 - 1300 x (5 + k) >= 3600: one historical version
+            budget = s.declare(s.pin(h["inc"]))
+        self.assertEqual(budget["contenders"]["historical_hashes"], [h["new"]])
+        self.assertEqual(budget["plan"]["repaired"]["slots"], 1)
+        self.assertEqual(budget["plan"]["historical_cap"], 1)  # the rotation's own cap is unchanged
+        reasons = {d["sha256"]: d["reason"] for d in budget["plan"]["deferred"]}
+        self.assertIn("plan_historical", reasons[h["old2"]])  # the rotation's first waits, admissible at finalize
+
+    def test_only_a_reproducible_repair_of_a_release_that_failed_solely_on_serialization_is_prioritized(self):
+        s = Scratch(self)
+        _, mixed = repaired_release(s, "mixed", also_infeasible=True)
+        found = registry.repaired_release(s.settings, s.key, mixed)  # recomposed, but an infeasible failure as well
+        self.assertFalse(found["repaired"])
+        self.assertIn("did not fail solely", found["why"])
+        legacy = "def generate_cuts(instance):\n    return []\n\n" + tagged("legacy").rstrip()
+        from fora import wrappers
+
+        text = legacy + wrappers.STARTER_DATA_LOADER
+        registry.import_candidate(s.settings, s.key, text.encode(), provenance={
+            "source": "an archive", "authorship": registry._authorship([ASTRA], ["its call records"])})
+        sha = registry.sha256(text)
+        data = json.loads(Path(s.problem.public[-1].path).read_text())
+        path = s.tmp / "cases" / "legacy.json"
+        path.write_text(json.dumps(dict(data, capacity=data["capacity"] + 99)))
+        registry.suspend(s.settings, s.key, sha, why="too large", actor="test", witnesses=[
+            Case("adv-legacy", str(path), 5, "regression", expected={"feasible": True}).to_dict()
+            | {"failure": {"status": "too_large", "output": {"bytes": 20709117}}}])
+        new = {r["sha256"]: r for r in registry.requalify_loader(s.settings, s.key)}[sha]["new_sha256"]
+        found = registry.repaired_release(s.settings, s.key, new)
+        self.assertFalse(found["repaired"])  # recomposed exactly, but its original was never a release
+        self.assertIn("never released", found["why"])
+        self.assertFalse(registry.repaired_release(s.settings, s.key, sha)["repaired"])  # not a recomposition
+        budget = s.declare(s.pin(s.incumbent()))
+        self.assertEqual((budget["plan"]["repaired"]["hashes"], budget["plan"]["routes"][new]), ([], "awaiting"))

@@ -44,7 +44,9 @@ one winner (fora.coordinator._Run.release).
    suspended pin), keeps the [fallback] reserve apart when there is no eligible control and protects [paired]
    dev_min_minutes for the tracks: the historical batch is at most [paired] plan_historical (default 1) versions, the
    first of a deterministic rotation, and is reduced first (the rest deferred, recorded in the registry's deferred.json,
-   admitted at finalize from spare time or taken first next time), then the reserved nominee slots down to one per
+   admitted at finalize from spare time or taken first next time; plan task 9: diagnostic-only and ineligible versions
+   never take a slot, ROUTE_RULE, and a reproducibly repaired release takes a predeclared slot first, REPAIR_RULE),
+   then the reserved nominee slots down to one per
    track; when even that cannot fit the budget HOLDS ("hold"): no track starts, the eligible incumbent stays, and with
    none the guaranteed chain designates a solver at finalize (held_budget). The tracks get the rest (budget.json
    "tracks_window_s") as an absolute deadline ([run] deadline_at); each track splits its window, A3/A4 iterations and
@@ -838,13 +840,62 @@ def historical_routes(settings, key: dict, hashes: list[str], *, recover: bool =
 
 
 def admission_order(budget: dict, record: dict, hashes: list[str]) -> list[str]:
-    """The order finalize admits deferred historical versions in (ADMISSION_RULE): ROTATION, except that a version
-    the launch plan routed diagnostic-only or ineligible (ROUTE_RULE, budget.json plan "routes") comes after every
-    other waiting one. A budget without routes: ROTATION alone."""
-    routes = (budget.get("plan") or {}).get("routes") or {}
-    late = {sha for sha in hashes if routes.get(sha) in ("diagnostic-only", "ineligible")}
-    return rotation_order(record, [s for s in hashes if s not in late]) + rotation_order(record, [s for s in hashes
-                                                                                                if s in late])
+    """The order finalize admits deferred historical versions in (ADMISSION_RULE): a repaired release the launch plan
+    predeclared (REPAIR_RULE, budget.json plan "repaired") first, then ROTATION, except that a version the launch plan
+    routed diagnostic-only or ineligible (ROUTE_RULE, plan "routes") comes after every other waiting one. A budget
+    without these: ROTATION alone."""
+    plan = budget.get("plan") or {}
+    routes = plan.get("routes") or {}
+    first = [sha for sha in (plan.get("repaired") or {}).get("hashes") or [] if sha in hashes]
+    rest = [sha for sha in hashes if sha not in first]
+    late = {sha for sha in rest if routes.get(sha) in ("diagnostic-only", "ineligible")}
+    return first + rotation_order(record, [s for s in rest if s not in late]) + rotation_order(record, [s for s in rest
+                                                                                                   if s in late])
+
+
+PLAN_REPAIRED = 1  # [paired] plan_repaired: predeclared comparison slots for reproducibly repaired releases
+REPAIR_RULE = (
+    "plan task 9: a reproducibly repaired release candidate (fora.registry.repaired_release: the recomposition, "
+    "derived again byte for byte from its original by the wrapper table and engine composition, of a version the "
+    "registry once released, every one of whose recorded failures on the current regression suite is an answer over "
+    "the size limit: the framework's serialization, nothing else) that no common comparison has measured yet gets a "
+    "PREDECLARED comparison slot: at most [paired] plan_repaired per run, in rotation order, planned BEFORE the "
+    "rotation's plan_historical slots, reduced only after them and admitted first at finalize. It is compared like "
+    "every contender (the same gates, required replays and fresh suites, against the unchanged eligible control when "
+    "there is one); once measured it rotates like any other version. Only a qualification, a win, C5 and the "
+    "independent approval make it eligible: a recomposition alone never does")
+
+
+def historical_plan(settings, key: dict, historical: list[str], rotation: dict, cfg: dict) -> dict:
+    """What the launch plan may reserve, from the historical versions in ROTATION order (plan task 9): ROUTE_RULE
+    (historical_routes: diagnostic-only and ineligible versions are "held", never reserved) and REPAIR_RULE (the
+    "priority" slots first). {"reservable": priority + the rest in rotation order, "priority", "held": {sha: route},
+    "routes": {sha: route}, "recovered", "repaired": {sha: registry.repaired_release summary}, "error"?}. Records
+    recovered authorship as attachments ([paired] recover_authors); nothing else is written."""
+    out: dict = {"reservable": list(historical), "priority": [], "held": {}, "routes": {}, "recovered": [],
+                 "repaired": {}}
+    if not historical:
+        return out
+    try:
+        found = historical_routes(settings, key, historical, recover=bool(cfg.get("recover_authors", RECOVER_AUTHORS)))
+    except Exception as error:  # noqa: BLE001 - unreadable evidence: every version keeps its rotation place
+        return out | {"error": f"{type(error).__name__}: {error}"}
+    out["routes"], out["recovered"] = found["routes"], found["recovered"]
+    out["held"] = {sha: r for sha, r in found["routes"].items() if r["route"] in ("diagnostic-only", "ineligible")}
+    compared = rotation.get("compared") or {}
+    slots = max(0, int(cfg.get("plan_repaired", PLAN_REPAIRED)))
+    for sha in historical:
+        if len(out["priority"]) >= slots:
+            break
+        if (found["routes"].get(sha) or {}).get("route") != "awaiting" or sha in compared:
+            continue
+        check = registry.repaired_release(settings, key, sha)
+        if check["repaired"]:
+            out["priority"].append(sha)
+            out["repaired"][sha] = {k: check.get(k) for k in ("original", "released", "failures", "exact", "why")}
+    out["reservable"] = out["priority"] + [sha for sha in historical
+                                           if sha not in out["held"] and sha not in out["priority"]]
+    return out
 ADMISSION_RULE = (
     "declared at launch (budget.json admission_rule; reviewer P0 of 22 December: a plan fixed before dispatch could "
     "leave every historical version out while the comparison had hours to spare). The launch plan reserves for at "
@@ -1099,15 +1150,10 @@ def declare_budget(settings, problem, pin: dict, run_dir: Path, *, started: floa
     except Exception:  # noqa: BLE001 - no readable registry: nothing historical to reserve for
         historical, regressions = [], 0
     historical = rotation_order(rotation, historical)
-    found_routes: dict = {"routes": {}, "recovered": []}
-    if key is not None and historical:  # plan task 9: one route each; diagnostic-only and ineligible never reserved
-        try:
-            found_routes = historical_routes(settings, key, historical,
-                                             recover=bool(cfg.get("recover_authors", RECOVER_AUTHORS)))
-        except Exception as error:  # noqa: BLE001 - unreadable evidence: every version keeps its rotation place
-            found_routes["error"] = f"{type(error).__name__}: {error}"
-    held = {sha: r for sha, r in found_routes["routes"].items() if r["route"] in ("diagnostic-only", "ineligible")}
-    reservable = [sha for sha in historical if sha not in held]
+    # plan task 9: one route each (diagnostic-only and ineligible never reserved); a repaired release's slot first
+    found_routes = historical_plan(settings, key, historical, rotation, cfg) if key is not None else \
+        historical_plan(settings, key, [], rotation, cfg)
+    held, reservable, priority = found_routes["held"], found_routes["reservable"], found_routes["priority"]
     start = starting_points(settings, pin, view.get("suspended"))
     fallback_s = 0.0 if start["control"] else 60.0 * float(selection.section(settings, "fallback").get("reserve_minutes", 10))
     # the development minimum is never below the protected A3/A4 windows of the starting points (fora.track_lines:
@@ -1129,7 +1175,7 @@ def declare_budget(settings, problem, pin: dict, run_dir: Path, *, started: floa
     def planned(minimum: float) -> dict:
         return plan_budget(total, tracks=names, lines=start["lines"], control=start["control"], historical=reservable,
                            estimate=estimate, final_s=60.0 * float(cfg.get("final_minutes", 20)), dev_min_s=minimum,
-                           fallback_s=fallback_s, cap=cap)
+                           fallback_s=fallback_s, cap=cap + len(priority))
 
     # Implementation plan task 1: the tracks' window must hold their actual work (fora.track_lines.WORK_RULE); the work
     # levels are tried in order, each with the comparison reduced first (plan_budget), then "short" (the development
@@ -1194,6 +1240,9 @@ def declare_budget(settings, problem, pin: dict, run_dir: Path, *, started: floa
                       + ("; admissible at finalize from spare time after every other waiting version"
                          if held[sha]["route"] == "diagnostic-only" else "; never offered to a comparison")
                       if sha in held else
+                      f"repaired release: its predeclared slot did not fit ({REPAIR_RULE[:60]}...); admitted first at "
+                      "finalize from spare time"
+                      if sha in priority else
                       f"rotation: the plan reserved {len(batch)} of {len(historical)} historical version(s) (at most "
                       f"{cap}, [paired] plan_historical, keeping {dev_min_s / 60:.0f} min of development); admissible "
                       "at finalize from spare time (the admission rule), else taken first next run")
@@ -1227,6 +1276,9 @@ def declare_budget(settings, problem, pin: dict, run_dir: Path, *, started: floa
                        "nominee_lines": len(names) * len(start["lines"]), "historical": batch,
                        "historical_available": len(historical), "historical_cap": cap, "rotation": ROTATION,
                        "routes": {sha: r["route"] for sha, r in found_routes["routes"].items()},
+                       "repaired": {"hashes": priority, "slots": len(priority),
+                                    "cap": max(0, int(cfg.get("plan_repaired", PLAN_REPAIRED))), "rule": REPAIR_RULE,
+                                    "evidence": found_routes["repaired"]},
                        "route_rule": ROUTE_RULE, "recovered": found_routes["recovered"],
                        **({"routes_error": found_routes["error"]} if found_routes.get("error") else {}),
                        "deferred": [{"sha256": sha, "reason": why} for sha, why in left_out.items()],

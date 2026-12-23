@@ -104,6 +104,9 @@ helpers and optional keyword arguments.
   only. StockSim (live registry, on a copy): `14e906614129...` (fora-legacy-1) -> `9ac89cd0acfb1725b428c1ba7e48ca57
   be0df6d82795ea4519209198c8d78611`; `f3246e824cc7...` (legacy-generate-cuts-1) -> `6fba55fb0641ca2ca8215b5c0386376c
   c62edd241c4d8159bfb68d48c5e18e84`.
+- `fora.registry.released(settings, key, sha)` and `repaired_release(settings, key, sha)` (plan task 9): whether
+  bytes were ever a release (a publish, eligible or rollback event, else a publication record), and whether a
+  recomposition is a reproducibly repaired release candidate (above, `deferred.json`); read only.
 - `fora.registry.verify_recomposition(settings, key, sha)` (plan task 9): the exact-byte check of a recorded
   recomposition: its bytes derived again from the ORIGINAL's stored bytes (hash-checked) by the same route and the
   loader it recorded, compared byte for byte with its stored bytes; its recorded candidate must compose to them.
@@ -546,7 +549,13 @@ runs/<slug>/<run id>/        a paired run (fora.paired): protocol.json (version 
                              missing authorship is first recovered from original evidence and attached ([paired]
                              recover_authors); diagnostic-only and ineligible versions never take a reserved slot and
                              are deferred with their reason; finalize admits diagnostic-only ones after every other
-                             waiting version (`paired.admission_order`)
+                             waiting version (`paired.admission_order`). A reproducibly repaired release candidate
+                             (`registry.repaired_release`: the recomposition, passing `verify_recomposition`, of a
+                             version the registry once released (`registry.released`) whose every recorded failure on
+                             the current regression suite is class too_large) not yet compared gets a PREDECLARED slot
+                             ([paired] plan_repaired, default 1; budget.json plan "repaired": hashes, slots, rule,
+                             evidence), planned before the plan_historical slots and reduced after them, admitted
+                             first at finalize; `paired.historical_plan` computes routes, held and priority
 runs/<slug>/_evidence/       P2: reusable case results keyed on (solver bytes, input bytes, limit, checker, interpreter)
 algorithms/<slug>/solve.py   the released solver (composed source)
 state/memory/*.jsonl         shared research memory; state/memory_private/ (A5); state/usage.jsonl (tokens)

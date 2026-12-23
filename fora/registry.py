@@ -1756,6 +1756,55 @@ def verify_recomposition(settings, key: dict, sha: str) -> dict:
                                      f"with the {info.get('loader')} loader: byte for byte the stored bytes"}
 
 
+def released(settings, key: dict, sha: str) -> dict | None:
+    """The registry's evidence that `sha` was once a RELEASE (published, made eligible or rolled back to), whatever it
+    is now: its latest such history event, else its own publication record; None when it never was. Read only."""
+    events = [e for e in history(settings, key)
+              if e.get("sha") == sha and e.get("action") in ("publish", "eligible", "rollback")]
+    if events:
+        e = events[-1]
+        return {"action": e["action"], "time": e.get("time"), "generation": e.get("generation"),
+                "why": str(e.get("why") or "")[:300]}
+    pubs = [p for p in publications(settings, key, sha) if p.get("status") == PUBLISHED]
+    if pubs:
+        return {"action": "publication", "time": pubs[-1].get("time"), "generation": pubs[-1].get("generation"),
+                "why": str(pubs[-1].get("why") or "")[:300]}
+    return None
+
+
+def repaired_release(settings, key: dict, sha: str) -> dict:
+    """Plan task 9, bullet 2: whether `sha` is a REPRODUCIBLY REPAIRED RELEASE CANDIDATE: a recorded recomposition
+    (requalify_loader) that passes its exact-byte check (verify_recomposition), of an original the registry once
+    released (released) and every one of whose recorded failures on the current regression suite is an answer over
+    the size limit (failure_evidence class too_large: the framework's serialization, nothing else). The paired plan
+    gives such a candidate a predeclared comparison slot (fora.paired.REPAIR_RULE). Read only: it changes no standing;
+    the candidate still awaits qualification in a comparison. {"repaired", "original", "released", "failures",
+    "exact", "why"}"""
+    info = (record(settings, key, sha) or {}).get("info") or {}
+    original = info.get("recomposed_from")
+    out = {"repaired": False, "sha256": sha, "original": original, "released": None, "failures": [], "exact": None}
+    if not original:
+        return out | {"why": "not a recomposition"}
+    out["released"] = released(settings, key, original)
+    if out["released"] is None:
+        return out | {"why": f"its original {original[:12]} was never released (never published or eligible)"}
+    out["failures"] = [{k: e.get(k) for k in ("name", "case", "class", "source")}
+                       for e in failure_evidence(settings, key, original)]
+    if not out["failures"]:
+        return out | {"why": f"its original {original[:12]} has no recorded failure on the current regression suite"}
+    other = [e for e in out["failures"] if e["class"] != TOO_LARGE_CLASS]
+    if other:
+        return out | {"why": f"its original {original[:12]} did not fail solely on the answer's serialization: "
+                             f"{[(e['name'], e['class']) for e in other]}"}
+    check = verify_recomposition(settings, key, sha)
+    out["exact"] = {k: check.get(k) for k in ("ok", "format", "source", "loader", "why")}
+    if not check["ok"]:
+        return out | {"why": f"its recomposition fails the exact-byte check: {check['why']}"}
+    return out | {"repaired": True, "why": f"the release {original[:12]} ({out['released']['action']}) failed only "
+                                          f"with answers over the size limit on {[e['name'] for e in out['failures']]};"
+                                          f" its recomposition reproduces exactly ({check['why']})"}
+
+
 def _inherited_authorship(settings, key: dict, sha: str) -> dict:
     """The recomposed bytes' authors are the original's (coordinator.recorded_authors: its review bindings, its run's
     author calls, its recorded provenance): the solver body is byte-identical and the loader is fixed framework text

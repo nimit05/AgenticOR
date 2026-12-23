@@ -348,6 +348,13 @@ plan_historical = 1        # the historical versions the launch plan reserves fo
                            # slots; a diagnostic-only one (an archive whose authors stay unknown: measured only, never
                            # qualified) or an ineligible one (unreadable bytes, a recomposition failing its exact-byte
                            # check) never does, and a diagnostic-only one is admitted at finalize after all others
+plan_repaired = 1          # plan task 9: predeclared comparison slots for reproducibly repaired release candidates
+                           # (fora.registry.repaired_release: the exact recomposition of a version the registry once
+                           # released whose only recorded failures were answers over 16 MiB under a spaced loader)
+                           # that no common comparison measured yet: planned BEFORE the plan_historical rotation
+                           # slots, reduced only after them, admitted first at finalize; compared like any contender
+                           # (against the eligible control when there is one), never eligible without a win and C5;
+                           # 0: such a candidate just rotates
 recover_authors = true     # plan task 9: before the plan, recover the missing authorship of awaiting archives from
                            # original evidence (the worktree's ledgers and runs, the record's sightings, the run that
                            # generated it) and attach it to the record (an append-only attachment that never changes a
