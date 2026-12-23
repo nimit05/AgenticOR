@@ -496,6 +496,34 @@ class FallbackReviewFixTests(unittest.TestCase):
         self.assertTrue(all(a["sha256"] == state["sha256"] and a["source"] == "construction" and a["of"] == old.id
                             for a in ledger["aliases"]))
 
+    def test_a_reused_ranking_never_misses_a_regression_case_added_after_its_measurement(self):
+        """Fix 4. Before: chain() checked the designation only against the token it read when it started, after the
+        decision had measured, so a regression case another worktree added in between was never run and the
+        designation was written from the reused ranking anyway."""
+        from tests.test_trust_writes import concurrent
+
+        pool = [self.entry("only", "paired contender")]
+        ranked = [{"name": "only", "sha256": pool[0]["sha256"], "tier": "fallback", "public_native": True,
+                   "public_docker": None, "public_failed": [], "blocking_count": 0, "unresolved": [], "Q": 1.0,
+                   "incomplete": [], "evidence_signature": "one-measurement"}]
+        concurrent("regression", self.h)(self.settings, self.key)  # after the decision measured, before the chain
+        chosen = self.run.chain(pool, "no eligible solver", ranked=ranked)
+        added = [r["name"] for r in registry.regression_rows(self.settings, self.key)]
+        self.assertIn("never ran the registry's regression case", chosen["reuse"]["why"])
+        measured = [c.name for tag, cases in self.h.evaluations for c in cases]
+        self.assertTrue(set(added) <= set(measured))  # measured again, on the case added meanwhile
+        self.assertTrue(chosen.get("registry"))  # and designated: re-measuring never holds the designation
+        # a ranking whose measurement ran the registry's current regression cases is reused as before
+        self.h.evaluations.clear()
+        cases = [*self.h.problem.public, *registry.regression_cases(self.settings, self.key)]
+        runs = [Report([RunResult(case=c.name, kind=c.kind, status=OK, message="", objective=10.0, claimed=None,
+                                  seconds=0.1, limit=c.time_limit) for c in cases])]
+        row = fallback.row_of("only", runs, cases, direction="maximize", sha256=pool[0]["sha256"],
+                              known_feasible=selection.required_feasible(cases)) | {"evidence_signature": "m2"}
+        chosen = self.run.chain(pool, "no eligible solver", ranked=[row])
+        self.assertEqual(self.h.evaluations, [])
+        self.assertTrue(chosen["reuse"]["why"].startswith("reused"))
+
 
 class SubmissionQualityFlagTests(unittest.TestCase):
     def setUp(self):

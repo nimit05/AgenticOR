@@ -694,7 +694,10 @@ class _Run:
     def reusable(self, ranked: list[dict], items: dict[str, dict]) -> str | None:
         """Why a decision's fallback ranking can NOT stand in for the pool (None: it can). Plan task 5: only when it
         ranks every pool member, under the same bytes, in ONE recorded measurement (its rows share one
-        evidence_signature: cases, limits, seeds, retries, protocol) with complete evidence."""
+        evidence_signature: cases, limits, seeds, retries, protocol) with complete evidence, and only for the registry
+        evidence that measurement saw: every known-feasible regression case the registry holds NOW must be among the
+        cases it ran (unmeasured_regressions; a case another worktree added after the comparison means measuring the
+        pool again, never designating from rows that never ran it)."""
         names = {r["name"] for r in ranked}
         unranked = sorted(set(items) - names)
         if unranked:
@@ -712,7 +715,34 @@ class _Run:
         partial = sorted(r["name"] for r in ranked if r.get("incomplete"))
         if partial:
             return f"incomplete measurement of {partial[:8]}"
+        missing = self.unmeasured_regressions(ranked)
+        if missing:
+            return (f"its measurement never ran the registry's regression case(s) {missing[:8]} (added since, or outside "
+                    "its cases): it is not valid for the registry as it is now")
         return None
+
+    def unmeasured_regressions(self, ranked: list[dict]) -> list[str]:
+        """The registry's current known-feasible regression rows (not known infeasible) that some ranked row has no
+        outcome on: matched by canonical input against the row's per-case "outcomes" (fora.fallback.row_of), by name
+        only for an outcome that names no input. Empty for a run that does not answer to the shared registry."""
+        if not self.shared:
+            return []
+        try:
+            rows = registry.regression_rows(self.ctx.settings, self.key)
+        except Exception:  # noqa: BLE001 - an unreadable index: nothing is known to be missing here (C5 refuses it)
+            return []
+        missing = set()
+        for ranked_row in ranked:
+            outcomes = [o for o in ranked_row.get("outcomes") or [] if isinstance(o, dict)]
+            inputs = {o["input"] for o in outcomes if o.get("input")}
+            names = {str(o.get("case")) for o in outcomes if not o.get("input")}
+            for row in rows:
+                if (row.get("expected") or {}).get("feasible") is False or row.get("canonical") in inputs:
+                    continue
+                if {str(n) for n in (row.get("name"), row.get("source"), *(row.get("aliases") or [])) if n} & names:
+                    continue
+                missing.add(str(row.get("name")))
+        return sorted(missing)
 
     def chain(self, pool: list[dict], why: str, *, ranked: list[dict] | None = None,
               notes: dict[str, str] | None = None, validation=None, ledger: dict | None = None) -> dict:
