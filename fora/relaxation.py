@@ -1026,8 +1026,24 @@ Reply with one ```json block and nothing else:
 and no gaps. "defective" guidance rejects the whole proposal; claims that are not proved are removed before any \
 variant competes."""
 
+C3_CHECK = """The candidate integrates an approved A4 decomposition (its approved version is summarized above; A5 \
+reviewed its mathematics at C4). Check the integration in the code: a price, a relaxed solution or a subproblem's choice \
+never becomes a hard constraint or a reason to drop a legal decision; only the proposal's PROVED claims prune, stop \
+early or drive a gap-based step, and no REMOVED claim appears in the code's logic; every kept answer is validated \
+against every original hard constraint with the objective recomputed, and the best validated answer survives a failed \
+recovery; the prices start finite, every step is bounded and the loop stops on the deadline and on any invalid numeric \
+state. A violation is a defect of the integration (owner A2)."""
+
 TEMPLATES = {"a4_system": A4_SYSTEM, "a4_proposal": PROPOSAL_FORMAT, "a2_integration": A2_RULES,
-             "a5_review": REVIEW_TASK}
+             "a5_review": REVIEW_TASK, "a5_candidate": C3_CHECK}
+
+
+def c3_section(bound: dict) -> str:
+    """A5's C3 section for a candidate that integrates a decomposition (its metrics["decomposition"]); "" otherwise."""
+    if not isinstance(bound, dict) or not bound.get("sha256"):
+        return ""
+    summary = {k: bound.get(k) for k in ("sha256", "version", "proof", "claims", "removed", "review")}
+    return "# Decomposition integrated by this candidate (plan task 12)\n" + json.dumps(summary) + "\n" + C3_CHECK
 
 
 def proposal_prompt(direction: str, coupling) -> str:

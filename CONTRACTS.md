@@ -343,7 +343,9 @@ step); the candidate (origin `A2+A4`, the parent's reviewed cut module kept unch
 `metrics["strategy"]` (variant `decomposition`).
 
 **Competition**: variant `R` in the development nomination and the standalone comparison; its C3 review carries the
-proposal as evidence and binds `proposal_sha256` and `proposal_review`; a candidate claiming another proposal version
+proposal as evidence and binds `proposal_sha256` and `proposal_review`, and `a5.review_candidate` shows any candidate
+with `metrics["decomposition"]` the integrated version and what to check in the code (`relaxation.c3_section`,
+template `C3_CHECK`: no price as a hard constraint, no removed claim acted on, full validation, bounded steps); a candidate claiming another proposal version
 is blocked. Finalize (`paired.decomposition_reasons`) admits an `R` nominee only with its line's admitted final
 version, every remaining claim proved and an independent C4 PASS bound to the reviewed version. The ablation
 (`_Run.attribute`) attributes a failure that disappears in the parent to A4. Only checker-accepted original decisions

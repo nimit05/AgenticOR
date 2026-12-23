@@ -2183,6 +2183,10 @@ def review_candidate(problem: Problem, kit: Kit, incumbent: Candidate, candidate
     plan = _strategy_section(ctx, candidate, formulation)  # plan task 10 ("" with every [strategy] switch off)
     if plan:
         extra += "\n\n" + plan
+    if (candidate.metrics or {}).get("decomposition"):  # plan task 12: the integrated proposal and what to check
+        from fora import relaxation
+
+        extra += "\n\n" + relaxation.c3_section(candidate.metrics["decomposition"])
     context = _scrub(_context(problem, kit, formulation=formulation, candidate=candidate, rows=rows, extra=extra), aliases)
     scrubbed = [replace(i, finding=replace(i.finding, observation=_scrub(i.finding.observation, aliases))) for i in issues]
     critique, unavailable = _critique_or_none(ctx, checkpoint, context, scrubbed,

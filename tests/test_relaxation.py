@@ -752,6 +752,25 @@ class ReviewAndIntegrationTest(unittest.TestCase):
         self.assertEqual(defective.decision, REVISE)
         self.assertEqual(defective.findings[0].owner, "A4")
 
+    def test_c3_shows_the_integrated_proposal_and_the_integration_rules(self):
+        seen = []
+
+        def critique(ctx, checkpoint, context, issues, **kw):
+            seen.append(context)
+            return None, "no model in this test"
+
+        bound = {"sha256": "a" * 64, "version": 2, "proof": "rejected", "claims": [], "removed": [
+            {"id": "K1", "status": "rejected"}], "review": "reviews/C4-1.json"}
+        child = Candidate(solver=PARENT + "\n", origin="A2+A4", method="reject-all", parent=self.parent.id,
+                          metrics={"decomposition": bound})
+        with mock.patch.object(a5, "_critique_or_none", side_effect=critique):
+            a5.review_candidate(self.problem, self.kit, self.parent, child, {}, make_ctx(), checkpoint="C3")
+            a5.review_candidate(self.problem, self.kit, self.parent, self.parent, {}, make_ctx(), checkpoint="C3")
+        self.assertIn("# Decomposition integrated by this candidate", seen[0])
+        self.assertIn("no REMOVED claim appears", seen[0])
+        self.assertIn('"K1"', seen[0])
+        self.assertNotIn("Decomposition integrated", seen[1])  # any other candidate: unchanged
+
     def test_a2_integrates_the_approved_version_without_removed_claims(self):
         final = a4.revise_proposal(self.record, R.remove_claims(self.record["proposal"], "rejected", "C4 gap"),
                                    "claims rejected at C4")
