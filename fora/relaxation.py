@@ -41,6 +41,21 @@ uses to check such a proposal on tiny cases, and the proposal's schema.
    invalid numeric state (a non-finite value, residual, step or price), keeping the best VALID bound found: an
    iteration whose subproblem was not solved exactly (oracle "exact": false) is guidance only and never a bound.
 
+5. A4's proposal (`parse_proposal`, PROPOSAL_VERSION 1): coupling constraints by requirement id (a non-empty subset of
+   A1's plan "coupling"), each with its orientation, its normal form and its multiplier domain (checked against the
+   orientation); the objective sense (the problem's); the retained requirement ids (every constraint not relaxed);
+   the feasible set X; the subproblems with their accuracy (exact, approximate, heuristic) and pool (full,
+   restricted); the recovery (repair, reroute, reject, reassign, restricted-master; keeps_best true); the steps
+   (initial, rule, bounded, gap_based); the stop conditions (time and numeric required); the claims (lower-bound for a
+   minimization, upper-bound for a maximization, pruning, optimality; basis exact-subproblems or independent) and the
+   argument. A claim resting on inexact subproblems is marked "guidance"; a pruning or optimality claim needs a bound
+   claim; a gap-based step needs a bound claim. Every version has its own SHA-256 (`proposal_digest`); `remove_claims`
+   and `mark_proved` make a new version; "proof" is "guidance", "claimed", "proved", "rejected" or "refuted"
+   (`proof_status`). Only proved claims may drive pruning, an early stop or a gap-based step (`claims_allowed`).
+
+6. Model-facing templates (TEMPLATES): A4's system prompt and proposal format, A2's integration rules and A5's C4 task,
+   bound by the frozen protocol through fora.strategy.templates().
+
 TOLERANCE: two values a, b are ordered "a <= b" when a <= b + TOLERANCE * max(1, |a|, |b|) (relative, 1e-6, as the fixed
 cut validator's).
 """
@@ -880,12 +895,16 @@ def remove_claims(proposal: dict, status: str, why: str, *, ids=None) -> dict:
 
 
 def mark_proved(proposal: dict, *, ids=None) -> dict:
-    """A copy whose claims `ids` (default: every "claimed" one) are "proved" (after a sound C4 review and valid
+    """A new version whose claims `ids` (default: every "claimed" one) are "proved" (after a sound C4 review and valid
     tiny-case checks)."""
     out = json.loads(json.dumps(proposal))
+    changed = False
     for claim in out.get("claims") or []:
         if claim.get("status") == "claimed" and (ids is None or claim["id"] in ids):
             claim["status"] = "proved"
+            changed = True
+    if changed:
+        out["version"] = int(out.get("version") or 1) + 1
     out["proof"] = proof_status(out)
     return out
 
@@ -924,3 +943,95 @@ def render(proposal: dict, texts: dict[str, str] | None = None) -> str:
     if proposal.get("argument"):
         lines.append(f"Argument: {proposal['argument']}")
     return "\n".join(lines)
+
+
+# ------------------------------------------------------------------------- 6. model-facing templates
+# Bound by the frozen protocol through fora.strategy.templates() (fora.strategy.TEMPLATES includes TEMPLATES below).
+
+A4_SYSTEM = (
+    "You are A4, the operations-research researcher of a solver team. You propose a Lagrangian decomposition for an "
+    "existing solver: which coupling constraints to price, the subproblems that remain, the multiplier updates, the "
+    "recovery of a fully feasible answer and the status of any bound you claim. You never write the solver: A2 "
+    "integrates an approved proposal. Correctness of every claim comes first: a value you cannot prove is guidance.")
+
+PROPOSAL_FORMAT = """# Task: a decomposition proposal
+Propose a Lagrangian decomposition for the solver above. Price only coupling constraints that A1 identified \
+({coupling}); keep every other constraint in the subproblems' feasible set X. The objective is to {direction}: state \
+everything in that sense. The framework normalizes for minimization (a maximization objective is negated): a <= \
+constraint becomes g(x) = a.x - b <= 0 and a >= constraint g(x) = b - a.x <= 0, each with a NONNEGATIVE multiplier; an \
+equality becomes h(x) = a.x - b = 0 with a FREE multiplier (either sign). Prices start from a finite vector; every step \
+is bounded and scaled; the loop stops on the deadline and on any invalid numeric state.
+A value from a subproblem that is not solved exactly over its full domain (a restricted pool, a heuristic, a solve \
+interrupted by the time limit) is NOT a bound: it is guidance only. Claim a bound only from exact subproblem optima or \
+an independent argument, in the correct direction ({bound}s for this problem), with every constant (the -sum of price \
+x right-hand side) and the full domain. A pruning rule, an early stop or a gap-based step needs a proved bound. A price \
+never becomes a hard constraint.
+
+Reply with one ```json block:
+{"sense": "{direction}",
+ "coupling": [{"requirement": "R<k>", "orientation": "<=" | ">=" | "==", "expression": "the constraint as priced", \
+"multiplier": "nonnegative" | "free"}],
+ "retained": ["every other constraint requirement id: kept in X"],
+ "feasible_set": "the retained feasible set X: what each subproblem may choose",
+ "subproblems": [{"name": "...", "decomposes_by": "the entity (one block per ...)", "method": "how it is solved", \
+"accuracy": "exact" | "approximate" | "heuristic", "pool": "full" | "restricted"}],
+ "recovery": {"algorithm": ["repair" | "reroute" | "reject" | "reassign" | "restricted-master", ...], "description": \
+"how a relaxed solution becomes an answer that satisfies every original hard constraint", "keeps_best": true},
+ "steps": {"initial": "the finite starting prices", "rule": "the multiplier update", "bounded": "how each step is \
+bounded and scaled", "gap_based": false},
+ "stop": ["time", "numeric", "stagnation", "zero-residual", "iterations"],
+ "claims": [{"kind": "lower-bound" | "upper-bound" | "pruning" | "optimality", "statement": "...", "basis": \
+"exact-subproblems" | "independent", "justification": "required for an independent basis"}],
+ "argument": "the mathematical argument for every claim: weak duality, signs, constants, domain"}
+Optionally add ONE ```python block, the model program for the framework's checks on tiny instances: \
+relaxation_model(instance) returns {"model": the problem as a MIP in export_model's shape ({"sense", "objective", \
+"constant", "variables": {name: [lb, ub, "B" | "I" | "C"]}, "constraints": [[{name: coef}, lo, hi], ...]}), \
+"relaxed": [the coupling rows' indices], "requirements": {row index: requirement id}}; claimed_bound(instance, prices) \
+returns the bound your solver would claim at prices {row index: value}. Standard library only. The framework \
+enumerates the model exactly on tiny instances with independently proven optima: a bound claim without a model program \
+is removed (guidance only), and so is a claim the checks refute."""
+
+A2_RULES = """Rules for integrating a decomposition (the approved proposal above):
+- The proposal is guidance: a price, a relaxed solution or a subproblem's choice is never a hard constraint and never \
+a reason to discard a legal decision. The relaxed solution is never output.
+- Recover with the proposal's algorithm into an answer that satisfies every original hard constraint; validate it \
+completely and recompute the objective before keeping it; keep the independently validated best answer when recovery \
+fails.
+- Only the proposal's PROVED claims may prune, stop early or drive a gap-based step. A REMOVED claim and any value \
+from an approximate, restricted or interrupted subproblem are never bounds: never prune or claim optimality from them.
+- Start the prices from a finite vector; bound and scale every step; stop on the deadline, stagnation, zero residual \
+and any invalid numeric state (NaN, infinity), keeping the best validated answer.
+- Standard library and the allowed packages only: never import fora. Keep the start clock, input parsing, the \
+complete validation, the objective recomputation and the output OUTSIDE the EVOLVE-BLOCKs; put the tunable parts (step \
+sizes, iteration counts, pool sizes, recovery order) inside them."""
+
+REVIEW_TASK = """# Task: checkpoint C4, a decomposition proposal (its mathematics only)
+Judge the proposal above against the formulation and the statement. (1) Guidance: are the priced constraints coupling \
+constraints of this problem, is every other constraint kept in X, are the orientations and the multipliers' signs \
+right after normalization for minimization (a maximization negated), and does the recovery return to an answer that \
+satisfies every original hard constraint while keeping the best validated one? (2) Claims: does the argument PROVE \
+each remaining bound, pruning or optimality claim from exact subproblem optima (or an independent justification), with \
+every constant and the full domain, in the correct direction? A value from an approximate, restricted or interrupted \
+subproblem is not a bound. The tiny-case checks are evidence about those instances only, never a proof.
+
+Reply with one ```json block and nothing else:
+{"guidance": "acceptable" | "defective",
+ "verdict": "sound" | "flawed" | "incomplete" | "none",
+ "assumptions": ["<assumption the argument relies on>"],
+ "covered": true | false,
+ "gaps": ["<missing step or unjustified claim>"],
+ "counterexample": "<an instance or point that contradicts a claim, or null>",
+ "feedback": "<the action for A4>"}
+"verdict" judges the claims ("none" only when there is no claim): "sound" requires a complete proof, covered=true \
+and no gaps. "defective" guidance rejects the whole proposal; claims that are not proved are removed before any \
+variant competes."""
+
+TEMPLATES = {"a4_system": A4_SYSTEM, "a4_proposal": PROPOSAL_FORMAT, "a2_integration": A2_RULES,
+             "a5_review": REVIEW_TASK}
+
+
+def proposal_prompt(direction: str, coupling) -> str:
+    """PROPOSAL_FORMAT for a problem's sense and the plan's coupling ids."""
+    bound = "lower bound" if str(direction).lower() == "minimize" else "upper bound"
+    return (PROPOSAL_FORMAT.replace("{coupling}", ", ".join(coupling) or "none named")
+            .replace("{direction}", str(direction).lower()).replace("{bound}", bound))

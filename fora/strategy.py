@@ -28,7 +28,9 @@ Where a plan goes (enabled runs):
   A3   the selected plan of the parent (select) in the "components" and "strategy" levels in full (a3_section; the
        formulation section is clipped), and job["strategy"]: variant, configuration, parent and seed; every evolved
        candidate records them in metrics["strategy"] even though it inherits its parent's method name
-  A4   seed and research prompts: the coupling and separable constraints and the recovery (a4_section; guidance only)
+  A4   seed and research prompts: the coupling and separable constraints and the recovery (a4_section; guidance only);
+       a "decomposition" selection opens A4's decomposition path (plan task 12: fora.relaxation, a4_research.paths), whose
+       model-facing templates (relaxation.TEMPLATES) are bound with these
   A5   C0: every method's plan (plans_section); C1-C4: the candidate's plan (candidate_plan, a5_section)
 The protocol of a paired run binds protocol_entry(settings): the settings, template digests, seed schedule and the
 disabled-mode behaviour (fora.paired.resolved_protocol "strategy").
@@ -40,6 +42,8 @@ import ast
 import hashlib
 import json
 import re
+
+from fora import relaxation
 
 PLAN_VERSION = 1
 FAMILIES = ("constructive", "exact", "local-search", "alns", "decomposition", "hybrid")
@@ -557,6 +561,9 @@ full validation; a seed only as an optional keyword of solve. A violation is a d
 
 TEMPLATES = {"a1": STRATEGY_FORMAT, "a2": A2_RULES, "a3": A3_RULES, "a4": A4_RULES, "a5_plans": A5_PLANS,
              "a5_candidate": A5_CANDIDATE}
+# Plan task 12: the decomposition path's model-facing templates (A4's proposal, A2's integration rules, A5's C4 task)
+# are bound by the same digests.
+TEMPLATES.update({f"relaxation_{name}": text for name, text in relaxation.TEMPLATES.items()})
 
 
 def templates() -> dict[str, str]:

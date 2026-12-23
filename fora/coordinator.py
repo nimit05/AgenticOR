@@ -366,6 +366,10 @@ class _Run:
         self._inputs: dict[tuple, tuple[str, int | None]] = {}
         self._evidence: evidence.Store | None = None  # the problem's evidence store (P2), opened on first use
         self.search_record: dict = {}  # what the last searches() call actually ran (paired line budgets: "search")
+        # Plan task 12: A4's decomposition proposals of the last searches() call, and the standalone comparison's
+        # admitted decomposition (admit_decomposition); empty with every [strategy] switch off.
+        self.proposals: list[dict] = []
+        self.decomposition: dict | None = None
         self._work: dict | None = None  # a paired run's planned work (budget.json "work"), read on first use
         # Plan task 10: the run's [strategy] settings, fixed in state.json "strategy" at the first ENABLED use (every
         # later phase and resume uses them; the agents read them from ctx.settings). With every switch off nothing is
@@ -2435,13 +2439,18 @@ class _Run:
                           for c in failing if c.name in rows)
         found = {"classes": dict(classes)}
         try:
-            owner, _start = self.attribute(cand, failing) if (cand.strengthening or "A3" in (cand.origin or "")) \
+            owner, _start = self.attribute(cand, failing) if (cand.strengthening or "A3" in (cand.origin or "")
+                                                             or (cand.metrics or {}).get("decomposition")) \
                 else ("A1/A2", cand)
         except BudgetExceeded:
             raise
         except Exception as error:  # noqa: BLE001 - attribution is advice, never a gate
             owner = "A1/A2"
             found["ablation_error"] = f"{type(error).__name__}: {error}"
+        if owner == "A4" and (cand.metrics or {}).get("decomposition") and not cand.strengthening:
+            return found | {"owner": "A4", "component": "mathematical component (decomposition)",
+                            "evidence": "the failures disappear in its parent, without the integrated decomposition "
+                                        "guidance (ablation)"}
         if owner == "A4":
             return found | {"owner": "A4", "component": "mathematical component",
                             "evidence": "the failures disappear without its A4 module (ablation)"}
@@ -2917,9 +2926,10 @@ class _Run:
         # 8. A3 and A4 in parallel from the same frozen baseline.
         evolved, modules = self.searches(base, search_cases, search_refs, known_visible, selection_cases)
         module = self.admit(base, modules, known_visible) if modules else None
+        found = {"decomposition": self.admit_decomposition(base, self.proposals)} if self.proposals else {}
         # 9. Four-way comparison.  10. Selection. The suites retire with the decision; failures are disclosed after it.
         try:
-            rows = self.compare(base, incumbent, evolved, module, selection_cases, references)
+            rows = self.compare(base, incumbent, evolved, module, selection_cases, references, **found)
             winner = self.choose(rows, incumbent, references)
         finally:
             self.close_suites()
@@ -3043,8 +3053,9 @@ class _Run:
         dev = self.dev_cases()
         refs = self.estimate(dev)
         pinned = self.pinned_candidate()
-        n_inc = self.nominate_reserve(dev, cuts=a4_applicable_safe(pinned) if pinned is not None else True)
-        n_fresh = self.nominate_reserve(dev, cuts=True)
+        n_inc = self.nominate_reserve(dev, cuts=a4_applicable_safe(pinned) if pinned is not None else True,
+                                      decomposition=self.decomposable(pinned))
+        n_fresh = self.nominate_reserve(dev, cuts=True, decomposition=self.decomposable(None))
         adversary = dict(a6.ADVERSARY) | dict((self.ctx.settings.data or {}).get("adversary") or {})
         probes = 2 * 60.0 * float(adversary.get("minutes", 10))
         checks = 2 * self.blocking_check_s()
@@ -3185,7 +3196,8 @@ class _Run:
         parent = fresh.get("parent")
         search = self.schedule["settings"]["search_min_s"] if protected is None else max(0.0, float(protected))
         return track_lines.claim(references_s=self.estimate(dev), check_s=0.0 if after_check else self.blocking_check_s(),
-                                 reserve_s=self.nominate_reserve(dev, cuts=a4_applicable_safe(parent) if parent else True),
+                                 reserve_s=self.nominate_reserve(dev, cuts=a4_applicable_safe(parent) if parent else True,
+                                                                 decomposition=self.decomposable(parent)),
                                  search_min_s=search)
 
     def granted_protection(self, tag: str, lines: dict) -> float | None:
@@ -3257,7 +3269,8 @@ class _Run:
         for m in later:
             parent = (self.lines.get(m) or {}).get("parent")
             claims.append({"tag": m, "share": weights.get(m, 0.0), "claim_s": self.estimate(dev) + self.nominate_reserve(
-                dev, cuts=a4_applicable_safe(parent) if parent is not None else True)
+                dev, cuts=a4_applicable_safe(parent) if parent is not None else True,
+                decomposition=self.decomposable(parent))
                 + (self.blocking_check_s() if m == "fresh" and track_lines.role(m, active) == track_lines.SECONDARY else 0.0)})
         plan = base | track_lines.window(left, reserve=reserve, search_min_s=cfg["search_min_s"],
                                          share=weights.get(tag, 1.0), later=claims) | {"left_s": round(left, 1)}
@@ -3476,13 +3489,14 @@ class _Run:
                     self._work = {}
         return self._work
 
-    def nominate_reserve(self, cases: list[Case], *, cuts: bool = True) -> float:
+    def nominate_reserve(self, cases: list[Case], *, cuts: bool = True, decomposition: bool = False) -> float:
         """Time a line's development comparison needs: B, `finalists` A3 candidates and, when A4 applies to the parent
-        (`cuts`; otherwise C and HC are never run), C and HC on the development cases (with the sealed C2 set), then the
-        nominee reviews ([paired] nominate_minutes / 2). A paired plan that reduced the variants (budget.json work
+        (`cuts`; otherwise C and HC are never run), C and HC on the development cases (with the sealed C2 set), and R
+        when A4's decomposition path applies (`decomposition`, plan task 12), then the nominee reviews ([paired]
+        nominate_minutes / 2). A paired plan that reduced the variants (budget.json work
         "variants_cap") reserves only that many: the others run only on time left (need() skips them otherwise)."""
         sealed = list(self.kit.stress) if self.policy.sealed and self.kit else []
-        variants = 1 + self.policy.finalists + (2 if cuts else 0)
+        variants = 1 + self.policy.finalists + (2 if cuts else 0) + (1 if decomposition else 0)
         cap = self.planned_work.get("variants_cap")
         if isinstance(cap, int) and cap > 0:
             variants = min(variants, cap)
@@ -3518,7 +3532,14 @@ class _Run:
             self.record_lines(self.lines)
             search = [*p.public, *train]
             names = {c.name for c in search}
-            reserve = self.nominate_reserve(dev, cuts=a4_applicable_safe(parent))
+            planned = {}
+            if self.strategy_on:  # plan task 10: the line's formulation first, then the track's reviewed one
+                planned["strategy"] = self.strategy_selection(
+                    parent, [formulation, saved], tag=tag, labels=["the line's formulation", "the track's reviewed formulation"])
+                line["strategy"] = {k: planned["strategy"].get(k) for k in (
+                    "variant", "selected", "plan_sha256", "method", "source", "parent", "why")}
+            reserve = self.nominate_reserve(dev, cuts=a4_applicable_safe(parent), decomposition=bool(
+                planned and a4.decomposition_applicable(parent, planned["strategy"])))
             plan = self.line_window(tag, dev, reserve, list(later))
             window = plan.get("window_s")
             b, budget = self.b, ctx.budget
@@ -3535,12 +3556,7 @@ class _Run:
                 if value is not None:
                     budget.calls[r] = used[r] + max(0, value)
             self.search_record = {"ran": False, "why": "the search did not start", "started": _now()}
-            planned = {}
-            if self.strategy_on:  # plan task 10: the line's formulation first, then the track's reviewed one
-                planned["strategy"] = self.strategy_selection(
-                    parent, [formulation, saved], tag=tag, labels=["the line's formulation", "the track's reviewed formulation"])
-                line["strategy"] = {k: planned["strategy"].get(k) for k in (
-                    "variant", "selected", "plan_sha256", "method", "source", "parent", "why")}
+            self.proposals = []
             try:
                 evolved, modules = self.searches(parent, search, {k: v for k, v in refs.items() if k in names},
                                                  {k: v for k, v in known.items() if k in {c.name for c in dev}}, dev,
@@ -3582,7 +3598,11 @@ class _Run:
                 budget.deadline = ends - held
             try:
                 module = self.admit(parent, modules, known, folder=f"research/{tag}") if modules else None
-                nominee = self.nominate(tag, line, parent, evolved, module, refs, dev)
+                found = {}
+                if self.proposals:  # plan task 12: A4's decomposition path (C4, then A2's integration)
+                    found["decomposition"] = self.admit_decomposition(parent, self.proposals, folder=f"research/{tag}")
+                    line["decomposition"] = {k: v for k, v in found["decomposition"].items() if k != "candidate"}
+                nominee = self.nominate(tag, line, parent, evolved, module, refs, dev, **found)
             finally:
                 budget.deadline = ends
             line["nominee"] = nominee if nominee is not None else line.get("default")
@@ -3613,7 +3633,7 @@ class _Run:
                                   why="the unchanged starting point (no development improvement nominated)")
 
     def nominee_entry(self, tag: str, variant: str, cand: Candidate, record: str, *, development: dict | None,
-                      why: str, module: str | None = None) -> dict:
+                      why: str, module: str | None = None, decomposition: str | None = None) -> dict:
         binding = self.ctx.run_dir / record
         binding = binding.with_name(binding.stem + ".binding.json")
         try:
@@ -3625,7 +3645,8 @@ class _Run:
                                                             "author_models_used", "same_model", "same_family",
                                                             "independent", "not_independent", "artifact_sha256")},
                           development=development, module=module, why=why, track=self.track,
-                          experiment=(self.pin.get("experiment") or {}).get("id"))
+                          experiment=(self.pin.get("experiment") or {}).get("id"),
+                          **({"decomposition": decomposition} if decomposition else {}))
 
     def dev_score(self, report: Report, refs: dict, names: set[str]) -> float:
         """Mean official score on the parent's development cases (public and TRAIN) against the parent's own
@@ -3636,11 +3657,13 @@ class _Run:
         return round(sum(selection.case_score(r, refs.get(r.case), self.p.direction) for r in rows) / len(rows), 6)
 
     def nominate(self, tag: str, line: dict, parent: Candidate, evolved: list[Candidate], module, refs: dict,
-                 dev: list[Case]) -> dict | None:
+                 dev: list[Case], *, decomposition: dict | None = None) -> dict | None:
         """B/H/C/HC of one parent on DEVELOPMENT cases (public, TRAIN, tiny, regression; the sealed C2 set as a gate),
         never a validation case. Gates first (fora.selection.gates); then the development score against the parent's
         objectives; a variant must beat B by more than min_gain. The best (then the next) gets A5's C3/C4 review; the
-        first PASS is the line's nominee. Every skipped, blocked, rejected or unchosen variant keeps its reason."""
+        first PASS is the line's nominee. Every skipped, blocked, rejected or unchosen variant keeps its reason. Plan task
+        12: `decomposition` (admit_decomposition) adds R, the parent with A4's approved decomposition integrated by A2;
+        its changed solver gets C3 (the mathematics passed C4 at admission) bound to the proposal's digest."""
         policy, direction, kit = self.policy, self.p.direction, self.kit
         variants: list[tuple[str, Candidate | None, str | None]] = [("B", parent, None)]
         hs = list(evolved)[:policy.finalists]
@@ -3658,6 +3681,9 @@ class _Run:
             else:
                 hc, why = self.integrate(hs[0], module)
                 variants.append(("HC", hc, None if hc else f"incompatible: {why}"))
+        if decomposition is not None:
+            variants.append(("R", decomposition.get("candidate"), None if decomposition.get("candidate")
+                             else decomposition.get("why")))
         sealed_cases = list(kit.stress) if policy.sealed and kit else []
         sealed = {c.name for c in sealed_cases}
         full = [*dev, *sealed_cases]
@@ -3687,6 +3713,7 @@ class _Run:
             if cand.strengthening and cand.strengthening.strip() not in allowed:
                 blockers.append("invalid or unverified cuts: the strengthening is neither the parent's reviewed module "
                                 "nor this line's admitted one")
+            blockers += self.decomposition_blockers(cand, decomposition)
             prof = selection.profile([report], full, selection.plan(full, policy), direction, policy)
             rows.append({"variant": name, "candidate": cand.id, "origin": cand.origin, "skipped": None,
                          "sha256": self.sha_of(cand), "score": self.dev_score(report, refs, names),
@@ -3726,10 +3753,15 @@ class _Run:
                         "incumbent_id": parent.id, "judgement": f"development score {row['score']} vs the parent's "
                                                                 f"{base['score']}",
                         "admission": module.admission if cand.strengthening and module else None}
+            bound = self.decomposition_evidence(cand, decomposition)
+            if bound:
+                evidence["decomposition"] = bound
             try:
                 review = self.review(checkpoint, a5.review_candidate, self.p, kit, parent, cand, evidence, self.ctx,
                                      checkpoint=checkpoint, formulation=self.reviewed, cases=dev, subject=cand.id,
-                                     author=cand.origin, artifact=cand)
+                                     author=cand.origin, artifact=cand, **({"bind": {
+                                         "proposal_sha256": bound["sha256"], "proposal_review": bound["review"]}}
+                                         if bound else {}))
             except BudgetExceeded as error:
                 row["decision"] = f"unreviewed: {error}"
                 break
@@ -3738,7 +3770,8 @@ class _Run:
                 nominee = self.nominee_entry(tag, row["variant"], cand, self.last_record, development=development,
                                              module=f"research/{tag}" if cand.strengthening and module else None,
                                              why=f"{row['variant']} of the {tag} parent: development score {row['score']} "
-                                                 f"vs {base['score']}; A5 {checkpoint} PASS")
+                                                 f"vs {base['score']}; A5 {checkpoint} PASS",
+                                             **({"decomposition": bound["record"]} if bound else {}))
                 self.remember("experiments", {"event": "nomination", "candidate": cand.id, "variant": row["variant"],
                                               "origin": cand.origin, "parent": parent.id, "decision": "nominated",
                                               "reason": nominee["why"]})
@@ -4337,6 +4370,14 @@ class _Run:
             report = self.evaluate(plain, failing, "repair-ablation-a4", reuse=True)
             if not self.blocking_failures(report) and report.all_ok():
                 return "A4", plain
+        decomposed = (incumbent.metrics or {}).get("decomposition")
+        if decomposed and incumbent.parent:  # plan task 12: the parent, without the integrated decomposition
+            path = self.ctx.run_dir / "solutions" / str(incumbent.parent) / "candidate.json"
+            if path.is_file():
+                plain = Candidate.from_dict(json.loads(path.read_text()))
+                report = self.evaluate(plain, failing, "repair-ablation-a4-decomposition", reuse=True)
+                if not self.blocking_failures(report) and report.all_ok():
+                    return "A4", plain
         base = self.st.get("baseline") or {}
         if "A3" in (incumbent.origin or "") and base.get("id") and base["id"] != incumbent.id:
             baseline = self.candidate(base)
@@ -4515,9 +4556,12 @@ class _Run:
         except Exception as error:
             applicable = False
             self.ctx.log(f"a4.applicable failed: {type(error).__name__}: {error}")
+        # Plan task 12: A4's decomposition path, apart from the cut search (only when [strategy] is on)
+        decomposable = bool(planned) and a4.decomposition_applicable(base, strategy)
+        self.proposals = []
         iterations3 = int(b.get("evolution_iterations", 16)) if iterations is None else int(iterations[0])
         iterations4 = int(b.get("research_iterations", 10)) if iterations is None else int(iterations[1])
-        if not applicable:
+        if not applicable and not decomposable:  # neither A4 path: A3 gets A4's share (the only reassignment)
             iterations3 += iterations4
             budget = ctx.budget  # the searches have not started: no concurrent charges yet
             spare = budget.left("a4")
@@ -4525,6 +4569,9 @@ class _Run:
                 budget.calls["a3"] += spare
                 budget.calls["a4"] = budget.used.get("a4", 0)
             self.event("A4", "not applicable", why=f"no MIP model export / cut hook; A3 gets {iterations3} iterations")
+        elif not applicable:
+            self.event("A4", "decomposition only", why="no MIP model export / cut hook; A4 keeps its share for the "
+                       "decomposition proposal (A1's plan selects decomposition)")
         # Leave room for the progressive comparison (screen, full runs, reruns) and the decisions afterwards.
         reserve = self.compare_reserve(selection) if reserve is None else float(reserve)
         whole = ctx.budget.remaining_s() - reserve
@@ -4535,6 +4582,7 @@ class _Run:
         if planned:
             self.search_record["strategy"] = {k: strategy.get(k) for k in ("variant", "selected", "plan_sha256",
                                                                           "method", "source", "parent", "why")}
+            self.search_record["a4_paths"] = {"cuts": applicable, "decomposition": decomposable}
         if window < minimum or window <= 0:
             why = (f"{max(window, 0):.0f} s for searches after reserving the comparison" + (f" ({tag})" if tag else "")
                    + (f"; {note}" if note else ""))
@@ -4552,8 +4600,12 @@ class _Run:
             with ThreadPoolExecutor(max_workers=2) as pool:
                 f3 = pool.submit(self.a3_rounds, base, cases, refs, iterations3, window, folder=evolution_dir, tag=tag,
                                  **planned)
-                f4 = pool.submit(a4.research, self.p, self.reviewed, base, cases, refs, known, ctx,
-                                 out_dir=research_dir, iterations=iterations4, **planned) if applicable else None
+                if decomposable:  # plan task 12: the proposal, then (when it applies) the cut search, in A4's thread
+                    f4 = pool.submit(self.a4_paths, base, cases, refs, known, research_dir, iterations4, applicable,
+                                     strategy)
+                else:
+                    f4 = pool.submit(a4.research, self.p, self.reviewed, base, cases, refs, known, ctx,
+                                     out_dir=research_dir, iterations=iterations4, **planned) if applicable else None
                 for name, future in (("A3", f3), ("A4", f4)):
                     if future is None:
                         continue
@@ -4572,11 +4624,163 @@ class _Run:
         finally:
             ctx.budget.deadline = dev
             self.search_record.update(ran=True, ended=_now(), candidates={"a3": len(evolved), "a4": len(modules)})
+            if decomposable:
+                self.search_record["proposals"] = [{k: r.get(k) for k in ("version", "sha256", "proof")}
+                                                   for r in self.proposals]
         for cand in evolved:
             self.store(cand)
         self.event("search", "done", why=f"A3 {len(evolved)} candidates, A4 {len(modules)} modules"
                    + (f" from the {tag} parent" if tag else ""))
         return evolved, modules
+
+    def a4_paths(self, base: Candidate, cases: list[Case], refs: dict, known: dict, out_dir: Path, iterations: int,
+                 cuts: bool, strategy: dict) -> list:
+        """A4's thread when its decomposition path applies (plan task 12): the decomposition proposal first
+        (a4.propose_decomposition, charged to A4's share; the record goes to self.proposals), then the cut search when
+        that path applies too. Returns the cut modules."""
+        try:
+            record = a4.propose_decomposition(self.p, self.reviewed, base, self.ctx, strategy=strategy,
+                                              out_dir=Path(out_dir) / "decomposition")
+        except BudgetExceeded:
+            raise
+        except Exception as error:  # noqa: BLE001 - a failed proposal leaves the cut search running
+            record = None
+            self.event("A4", "decomposition failed", why=f"{type(error).__name__}: {str(error)[:300]}")
+        if record is not None:
+            with self.lock:
+                self.proposals.append(record)
+            self.event("A4", "decomposition proposed", why=f"proposal {record['sha256'][:12]} v{record['version']} "
+                       f"(proof status {record['proof']}) for {base.id}")
+        if not cuts:
+            return []
+        return list(a4.research(self.p, self.reviewed, base, cases, refs, known, self.ctx, out_dir=out_dir,
+                                iterations=iterations, strategy=strategy) or [])
+
+    def decomposable(self, parent: Candidate | None) -> bool:
+        """Plan task 12, for the budget plan: whether A4's decomposition path is expected for `parent` (its plan, or the
+        track's primary plan, selects decomposition and the parent has safe edit boundaries), without recording a
+        selection. A parent not built yet (None) counts when the [strategy] relaxation switch is on. False with every
+        switch off."""
+        if not self.strategy_on or not self.strategy.get("relaxation"):
+            return False
+        if parent is None:
+            return True
+        try:
+            found = strategies.select(parent, [f for f in (self.reviewed,) if f is not None], self.strategy)
+        except Exception:  # noqa: BLE001 - an estimate only
+            return False
+        return a4.decomposition_applicable(parent, found)
+
+    def admit_decomposition(self, base: Candidate, records: list[dict], *, folder: str = "research") -> dict:
+        """Plan task 12: A4's decomposition proposals (best first) through their checks, C4 and A2's integration.
+        1. Bound claims: a claim resting on inexact values is removed as guidance; the others are checked on A5's tiny
+           cases with proven optima (a4.check_bounds: the declared model enumerated exactly); a refuted claim is removed
+           as "refuted", an unchecked one as "guidance" (fail closed). Each removal is a new version with its own digest.
+        2. C4 (a5.review_decomposition, the opposite-family review binding of self.review, bound to the version's
+           SHA-256): not PASS excludes the proposal (a research hypothesis). A remaining claim is "proved" only with
+           A5's sound verdict, its assumptions covered and no gaps (_proof_of) on valid checks; otherwise it is removed
+           as "rejected" BEFORE any variant is built, so a guidance-only variant never carries it.
+        3. A2 integrates the final version (a2.integrate_decomposition, a recorded reply): the R candidate.
+        Returns {"candidate", "why", "record" (the final version's file), "sha256", "proof", "review"}."""
+        from fora import relaxation
+
+        out: dict = {"candidate": None, "why": "no decomposition proposal", "record": None}
+        for index, record in enumerate(records):
+            name = f"{folder}/decomposition-{index + 1}"
+            versions = [record]
+
+            def revise(proposal: dict, why: str) -> None:
+                versions.append(a4.revise_proposal(versions[-1], proposal, why))
+
+            proposal = record["proposal"]
+            inexact = [c["id"] for c in proposal.get("claims") or [] if c.get("status") == "guidance"]
+            if inexact:
+                revise(relaxation.remove_claims(proposal, "guidance", "it rests on values that are not exact subproblem "
+                                                "optima: guidance only, never a bound", ids=inexact),
+                       "claims resting on inexact values removed")
+            checks = {"status": "none", "why": "no bound claim"}
+            if versions[-1]["proposal"].get("proof") == "claimed":
+                kit = self.kit or Kit(invariants=[], verifier="", tiny=[], stress=[])
+                optima = {c.name: float(c.expected["objective"]) for c in kit.tiny if (c.expected or {}).get("feasible")
+                          is True and isinstance((c.expected or {}).get("objective"), (int, float))}
+                try:
+                    checks = a4.check_bounds(versions[-1], list(kit.tiny), optima, self.ctx)
+                except BudgetExceeded:
+                    raise
+                except Exception as error:  # noqa: BLE001 - an unchecked claim is removed, never trusted
+                    checks = {"status": "unchecked", "why": f"{type(error).__name__}: {str(error)[:300]}"}
+                if checks["status"] == "refuted":
+                    revise(relaxation.remove_claims(versions[-1]["proposal"], "refuted", checks["why"]),
+                           "claims refuted by the tiny-case checks")
+                elif checks["status"] != "valid":
+                    revise(relaxation.remove_claims(versions[-1]["proposal"], "guidance", "not checked on tiny cases ("
+                                                    + str(checks.get("why"))[:300] + "): guidance only"),
+                           "claims that could not be checked removed")
+            reviewed = versions[-1]
+            review = self.review("C4", a5.review_decomposition, self.p, self.kit, self.reviewed, reviewed, checks,
+                                 self.ctx, subject=f"decomposition {reviewed['sha256'][:12]}", author="A4",
+                                 bind={"artifact_sha256": reviewed["sha256"], "artifact": "decomposition proposal",
+                                       "proposal_version": reviewed["version"], "parent": base.id})
+            proof = _proof_of(review, self.last_record)
+            reviewed["review"] = self.last_record
+            reviewed["review_decision"] = review.decision
+            if review.decision != PASS:
+                hypothesis = {"decomposition": f"{name}.json", "sha256": reviewed["sha256"],
+                              "why": f"C4 {review.decision}: the proposal stays outside the solver"}
+                self.st["hypotheses"].append(hypothesis)
+                self.ctx.save(f"{name}.json", {"versions": versions, "admitted": False})
+                self.event("A4", "decomposition excluded", why=f"{reviewed['sha256'][:12]}: C4 {review.decision}")
+                out.update(why=f"decomposition proposal {reviewed['sha256'][:12]} not approved at C4 ({review.decision})")
+                continue
+            if reviewed["proposal"].get("proof") == "claimed":
+                if proof["accepted"] and checks.get("status") == "valid":
+                    proved = relaxation.mark_proved(reviewed["proposal"])
+                    versions.append(a4.revise_proposal(reviewed, proved, "claims proved at C4 on valid checks"))
+                else:
+                    revise(relaxation.remove_claims(reviewed["proposal"], "rejected",
+                                                    f"C4 did not accept the proof ({proof.get('verdict')}; gaps "
+                                                    f"{proof.get('gaps')})"), "claims rejected at C4")
+            final = versions[-1]
+            final.setdefault("review", reviewed["review"])
+            final["reviewed_sha256"] = reviewed["sha256"]
+            self.ctx.save(f"{name}.json", {"versions": versions, "admitted": True, "final": final["sha256"]})
+            self.event("A4", "decomposition admitted", why=f"{final['sha256'][:12]} v{final['version']} (proof "
+                       f"{final['proof']}; C4 {self.last_record})")
+            self.remember("mathematics", {"family": "decomposition", "argument": final["proposal"].get("argument", ""),
+                                          "status": final["proof"], "conjecture": final["proof"] != "proved"})
+            out.update(record=f"{name}.json", sha256=final["sha256"], proof=final["proof"], review=reviewed["review"])
+            try:
+                cand = a2.integrate_decomposition(self.p, self.reviewed, base, final, self.ctx)
+            except BudgetExceeded:
+                raise
+            except Exception as error:  # noqa: BLE001 - no integration: the variant is skipped with the reason
+                out["why"] = f"A2 could not integrate the decomposition: {type(error).__name__}: {str(error)[:300]}"
+                return out
+            self.store(cand)
+            out.update(candidate=cand, why=None)
+            return out
+        return out
+
+    @staticmethod
+    def decomposition_evidence(cand: Candidate, decomposition: dict | None) -> dict | None:
+        """The approved proposal a candidate integrates (plan task 12): its digest, version, proof status, C4 record and
+        file, for the C3 review's evidence and binding; None for any other candidate."""
+        bound = (cand.metrics or {}).get("decomposition")
+        if not bound or not decomposition or decomposition.get("sha256") != bound.get("sha256"):
+            return None
+        return {"sha256": bound["sha256"], "version": bound.get("version"), "proof": bound.get("proof"),
+                "claims": bound.get("claims"), "removed": bound.get("removed"), "review": decomposition.get("review"),
+                "record": decomposition.get("record")}
+
+    @staticmethod
+    def decomposition_blockers(cand: Candidate, decomposition: dict | None) -> list[str]:
+        """A candidate that claims a decomposition must integrate exactly this line's approved version (plan task 12)."""
+        bound = (cand.metrics or {}).get("decomposition")
+        if not bound:
+            return []
+        if not decomposition or decomposition.get("sha256") != bound.get("sha256"):
+            return ["unreviewed decomposition: the guidance is not this line's approved proposal version"]
+        return []
 
     def compare_reserve(self, cases: list[Case]) -> float:
         """Time the progressive comparison may need: every challenger screened, the anchor and the finalists
@@ -4761,13 +4965,14 @@ class _Run:
         return cand, reason
 
     def compare(self, base: Candidate, incumbent: Candidate, evolved: list[Candidate], module,
-                cases: list[Case], references: dict) -> list[dict]:
+                cases: list[Case], references: dict, *, decomposition: dict | None = None) -> list[dict]:
         """Head-to-head of every challenger with the anchor (the incumbent I, or the frozen baseline B when it
         is the incumbent) on identical cases, limits and repeats, progressively (fora.selection): a screen at
         reduced limits on cheap cases, then the full evaluation of the best `finalists` survivors and the anchor
         (the sealed C2 stress set joins as a feasibility gate) with reruns of a variability subset. B (when it
         is not the anchor), every A3 candidate (H, H2, ...), C and HC challenge; skipped, screened-out and
-        out-of-time variants keep their reason."""
+        out-of-time variants keep their reason. Plan task 12: `decomposition` (admit_decomposition) adds R, the frozen
+        baseline with A4's approved decomposition integrated by A2."""
         policy, direction = self.policy, self.p.direction
         # issue 08: the registry token this comparison saw before it ran anything (shared runs), advanced only by its
         # own suspension of the anchor; its winner is published against it (promote: pinned_token), never a later one
@@ -4791,6 +4996,10 @@ class _Run:
             else:
                 hc, why = self.integrate(h, module)
                 variants.append(("HC", hc, None if hc else f"incompatible: {why}"))
+        if decomposition is not None:
+            variants.append(("R", decomposition.get("candidate"), None if decomposition.get("candidate")
+                             else decomposition.get("why")))
+        self.decomposition = decomposition
         sealed_cases = list(self.kit.stress) if policy.sealed and self.kit else []
         sealed = {c.name for c in sealed_cases}
         full_cases = [*cases, *sealed_cases]
@@ -4859,6 +5068,8 @@ class _Run:
             if cand.strengthening and (module is None or cand.strengthening.strip() != module.code.strip()
                                        or not module.admitted()):
                 extra[name] = ["invalid or unverified cuts: the strengthening differs from the admitted module"]
+            if self.decomposition_blockers(cand, decomposition):
+                extra[name] = extra.get(name, []) + self.decomposition_blockers(cand, decomposition)
         if anchor_sha in suspended:  # it never competes again; the no-incumbent rule applies to the others
             extra[anchor_name] = [f"suspended in the registry: {suspended[anchor_sha].get('why')}"]
         decision = selection.head_to_head(
@@ -4989,10 +5200,15 @@ class _Run:
                         "threshold": policy.min_gain, "outcome": outcome,
                         "incumbent_id": incumbent.id, "judgement": row["judgement"],
                         "admission": self.module.admission if cand.strengthening and self.module else None}
+            bound = self.decomposition_evidence(cand, getattr(self, "decomposition", None))
+            if bound:
+                evidence["decomposition"] = bound
             try:
                 review = self.review(checkpoint, a5.review_candidate, self.p, self.kit, incumbent, cand, evidence,
                                      self.ctx, checkpoint=checkpoint, formulation=self.reviewed, cases=self.selection,
-                                     subject=cand.id, author=cand.origin, artifact=cand)
+                                     subject=cand.id, author=cand.origin, artifact=cand, **({"bind": {
+                                         "proposal_sha256": bound["sha256"], "proposal_review": bound["review"]}}
+                                         if bound else {}))
             except BudgetExceeded as error:
                 decisions.append({"variant": row["variant"], "candidate": cand.id, "decision": "unreviewed",
                                   "why": f"no review within budget: {error}"})

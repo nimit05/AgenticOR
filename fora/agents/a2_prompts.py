@@ -528,3 +528,25 @@ AGAIN = "Reply with the complete corrected solver and the JSON block, in the sam
 
 def fix_message(problem_text: str) -> str:
     return problem_text.rstrip() + "\n" + AGAIN
+
+
+# ------------------------------------------------------------------- plan task 12: decomposition integration
+
+
+def decomposition_messages(problem: Problem, formulation: Formulation, method: Method, candidate: Candidate,
+                           proposal: str, rules: str, stats: list[str], literature: str = "", gate=(),
+                           history: str = "") -> list[dict]:
+    """A2's integration of an APPROVED A4 decomposition proposal into the parent's generated body (plan task 12;
+    fora.relaxation.A2_RULES: a price is guidance, never a hard constraint or an unverified pruning rule; only proved
+    claims may prune or stop early; the recovery returns to a fully validated answer). `proposal`: the approved version
+    rendered (fora.relaxation.render), removed claims listed as removed. Its own function: the shared builders above
+    are unchanged."""
+    parts = _context(problem, formulation, method, stats, literature, gate, history)
+    parts.append("## Current solver (candidate " + candidate.id + ", the parent)\n```python\n" + candidate.solver.rstrip()
+                 + "\n```")
+    parts.append("## Approved decomposition proposal (A4, reviewed by A5 at C4)\n" + proposal + "\n\n" + rules)
+    parts.append("## Task\nIntegrate the approved decomposition into the current solver: implement the pricing of the "
+                 "coupling constraints, the subproblems, the multiplier updates and the recovery as described, inside "
+                 "the solver body, and keep everything the parent already does that works. The result must remain a "
+                 "complete, standalone solver under the contract.\n\n" + REPLY)
+    return [{"role": "system", "content": SYSTEM}, {"role": "user", "content": "\n\n".join(p for p in parts if p)}]

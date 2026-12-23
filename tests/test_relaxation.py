@@ -11,6 +11,7 @@ interrupted subproblem, a numerical error and an infeasible relaxed solution; ev
 fora.relaxation.TOLERANCE; only a validated original solution can win.
 """
 
+import hashlib
 import importlib.util
 import itertools
 import json
@@ -19,9 +20,15 @@ import runpy
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from fora import engine, problem, relaxation as R, safety
-from tests.support import FIXTURES, algo_python
+from fora import coordinator, engine, llm, problem, relaxation as R, safety, strategy
+from fora.agents import a2_programmer as a2
+from fora.agents import a4_research as a4
+from fora.agents import a5_checker as a5
+from fora.types import OK, PASS, REVISE, Candidate, Case, Finding, Formulation, Kit, Method, Requirement, Review
+from tests.support import FIXTURES, Script, algo_python, as_json, make_ctx
+from tests.test_a1a2_samples import a2_reply
 
 HERE = FIXTURES / "relaxation"
 UMCF = FIXTURES / "problems" / "toyumcf"
@@ -434,6 +441,635 @@ class ReferenceSolverTest(unittest.TestCase):
         solution, trace = solver_namespace().run(instance("small_instance"), time.monotonic() + 5, shortest=boom)
         self.assertIn("numeric failure", trace["error"])
         self.assertEqual(CHECKER["check"](instance("small_instance"), solution)[0], [])
+
+
+# ------------------------------------------------------------------------------------- the A4 proposal
+
+KINDS = {"R1": "constraint", "R2": "constraint", "R3": "objective", "R4": "output"}
+UMCF_REQUIREMENTS = [Requirement("R1", "route each commodity unsplit on one path from origin to destination, or reject "
+                                       "it", "constraint"),
+                     Requirement("R2", "the total demand on an arc is at most its capacity", "constraint"),
+                     Requirement("R3", "minimize the total rejection and routing cost", "objective"),
+                     Requirement("R4", "one row per commodity with its path arcs", "output")]
+# A non-MIP parent with safe edit boundaries: rejects every commodity (feasible, the worst answer).
+PARENT = """import time
+_START = time.monotonic()
+
+# EVOLVE-BLOCK-START
+ORDER = 0
+# EVOLVE-BLOCK-END
+
+
+def solve(instance, time_limit_s):
+    commodities = instance["commodities"]["commodity_list"]
+    rows = [{"commodity_id": c["commodity_id"], "rejected": True, "path_arcs": []} for c in commodities]
+    return {"objective_value": float(sum(c["artificial_arc_cost"] * c["demand"] for c in commodities)),
+            "commodities": rows}
+"""
+
+
+def umcf_plan(selected: str = "decomposition") -> dict:
+    fits = {"constructive", "decomposition", selected}
+    return strategy.parse_plan({
+        "selected": selected, "families": list(dict.fromkeys([selected, "constructive"])),
+        "considered": [{"family": f, "fits": f in fits, "why": f"{f}: {'fits the shared capacities' if f in fits else 'skipped here'}"}
+                       for f in strategy.FAMILIES],
+        "requirements": ["R1", "R2", "R3", "R4"], "construction": "reject every commodity, then route greedily",
+        "decisions": ["the path or rejection of each commodity"],
+        "moves": [{"name": "reroute one commodity", "cost": "one shortest path"}],
+        "separable": ["R1"], "coupling": ["R2"] if selected in strategy.PRICED_FAMILIES else [],
+        "recovery": "reroute or reject commodities until every capacity holds, then validate",
+        "stopping": "the deadline or stagnation of the bound", "resources": "one Dijkstra per commodity and iteration",
+        "experiment": {"hypothesis": "prices find better routings", "baseline": "the unchanged parent",
+                       "measure": "development score", "abandon": "no gain on two seeds"}},
+        method="reject-all", requirements=KINDS, allowed_families=strategy.FAMILIES)
+
+
+def umcf_formulation(selected: str = "decomposition") -> Formulation:
+    return Formulation(version=1, author="A1", problem_class="unsplittable multicommodity flow", sets="arcs A, commodities K",
+                       parameters="capacity u, demand d, rejection cost r", variables="x[k,a], r[k] binary",
+                       objective="min sum r_k d_k rejected", constraints="flow conservation (R1); capacity (R2)",
+                       output_reconstruction="paths from x", requirements=list(UMCF_REQUIREMENTS), model_kind="exact",
+                       methods=[Method(name="reject-all", family="constructive", plan="reject, then route", applies="yes",
+                                       resources="fits", reproducible="yes", experiment="try", rank=1,
+                                       strategy=umcf_plan(selected))])
+
+
+def proposal_json(**changes) -> dict:
+    data = {
+        "sense": "minimize",
+        "coupling": [{"requirement": "R2", "orientation": "<=", "expression": "sum_k d_k x[k,a] <= u_a for every arc a",
+                      "multiplier": "nonnegative"}],
+        "retained": ["R1"],
+        "feasible_set": "per commodity: one path on arcs with capacity at least its demand, or rejection",
+        "subproblems": [{"name": "commodity k", "decomposes_by": "commodity", "method": "Dijkstra on priced arcs",
+                         "accuracy": "exact", "pool": "full"}],
+        "recovery": {"algorithm": ["reroute", "reject", "restricted-master"],
+                     "description": "route by priced pool paths on residual capacities, else reject; validate fully",
+                     "keeps_best": True},
+        "steps": {"initial": "zero prices on every arc", "rule": "lambda_a <- max(0, lambda_a + t g_a(x))",
+                  "bounded": "t = min(4, 1/(1+k)) / max(1, ||g||)", "gap_based": False},
+        "stop": ["time", "numeric", "stagnation", "zero-residual"],
+        "claims": [{"kind": "lower-bound", "statement": "d(lambda) = -sum_a lambda_a u_a + sum_k min(r_k, d_k dist_k)",
+                    "basis": "exact-subproblems"}],
+        "argument": "weak duality: for lambda >= 0 and any feasible x, f(x) >= f(x) + lambda.g(x) >= d(lambda)",
+    }
+    data.update(changes)
+    return data
+
+
+def proposal_reply(data: dict, program: str | None = None) -> str:
+    return as_json(data) + (f"\n```python\n{program}\n```\n" if program else "")
+
+
+def parsed(**changes) -> dict:
+    return R.parse_proposal(proposal_json(**changes), direction="minimize", requirements=KINDS, coupling=["R2"])
+
+
+class ProposalSchemaTest(unittest.TestCase):
+    def assertRejected(self, fragment: str, **changes):
+        with self.assertRaises(ValueError) as caught:
+            parsed(**changes)
+        self.assertIn(fragment, str(caught.exception))
+
+    def test_a_complete_proposal_is_normalized_versioned_and_digested(self):
+        p = parsed()
+        self.assertEqual((p["version"], p["schema"], p["proof"]), (1, R.PROPOSAL_VERSION, "claimed"))
+        self.assertEqual(p["coupling"][0] | {}, {"requirement": "R2", "orientation": "<=", "multiplier": "nonnegative",
+                                                 "normal_form": "g(x) = a.x - b <= 0",
+                                                 "expression": "sum_k d_k x[k,a] <= u_a for every arc a"})
+        self.assertEqual(p["normalized"]["sense"], "minimize")
+        self.assertEqual(len(R.proposal_digest(p)), 64)
+        self.assertEqual(R.proposal_digest(p), R.proposal_digest(json.loads(json.dumps(p))))
+        maximize = R.parse_proposal(proposal_json(sense="maximize", claims=[
+            {"kind": "upper-bound", "statement": "d bounds the revenue from above", "basis": "exact-subproblems"}]),
+            direction="maximize", requirements=KINDS)
+        self.assertTrue(maximize["normalized"]["negated"])
+        equality = parsed(coupling=[{"requirement": "R2", "orientation": "==", "expression": "every arc is filled exactly",
+                                     "multiplier": "free"}])
+        self.assertEqual(equality["coupling"][0]["normal_form"], "h(x) = a.x - b = 0")
+
+    def test_rules(self):
+        self.assertRejected("the problem minimizes", sense="maximize")
+        self.assertRejected("not one of the plan's coupling", coupling=[
+            {"requirement": "R1", "orientation": "<=", "expression": "one path per commodity", "multiplier": "nonnegative"}])
+        self.assertRejected("not a constraint requirement", coupling=[
+            {"requirement": "R3", "orientation": "<=", "expression": "the objective as priced", "multiplier": "nonnegative"}])
+        self.assertRejected("has a nonnegative multiplier, not free", coupling=[
+            {"requirement": "R2", "orientation": "<=", "expression": "capacity of every arc", "multiplier": "free"}])
+        self.assertRejected("has a free multiplier, not nonnegative", coupling=[
+            {"requirement": "R2", "orientation": "==", "expression": "capacity of every arc", "multiplier": "nonnegative"}])
+        self.assertRejected("keep every constraint that is not relaxed", retained=[])
+        self.assertRejected("both relaxed", retained=["R1", "R2"])
+        self.assertRejected('"accuracy"', subproblems=[{"name": "k", "method": "Dijkstra on priced arcs",
+                                                         "accuracy": "roughly"}])
+        self.assertRejected('"keeps_best" must be true', recovery={"algorithm": ["reject"], "keeps_best": False,
+                                                                   "description": "reject everything that conflicts"})
+        self.assertRejected("must include ['numeric']", stop=["time", "stagnation"])
+        self.assertRejected("gives lower-bounds only", claims=[{"kind": "upper-bound", "basis": "exact-subproblems",
+                                                                "statement": "the dual is an upper bound"}])
+        self.assertRejected("needs a lower-bound claim", claims=[{"kind": "pruning", "basis": "exact-subproblems",
+                                                                  "statement": "prune nodes above the bound"}])
+        self.assertRejected("gap_based", claims=[], steps=dict(proposal_json()["steps"], gap_based=True))
+        self.assertRejected('"justification"', claims=[{"kind": "lower-bound", "basis": "independent",
+                                                        "statement": "an LP bound computed elsewhere"}])
+
+    def test_a_claim_on_inexact_subproblems_is_guidance_only(self):
+        for sub in ({"accuracy": "approximate", "pool": "full"}, {"accuracy": "exact", "pool": "restricted"},
+                    {"accuracy": "heuristic", "pool": "full"}):
+            with self.subTest(sub):
+                p = parsed(subproblems=[{"name": "k", "decomposes_by": "commodity", "method": "a bounded search",
+                                         **sub}])
+                self.assertEqual((p["claims"][0]["status"], p["proof"]), ("guidance", "guidance"))
+                self.assertIn("not a bound", p["claims"][0]["why"])
+        independent = parsed(subproblems=[{"name": "k", "method": "a bounded search", "accuracy": "approximate"}],
+                             claims=[{"kind": "lower-bound", "basis": "independent", "statement": "the LP bound",
+                                      "justification": "an LP relaxation solved to optimality by a simplex method"}])
+        self.assertEqual(independent["proof"], "claimed")  # a separate proof applies: still to be reviewed
+
+    def test_removing_or_proving_claims_makes_a_new_version(self):
+        p = parsed(claims=[*proposal_json()["claims"], {"kind": "pruning", "basis": "exact-subproblems",
+                                                        "statement": "stop when the gap closes"}])
+        gone = R.remove_claims(p, "rejected", "C4 found a gap")
+        self.assertEqual((gone["version"], gone["proof"], gone["claims"]), (2, "rejected", []))
+        self.assertEqual([c["id"] for c in gone["removed"]], ["K1", "K2"])  # the pruning claim goes with its bound
+        self.assertNotEqual(R.proposal_digest(gone), R.proposal_digest(p))
+        self.assertEqual(R.claims_allowed(gone), [])
+        proved = R.mark_proved(p)
+        self.assertEqual((proved["version"], proved["proof"]), (2, "proved"))
+        self.assertEqual([c["id"] for c in R.claims_allowed(proved)], ["K1", "K2"])
+        self.assertIn("REMOVED claim K1", R.render(gone))
+        with self.assertRaises(ValueError):
+            R.remove_claims(p, "proved", "no")
+
+
+class A4ProposalTest(unittest.TestCase):
+    def setUp(self):
+        self.problem = problem.load(UMCF)
+        self.f = umcf_formulation()
+        self.parent = Candidate(solver=PARENT, origin="A2", method="reject-all", formulation_version=1)
+        self.selection = strategy.select(self.parent, [self.f], strategy.settings({"relaxation": True}))
+
+    def tearDown(self):
+        llm.set_responder(None)
+
+    def test_the_eligibility_split(self):
+        self.assertEqual(self.selection["variant"], "decomposition")
+        found = a4.paths(self.parent, self.selection)
+        self.assertEqual((found["cuts"], found["decomposition"]), (False, True))  # a decomposable non-MIP parent
+        self.assertIn("coupling R2", found["why"]["decomposition"])
+        self.assertFalse(a4.paths(self.parent, None)["decomposition"])
+        control = strategy.select(self.parent, [self.f], strategy.settings({"plan": True}))  # relaxation switch off
+        self.assertFalse(a4.decomposition_applicable(self.parent, control))
+        unsafe = Candidate(solver=PARENT.replace("_START = time.monotonic()", "_START = 0.0"), origin="A2",
+                           method="reject-all")
+        self.assertFalse(a4.decomposition_applicable(unsafe, strategy.select(unsafe, [self.f], strategy.settings(
+            {"relaxation": True}))))
+        mip = Candidate(solver=(FIXTURES.parent / "search_fixtures" / "knapsack_mip.py").read_text(), origin="A2",
+                        uses_mip=True)
+        self.assertEqual((a4.paths(mip)["cuts"], a4.paths(mip)["decomposition"]), (True, False))
+
+    def test_a_proposal_is_recorded_with_its_version_digest_author_and_program(self):
+        program = (HERE / "umcf_model.py").read_text()
+        broken = proposal_json(coupling=[{"requirement": "R2", "orientation": "<=", "expression": "arc capacities",
+                                          "multiplier": "free"}])
+        fake = Script({"a4": [proposal_reply(broken), proposal_reply(proposal_json(), program)]})
+        ctx = make_ctx(fake, overrides={"strategy": {"relaxation": True}})
+        record = a4.propose_decomposition(self.problem, self.f, self.parent, ctx, strategy=self.selection,
+                                          out_dir=ctx.run_dir / "research" / "decomposition")
+        self.assertIsNotNone(record)
+        self.assertEqual(ctx.budget.used["a4"], 2)  # charged to A4's share
+        prompt = fake.requests[0][1][-1]["content"]
+        self.assertIn("Coupling constraints: R2", prompt)
+        self.assertIn("# Task: a decomposition proposal", prompt)
+        self.assertIn("lower bounds for this problem", prompt)
+        self.assertIn("has a nonnegative multiplier, not free", fake.requests[1][1][-1]["content"])
+        self.assertEqual(fake.requests[0][0], "a4:decomposition")
+        self.assertEqual((record["version"], record["proof"], record["parent"]), (1, "claimed", self.parent.id))
+        self.assertEqual(record["sha256"], R.proposal_digest(record["proposal"]))
+        self.assertEqual(record["author"]["models"], ctx.settings.models("a4")[:1])  # who actually answered
+        self.assertEqual(record["plan_sha256"], self.selection["plan_sha256"])
+        self.assertEqual(record["program"].strip(), program.strip())
+        self.assertEqual(record["program_sha256"], hashlib.sha256(record["program"].encode()).hexdigest())
+        saved = json.loads((ctx.run_dir / "research" / "decomposition" / "proposal-v1.json").read_text())
+        self.assertEqual(saved["sha256"], record["sha256"])
+        # an unsafe model program is sent back too
+        fake = Script({"a4": [proposal_reply(proposal_json(), "import os\n" + program), proposal_reply(proposal_json())]})
+        ctx = make_ctx(fake, overrides={"strategy": {"relaxation": True}})
+        record = a4.propose_decomposition(self.problem, self.f, self.parent, ctx, strategy=self.selection,
+                                          out_dir=ctx.run_dir / "d")
+        self.assertIn("model program was rejected", fake.requests[1][1][-1]["content"])
+        self.assertIsNone(record["program"])
+
+    def test_no_call_when_the_decomposition_path_does_not_apply(self):
+        fake = Script({})
+        ctx = make_ctx(fake)
+        control = strategy.select(self.parent, [umcf_formulation("constructive")], strategy.settings({"plan": True}))
+        self.assertIsNone(a4.propose_decomposition(self.problem, self.f, self.parent, ctx, strategy=control,
+                                                   out_dir=ctx.run_dir / "d"))
+        self.assertEqual(fake.requests, [])
+
+
+class BoundCheckTest(unittest.TestCase):
+    """a4.check_bounds: the model program runs in the algorithm runtime (relaxation_probe.py); the framework enumerates
+    the declared model and orders every value against A5's independently proven optima."""
+
+    def setUp(self):
+        self.ctx = make_ctx()
+        self.program = (HERE / "umcf_model.py").read_text()
+        self.cases = [Case(c.name, c.path, c.time_limit, kind="tiny") for c in problem.load(UMCF).public]
+        self.optima = {"tiny_instance": 9.0, "small_instance": 16.0}
+
+    def record(self, program):
+        proposal = parsed()
+        return {"proposal": proposal, "program": program, "sha256": R.proposal_digest(proposal)}
+
+    def test_the_exact_claimed_bound_is_valid(self):
+        found = a4.check_bounds(self.record(self.program), self.cases, self.optima, self.ctx)
+        self.assertEqual(found["status"], "valid", found["why"])
+        for row in found["cases"].values():
+            self.assertTrue(row["claims"] and all(c["valid"] for c in row["claims"]))
+            self.assertTrue(all(R.at_most(d["bound"], row["optimum"]) for d in row["duals"]))
+
+    def test_a_restricted_pool_bound_is_refuted(self):
+        pooled = self.program.replace("def claimed_bound(", "def exact_bound(").replace("def pool_bound(",
+                                                                                       "def claimed_bound(")
+        found = a4.check_bounds(self.record(pooled), self.cases, self.optima, self.ctx)
+        self.assertEqual(found["status"], "refuted", found["why"])
+        self.assertIn("not a bound", found["why"])
+
+    def test_a_wrong_orientation_or_a_false_optimum_is_refuted(self):
+        flipped = self.record(self.program)
+        flipped["proposal"]["coupling"][0]["orientation"] = ">="
+        self.assertEqual(a4.check_bounds(flipped, self.cases[:1], self.optima, self.ctx)["status"], "refuted")
+        self.assertEqual(a4.check_bounds(self.record(self.program), self.cases[:1], {"tiny_instance": 7.0},
+                                         self.ctx)["status"], "refuted")
+
+    def test_without_a_program_an_optimum_or_a_working_model_nothing_is_checked(self):
+        self.assertEqual(a4.check_bounds(self.record(None), self.cases, self.optima, self.ctx)["status"], "unchecked")
+        self.assertEqual(a4.check_bounds(self.record(self.program), self.cases, {}, self.ctx)["status"], "unchecked")
+        broken = "def relaxation_model(instance):\n    raise ValueError('no model')\n"
+        found = a4.check_bounds(self.record(broken), self.cases[:1], self.optima, self.ctx)
+        self.assertEqual(found["status"], "unchecked")
+        self.assertIn("no model", found["why"])
+
+
+class ReviewAndIntegrationTest(unittest.TestCase):
+    def setUp(self):
+        self.problem = problem.load(UMCF)
+        self.f = umcf_formulation()
+        self.parent = Candidate(solver=PARENT, origin="A2", method="reject-all", formulation_version=1)
+        sel = strategy.select(self.parent, [self.f], strategy.settings({"relaxation": True}))
+        self.record = a4.proposal_record(parsed(), parent=self.parent, selection=sel,
+                                         author={"role": "a4", "models": ["claude-opus-5-5"]}, program=None)
+        self.kit = Kit(invariants=["I1: capacities hold"], verifier="", tiny=[], stress=[])
+
+    def tearDown(self):
+        llm.set_responder(None)
+
+    def review(self, reply: dict, record=None):
+        fake = Script({"a5": [as_json(reply)]})
+        ctx = make_ctx(fake)
+        out = a5.review_decomposition(self.problem, self.kit, self.f, record or self.record, {"status": "valid"}, ctx)
+        return out, fake.requests[0][1][-1]["content"]
+
+    def test_c4_reviews_the_mathematics(self):
+        sound = {"guidance": "acceptable", "verdict": "sound", "assumptions": ["prices nonnegative"], "covered": True,
+                 "gaps": [], "counterexample": None, "feedback": "fine"}
+        review, prompt = self.review(sound)
+        self.assertEqual((review.decision, review.evidence["claims"]), (PASS, "proved"))
+        self.assertTrue(coordinator._proof_of(review, "reviews/C4-1.json")["accepted"])
+        self.assertIn("# Task: checkpoint C4, a decomposition proposal", prompt)
+        self.assertIn("multiplier nonnegative", prompt)
+        partial, _ = self.review(sound | {"verdict": "incomplete", "gaps": ["the constant term is not shown"]})
+        self.assertEqual((partial.decision, partial.evidence["claims"]), (PASS, "rejected"))  # guidance only
+        self.assertFalse(coordinator._proof_of(partial, "r")["accepted"])
+        defective, _ = self.review(sound | {"guidance": "defective", "gaps": ["R1 is relaxed nowhere but priced"]})
+        self.assertEqual(defective.decision, REVISE)
+        self.assertEqual(defective.findings[0].owner, "A4")
+
+    def test_a2_integrates_the_approved_version_without_removed_claims(self):
+        final = a4.revise_proposal(self.record, R.remove_claims(self.record["proposal"], "rejected", "C4 gap"),
+                                   "claims rejected at C4")
+        final["review"] = "reviews/C4-1.json"
+        code = (HERE / "umcf_lagrangian.py").read_text()
+        fake = Script({"a2": [a2_reply(code, {"R1": "_validate", "R2": "_validate", "R3": "_validate", "R4": "_render"})]})
+        ctx = make_ctx(fake, overrides={"strategy": {"relaxation": True}})
+        cand = a2.integrate_decomposition(self.problem, self.f, self.parent, final, ctx)
+        prompt = fake.requests[0][1][-1]["content"]
+        self.assertEqual(fake.requests[0][0], "a2:decomposition")
+        self.assertIn("## Approved decomposition proposal", prompt)
+        self.assertIn("REMOVED claim K1", prompt)
+        self.assertIn("never a hard constraint", prompt)
+        self.assertEqual((cand.origin, cand.parent, cand.method), ("A2+A4", self.parent.id, "reject-all"))
+        bound = cand.metrics["decomposition"]
+        self.assertEqual((bound["sha256"], bound["version"], bound["proof"], bound["claims"]),
+                         (final["sha256"], 2, "rejected", []))
+        self.assertEqual(bound["removed"], [{"id": "K1", "status": "rejected"}])
+        self.assertTrue(bound["boundaries"]["safe"])
+        self.assertEqual((cand.metrics["strategy"]["variant"], cand.metrics["strategy"]["plan_sha256"]),
+                         ("decomposition", final["plan_sha256"]))
+        self.assertEqual(cand.metrics["first_run"]["status"], "ok")  # checker-accepted on the first public case
+
+
+# ------------------------------------------------------------------------------------- the coordinator
+
+RELAX_ON = {"strategy": {"relaxation": True}}
+
+
+class CoordinatorDecompositionTest(unittest.TestCase):
+    """The standalone coordinator (tests.test_coord_flow.Harness, non-MIP toy knapsack parents with safe boundaries)
+    with A1's plan selecting decomposition: A4's proposal, the tiny-case checks, C4, A2's integration and variant R."""
+
+    def harness(self, overrides=RELAX_ON, *, review=None, checks=None):
+        from tests import test_coord_flow as flow
+        from tests.test_strategy_plan import SAFE, harness_plan
+
+        body = mock.patch.object(flow, "BODY", SAFE)
+        body.start()
+        self.addCleanup(body.stop)
+        h = flow.Harness(self, overrides=overrides)
+        f = flow.formulation(1)
+        f.methods[0].strategy = harness_plan("decomposition")
+        h.mock_formulate.side_effect = lambda problem, ctx: f
+        h.mock_evolve.side_effect = lambda *a, **kw: list(h.evolved)
+        self.calls = {"propose": [], "review": [], "integrate": [], "checks": []}
+
+        def propose(problem, formulation, baseline, ctx, *, strategy, out_dir, attempts=2):
+            self.calls["propose"].append(strategy)
+            data = proposal_json(sense="maximize", retained=[], coupling=[
+                {"requirement": "R1", "orientation": "<=", "expression": "sum_i w_i x_i <= C", "multiplier": "nonnegative"}],
+                claims=[{"kind": "upper-bound", "statement": "d(lambda) bounds the value", "basis": "exact-subproblems"}])
+            p = R.parse_proposal(data, direction="maximize", requirements={"R1": "constraint"}, coupling=["R1"])
+            return a4.proposal_record(p, parent=baseline, selection=strategy, program=None,
+                                      author={"role": "a4", "models": ctx.settings.models("a4")[:1]})
+
+        def judge(problem, kit, formulation, record, found, ctx):
+            self.calls["review"].append((record, found))
+            if review is not None:
+                return review
+            verdict = {"guidance": "acceptable", "verdict": "incomplete", "assumptions": ["x binary"], "covered": True,
+                       "gaps": [], "feedback": "ok"}
+            return Review("C4", PASS, f"decomposition {record['sha256'][:12]}", untested=["x binary"],
+                          evidence={"verdict": verdict, "claims": "rejected"})
+
+        def integrate(problem, formulation, parent, record, ctx, gate=()):
+            self.calls["integrate"].append(record)
+            p = record["proposal"]
+            return Candidate(solver=flow.tagged("relax"), origin="A2+A4", method=parent.method, parent=parent.id,
+                             metrics={"decomposition": {"sha256": record["sha256"], "version": record["version"],
+                                                        "proof": p["proof"], "claims": [c["id"] for c in R.claims_allowed(p)],
+                                                        "removed": [{"id": c["id"], "status": c["status"]}
+                                                                    for c in p.get("removed") or []],
+                                                        "review": record.get("review")}})
+
+        def bound_checks(record, cases, optima, ctx):
+            self.calls["checks"].append(optima)
+            return checks or {"status": "unchecked", "why": "no model program"}
+
+        for name, fn in (("propose_decomposition", (a4, propose)), ("review_decomposition", (a5, judge)),
+                         ("integrate_decomposition", (a2, integrate)), ("check_bounds", (a4, bound_checks))):
+            patcher = mock.patch.object(fn[0], name, side_effect=fn[1])
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        h.outcome = lambda tag, case: (OK, 12.0) if tag.startswith("relax") else (OK, 10.0)
+        self.assertEqual(coordinator.baseline_phase(h.problem, h.ctx)["status"], "released")
+        return h
+
+    def comparison(self, h) -> dict:
+        return {r["variant"]: r for r in json.loads((h.ctx.run_dir / "comparison.json").read_text())["rows"]}
+
+    def test_a_decomposable_non_mip_parent_reaches_a4_and_its_variant_competes(self):
+        h = self.harness()
+        state = coordinator.improve_phase(h.problem, h.ctx)
+        self.assertEqual(len(self.calls["propose"]), 1)
+        self.assertEqual(self.calls["propose"][0]["variant"], "decomposition")
+        self.assertEqual(h.ctx.budget.calls["a3"], 100)  # A4 keeps its share: no reassignment to A3
+        events = {(e["stage"], e["event"]) for e in state["history"]}
+        self.assertIn(("A4", "decomposition only"), events)
+        self.assertNotIn(("A4", "not applicable"), events)
+        # the claim could not be checked on a tiny case: removed as guidance before C4; A2 got the guidance-only version
+        self.assertEqual(self.calls["checks"], [{"tiny-a": 10.0}])
+        reviewed, found = self.calls["review"][0]
+        self.assertEqual((reviewed["version"], reviewed["proof"], found["status"]), (2, "guidance", "unchecked"))
+        self.assertEqual(reviewed["proposal"]["removed"][0]["status"], "guidance")
+        final = self.calls["integrate"][0]
+        self.assertEqual((final["sha256"], final["proposal"]["claims"]), (reviewed["sha256"], []))
+        rows = self.comparison(h)
+        self.assertEqual(rows["R"]["origin"], "A2+A4")
+        self.assertEqual(state["incumbent"]["origin"], "A2+A4")  # R won the comparison and passed C3
+        record = json.loads((h.ctx.run_dir / "research" / "decomposition-1.json").read_text())
+        self.assertTrue(record["admitted"])
+        self.assertEqual([v["version"] for v in record["versions"]], [1, 2])
+        self.assertEqual(record["final"], final["sha256"])
+        bindings = [json.loads(b.read_text()) for b in sorted((h.ctx.run_dir / "reviews").glob("*.binding.json"))]
+        c4 = next(b for b in bindings if b.get("artifact") == "decomposition proposal")
+        self.assertEqual((c4["checkpoint"], c4["decision"], c4["artifact_sha256"], c4["author"]),
+                         ("C4", PASS, reviewed["sha256"], "A4"))
+        c3 = next(b for b in bindings if b.get("proposal_sha256"))
+        self.assertEqual((c3["checkpoint"], c3["proposal_sha256"], c3["proposal_review"]),
+                         ("C3", final["sha256"], c4["record"]))
+
+    def test_proved_claims_need_a_sound_review_and_valid_checks(self):
+        sound = Review("C4", PASS, "decomposition", untested=["x binary"], evidence={
+            "verdict": {"verdict": "sound", "covered": True, "gaps": [], "assumptions": ["x binary"]}, "claims": "proved"})
+        h = self.harness(review=sound, checks={"status": "valid", "why": "ordered"})
+        coordinator.improve_phase(h.problem, h.ctx)
+        final = self.calls["integrate"][0]
+        self.assertEqual((final["proof"], final["version"]), ("proved", 2))
+        self.assertEqual([c["status"] for c in final["proposal"]["claims"]], ["proved"])
+        self.assertEqual(final["reviewed_sha256"], self.calls["review"][0][0]["sha256"])
+
+    def test_a_claim_c4_does_not_accept_is_removed_before_the_variant_is_built(self):
+        h = self.harness(checks={"status": "valid", "why": "ordered"})  # the review's verdict is "incomplete"
+        coordinator.improve_phase(h.problem, h.ctx)
+        reviewed = self.calls["review"][0][0]
+        self.assertEqual(reviewed["proof"], "claimed")
+        final = self.calls["integrate"][0]
+        self.assertEqual((final["proof"], final["proposal"]["claims"]), ("rejected", []))
+        self.assertEqual(final["proposal"]["removed"][0]["status"], "rejected")
+
+    def test_a_proposal_c4_rejects_never_competes(self):
+        h = self.harness(review=Review("C4", REVISE, "decomposition", findings=[Finding(observation="wrong sign",
+                                                                                        owner="A4")]))
+        state = coordinator.improve_phase(h.problem, h.ctx)
+        self.assertEqual(self.calls["integrate"], [])
+        self.assertIn("not approved at C4", self.comparison(h)["R"]["skipped"])
+        self.assertTrue(any(x.get("decomposition") for x in state["hypotheses"]))
+        self.assertNotEqual(state["incumbent"]["origin"], "A2+A4")
+
+    def test_every_switch_off_keeps_the_control(self):
+        """DisabledModeTest for plan task 12: the same plan in the formulation, but no proposal, no R, no new record,
+        and A3 gets A4's unused share exactly as before (neither A4 path applies)."""
+        h = self.harness(overrides=None)
+        state = coordinator.improve_phase(h.problem, h.ctx)
+        self.assertEqual(self.calls["propose"], [])
+        self.assertNotIn("R", self.comparison(h))
+        self.assertGreater(h.ctx.budget.calls["a3"], 100)  # the existing reassignment
+        self.assertIn(("A4", "not applicable"), {(e["stage"], e["event"]) for e in state["history"]})
+        self.assertFalse((h.ctx.run_dir / "research" / "decomposition-1.json").exists())
+        self.assertNotIn("strategy", state)
+
+    def test_an_ablation_attributes_a_failure_of_the_integrated_guidance_to_a4(self):
+        h = self.harness()
+        coordinator.improve_phase(h.problem, h.ctx)
+        run = coordinator._Run(h.problem, h.ctx)
+        cand = run.candidate(run.st["incumbent"])
+        self.assertTrue(cand.metrics.get("decomposition"))
+        h.outcome = lambda tag, case: (OK, 12.0) if not tag.startswith("relax") else ("infeasible", None)
+        failing = [Case("reg-1", h.problem.public[0].path, 5, "regression", expected={"feasible": True})]
+        owner, start = run.attribute(cand, failing)
+        self.assertEqual((owner, start.id), ("A4", cand.parent))
+        report = run.evaluate(cand, failing, "check")
+        found = run.line_attribution(cand, report, failing)
+        self.assertEqual((found["owner"], found["component"]), ("A4", "mathematical component (decomposition)"))
+
+
+class PairedDecompositionCheckTest(unittest.TestCase):
+    """fora.paired.decomposition_reasons: a nominee that integrates a decomposition must carry its line's admitted
+    version, every claim proved, and an independent PASS at C4 bound to the reviewed version."""
+
+    def setUp(self):
+        import tempfile
+
+        self.dir = Path(tempfile.mkdtemp(prefix="fora-relax-paired-"))
+        self.addCleanup(__import__("shutil").rmtree, self.dir, ignore_errors=True)
+        parent = Candidate(solver=PARENT, origin="A2", method="reject-all")
+        sel = strategy.select(parent, [umcf_formulation()], strategy.settings(RELAX_ON["strategy"]))
+        v1 = a4.proposal_record(parsed(), parent=parent, selection=sel, program=None,
+                                author={"role": "a4", "models": ["claude-opus-5-5"]})
+        v2 = a4.revise_proposal(v1, R.remove_claims(v1["proposal"], "guidance", "unchecked"), "removed")
+        v2.update(review="reviews/C4-1.json", reviewed_sha256=v2["sha256"])
+        self.v2 = v2
+        (self.dir / "reviews").mkdir()
+        (self.dir / "reviews" / "C4-1.json").write_text("{}")
+        self.binding = {"checkpoint": "C4", "decision": PASS, "artifact_sha256": v2["sha256"],
+                        "reviewer_models_used": ["gpt-6.3-astra"], "author_models_used": ["claude-opus-5-5"]}
+        self.write(versions=[v1, v2], final=v2["sha256"], binding=self.binding)
+        self.cand = Candidate(solver=PARENT, origin="A2+A4", metrics={"decomposition": {"sha256": v2["sha256"]}})
+        self.pin = {"experiment": {"pair": {"opus": "claude-opus-5-5", "astra": "gpt-6.3-astra"}}}
+
+    def write(self, *, versions, final, binding, admitted=True):
+        (self.dir / "research").mkdir(exist_ok=True)
+        (self.dir / "research" / "decomposition-1.json").write_text(json.dumps(
+            {"versions": versions, "admitted": admitted, "final": final}))
+        (self.dir / "reviews" / "C4-1.binding.json").write_text(json.dumps(binding))
+
+    def reasons(self):
+        from fora import paired
+
+        return paired.decomposition_reasons(self.dir, {"decomposition": "research/decomposition-1.json"}, self.cand,
+                                            pin=self.pin, author_family="claude")
+
+    def test_the_admitted_version_with_an_independent_c4_passes(self):
+        self.assertEqual(self.reasons(), [])
+
+    def test_a_changed_version_a_same_family_review_or_an_unproved_claim_holds(self):
+        self.cand.metrics["decomposition"]["sha256"] = "0" * 64
+        self.assertIn("not its line's admitted proposal version", self.reasons()[0])
+        self.cand.metrics["decomposition"]["sha256"] = self.v2["sha256"]
+        self.write(versions=[self.v2], final=self.v2["sha256"], binding=self.binding | {
+            "reviewer_models_used": ["claude-opus-5-5"]})
+        self.assertIn("self-review", " ".join(self.reasons()))
+        self.write(versions=[self.v2], final=self.v2["sha256"], binding=self.binding | {"decision": "HOLD"})
+        self.assertIn("not PASS", " ".join(self.reasons()))
+        claimed = json.loads(json.dumps(self.v2))
+        claimed["proposal"]["claims"] = [{"id": "K1", "kind": "lower-bound", "status": "claimed", "statement": "d"}]
+        self.write(versions=[claimed], final=claimed["sha256"], binding=self.binding)
+        self.assertIn("not proved", " ".join(self.reasons()))
+
+
+class PairedDecompositionRunTest(unittest.TestCase):
+    """A paired run (tests.test_paired.Paired) with [strategy] relaxation and A1's plan selecting decomposition: both
+    tracks and both starting points (the pinned incumbent copy and the fresh build, non-MIP parents) reach A4's
+    decomposition path; R is nominated with its proposal bound, and finalize admits it only with an independent C4."""
+
+    def run_paired(self):
+        from tests import test_coord_flow as flow
+        from tests import test_paired as tp
+        from tests.test_strategy_plan import SAFE, harness_plan
+        from fora.agents import a1_formulation as a1
+
+        body = mock.patch.object(tp, "BODY", SAFE)
+        body.start()
+        self.addCleanup(body.stop)
+        h = tp.Paired(self, sets=["strategy.relaxation=true"])
+        h.seed_incumbent("inc")
+        h.values["relax"] = 12.0
+        plan = harness_plan("decomposition")
+        seen = {"propose": [], "integrate": []}
+
+        def formulate(problem, ctx):
+            ctx.ask("a1", [{"role": "user", "content": "formulate"}])
+            f = flow.formulation(1)
+            f.methods[0].strategy = dict(plan)
+            return f
+
+        def propose(problem, formulation, baseline, ctx, *, strategy, out_dir, attempts=2):
+            ctx.ask("a4:decomposition", [{"role": "user", "content": "propose"}])
+            seen["propose"].append((ctx.run_dir.name, tp.tag_of(baseline.solver), strategy["variant"]))
+            data = proposal_json(sense="maximize", retained=[], claims=[], coupling=[
+                {"requirement": "R1", "orientation": "<=", "expression": "sum_i w_i x_i <= C", "multiplier": "nonnegative"}])
+            proposal = R.parse_proposal(data, direction="maximize", requirements={"R1": "constraint"}, coupling=["R1"])
+            return a4.proposal_record(proposal, parent=baseline, selection=strategy, program=None,
+                                      author={"role": "a4", "models": tracks_models(ctx)})
+
+        def judge(problem, kit, formulation, record, found, ctx):
+            ctx.ask("a5:decomposition", [{"role": "user", "content": "review"}])
+            return Review("C4", PASS, f"decomposition {record['sha256'][:12]}", untested=["x binary"],
+                          evidence={"verdict": {"guidance": "acceptable", "verdict": "none", "covered": True, "gaps": [],
+                                                "assumptions": ["x binary"]}, "claims": "none"})
+
+        def integrate(problem, formulation, parent, record, ctx, gate=()):
+            ctx.ask("a2:decomposition", [{"role": "user", "content": "integrate"}])
+            seen["integrate"].append(record["sha256"])
+            return Candidate(solver=tp.tagged(f"relax-{tp.tag_of(parent.solver)}-{ctx.run_dir.name}"), origin="A2+A4",
+                             method=parent.method, parent=parent.id,
+                             metrics={"decomposition": {"sha256": record["sha256"], "version": record["version"],
+                                                        "proof": record["proof"], "claims": [], "removed": [],
+                                                        "review": record.get("review")}})
+
+        def tracks_models(ctx):
+            from fora import tracks
+
+            return tracks.models_used(ctx.run_dir, ["a4"])
+
+        with mock.patch.object(a1, "formulate", side_effect=formulate), \
+                mock.patch.object(a4, "propose_decomposition", side_effect=propose), \
+                mock.patch.object(a5, "review_decomposition", side_effect=judge), \
+                mock.patch.object(a2, "integrate_decomposition", side_effect=integrate):
+            record = h.run()
+        return h, record, seen
+
+    def test_both_lines_of_both_tracks_reach_the_decomposition_path_and_r_is_nominated(self):
+        from tests import test_paired as tp
+
+        h, record, seen = self.run_paired()
+        self.assertEqual({(run, variant) for run, _tag, variant in seen["propose"]},
+                         {(t, "decomposition") for t in tp.NAMES})
+        lines = set()
+        for track in tp.NAMES:
+            state = h.state(track)
+            for tag, line in state["paired"]["lines"].items():
+                if not line.get("decomposition"):
+                    continue
+                lines.add((track, tag))
+                variants = {v["variant"]: v for v in line.get("variants") or []}
+                self.assertTrue(variants["R"].get("candidate"), variants)
+                self.assertEqual(line["budget"]["search"]["calls"]["a4"], 1)  # the proposal, within A4's share
+            nominees = [n for n in state["paired"].get("nominees") or [] if n.get("variant") == "R"]
+            self.assertTrue(nominees, state["paired"].get("lines"))
+            for nominee in nominees:
+                self.assertTrue(nominee["decomposition"].startswith("research/"))
+                binding = json.loads((h.run_dir / track / nominee["review_record"]).with_suffix(".binding.json")
+                                     .read_text())
+                self.assertEqual((binding["checkpoint"], binding["decision"]), ("C3", PASS))
+                self.assertTrue(binding["proposal_sha256"])
+                self.assertTrue(binding["independent"], binding)
+        self.assertEqual(lines, {(t, line) for t in tp.NAMES for line in ("incumbent", "fresh")})
+        held = [e for e in record.get("held") or [] if e.get("variant") == "R"]
+        self.assertEqual(held, [], held)  # the C4 reviews were independent: finalize admits every R nominee
+        self.assertEqual(len([c for c in record["contenders"] if c != "control"]), 4, record["contenders"])
 
 
 class Python312Test(unittest.TestCase):

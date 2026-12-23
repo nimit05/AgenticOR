@@ -2296,6 +2296,79 @@ def review_validity(problem: Problem, kit: Kit, formulation: Formulation, family
     return review
 
 
+def review_decomposition(problem: Problem, kit: Kit, formulation: Formulation, record: dict, checks: dict,
+                         ctx: Context) -> Review:
+    """C4 for an A4 decomposition proposal (plan task 12): the mathematical argument, apart from the solver that will
+    use it (C3 reviews that). `record`: the proposal version under review (fora.agents.a4_research.proposal_record);
+    `checks`: the tiny-case bound checks (a4_research.check_bounds; claims they refuted or could not check were removed
+    before this review). One a5:decomposition call (fora.relaxation.REVIEW_TASK). PASS when the decomposition, its
+    sign conventions, retained set and recovery are acceptable as GUIDANCE; the evidence's "verdict" says whether the
+    remaining bound claims are proved ("sound", assumptions covered, no gaps: the coordinator's _proof_of), and
+    "claims" is "proved", "rejected" or "none". REVISE (owner A4) when the guidance itself is defective; HOLD when no
+    review could be obtained."""
+    from fora import relaxation
+
+    _, path = _reserve(ctx, "C4")
+    proposal = record.get("proposal") or {}
+    subject = f"decomposition {str(record.get('sha256'))[:12]}"
+    claims = [c for c in proposal.get("claims") or [] if c.get("status") == "claimed"]
+    texts = {r.id: f"[{r.kind}] {r.text}" for r in formulation.requirements}
+    base = {"problem": problem.slug, "formulation_version": formulation.version,
+            "proposal": {"version": record.get("version"), "sha256": record.get("sha256"), "proof": proposal.get("proof"),
+                         "claims": [c["id"] for c in claims]},
+            "checks": {"status": (checks or {}).get("status"), "why": str((checks or {}).get("why"))[:2000]}}
+    prompt = (problem.spec_text() + "\n\n# Formulation\n" + formulation.text() + "\n\n# Decomposition proposal (by A4)\n"
+              + relaxation.render(proposal, texts) + "\n\n## Tiny-case bound checks (exact enumeration)\n"
+              + _clip(json.dumps(base["checks"], default=str, indent=1), 4000) + "\n\n" + relaxation.REVIEW_TASK)
+
+    def parse(reply: str) -> dict:
+        data = _json_of(reply)
+        guidance = str(data.get("guidance") or "").strip().lower()
+        if guidance not in ("acceptable", "defective"):
+            raise ValueError('"guidance" must be "acceptable" or "defective"')
+        verdict = str(data.get("verdict") or "").strip().lower()
+        allowed = ("sound", "flawed", "incomplete") if claims else ("none", "sound", "flawed", "incomplete")
+        if verdict not in allowed:
+            raise ValueError(f'"verdict" must be one of {list(allowed)}')
+        for key in ("assumptions", "gaps"):
+            if not isinstance(data.get(key) or [], list):
+                raise ValueError(f'"{key}" must be a list of strings')
+        if not isinstance(data.get("covered"), bool):
+            raise ValueError('"covered" must be true or false')
+        if not str(data.get("feedback") or "").strip():
+            raise ValueError('"feedback" must give the action for A4')
+        return {"guidance": guidance, "verdict": verdict, "assumptions": [str(a) for a in data.get("assumptions") or []],
+                "covered": data["covered"], "gaps": [str(g) for g in data.get("gaps") or [] if str(g).strip()],
+                "counterexample": _opt(data.get("counterexample")), "feedback": str(data["feedback"]).strip()}
+
+    try:
+        judged = _ask(ctx, "a5:decomposition", [{"role": "system", "content": SYSTEM},
+                                                {"role": "user", "content": prompt}], parse)[0]
+    except _Unavailable as error:
+        judged, reason = None, str(error)
+    if judged is None:
+        review = Review("C4", HOLD, subject, [Finding(
+            observation=f"The decomposition proposal could not be reviewed ({reason[:200]}).", owner="A5",
+            severity="major", confirmed=True)], {"A4": "The proposal stays outside the solver until it is reviewed."},
+            [], base | {"critique": f"unavailable: {reason}"})
+    elif judged["guidance"] == "defective":
+        gaps = judged["gaps"] or ["the decomposition or its recovery does not hold for this problem"]
+        review = Review("C4", REVISE, subject, [Finding(
+            observation="The decomposition is defective as guidance: " + "; ".join(gaps), owner="A4", severity="critical",
+            hypothesis=judged["counterexample"], confirmed=False,
+            retest="Correct the sign conventions, the retained set or the recovery and resubmit the proposal for C4.")],
+            {"A4": judged["feedback"]}, [], base | {"verdict": judged, "claims": "rejected" if claims else "none"})
+    else:
+        proved = bool(claims) and judged["verdict"] == "sound" and judged["covered"] and not judged["gaps"]
+        review = Review("C4", PASS, subject, [], {"A4": judged["feedback"]},
+                        [f"The argument relies on: {a}" for a in judged["assumptions"]]
+                        or ["The decomposition's assumptions were not listed separately."],
+                        base | {"verdict": judged, "claims": "proved" if proved else "rejected" if claims else "none"})
+    path.write_text(json.dumps(review.to_dict(), indent=2, default=str))
+    ctx.log(f"A5: C4 decomposition {subject}: {review.decision}")
+    return review
+
+
 def review_release(problem: Problem, kit: Kit, candidate: Candidate, native: Report, docker: Report | None,
                    ctx: Context, *, cases=()) -> Review:
     """C5, first step: clean rerun of the exact package: public tests (Docker), held-out tests (native),

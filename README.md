@@ -14,7 +14,7 @@ The build contracts between modules are in [CONTRACTS.md](CONTRACTS.md).
 | A1 literature and formulation | `fora/agents/a1_literature.py`, `fora/agents/a1_formulation.py` | Literature dossier, ranked methods citing it, requirements R1.., the mathematical model |
 | A2 systems programmer | `fora/agents/a2_programmer.py` | Runnable solver, repairs, integration of A4 modules |
 | A3 algorithm evolution | `fora/agents/a3_evolution.py` + `fora/evolve_*.py` | OpenEvolve search over the solver's EVOLVE-BLOCKs |
-| A4 OR researcher | `fora/agents/a4_research.py` + `fora/agents/cut_validator.py` | OpenEvolve search over cut separation, with a fixed validator |
+| A4 OR researcher | `fora/agents/a4_research.py` + `fora/agents/cut_validator.py` + `fora/relaxation.py` | OpenEvolve search over cut separation, with a fixed validator; reviewed decomposition proposals (Lagrangian relaxation and recovery) checked exactly on tiny cases |
 | A5 independent checker | `fora/agents/a5_checker.py` | Its own verifier, tiny cases, sealed C2 stress and a fresh C5 stress set per release, reviews C0-C5 |
 | A6 adversarial generator | `fora/agents/a6_adversary.py` + `fora/instances.py`, `fora/coverage.py` | Feature list from the statement and schema, a knob-based generator (size, density, tightness, hardness), TRAIN with planted witnesses, cases that defeat the incumbent and their twins (all training data, 0% of the promotion score), `coverage.json`; the scored validation suites are A5's (`a5_checker.draw_suite`, `fora/suites.py`) |
 | Coordinator | `fora/coordinator.py`, `fora/run.py` | Checkpoints, routing, budgets, incumbent, selection, release |
@@ -280,6 +280,12 @@ control): `plan = true` asks A1 for a strategy plan on the rank-1 method (constr
 A3 (its component and strategy levels, with the variant, parent and seed recorded in the job and every evolved
 candidate), A4 (as guidance) and A5; it uses the existing roles and call limits, is fixed in state.json `strategy` at
 the run's first enabled use, and is bound by the paired protocol. A parent without safe edit boundaries stays a control.
+With `relaxation` on, a parent whose plan selects `decomposition` reaches A4's second path (plan task 12; no MIP export
+needed): A4 proposes a Lagrangian decomposition (`fora/relaxation.py`: the coupling constraints by requirement id, the
+sign conventions, the retained set, the multipliers, the subproblems and their accuracy, the recovery, the steps, the
+stop conditions and the status of any bound claim), A5 reviews its mathematics at C4, any bound claim must pass the
+exact tiny-case checks (`fora.relaxation.check`: dual bound <= optimum <= feasible cost) and a sound review or it is
+removed, and A2 integrates the approved version into the solver body (variant `R`, reviewed at C3 like any change).
 When A3 stops early with time and calls left (`fora/plateau.py`, `[plateau]`), the coordinator restarts it
 from the best program with a new seed at the level it has not tried, or, when every program tied the seed
 (the training cases do not discriminate), on harder TRAIN cases from A6's generator; otherwise it stops and
