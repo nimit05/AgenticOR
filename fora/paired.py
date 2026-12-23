@@ -801,6 +801,50 @@ def note_rotation(settings, key: dict, *, run: str, compared=(), deferred: dict 
 
 
 DEFER_UNPLANNED = "not in this run's historical batch (the budget plan's rotation): never run here, taken first next time"
+RECOVER_AUTHORS = True  # [paired] recover_authors: recover missing authorship from original evidence before the plan
+ROUTE_RULE = (
+    "plan task 9: before the plan reserves anything, each historical version gets ONE route "
+    "(fora.dispositions.route): eligible, qualified, awaiting (an archived candidate whose authors are known), "
+    "diagnostic-only (an archived candidate whose authors stay unknown after the recovery from original evidence, "
+    "[paired] recover_authors: a comparison can measure it, never qualify it) or ineligible (unreadable bytes, a "
+    "recomposition failing its exact-byte check). Only the first three take reserved slots, in rotation order; a "
+    "diagnostic-only one is deferred with its reason and admitted at finalize from spare time after every other "
+    "waiting version; an ineligible one is never offered")
+
+
+def historical_routes(settings, key: dict, hashes: list[str], *, recover: bool = True) -> dict:
+    """ROUTE_RULE for the historical versions a plan sees (plan task 9, bullet 1): {"routes": {sha: {"route",
+    "why"}}, "recovered": [fora.dispositions.recover rows]}. Missing authorship is recovered from original evidence
+    (the worktree's ledgers and runs, the record's sightings, the generating run) and attached BEFORE a scarce slot is
+    given (`recover`; an authorship record never upgrades a verdict); what stays unknown is diagnostic-only, with
+    what was searched."""
+    from fora import dispositions
+
+    view = registry.view(settings, key)
+    qualified = {s for s, info in registry.contenders(settings, key) if info.get("status") == registry.QUALIFIED}
+    routes = {sha: dispositions.route(settings, key, sha, view=view, qualified=qualified) for sha in hashes}
+    unknown = [sha for sha, r in routes.items() if r["route"] == "diagnostic-only"]
+    recovered = dispositions.recover(settings, key, unknown, apply=True) if unknown and recover else []
+    for row in recovered:
+        sha = row["sha256"]
+        if row["status"] == "recovered":
+            routes[sha] = dispositions.route(settings, key, sha, view=view, qualified=qualified)
+        else:
+            routes[sha] = dict(routes[sha], why=f"{routes[sha]['why']}; recovery: {row['why']}"[:900])
+    if unknown and not recover:
+        for sha in unknown:
+            routes[sha] = dict(routes[sha], why=f"{routes[sha]['why']}; recovery off ([paired] recover_authors)")
+    return {"routes": routes, "recovered": recovered}
+
+
+def admission_order(budget: dict, record: dict, hashes: list[str]) -> list[str]:
+    """The order finalize admits deferred historical versions in (ADMISSION_RULE): ROTATION, except that a version
+    the launch plan routed diagnostic-only or ineligible (ROUTE_RULE, budget.json plan "routes") comes after every
+    other waiting one. A budget without routes: ROTATION alone."""
+    routes = (budget.get("plan") or {}).get("routes") or {}
+    late = {sha for sha in hashes if routes.get(sha) in ("diagnostic-only", "ineligible")}
+    return rotation_order(record, [s for s in hashes if s not in late]) + rotation_order(record, [s for s in hashes
+                                                                                                if s in late])
 ADMISSION_RULE = (
     "declared at launch (budget.json admission_rule; reviewer P0 of 22 December: a plan fixed before dispatch could "
     "leave every historical version out while the comparison had hours to spare). The launch plan reserves for at "
@@ -827,14 +871,17 @@ def measured_by(decision: dict) -> set[str]:
 
 
 def rotate_after(settings, key: dict, run: str, historical: dict, contenders: list[str], *, ran: bool,
-                 reductions: list[dict], unplanned: dict, decision: dict) -> dict:
+                 reductions: list[dict], unplanned: dict, decision: dict, duplicates: dict | None = None) -> dict:
     """After the common comparison (issue 13): the historical versions the decision actually measured (measured_by)
-    are stamped as compared (they move to the back of the rotation); those left out (not in the plan's batch, dropped
+    are stamped as compared (they move to the back of the rotation), and so is one whose exact bytes a measured
+    contender carried (`duplicates`: {sha: that contender's name}; plan task 9: a duplicate never keeps its place at
+    the front by being measured under another name); those left out (not in the plan's batch, dropped
     by the declared time rule, every one when the comparison holds for time, and every one it did not measure, e.g.
     when it held for too few validation cases before anything ran) are deferred, with the reason, and carried forward.
     Never fatal."""
     measured = measured_by(decision) if ran else set()
     compared = [historical[n]["sha256"] for n in contenders if n in historical and n in measured]
+    compared += [sha for sha, name in (duplicates or {}).items() if name in measured and sha not in compared]
     deferred = dict(unplanned)
     for row in reductions:
         if row.get("dropped") in historical:
@@ -1052,6 +1099,15 @@ def declare_budget(settings, problem, pin: dict, run_dir: Path, *, started: floa
     except Exception:  # noqa: BLE001 - no readable registry: nothing historical to reserve for
         historical, regressions = [], 0
     historical = rotation_order(rotation, historical)
+    found_routes: dict = {"routes": {}, "recovered": []}
+    if key is not None and historical:  # plan task 9: one route each; diagnostic-only and ineligible never reserved
+        try:
+            found_routes = historical_routes(settings, key, historical,
+                                             recover=bool(cfg.get("recover_authors", RECOVER_AUTHORS)))
+        except Exception as error:  # noqa: BLE001 - unreadable evidence: every version keeps its rotation place
+            found_routes["error"] = f"{type(error).__name__}: {error}"
+    held = {sha: r for sha, r in found_routes["routes"].items() if r["route"] in ("diagnostic-only", "ineligible")}
+    reservable = [sha for sha in historical if sha not in held]
     start = starting_points(settings, pin, view.get("suspended"))
     fallback_s = 0.0 if start["control"] else 60.0 * float(selection.section(settings, "fallback").get("reserve_minutes", 10))
     # the development minimum is never below the protected A3/A4 windows of the starting points (fora.track_lines:
@@ -1071,7 +1127,7 @@ def declare_budget(settings, problem, pin: dict, run_dir: Path, *, started: floa
     cap = max(0, int(cfg.get("plan_historical", PLAN_HISTORICAL)))
 
     def planned(minimum: float) -> dict:
-        return plan_budget(total, tracks=names, lines=start["lines"], control=start["control"], historical=historical,
+        return plan_budget(total, tracks=names, lines=start["lines"], control=start["control"], historical=reservable,
                            estimate=estimate, final_s=60.0 * float(cfg.get("final_minutes", 20)), dev_min_s=minimum,
                            fallback_s=fallback_s, cap=cap)
 
@@ -1131,9 +1187,13 @@ def declare_budget(settings, problem, pin: dict, run_dir: Path, *, started: floa
         reserve, window = total, 0.0
     else:
         used = chosen
-        batch = historical[:chosen["historical"]]
+        batch = reservable[:chosen["historical"]]
         reserve, window = chosen["reserve_s"], chosen["window_s"]
     left_out = {sha: ("the budget held: no comparison in this run" if hold else
+                      f"{held[sha]['route']}: {held[sha]['why']}; never a reserved slot"
+                      + ("; admissible at finalize from spare time after every other waiting version"
+                         if held[sha]["route"] == "diagnostic-only" else "; never offered to a comparison")
+                      if sha in held else
                       f"rotation: the plan reserved {len(batch)} of {len(historical)} historical version(s) (at most "
                       f"{cap}, [paired] plan_historical, keeping {dev_min_s / 60:.0f} min of development); admissible "
                       "at finalize from spare time (the admission rule), else taken first next run")
@@ -1166,6 +1226,9 @@ def declare_budget(settings, problem, pin: dict, run_dir: Path, *, started: floa
                        "control": {"count": start["control"], "why": start["why"]}, "lines": start["lines"],
                        "nominee_lines": len(names) * len(start["lines"]), "historical": batch,
                        "historical_available": len(historical), "historical_cap": cap, "rotation": ROTATION,
+                       "routes": {sha: r["route"] for sha, r in found_routes["routes"].items()},
+                       "route_rule": ROUTE_RULE, "recovered": found_routes["recovered"],
+                       **({"routes_error": found_routes["error"]} if found_routes.get("error") else {}),
                        "deferred": [{"sha256": sha, "reason": why} for sha, why in left_out.items()],
                        "steps": [{k: v for k, v in row.items() if k != "estimate"} for row in plan["steps"]],
                        "order": "at most plan_historical historical versions (rotation); reduced: historical versions "
@@ -1712,11 +1775,12 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
                 "run": meta.get("run"), "eligible_since": (info or {}).get("since"), "why": (info or {}).get("why"),
                 "public_seconds": max(timed) if timed else None}
 
+    same = {e["sha256"]: label for label, e in candidates.items()} | ({pin["sha256"]: CONTROL} if control else {})
     for sha, info in registry.contenders(base, key):
         if sha in view["suspended"]:
             continue
         if sha in taken:
-            record["historical"].append({"sha256": sha, "duplicate": True})
+            record["historical"].append({"sha256": sha, "duplicate": True, "same_as": same.get(sha)})
             continue
         if planned is not None and sha not in planned:
             unplanned[sha] = DEFER_UNPLANNED
@@ -1760,6 +1824,9 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
             waiting[entry["name"]] = {"sha256": entry["sha256"], "archived": entry}
             continue
         record["historical"].append(join_archived(entry))
+    for sha in sorted(set(planned or ()) & set(same)):  # plan task 9: a planned archive that duplicates a contender
+        if not any(r.get("sha256") == sha for r in record["historical"]):
+            record["historical"].append({"sha256": sha, "duplicate": True, "same_as": same[sha]})
     save()
 
     # 3. The contenders' texts and measured development times (the time check follows in 3b, once the cases are known;
@@ -1903,7 +1970,7 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
     else:
         admission["spare_s"] = round(left() - (need(contenders) if contenders else 0.0), 1)
         try:  # ROTATION on the key's record as it stands (this run's own deferrals were recorded at launch)
-            order = rotation_order(deferred_record(base, key), [w["sha256"] for w in waiting.values()])
+            order = admission_order(budget, deferred_record(base, key), [w["sha256"] for w in waiting.values()])
         except Exception:  # noqa: BLE001 - unreadable record: the registry's listing order
             order = [w["sha256"] for w in waiting.values()]
         by_sha = {w["sha256"]: name for name, w in waiting.items()}
@@ -2070,7 +2137,9 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
     record["reference"] = reference
     record["rotation"] = rotate_after(base, key, f"{problem.slug}/{run_dir.name}", historical, contenders,
                                       ran=bool(contenders) and not held, reductions=record["reductions"],
-                                      unplanned=unplanned, decision=decision)  # issue 13: carried forward
+                                      unplanned=unplanned, decision=decision,  # issue 13: carried forward
+                                      duplicates={r["sha256"]: r["same_as"] for r in record["historical"]
+                                                  if r.get("duplicate") and r.get("same_as")})
     if decision.get("suspend") and control is not None:
         failing = [c for c in cases if c.name in decision["incumbent_failures"]]
         run.suspend_hash(pin["sha256"], "confirmed feasibility failure in the paired run's common comparison on "

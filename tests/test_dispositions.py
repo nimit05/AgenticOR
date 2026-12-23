@@ -331,3 +331,26 @@ class AWinningArchiveStillNeedsTheApproval(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class EveryArchivedHashGetsOneRoute(unittest.TestCase):
+    """Plan task 9, bullet 1: the ledger separates awaiting, qualified, suspended, diagnostic-only and ineligible
+    archives (fora.dispositions.route), beside each disposition."""
+
+    def test_each_archived_hash_gets_its_route_with_the_reason(self):
+        b = Backlog(self)
+        rows = b.collect()
+        got = {tag: rows[sha]["route"] for tag, sha in b.sha.items()}
+        self.assertEqual(got, {"file": "awaiting", "budget": "diagnostic-only", "never": "awaiting",
+                               "reduced": "awaiting", "compared": "awaiting", "qualified": "qualified",
+                               "suspended": "suspended", "failed": "ineligible", "damaged": "ineligible",
+                               "inventory": "ineligible", "report": "ineligible"})
+        self.assertIn("authorship", rows[b.sha["budget"]]["route_why"])
+        self.assertIn("recorded failure", rows[b.sha["failed"]]["route_why"])
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {registry.ENV_VAR: str(registry.location(b.settings))}), \
+                contextlib.redirect_stdout(out):
+            registry.main(["dispositions", "toyknap", "--evidence", str(b.evidence), "--inventory",
+                           str(b.inventory_file)])
+        self.assertIn("routes: 4 awaiting, 1 qualified, 1 suspended, 1 diagnostic-only, 4 ineligible", out.getvalue())
+        self.assertEqual(dispositions.route(b.settings, b.key, b.incumbent)["route"], "eligible")

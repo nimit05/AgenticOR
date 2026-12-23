@@ -343,7 +343,16 @@ dev_min_minutes = 60       # issue 13: the tracks' development window the budget
 plan_historical = 1        # the historical versions the launch plan reserves for (the rotation's first ones, still
                            # subject to dev_min_minutes): the tracks get the time the others would have taken, and
                            # finalize admits the rest from the spare time in rotation order (admission rule). At least
-                           # one keeps the rotation moving even when finalize has no time to spare; 0: none reserved
+                           # one keeps the rotation moving even when finalize has no time to spare; 0: none reserved.
+                           # Plan task 9: only eligible, qualified and awaiting versions (known authors) take these
+                           # slots; a diagnostic-only one (an archive whose authors stay unknown: measured only, never
+                           # qualified) or an ineligible one (unreadable bytes, a recomposition failing its exact-byte
+                           # check) never does, and a diagnostic-only one is admitted at finalize after all others
+recover_authors = true     # plan task 9: before the plan, recover the missing authorship of awaiting archives from
+                           # original evidence (the worktree's ledgers and runs, the record's sightings, the run that
+                           # generated it) and attach it to the record (an append-only attachment that never changes a
+                           # verdict, eligibility or qualification); false: no attachment, such archives stay
+                           # diagnostic-only
 nominate_minutes = 8       # reserved in each track for its development comparisons and nominee reviews
 plan_work = true           # plan the tracks' actual work before dispatch (fora.track_lines.WORK_RULE; budget.json
                            # "work"): the shared preparation, the audit, A6's loop per reserved starting solver, the

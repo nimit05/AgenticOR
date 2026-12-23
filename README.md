@@ -173,6 +173,8 @@ starter/.venv/bin/python -m fora.lineage backfill hoffman1993 stocksim2026      
                                                                                      # only adds attachments (idempotent)
 starter/.venv/bin/python -m fora.fallback backfill-failures --runs runs --dry-run    # issue 21 migration (idempotent)
 starter/.venv/bin/python -m fora.registry dispositions --evidence ../AgenticOR-five* --record --dry-run  # one disposition per archived hash (issue 03)
+                                                                                     # and its route (plan task 9): awaiting, qualified,
+                                                                                     # suspended, diagnostic-only or ineligible
 starter/.venv/bin/python -m fora.suites share state/suites --worktree NAME --runs runs   # share a store's exposure history
 starter/.venv/bin/python -m fora.suites reset-exposure SLUG --why TEXT       # UNKNOWN exposure records (corrupt, lost, rolled back)
 starter/.venv/bin/python -m fora.suites import-history ROOT... --rebuild TEXT  # reset them and rebuild from run artefacts

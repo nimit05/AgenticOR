@@ -539,7 +539,14 @@ runs/<slug>/<run id>/        a paired run (fora.paired): protocol.json (version 
                              [paired] plan_historical (default 1) of them, the rotation's first; deferred hashes are
                              admitted at finalize from spare time in rotation order, else taken first next run;
                              only a hash the comparison actually measured is stamped "compared" (a comparison that
-                             held before measuring it defers it with the reason)
+                             held before measuring it defers it with the reason), or one whose exact bytes a measured
+                             contender carried (a duplicate, `same_as`). Plan task 9: before the plan, each historical
+                             version gets ONE route (`fora.dispositions.route`: eligible, qualified, awaiting,
+                             diagnostic-only, ineligible; budget.json plan "routes", "route_rule", "recovered");
+                             missing authorship is first recovered from original evidence and attached ([paired]
+                             recover_authors); diagnostic-only and ineligible versions never take a reserved slot and
+                             are deferred with their reason; finalize admits diagnostic-only ones after every other
+                             waiting version (`paired.admission_order`)
 runs/<slug>/_evidence/       P2: reusable case results keyed on (solver bytes, input bytes, limit, checker, interpreter)
 algorithms/<slug>/solve.py   the released solver (composed source)
 state/memory/*.jsonl         shared research memory; state/memory_private/ (A5); state/usage.jsonl (tokens)

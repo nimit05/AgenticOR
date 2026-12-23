@@ -31,7 +31,7 @@ from fora import run as runner
 from fora.types import (HOST_SLEPT, OK, STRESS, TINY, TRAIN, VALIDATION, Budget, BudgetExceeded, Candidate, Case,
                         Context, Kit, Report, RunResult)
 from tests.support import FIXTURES, algo_python, toy_problem
-from tests.test_paired import NAMES, Paired, tagged
+from tests.test_paired import ASTRA, NAMES, Paired, tagged
 from tests.test_paired_archived import archive, row_of
 from tests.test_paired_protocol import finalize_with, six_solvers
 from tests.test_run_sched import data_with, fake_pin, paired_settings, temp_root
@@ -73,9 +73,14 @@ class Scratch:
         registry.add_eligible(self.settings, self.key, sha, why="seeded")
         return sha
 
-    def archived(self, tag: str) -> str:
+    def archived(self, tag: str, *, authors: tuple = (ASTRA,)) -> str:
+        """An archived candidate awaiting qualification, its authorship recorded at import; `authors` empty: unknown
+        (plan task 9: diagnostic-only, it never takes a reserved slot)."""
         text = engine.compose(tagged(tag))
-        registry.import_candidate(self.settings, self.key, text.encode(), provenance={"source": f"archive {tag}"})
+        provenance = {"source": f"archive {tag}"}
+        if authors:
+            provenance["authorship"] = registry._authorship(list(authors), [f"archive {tag}: its call records"])
+        registry.import_candidate(self.settings, self.key, text.encode(), provenance=provenance)
         return registry.sha256(text)
 
     def pin(self, sha: str | None, **extra) -> dict:
@@ -1130,3 +1135,121 @@ class ReplayOfTheFourEligibleIncumbents(unittest.TestCase):
                     self.assertEqual(turn["protected_s"], 900.0)
                     for hold in turn["later"]:
                         self.assertTrue(hold["guaranteed"], (slug, name, hold))
+
+
+# ------------------------------------------------------------------- plan task 9: routes of historical versions
+
+
+def ledger_naming(root: Path, slug: str, sha: str, *, model: str = ASTRA) -> None:
+    """Original evidence under a worktree root: a ledger version naming these bytes with the run whose call record
+    shows the model that wrote them (fora.dispositions recovers authorship from it)."""
+    ledger = root / "state" / "releases" / slug / "ledger.json"
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    ledger.write_text(json.dumps({"slug": slug, "versions": [
+        {"version": "v1", "sha256": sha, "run": f"{slug}/R0", "candidate": "c0", "reviews": []}]}))
+    (root / "runs" / slug / "R0").mkdir(parents=True, exist_ok=True)
+    (root / "runs" / slug / "R0" / "calls.jsonl").write_text(json.dumps(
+        {"time": 1.0, "role": "a2", "model": model, "answered": model}) + "\n")
+
+
+class HistoricalRoutes(unittest.TestCase):
+    """Plan task 9, bullet 1: before the plan reserves anything, every historical version gets ONE route (eligible,
+    qualified, awaiting, diagnostic-only, ineligible; fora.dispositions.route). Missing authorship is recovered from
+    original evidence first; an archived candidate whose authors stay unknown is diagnostic-only: it never takes a
+    scarce reserved slot, waits with its reason and is admitted at finalize after every other waiting version."""
+
+    def test_an_unknown_author_never_takes_the_reserved_slot_and_waits_with_its_reason(self):
+        s = Scratch(self)
+        anon = s.archived("anon", authors=())  # imported first: the longest-waiting one
+        old = s.eligible("old")
+        inc = s.incumbent()
+        paired.note_rotation(s.settings, s.key, run="toyknap/R0", compared=[old])  # by rotation anon would come first
+        budget = s.declare(s.pin(inc))
+        self.assertEqual(budget["contenders"]["historical_hashes"], [old])
+        self.assertEqual(budget["plan"]["routes"], {anon: "diagnostic-only", old: "eligible"})
+        reasons = {d["sha256"]: d["reason"] for d in budget["plan"]["deferred"]}
+        self.assertIn("diagnostic-only", reasons[anon])
+        self.assertIn("authorship", reasons[anon])
+        stored = {d["sha256"]: d for d in paired.deferred_record(s.settings, s.key)["deferred"]}
+        self.assertIn("diagnostic-only", stored[anon]["reason"])  # carried forward with its reason
+        self.assertEqual(budget["plan"]["recovered"][0]["status"], "unknown")  # searched first, nothing found
+        alone = Scratch(self)  # alone it still takes no slot
+        only = alone.archived("anon", authors=())
+        budget = alone.declare(alone.pin(alone.incumbent()))
+        self.assertEqual((budget["contenders"]["historical"], budget["contenders"]["historical_hashes"]), (0, []))
+        self.assertEqual([d["sha256"] for d in budget["plan"]["deferred"]], [only])
+
+    def test_missing_authorship_is_recovered_from_original_evidence_before_the_slot(self):
+        s = Scratch(self)
+        sha = s.archived("lost", authors=())
+        ledger_naming(s.tmp, s.problem.slug, sha)
+        inc = s.incumbent()
+        view0 = registry.view(s.settings, s.key)
+        budget = s.declare(s.pin(inc))
+        self.assertEqual(budget["contenders"]["historical_hashes"], [sha])
+        self.assertEqual(budget["plan"]["routes"][sha], "awaiting")
+        found = budget["plan"]["recovered"][0]
+        self.assertEqual((found["sha256"], found["status"], found["models"]), (sha, "recovered", [ASTRA]))
+        self.assertEqual(registry.authorship(s.settings, s.key, sha)["models"], [ASTRA])  # an attachment
+        self.assertEqual(registry.record(s.settings, s.key, sha)["info"]["authorship"]["status"], "unknown")
+        view = registry.view(s.settings, s.key)  # an authorship record changes no standing
+        for field in ("generation", "token", "incumbent", "eligible", "suspended", "awaiting", "qualified"):
+            self.assertEqual(view[field], view0[field], field)
+        off = Scratch(self, "paired.recover_authors=false")  # the switch: nothing attached, it waits
+        sha2 = off.archived("lost", authors=())
+        ledger_naming(off.tmp, off.problem.slug, sha2)
+        budget = off.declare(off.pin(off.incumbent()))
+        self.assertEqual((budget["contenders"]["historical_hashes"], budget["plan"]["routes"][sha2]),
+                         ([], "diagnostic-only"))
+        self.assertEqual(registry.authorship(off.settings, off.key, sha2)["status"], "unknown")
+
+    def test_an_unreadable_archive_is_ineligible_and_never_offered(self):
+        s = Scratch(self)
+        bad = s.archived("bad")
+        good = s.archived("good")
+        stored = registry.record_dir(s.settings, s.key, bad) / "solve.py"
+        stored.chmod(0o644)
+        stored.write_text("# damaged\n")
+        budget = s.declare(s.pin(s.incumbent()))
+        self.assertEqual(budget["plan"]["routes"], {bad: "ineligible", good: "awaiting"})
+        self.assertEqual(budget["contenders"]["historical_hashes"], [good])
+        self.assertIn("ineligible", {d["sha256"]: d["reason"] for d in budget["plan"]["deferred"]}[bad])
+
+    def test_at_finalize_a_diagnostic_only_version_is_admitted_after_every_other_waiting_one(self):
+        h = Paired(self, sets=[ARITHMETIC])
+        anon = archive(h, "anon", authors=())
+        old = [h.seed_incumbent(f"old{i}") for i in range(2)]
+        h.seed_incumbent("inc")
+        key = registry.key_of(h.problem, h.base)
+        paired.note_rotation(h.base, key, run="toyknap/R0", compared=old)  # by rotation anon would come first
+        with flat_estimate(1300.0):  # the plan reserves one version; finalize has hours to spare
+            record = h.run()
+        budget = json.loads((h.run_dir / "budget.json").read_text())
+        self.assertEqual(budget["plan"]["routes"][anon], "diagnostic-only")
+        self.assertEqual(len(budget["contenders"]["historical_hashes"]), 1)
+        self.assertNotIn(anon, budget["contenders"]["historical_hashes"])
+        order = record["time_check"]["admission"]["order"]
+        self.assertEqual(order[-1], f"arch/{anon[:12]}")  # after every qualifiable waiting version
+        self.assertEqual(len(order), 2)
+        self.assertEqual(row_of(record, anon)["outcome"], "measured only")  # measured, never qualified
+        self.assertIn(anon, registry.view(h.base, key)["awaiting"])
+
+    def test_a_duplicate_measured_under_another_name_is_stamped_compared(self):
+        s = Scratch(self)
+        a, dup = s.eligible("a"), s.archived("dup")
+        historical = {"hist/a": {"sha256": a}}
+
+        def row(status: str) -> RunResult:
+            return RunResult(case="v0", kind=VALIDATION, status=status, message="", objective=None, claimed=None,
+                             seconds=1.0, limit=5)
+
+        reports = {"hist/a": [Report([row(OK)])], "O/fresh": [Report([row(OK)])]}
+        decision = {"outcome": "keep", "plan": {"hold": None}, "runs": reports, "observed": reports}
+        out = paired.rotate_after(s.settings, s.key, "toyknap/R1", historical, ["hist/a", "O/fresh"], ran=True,
+                                  reductions=[], unplanned={}, decision=decision, duplicates={dup: "O/fresh"})
+        self.assertEqual(out["compared"], [a, dup])  # its bytes were measured as the nominee's
+        self.assertEqual(sorted(paired.deferred_record(s.settings, s.key)["compared"]), sorted([a, dup]))
+        unmeasured = paired.rotate_after(s.settings, s.key, "toyknap/R2", {}, [], ran=True, reductions=[],
+                                         unplanned={}, decision={"runs": {}, "observed": {}},
+                                         duplicates={dup: "G/fresh"})
+        self.assertEqual(unmeasured["compared"], [])  # a contender that measured nothing stamps nothing
