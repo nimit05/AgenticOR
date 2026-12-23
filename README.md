@@ -258,6 +258,8 @@ of time drops contenders by the rule declared in `budget.json`, or holds:
 
 ```sh
 starter/.venv/bin/python -m fora.run --paired hoffman1993                 # pin, budget, both tracks, finalize
+starter/.venv/bin/python -m fora.run --paired hoffman1993 --run-id ID     # resume: the declared deadline stands; a
+                                                                          # track that closed is not launched again
 starter/.venv/bin/python -m fora.paired finalize hoffman1993 --run-id ID  # the common comparison again
 starter/.venv/bin/python -m fora.paired show hoffman1993 --run-id ID      # the paired record
 ```
@@ -318,6 +320,69 @@ further is launched (no next phase, rescue phase, cross step or paired finalize)
 rescue (the user stopped it); `python -m fora.coordinator SLUG --phase rescue --run-id ID` runs the guaranteed chain
 on a single-track run. A paired run's single budget starts when that problem's tracks start, not at launch, so
 problems waiting for a slot keep their whole window.
+
+## Rollout
+
+Implementation plan task 15, offline first: no model call, no Docker, no upload, and the live registry, saved
+submissions and generated solvers are never written. Run from the worktree root with `FORA_REGISTRY` unset (the tests
+use their own temporary registries):
+
+```sh
+starter/.venv/bin/python -B -m unittest discover -s tests -t . -p 'test_*.py' -v
+.venv-evolve/bin/python -B -c 'from fora import types, engine, llm, safety, evolve_worker, wrappers, lineage, strategy'
+```
+
+A wall-clock test (such as `test_search_a3`'s hard timeout) can fail on a loaded machine: rerun it alone before
+treating it as a failure.
+
+**Dry paired pilot** (`tests/test_dry_pilot.py`, a few seconds): one `fora.run --paired` launch of three toy problems,
+both author directions, fake models, a fake clock and a scratch registry. It covers an eligible incumbent with an
+archived entrant, a pin suspended at its qualification and a run without a parent. It also covers an interrupt
+resumed 40 minutes later under the declared deadline, a checker error and a missing row retried as unknown, a silent
+provider fallback that holds the release, and a stale package. It checks that both tracks close before the common
+comparison opens and that the held release stays held in every report.
+
+```sh
+starter/.venv/bin/python -B -m unittest tests.test_dry_pilot -v
+```
+
+**Dry build** on a disposable copy of the registry. `tests/test_dry_build.py` runs it, plus one tampered copy each for
+a missing, duplicate, substituted and stale row, and skips when `../registry` or `data/` is absent. By hand, every
+output in a temporary folder:
+
+```sh
+T=$(mktemp -d)
+cp -Rp ../registry "$T/registry" && mkdir "$T/foreign"
+# packages.json names each registered package's manifest by its absolute path, and an invalidation on the copy writes
+# an INVALIDATED marker beside it: point the copied rows into $T first, or the copy marks the live package
+starter/.venv/bin/python - "$T" <<'PY'
+import json, pathlib, sys
+t = pathlib.Path(sys.argv[1]); p = t / "registry" / "packages.json"
+rows = json.loads(p.read_text()) if p.is_file() else []
+for row in rows:
+    row["manifest"] = str(t / "foreign" / pathlib.Path(row["manifest"]).name)
+p.write_text(json.dumps(rows, indent=2))
+PY
+S="barnhart2000 bodur2017 cordeau2006 fischetti1998 hoffman1993 nagy2015 stocksim2026 wang2019_lmts"
+FORA_REGISTRY="$T/registry" starter/.venv/bin/python -B -m fora.submission snapshot $S --out "$T/snap.json"
+FORA_REGISTRY="$T/registry" starter/.venv/bin/python -B -m fora.submission build $S --snapshot "$T/snap.json" --out "$T/pkg"
+FORA_REGISTRY="$T/registry" starter/.venv/bin/python -B -m fora.submission verify "$T/pkg"
+```
+
+The build prints the eligible, fallback and last-resort counts apart (manifest `counts`), and flags every fallback
+entry.
+
+**Rebuild the existing package; never verify it.** `submissions/20261222-paired` predates task 6's binding of
+fallback designations, and the starter's test left `runs/` and logs inside it. The new `verify` therefore fails it, and
+run against the live registry it would invalidate its live registration. Take a fresh snapshot and build a new
+package instead.
+
+**Official Docker replays run separately.** Neither dry run calls Docker. A real run's C5 replays the one winner in
+the official image on every public case, every required regression case and its fresh final suite. The fallback
+ranking replays its leaders' public cases there. On Apple Silicon the amd64 image runs under emulation, so these
+replays judge imports, crashes, memory kills, feasibility and output format, not speed. To replay a built package,
+run the starter's `frontieror test --docker` (public instances under the sandbox's limits) on a copy of the package.
+Its outputs would otherwise land inside the package and fail `verify`.
 
 ## Run layout
 

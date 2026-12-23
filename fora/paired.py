@@ -2518,6 +2518,16 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
         "Q", "V", "A", "worst", "margin", "noise", "failures", "timeouts", "unmeasured")},
         "blockers": (decision.get("blockers") or {}).get(n), "verdict": ((decision.get("rows") or {}).get(n) or {}).get("why")}
         for n in contenders]
+    # issue 05 and plan task 4: the comparison's trail of attempts, kept as a single track's comparison.json keeps it:
+    # every unknown (a checker error, a missing row, host sleep) retried for every contender, the infrastructure
+    # failures by cause, every attempt and the solver failures a retry re-measured; scored names as counts
+    trail = decision.get("measurement") or {}
+    record["measurement"] = {"retried": [dict(r, cases=selection.alias(list(r.get("cases") or []), sealed))
+                                         for r in trail.get("retried") or []],
+                             "incomplete": len(trail.get("incomplete") or []),
+                             "infrastructure": dict(trail.get("infrastructure") or {}),
+                             "attempts": list(trail.get("attempts") or []),
+                             "superseded": list(trail.get("superseded") or [])}
     record["outcome"] = {k: decision.get(k) for k in ("outcome", "winner", "ranking", "why", "suspend")}
     record["report"] = decision.get("report")  # per-group scores, largest contributing family, repeat variability
     record["policy"] = policy.record() | {"repeat_cases": selection.alias([c.name for c in plan["repeat"]], sealed),
@@ -2958,6 +2968,13 @@ def run_all(slugs: list[str], *, root: Path, settings, python: str, data: str | 
         if budget.get("hold") or protocol_held.get(slug):  # issue 13: both tracks start with enough time or neither
             exits[slug][f"{name}:{phase}"] = "held"       # starts; plan task 8: never under an unauthenticated protocol
             return "held"
+        state = _read(track_dir / coordinator.STATE, None)
+        if isinstance(state, dict) and state.get("status") == "closed" and (state.get("paired") or {}).get("closed"):
+            # a resume (--run-id) never relaunches a track that closed before the interrupt: its shortlist is final,
+            # and running its phases again would spend the window and calls once more and replace that shortlist
+            runner._say(f"[{slug}] track {name} closed before this resume: its {phase} phase is not launched again")
+            exits[slug][f"{name}:{phase}"] = "closed"
+            return "closed"
         if float(budget["tracks_deadline"]) <= time.time():  # issue 13: an expired phase is never launched
             runner._say(f"[{slug}] the {phase} phase of track {name} is not launched: the tracks' window ended "
                         f"{time.time() - float(budget['tracks_deadline']):.0f} s ago")
