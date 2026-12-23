@@ -95,6 +95,8 @@ one winner (fora.coordinator._Run.release).
 from __future__ import annotations
 
 import argparse
+import copy
+import hashlib
 import json
 import re
 import stat
@@ -104,11 +106,13 @@ from pathlib import Path
 
 from fora import config, engine, failures, registry, selection, suites, track_lines
 from fora import release as releases
-from fora.types import (ADV_VALIDATION, PASS, PUBLIC, REGRESSION, STRESS, TINY, VALIDATION, Budget, Candidate, Case,
-                        Context, Kit)
+from fora import required as required_list
+from fora.types import (ADV_VALIDATION, PASS, REGRESSION, VALIDATION, Budget, BudgetExceeded,
+                        Candidate, Case, Context, Kit)
 
 PIN = "pin.json"
 BUDGET = "budget.json"
+DISPATCH = "dispatch.json"  # one immutable binding of the pin and the actual grant, written when the clock starts
 PROTOCOL = "protocol.json"
 RECORD = "paired.json"
 FINAL = "final"
@@ -295,7 +299,7 @@ def resolved_protocol(settings, problem, *, code: dict | None = None) -> dict:
     cfg, tcfg = settings.paired, settings.tracks
     experiment = config.paired_experiment(cfg)
     return {
-        "version": PROTOCOL_VERSION,
+        "version": PROTOCOL_VERSION, "dispatch_version": 1,
         "selection": asdict(policy),
         "suites": {"validation_min": int(found.get("validation_min", suites.MINIMUM[VALIDATION])),
                    "adversarial_min": int(found.get("adversarial_min", suites.MINIMUM[ADV_VALIDATION])),
@@ -362,7 +366,40 @@ def _comparable(saved: dict, other: dict) -> dict:
 def launched(run_dir: Path) -> bool:
     """Whether the run already launched: its launch record, pin or budget exists (then a protocol is authenticated,
     never frozen again)."""
-    return any((Path(run_dir) / name).exists() for name in (LAUNCH, PIN, BUDGET))
+    return any((Path(run_dir) / name).exists() for name in (LAUNCH, PIN, BUDGET, DISPATCH))
+
+
+def _record_digest(record: dict) -> str:
+    return hashlib.sha256(json.dumps(record, sort_keys=True, separators=(",", ":"), default=str).encode()).hexdigest()
+
+
+def _dispatch_problems(run_dir: Path, *, budget: dict | None = None, pin: dict | None = None) -> list[str]:
+    """A queued run has no grant yet. A dispatched run cannot replace the pin, re-plan, or restart its clock."""
+    path = run_dir / DISPATCH
+    if not path.exists():
+        if (run_dir / BUDGET).exists() or budget is not None or any(run_dir.glob("*/state.json")):
+            return [f"{DISPATCH} missing from an already dispatched run"]
+        return []
+    record = _read(path)
+    if not isinstance(record, dict) or record.get("version") != 1:
+        return [f"{DISPATCH} missing, malformed or unsupported"]
+    problems = []
+    for name, given in ((PIN, pin), (BUDGET, budget)):
+        data = _read(run_dir / name)
+        if not isinstance(data, dict):
+            problems.append(f"{name} missing or malformed after dispatch")
+        elif record.get(name) != _record_digest(data) or (given is not None and _record_digest(given) != record[name]):
+            problems.append(f"{name} changed after dispatch")
+    return problems
+
+
+def _launch_settings(settings, saved: dict | None):
+    """Use the launch configuration even when a queued problem resumes in a new process."""
+    if not isinstance((saved or {}).get("configuration"), dict):
+        return settings
+    frozen = config.load(overrides=protocol_overrides(saved))
+    frozen.root = settings.root
+    return frozen
 
 
 def freeze_protocol(settings, problem, run_dir: Path, *, sets: list[str] | None = None, log=print) -> dict:
@@ -450,12 +487,12 @@ def authenticate(run_dir: Path, *, budget: dict | None = None, pin: dict | None 
         if path.exists():
             return None, [f"{PROTOCOL} exists but no launch record (launch.json, pin.json, budget.json) names a protocol "
                           "digest: it cannot be authenticated"]
-        if legacy_run(run_dir, budget=budget, pin=pin):
+        if not (run_dir / DISPATCH).exists() and legacy_run(run_dir, budget=budget, pin=pin):
             return None, []
         made = (pin if pin is not None else _read(run_dir / PIN, None)) or {}
         modern_pin = isinstance(made, dict) and isinstance(made.get("time"), (int, float)) and \
             float(made["time"]) >= FREEZING_SINCE
-        if not refs and not (run_dir / BUDGET).exists() and budget is None and not modern_pin:
+        if not refs and not (run_dir / BUDGET).exists() and not (run_dir / DISPATCH).exists() and budget is None and not modern_pin:
             return None, []  # nothing launched here under freezing yet: nothing to authenticate
         return None, [f"{PROTOCOL} and every launch reference to it are missing, on a run prepared after protocol "
                       f"freezing existed (references found: {sorted(refs) or 'none'}): the protocol was lost or its "
@@ -488,6 +525,8 @@ def authenticate(run_dir: Path, *, budget: dict | None = None, pin: dict | None 
         if digest != recomputed:
             problems.append(f"{PROTOCOL} is not the protocol frozen at launch: its content digest {recomputed[:12]} "
                             f"differs from the launch record's ({name}) {str(digest)[:12]}")
+    if saved.get("dispatch_version") or (run_dir / DISPATCH).exists():
+        problems.extend(_dispatch_problems(run_dir, budget=budget, pin=pin))
     return saved, problems
 
 
@@ -568,7 +607,6 @@ def worker_settings(settings, sets: list[str] | None):
     fora.toml during the run never reaches a worker. A protocol that cannot be authenticated (or a version 2 one,
     without a configuration) leaves the settings as given: the worker's protocol gate (worker_check) then holds or
     compares."""
-    import copy
 
     pin = (settings.run or {}).get("paired")
     if not pin or (settings.run or {}).get("paired_final"):
@@ -599,6 +637,14 @@ def worker_check(run_dir: Path, settings, problem) -> dict:
     run_dir = Path(run_dir)
     expected = (settings.run or {}).get("protocol_digest")
     saved, problems = authenticate(run_dir, expected=expected)
+    if (saved or {}).get("dispatch_version") and not problems:
+        grant = _read(run_dir / BUDGET) or {}
+        track = (grant.get("tracks") or {}).get(settings.track)
+        if not expected or not track or grant.get("hold"):
+            problems.append("no authenticated grant for this worker")
+        elif (settings.run.get("deadline_at") != grant.get("tracks_deadline")
+              or settings.budget.get("calls") != track.get("calls")):
+            problems.append("worker deadline or call limits differ from the dispatched budget")
     out = {"time": _now(), "digest": (saved or {}).get("digest"), "integrity": list(problems), "differences": [],
            "held": bool(problems)}
     if problems:
@@ -759,8 +805,8 @@ REFERENCE_RULE = (
     "a pinned incumbent suspended at its qualification or during the run (no longer eligible at finalize) is measured "
     "as a non-competing reference on the comparison's scored cases only (ordinary and adversarial validation), with "
     "the same repeats and retries; ONE cost model (reference_cost, calibrated like the comparison when the budget "
-    "declared a calibration) both admits it in the time check (final_need reference_cases), so the declared reduction "
-    "and the admission rule leave room for it, and decides before it runs whether it still fits beside the winner's C5 "
+    "declared a calibration) counts it at the time check (final_need reference_cases) only while it fits without "
+    "reducing the comparison, and decides before it runs whether it still fits beside the winner's C5 "
     "and the [fallback] reserve: it never takes C5's time. When it cannot run (insufficient time, or pinned bytes "
     "missing or changed) the reason is recorded and its comparison marked unavailable (paired.json reference "
     "comparison \"unavailable\"); it never competes, is never reduced and never gates publication")
@@ -1325,7 +1371,7 @@ def track_work(settings, problem, pin: dict, start: dict, *, measured: float | N
             relax = {"fresh": True, "incumbent": True}
         if values["hybrid"]:  # plan task 13: HR, and each line's five-variant development ablation
             combine = {"fresh": True, "incumbent": True}
-            study = {"rounds": 1 + int(values["repeats"]), "variants": 5}
+            study = {"rounds": 1 + int(values["repeats"]), "variants": 6}  # includes pricing-off control
     except Exception:  # noqa: BLE001 - malformed settings: the run start refuses them; no R reserved here
         relax, combine, study = {}, {}, None
     adversary = dict(a6_adversary.ADVERSARY) | dict(data.get("adversary") or {})
@@ -1394,6 +1440,14 @@ def declare_budget(settings, problem, pin: dict, run_dir: Path, *, started: floa
     development minimum and the fallback reserve protected, the historical batch reduced by the rotation (the rest
     deferred and carried forward in the registry's deferred.json), or an explicit budget HOLD ("hold"): no track
     starts. Writes budget.json (read-only) and returns it."""
+    run_dir = Path(run_dir)
+    saved, protocol_problems = authenticate(run_dir)
+    if (run_dir / DISPATCH).exists() or (saved and (run_dir / BUDGET).exists()):
+        raise ValueError(f"{run_dir} was already dispatched: resume its existing budget")
+    if saved and not protocol_problems:
+        settings = _launch_settings(settings, saved)
+        if saved.get("dispatch_version") and _read(run_dir / PIN) != json.loads(json.dumps(pin, default=str)):
+            protocol_problems.append("pin.json missing or changed while queued")
     cfg = settings.paired
     started = time.time() if started is None else started
     total = 60.0 * float(cfg.get("compute_minutes", 200))
@@ -1484,7 +1538,9 @@ def declare_budget(settings, problem, pin: dict, run_dir: Path, *, started: floa
     hold = None
     # Plan task 8: the protocol frozen at launch is authenticated before the budget is declared (a queued run's
     # protocol.json may have been edited while it waited for a slot); a failure holds: no track starts.
-    saved, protocol_problems = authenticate(run_dir)  # this run folder's own launch records
+    # Check again after planning. The protocol and pin may not change while a queued problem is prepared.
+    _, changed = authenticate(run_dir, expected=(saved or {}).get("digest"))
+    protocol_problems.extend(reason for reason in changed if reason not in protocol_problems)
     protocol_digest = (saved or {}).get("digest") if saved and not protocol_problems else \
         launch_digests(run_dir).get(LAUNCH)
     if chosen is None:
@@ -1579,7 +1635,13 @@ def declare_budget(settings, problem, pin: dict, run_dir: Path, *, started: floa
               "short": window < 0.4 * total,
               "per_line": "each track splits its search window, A3/A4 iterations and calls between its starting points; "
                           "a line's unused share passes to the next; A4's share moves to A3 when A4 is not applicable"}
-    _write_once(Path(run_dir) / BUDGET, json.dumps(budget, indent=2, default=str).encode())
+    if (saved or {}).get("dispatch_version"):
+        # Exclusive creation also precludes two concurrent resumes from replacing one another's deadline.
+        # A crash between the two writes leaves a detectable, incomplete dispatch rather than a fresh grant.
+        with (run_dir / DISPATCH).open("x") as f:
+            json.dump({"version": 1, PIN: _record_digest(pin), BUDGET: _record_digest(budget)}, f, indent=2)
+        _freeze_file(run_dir / DISPATCH)
+    _write_once(run_dir / BUDGET, json.dumps(budget, indent=2, default=str).encode())
     if key is not None and historical:  # carried forward: the next run takes the deferred hashes first
         try:
             note_rotation(settings, key, run=run_key, deferred=left_out, current=historical)
@@ -1611,8 +1673,18 @@ def prepare(settings, problem, run_dir: Path, *, python: str, log=print) -> tupl
     tracks start (run_all): the clock never runs while a problem waits for a slot."""
     run_dir = Path(run_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
-    freeze_protocol(settings, problem, run_dir, log=log)
-    pin = pin_incumbent(settings, problem, run_dir, python=python, log=log)
+    frozen = freeze_protocol(settings, problem, run_dir, log=log)
+    if frozen.get("integrity"):
+        raise ValueError("; ".join(frozen["integrity"]))
+    settings = _launch_settings(settings, frozen)
+    pin = _read(run_dir / PIN)
+    kept = resumed_budget(run_dir)
+    if kept is not None:
+        if not pin:
+            raise ValueError("cannot resume a declared budget without its pin")
+        return pin, kept
+    if not pin:
+        pin = pin_incumbent(settings, problem, run_dir, python=python, log=log)
     budget = declare_budget(settings, problem, pin, run_dir)
     announce(budget, log)
     return pin, budget
@@ -1622,7 +1694,14 @@ def resumed_budget(run_dir: Path) -> dict | None:
     """The budget a resumed paired run already declared (budget.json; None when the run never declared one). Its
     absolute deadlines stand: a resume never re-declares, so the clock never restarts (implementation plan task 1).
     An unreadable or incomplete budget.json is refused (never silently replaced by a fresh window)."""
-    path = Path(run_dir) / BUDGET
+    run_dir = Path(run_dir)
+    path = run_dir / BUDGET
+    protocol = _read(run_dir / PROTOCOL)
+    if (run_dir / DISPATCH).exists() or (isinstance(protocol, dict) and protocol.get("dispatch_version")) \
+            or (not path.is_file() and any(run_dir.glob("*/state.json"))):
+        problems = _dispatch_problems(run_dir)
+        if problems:
+            raise ValueError("; ".join(problems))
     if not path.is_file():
         return None
     data = _read(path, None)
@@ -1670,12 +1749,14 @@ def track_protocol(state: dict, digest: str | None) -> str | None:
     worker's settings differed from it), or a phase that ran under another protocol digest."""
     if not digest:
         return None
-    for phase, report in ((state or {}).get("protocol") or {}).items():
-        if not isinstance(report, dict):
-            continue
-        if report.get("held"):
-            return f"its track's {phase} phase held on the protocol: {str(report.get('why'))[:300]}"
-        if report.get("digest") and report["digest"] != digest:
+    reports = (state or {}).get("protocol")
+    if not isinstance(reports, dict):
+        return "missing worker protocol evidence"
+    for phase in ("baseline", "improve"):
+        report = reports.get(phase)
+        if not isinstance(report, dict) or not report.get("digest") or report.get("held") is not False:
+            return f"its track's {phase} phase held or lacks an authenticated protocol record"
+        if report["digest"] != digest:
             return (f"its track's {phase} phase ran under protocol {str(report['digest'])[:12]}, not the protocol frozen "
                     f"at launch {str(digest)[:12]}")
     return None
@@ -1735,10 +1816,30 @@ def check_nominee(track_dir: Path, nominee: dict, *, pin: dict, settings, track_
             admitted |= module.code.strip() == cand.strengthening.strip() and module.admitted()
         if not admitted:
             reasons.append("its strengthening is not an admitted module of its line")
-    if (cand.metrics or {}).get("decomposition") or nominee.get("decomposition"):
+    proposal = (cand.metrics or {}).get("decomposition") or {}
+    is_hybrid = nominee.get("variant") == "HR" or bool((cand.metrics or {}).get("hybrid"))
+    if proposal or nominee.get("decomposition") or nominee.get("variant") == "R" or is_hybrid:
+        if (binding or {}).get("proposal_sha256") != proposal.get("sha256"):
+            reasons.append("its solver review does not bind the admitted decomposition")
         authors = settings.models("a1")
         reasons += decomposition_reasons(Path(track_dir), nominee, cand, pin=pin,
                                          author_family=config.family(authors[0]) if authors else None)
+    if is_hybrid or nominee.get("ablation"):
+        from fora import ablation
+
+        frozen = nominee.get("ablation") or {}
+        file = f"development/{nominee.get('line')}/ablation.json"
+        study = _read(Path(track_dir) / file) if isinstance(frozen, dict) and frozen.get("file") == file else None
+        if (not isinstance(study, dict) or study.get("line") != nominee.get("line")
+                or ablation.digest(study) != frozen.get("sha256")):
+            reasons.append("its frozen development ablation is missing or changed")
+        elif is_hybrid:
+            measured = (study.get("candidates") or {}).get(ablation.HYBRID)
+            if (nominee.get("variant") != "HR" or measured != {"variant": "HR", "candidate": cand.id, "sha256": sha}
+                    or (binding or {}).get("ablation_sha256") != frozen.get("sha256")
+                    or not ablation.supports_hybrid(study)
+                    or study["variants"][ablation.HYBRID]["source_sha256"] != sha):
+                reasons.append("its hybrid lacks complete matched pricing evidence bound to these bytes and review")
     return reasons
 
 
@@ -1748,24 +1849,65 @@ def decomposition_reasons(track_dir: Path, nominee: dict, cand: Candidate, *, pi
     version: the record file names it as final, its claims are all proved (every other claim removed before the variant
     was built), and the version A5 reviewed at C4 has a PASS binding bound to that version's SHA-256 that is an
     independent review of the pinned pair. Empty: it may enter the common comparison."""
+    from fora import relaxation
+
     bound = (cand.metrics or {}).get("decomposition") or {}
     record = _read(Path(track_dir) / str(nominee.get("decomposition") or ""), None) if nominee.get("decomposition") else None
-    if not bound or not isinstance(record, dict):
+    if not isinstance(bound, dict) or not bound or not isinstance(record, dict):
         return ["its decomposition record is missing (no admitted proposal)"]
     versions = [v for v in record.get("versions") or [] if isinstance(v, dict)]
     final = next((v for v in versions if v.get("sha256") == record.get("final")), None)
     if not record.get("admitted") or final is None or final.get("sha256") != bound.get("sha256"):
         return ["its decomposition is not its line's admitted proposal version"]
-    if any(c.get("status") != "proved" for c in (final.get("proposal") or {}).get("claims") or []):
+    if not isinstance(final.get("proposal"), dict):
+        return ["its decomposition proposal is missing"]
+    if any(not isinstance(c, dict) or not c.get("id") or c.get("status") != "proved"
+           for c in final["proposal"].get("claims") or []):
         return ["its decomposition carries a claim that was not proved"]
     reviewed = next((v for v in versions if v.get("sha256") == final.get("reviewed_sha256")), None)
     review_path = Path(track_dir) / str(final.get("review") or "")
+    review = _read(review_path) if final.get("review") else None
     binding = _read(review_path.with_name(review_path.stem + ".binding.json"), None) if final.get("review") else None
-    if reviewed is None or not isinstance(binding, dict):
+    if reviewed is None or not isinstance(binding, dict) or not isinstance(review, dict):
         return ["its decomposition's C4 review record or binding is missing"]
     reasons = []
-    if binding.get("decision") != PASS:
-        reasons.append(f"its decomposition's C4 review is {binding.get('decision')}, not PASS")
+    for version in (reviewed, final):
+        proposal = version.get("proposal")
+        if (not isinstance(proposal, dict) or relaxation.proposal_digest(proposal) != version.get("sha256")
+                or proposal.get("version") != version.get("version")
+                or version.get("proof") != proposal.get("proof")):
+            return ["its decomposition proposal changed after review"]
+        program = version.get("program")
+        if (program is not None and not isinstance(program, str)
+                or (releases.sha256(program) if program else None) != version.get("program_sha256")
+                or binding.get("program_sha256") != version.get("program_sha256")):
+            return ["its decomposition model program changed after review"]
+    if binding.get("decision") != PASS or review.get("decision") != PASS:
+        reasons.append("its decomposition's C4 review and binding do not both record PASS")
+    if (binding.get("checkpoint") != "C4" or review.get("checkpoint") != "C4"
+            or reviewed.get("review") != final.get("review")):
+        reasons.append("its decomposition review does not match the C4 record")
+    claims = final["proposal"].get("claims") or []
+    if (bound.get("claims") or []) != [c["id"] for c in claims]:
+        reasons.append("its candidate's decomposition claims differ from the admitted proposal")
+    if claims:
+        evidence = review.get("evidence") or {}
+        verdict = evidence.get("verdict") or {}
+        if (verdict.get("verdict") != "sound" or verdict.get("covered") is not True or verdict.get("gaps")
+                or evidence.get("claims") != "proved" or (evidence.get("checks") or {}).get("status") != "valid"):
+            reasons.append("its C4 record does not establish the claimed bounds")
+    if reviewed is not final:
+        # A post-review version may only mark the reviewed claims proved or strip rejected claims.
+        try:
+            if claims:
+                derived = relaxation.mark_proved(reviewed["proposal"])
+            else:
+                why_removed = final["proposal"]["removed"][-1]["why"]
+                derived = relaxation.remove_claims(reviewed["proposal"], "rejected", why_removed)
+        except (IndexError, TypeError, KeyError, ValueError):
+            derived = None
+        if (derived != final["proposal"] or (final.get("derived_from") or {}).get("sha256") != reviewed["sha256"]):
+            reasons.append("its final decomposition does not derive from the reviewed proposal")
     if binding.get("artifact_sha256") != reviewed.get("sha256"):
         reasons.append("its decomposition's C4 review is bound to another proposal version")
     why = _independence(binding, pin["experiment"]["pair"], author_family)
@@ -2089,14 +2231,20 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
         return record
 
     # 1. Both tracks closed: their nominees, audits, lines and the models that answered.
-    states, kits = {}, {}
+    states, kits, incomplete = {}, {}, []
     for n in names:
         track_dir = run_dir / n
-        state = coordinator.load_state(track_dir)
+        state = _read(track_dir / coordinator.STATE)
+        if not isinstance(state, dict) or not isinstance(state.get("paired"), dict):
+            state = {}  # missing or malformed evidence cannot establish a closed shortlist
         states[n] = state
         rec = state.get("paired") or {}
-        kit_file = track_dir / coordinator.KIT
-        kits[n] = Kit.from_dict(json.loads(kit_file.read_text())) if kit_file.is_file() else None
+        phases = state.get("protocol")
+        worker = track_protocol(state, (saved or {}).get("digest"))
+        if worker:
+            incomplete.append(f"{n}: {worker}")
+        if not rec.get("closed") or state.get("status") != "closed":
+            incomplete.append(f"{n}: the track did not close its shortlist")
         record["tracks"][n] = {
             "status": state.get("status") or "missing", "closed": rec.get("closed"), "experiment": rec.get("experiment"),
             "authors": settings[n].models("a1"), "a5": settings[n].models("a5"), "audit": rec.get("audit"),
@@ -2109,9 +2257,18 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
                          for x in rec.get("nominees") or []],
             "answered": answered_models(track_dir), "unresolved": state.get("unresolved") or [],
             "protocol": {phase: {k: (r or {}).get(k) for k in ("digest", "held", "why")}
-                         for phase, r in (state.get("protocol") or {}).items()}}
-        if not rec.get("closed"):
-            record["tracks"][n]["note"] = "the track did not close its shortlist (ended early): its nominees so far count"
+                         for phase, r in (phases.items() if isinstance(phases, dict) else []) if isinstance(r, dict)}}
+    if incomplete:
+        why = "hold before opening common validation: " + "; ".join(incomplete)
+        record["outcome"] = {"outcome": selection.HOLD, "winner": None, "ranking": [], "why": why, "suspend": None}
+        record["decision"] = {"released": None, "outcome": selection.HOLD, "kept": None, "why": why}
+        record["seconds"] = round(time.time() - started, 1)
+        save()
+        log(f"paired: {why}")
+        return record
+    for n in names:
+        kit_file = run_dir / n / coordinator.KIT
+        kits[n] = Kit.from_dict(json.loads(kit_file.read_text())) if kit_file.is_file() else None
     save()
 
     # 2. Shortlist: checks, exact-hash deduplication, the unchanged incumbent once as the control.
@@ -2126,9 +2283,6 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
         for nominee in rec.get("nominees") or []:
             label = f"{short(n)}/{nominee.get('line')}"
             reasons = check_nominee(run_dir / n, nominee, pin=pin, settings=settings[n], track_rec=rec)
-            worker = track_protocol(states[n], (saved or {}).get("digest"))  # plan task 8: the workers' gates
-            if worker:
-                reasons.append(worker)
             audit = rec.get("audit") or {}
             entry = {"name": label, "track": n, "line": nominee.get("line"), "variant": nominee.get("variant"),
                      "candidate": nominee.get("id"), "sha256": nominee.get("sha256"), "origin": nominee.get("origin"),
@@ -2323,18 +2477,20 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
     fallback_s = 0.0 if control else 60.0 * float(selection.section(base, "fallback").get("reserve_minutes", 10))
     calibration = budget.get("calibration") if (budget.get("calibration") or {}).get("used") else None
     # REFERENCE_RULE: the pinned incumbent was suspended (at its qualification or during the run; no longer eligible
-    # now): its readable pinned bytes are measured as a non-competing reference on the scored cases, so its one extra
-    # run is counted in every need below, at the same cost 5b checks before it runs (reference_cost).
+    # now): its readable pinned bytes may be measured on the scored cases with spare time. A diagnostic cannot
+    # remove a candidate or hold the comparison. The actual remaining time is checked again in 5b.
     reference = pinned_ok and control is None and pin.get("sha256") in (view.get("suspended") or {})
     reference_cases = sum(1 for c in cases if c.kind in suites.SCORED_KINDS) if reference else 0
     reference_need = reference_cost(base, problem, measured=budget.get("incumbent_public_seconds"),
                                     scored=reference_cases, repeat_cases=len(plan["repeat"]), regressions=regressions,
                                     policy=policy, workers=workers, calibration=calibration) if reference else None
 
+    count_reference = reference
+
     def need(labels: list[str], *, calibrated: bool = True) -> float:
         return final_need(labels, seconds=seconds, settings=base, problem=problem, cases=len(cases),
                           repeat_cases=len(plan["repeat"]), regressions=regressions, policy=policy, workers=workers,
-                          calibration=calibration if calibrated else None, reference_cases=reference_cases,
+                          calibration=calibration if calibrated else None, reference_cases=reference_cases if count_reference else 0,
                           reference_seconds=budget.get("incumbent_public_seconds"))
 
     def left() -> float:
@@ -2349,6 +2505,9 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
     contenders = ([CONTROL] if control else []) + nominees + older
     before = list(contenders)
     while need(contenders) > left():
+        if count_reference:
+            count_reference = False
+            continue
         if len(nominees) > 1 or (nominees and older):
             dropped = nominees.pop() if len(nominees) > 1 else older.pop()
         elif len(older) > 1:
@@ -2407,6 +2566,9 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
                     continue
             seconds[name] = entry.get("public_seconds")  # recorded public seconds; an archived one: None
             needed, spare = need([*contenders, name]), left()
+            if count_reference and needed > spare:
+                count_reference = False
+                needed = need([*contenders, name])
             if needed > spare:
                 stop = {"name": name, "sha256": sha, "need_s": round(needed, 1), "left_s": round(spare, 1)}
                 unplanned[sha] = (f"{DEFER_UNPLANNED}; not admitted at finalize: the comparison with it would need "
@@ -2439,6 +2601,8 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
     for row in record["archived"]:
         if row.get("outcome") == "deferred" and row.get("sha256") in unplanned:
             row["why"] = unplanned[row["sha256"]]
+    if count_reference and need(contenders) > left():
+        count_reference = False
     held = bool(contenders) and need(contenders) > left()
     record["time_check"] = {"rule": budget.get("reduction_rule") or REDUCTION_RULE, "before": before,
                             "after": contenders, "need_s": round(need(contenders), 1) if contenders else 0.0,
@@ -2450,22 +2614,28 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
                             "case_runs": len(cases) + policy.repeats * len(plan["repeat"]),
                             "admission_rule": budget.get("admission_rule"), "admitted": admitted,
                             "admission": admission,
-                            "reference": {"counted": reference, "cases": reference_cases, "rule": REFERENCE_RULE,
+                            "reference": {"counted": count_reference, "cases": reference_cases, "rule": REFERENCE_RULE,
+                                          "deferred": "only with spare time beside C5 and fallback" if reference and
+                                          not count_reference else None,
                                           "sha256": pin.get("sha256") if reference else None,
                                           "seconds": reference_need},
                             "at": _now()}
     save()
 
     # 5. ONE comparison under fora.selection (the control is the incumbent; without one, the no-incumbent rule).
-    def measure(name: str, batch: list[Case], label: str, seed: int | None):
+    def measure(name: str, batch: list[Case], label: str, seed: int | None, *, cutoff: float | None = None):
         text = engine.seeded(texts[name], seed) if seed is not None else texts[name]
         report = engine.evaluate(text, batch, slug=problem.slug, python=python, checker=problem.checker, workers=workers,
-                                 keep=folder / "runs" / name.replace("/", "-") / label)
+                                 keep=folder / "runs" / name.replace("/", "-") / label,
+                                 **({"deadline": cutoff} if cutoff is not None else {}))
         run.exposed(batch, report, label=f"paired-{name}-{label}", candidate=(candidates.get(name) or {}).get("candidate")
                     or (historical.get(name) or {}).get("candidate") or pin.get("candidate_id") or name)
         return report
 
     record["contenders"] = contenders
+    invalid = list(required[1].get("problems") or []) + required_list.verify(*required)
+    if invalid:
+        held = True
     if held:  # nothing runs: the suites stay unopened (a decision without runs retires none of them)
         decision = {"outcome": selection.HOLD, "winner": None, "ranking": [], "rows": {}, "suspend": None,
                     "why": f"hold: insufficient time for the common comparison and C5 even after the declared reduction "
@@ -2473,12 +2643,15 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
                            f"{record['time_check']['left_s']:.0f} s left); no validation case was run",
                     "plan": plan, "runs": {}, "profiles": {}, "blockers": {}, "incumbent_failures": [],
                     "settings": policy.record()}
+        if invalid:
+            decision["why"] = "required regression evidence unavailable: " + " / ".join(invalid)[:600]
     elif contenders:
         decision = selection.head_to_head(contenders, cases, measure, incumbent=CONTROL if control else None,
                                           direction=problem.direction, policy=policy, sealed=sealed,
                                           seeded={n: selection.takes_seed(texts[n]) for n in contenders},
                                           extra_blockers={n: b for n, b in blocked_authors.items() if n in contenders},
-                                          label="paired")
+                                          shas={n: releases.sha256(texts[n]) for n in contenders},
+                                          protocol=coordinator.protocol_digest(base), label="paired")
     else:
         decision = {"outcome": selection.UNRESOLVED, "winner": None, "ranking": [], "rows": {}, "why": "no contender",
                     "suspend": None, "plan": plan, "runs": {}, "profiles": {}, "blockers": {}, "incumbent_failures": []}
@@ -2518,8 +2691,8 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
         cost = reference_seconds(base, problem, measured=budget.get("incumbent_public_seconds"),
                                  scored=len(plan["scored"]), repeat_cases=len(plan["repeat"]),
                                  regressions=len(required[0]), policy=policy, workers=workers, calibration=calibration)
-        spare = deadline - time.time() - 60.0 * float(selection.section(base, "fallback").get("reserve_minutes", 10)) \
-            - cost["c5_s"]
+        cutoff = deadline - fallback_s - cost["c5_s"]
+        spare = cutoff - time.time()
         reference["seconds"] = cost | {"spare_s": round(spare, 1)}
         if spare < cost["reference_s"]:
             reference["skipped"] = (f"insufficient time: the reference needs {cost['reference_s']:.0f} s and only "
@@ -2527,12 +2700,30 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
             reference["evidence"] = selection.INSUFFICIENT
             reference["comparison"] = "unavailable"
         else:
-            reference["comparison"] = "measured"
             texts[REFERENCE] = Path(pin["path"]).read_text()
-            measured_ref = selection.reference_profile(REFERENCE, cases, measure, plan_=plan, direction=problem.direction,
+            interrupted = False
+
+            def diagnostic(name, batch, label, seed):
+                nonlocal interrupted
+                # selection.measure treats runner errors as missing observations and may attempt retries.
+                if interrupted or time.time() >= cutoff:
+                    interrupted = True
+                    raise BudgetExceeded("reference cutoff reached")
+                try:
+                    return measure(name, batch, label, seed, cutoff=cutoff)
+                except BudgetExceeded:
+                    interrupted = True
+                    raise
+
+            measured_ref = selection.reference_profile(REFERENCE, cases, diagnostic, plan_=plan, direction=problem.direction,
                                                        policy=policy, seeded=selection.takes_seed(texts[REFERENCE]),
                                                        label="paired-reference")
-            ref_profile = measured_ref["profile"]
+            if interrupted:
+                reference.update(comparison="unavailable", evidence=selection.INSUFFICIENT,
+                                 skipped="reference interrupted to preserve the C5 and fallback reserves")
+            else:
+                reference["comparison"] = "measured"
+                ref_profile = measured_ref["profile"]
             reference |= {"incomplete": selection.alias(sorted({c for _, c in measured_ref["incomplete"]}), sealed),
                           "retried": len(measured_ref["retried"])}
     if reference is not None:
@@ -2552,6 +2743,15 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
                                       unplanned=unplanned, decision=decision,  # issue 13: carried forward
                                       duplicates={r["sha256"]: r["same_as"] for r in record["historical"]
                                                   if r.get("duplicate") and r.get("same_as")})
+    drift = invalid or required_list.verify(*required)
+    if drift:
+        # Retire the opened suites through the normal decision path, without
+        # suspending, qualifying or publishing from changed measurements.
+        why = "required regression evidence unavailable: " + " / ".join(drift)[:600]
+        decision.update(outcome=selection.HOLD, winner=None, suspend=None, fallback=None, why=why)
+        record["release"] = {"outcome": "hold", "passed": False, "published": False, "hold": [why],
+                             "why": why, "skipped": "held before C5"}
+        record["evidence"]["required_hold"] = drift
     if decision.get("suspend") and control is not None:
         failing = [c for c in cases if c.name in decision["incumbent_failures"]]
         run.suspend_hash(pin["sha256"], "confirmed feasibility failure in the paired run's common comparison on "
@@ -2560,7 +2760,7 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
     # Issue 03: each archived candidate measured here is qualified (every gate passed, authorship established),
     # suspended (a confirmed feasibility failure) or recorded with its reason, whether or not it wins.
     settled = run.settle_archived(decision, cases, {n: historical[n] for n in archived}, sealed=sealed,
-                                  label="paired run's common comparison")
+                                  label="paired run's common comparison", required=required) if not drift else []
     record["archived"] += settled
     qualified_now = {r["name"] for r in settled if r["outcome"] == "qualified"}
     shas = {n: releases.sha256(texts[n]) for n in contenders}
@@ -2712,7 +2912,7 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
     #     generators when the time left holds them (fallback_suites), the same limits, and the same Docker replay of
     #     the leaders; rows from the comparison are never mixed with rows measured here. A contender 5b flagged
     #     carries its quality_regression note into the designation when it is chosen.
-    if registry.view(base, key)["incumbent"] is None:
+    if not drift and registry.view(base, key)["incumbent"] is None:
         extra = [{"name": n, "sha256": releases.sha256(texts[n]), "text": texts[n],
                   "candidate": (candidates.get(n) or historical.get(n) or {}).get("candidate"),
                   "origin": (candidates.get(n) or historical.get(n) or {}).get("origin"),
@@ -2738,6 +2938,17 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
             if flagged is not None:
                 record["fallback"][selection.QUALITY_REGRESSION] = record["decision"]["fallback"][
                     selection.QUALITY_REGRESSION] = {"name": flagged, "note": notes[chosen["sha256"]]}
+
+    # A comparison win alone is not release approval. Preserve its original
+    # verdict alongside the final one when C5, C5A or publication holds.
+    if record.get("report") and best and record["decision"].get("released") != best:
+        report = copy.deepcopy(record["report"])
+        entry = (report.get("challengers") or {}).get(best)
+        if entry and entry.get("accepted"):
+            entry["comparison"] = {k: entry.get(k) for k in ("accepted", "verdict", "why")}
+            entry.update(accepted=False, verdict="held", why=record["decision"]["why"])
+        report["release"] = dict(record["decision"])
+        record["report"] = report
 
     # 7. The declared budget against what was used: calls per role and track, time, unused and reassigned compute.
     record["answered_final"] = answered_models(folder)
@@ -2979,13 +3190,17 @@ def run_all(slugs: list[str], *, root: Path, settings, python: str, data: str | 
                                      log=lambda m, s=slug: runner._say(f"[{s}] {m}"))
             if frozen.get("integrity"):
                 protocol_held[slug] = list(frozen["integrity"])
-            kept = _read(folder / PIN, None) if (folder / BUDGET).is_file() else None
-            if isinstance(kept, dict) and kept.get("experiment"):  # a resumed run: the pin its budget planned stands
+            kept = _read(folder / PIN, None)
+            if isinstance(kept, dict) and kept.get("experiment"):  # queued and dispatched resumes retain the original pin
                 runner._say(f"[{slug}] pin: resumed, the pin of {folder.name} stands "
                             f"({str(kept.get('sha256') or 'no incumbent')[:12]})")
                 pinned[slug] = (problem, kept)
                 continue
-            pinned[slug] = (problem, pin_incumbent(settings, problem, folder, python=python,
+            if frozen.get("integrity") or (folder / BUDGET).exists() or (folder / DISPATCH).exists() or (folder / PIN).exists():
+                protocol_held.setdefault(slug, []).append("cannot resume without the original pin")
+                pinned[slug] = (problem, None)
+                continue
+            pinned[slug] = (problem, pin_incumbent(_launch_settings(settings, frozen), problem, folder, python=python,
                                                    log=lambda m, s=slug: runner._say(f"[{s}] {m}")))
         except Exception as error:  # noqa: BLE001 - one problem's pin never stops the others
             runner._say(f"[{slug}] could not pin the incumbent: {type(error).__name__}: {error}")
@@ -3003,6 +3218,10 @@ def run_all(slugs: list[str], *, root: Path, settings, python: str, data: str | 
         problem, pin = pinned[slug]
         try:
             folder = runs_dir / slug / run_ids[slug]
+            if pin is None or (protocol_held.get(slug) and not (folder / BUDGET).is_file()):
+                exits[slug]["protocol"] = "hold"
+                runner._say(f"[{slug}] protocol: HOLD, no phase starts: " + "; ".join(protocol_held[slug]))
+                return False
             kept = resumed_budget(folder)
             if kept is not None:
                 budgets[slug] = kept
@@ -3020,6 +3239,10 @@ def run_all(slugs: list[str], *, root: Path, settings, python: str, data: str | 
                     runner._say(f"[{slug}] protocol: HOLD, no phase starts: " + "; ".join(protocol_held[slug]))
                 return True
             budgets[slug] = declare_budget(settings, problem, pin, folder)
+        except ValueError as error:
+            exits[slug]["budget"] = "hold"
+            runner._say(f"[{slug}] budget: HOLD, no phase starts: {error}")
+            return False
         except Exception as error:  # noqa: BLE001 - one problem's failure never stops the others
             runner._say(f"[{slug}] could not declare the budget: {type(error).__name__}: {error}")
             exits[slug]["budget"] = -1

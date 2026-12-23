@@ -53,8 +53,9 @@ THE RULE (declared in fora.toml [paired], in state "paired" "schedule" and in ev
 4. Visible. Each line's budget record (state "paired" "lines" <line> "budget", copied to paired.json
    "budget.tracks.<track>.line_budgets") holds its role, share, protected minimum, the protected part of its window
    (short_s, guaranteed), what it held for later lines and why, where its admission and nomination stopped
-   ("bounded") and what A3/A4 actually did ("search": ran or why not, window, iterations given, candidates, the A3/A4
-   calls charged, start, end, elapsed seconds, A3's rounds); the secondary fresh line's turn ("turn": its claim, what
+   ("bounded") and what A3/A4 actually did ("search": attempted, ran or why not, failures, window, iterations given,
+   completed_iterations from worker reports when available, candidates, calls, elapsed seconds and A3's rounds);
+   the secondary fresh line's turn ("turn": its claim, what
    it kept after its check, the protection granted); the baseline phase's boundary is in state "paired" "schedule"
    "build"; the log says "schedule: line window", "schedule: fresh build bounded" and, when a search cannot start,
    why.
@@ -305,7 +306,7 @@ def work_plan(cfg: dict | None, *, lines, dev, sealed, checks, workers: int, see
     cases), `seen` (the incumbent's observed seconds per case, or None), `cuts` ({line: whether C/HC may run}),
     `decomposition` ({line: whether A4's decomposition variant R may run}, plan task 12; None: never), `hybrid`
     ({line: whether the hybrid variant HR may run}, plan task 13; None: never) and `ablation` ({"rounds": 1 + the
-    [strategy] repeats, "variants": 5, "lines": {line: bool}}, plan task 13; None: never): reserved at the "full" level
+    [strategy] repeats, "variants": 6, "lines": {line: bool}}, plan task 13; None: never): reserved at the "full" level
     only, as rounds x variants x one development stage; every other level records it as not reserved.
     Returns {"level", "minimum_s", "shared": {...}, "lines": {line: {"reserved", "references_s", "check_s",
     "search_min_s", "variants", "reserve_s", "claim_s", "why"} (+ "ablation" with an ablation)}, "reduced": [reasons],
@@ -334,7 +335,7 @@ def work_plan(cfg: dict | None, *, lines, dev, sealed, checks, workers: int, see
         reserve = variants * nominated + review_s
         study = None
         if ablation and (ablation.get("lines") or {}).get(tag, True):  # plan task 13: the development ablation
-            rounds, many = int(ablation.get("rounds") or 1), int(ablation.get("variants") or 5)
+            rounds, many = int(ablation.get("rounds") or 1), int(ablation.get("variants") or 6)
             study = {"reserved": level == "full", "rounds": rounds, "variants": many,
                      "s": round(rounds * many * stage_s(dev, workers=workers, seen=seen), 1)}
             if study["reserved"]:

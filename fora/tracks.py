@@ -60,7 +60,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from fora import config
-from fora.types import (ADV_VALIDATION, HOLD, PASS, PUBLIC, REVISE, STRESS, VALIDATION, Budget, Candidate, Case,
+from fora.types import (ADV_VALIDATION, HOLD, PASS, REVISE, VALIDATION, Budget, Candidate, Case,
                         Context, Finding, Review, digest)
 
 CROSS = "cross"
@@ -414,7 +414,8 @@ def cross(problem, run_dir: Path, *, python: str, sets: list[str] | None = None,
     decision = selection.head_to_head(names_run, cases, measure, incumbent=anchor_name, direction=problem.direction,
                                       policy=policy, sealed=sealed,
                                       seeded={n: selection.takes_seed(t) for n, t in texts.items()},
-                                      extra_blockers=extra, label="compare")
+                                      extra_blockers=extra, label="compare", shas=shas,
+                                      protocol=coordinator.protocol_digest(base))
     if decision["suspend"] and published is not None:
         failing = [c for c in cases if c.name in decision["incumbent_failures"]]
         run.suspend_hash(published["sha256"], "confirmed feasibility failure in the cross-track head-to-head on "

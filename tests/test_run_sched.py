@@ -56,8 +56,12 @@ def paired_settings(tmp: Path, *sets: str):
 
 def fake_pin(settings, problem, run_dir, *, python, log=print, qualify=True) -> dict:
     """A first run (no eligible incumbent): what pin_incumbent returns without touching a registry."""
-    return {"time": time.time(), "problem": problem.slug, "experiment": config.paired_experiment(settings.paired),
-            "sha256": None, "why": "no eligible incumbent (test)"}
+    launch = json.loads((run_dir / paired.LAUNCH).read_text())
+    pin = {"time": time.time(), "problem": problem.slug, "experiment": config.paired_experiment(settings.paired),
+           "sha256": None, "why": "no eligible incumbent (test)", "protocol_digest": launch["protocol_digest"],
+           "launch_version": paired.LAUNCH_VERSION}
+    paired._write_once(run_dir / paired.PIN, json.dumps(pin).encode())
+    return pin
 
 
 class Occupancy:

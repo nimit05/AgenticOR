@@ -218,6 +218,17 @@ class ShapeTest(ShapeBase):
         self.assertLessEqual(max(r["witness_bytes"] for r in report["probes"]), 0.004 * engine.MAX_SOLUTION_BYTES)
         self.assertEqual(ctx.budget.used.get("a6", 0), 0)  # scale_revise = 0: no model call
 
+    def test_a_second_revision_is_used_only_for_still_missing_shapes(self):
+        replies = {"a6:scale": [fenced(COUPLED), fenced(HONOURS)]}
+        ctx, out, _, cases, _, report = self.run_ladder(COUPLED, replies, scale_revise=2)
+        self.assertEqual(ctx.budget.used["a6"], 2)
+        self.assertEqual(report["revision"]["calls"], 2)
+        self.assertEqual(report["gaps"], [])
+        reached = next(c for c in cases if c.name.startswith("scale-r2-"))
+        self.assertEqual(Path(reached.path).parent, (out / "scale-r2").resolve())
+        self.assertTrue((out / "scale-r2" / "generator.py").is_file())
+        self.assertIn(reached.name, instances.records(out / "scale-r2"))
+
     def test_a_missing_tier_gets_a_new_draw_from_a_revised_generator(self):
         ctx, out, target, cases, _, report = self.run_ladder(COUPLED, {"a6:scale": [fenced(HONOURS)]}, scale_revise=1)
         self.assertEqual(len(cases), 1)

@@ -48,7 +48,7 @@ CLI (issue 21; the registry is $FORA_REGISTRY, else fora.toml [registry] path, e
 
 from __future__ import annotations
 
-from fora.types import PUBLIC, REGRESSION, Case, Report
+from fora.types import CHECKER_ERROR, HOST_SLEPT, PUBLIC, REGRESSION, Case, Report
 
 FALLBACK, LAST_RESORT = "fallback", "last-resort"
 TIERS = (FALLBACK, LAST_RESORT)
@@ -269,31 +269,38 @@ def unresolved(row: dict) -> list[str]:
 
 
 def evidence_signature(cases: list[Case], settings: dict) -> str:
-    """The identity of one measurement (plan task 5: a ranking is reused only on matched evidence): every case's
-    name, kind, time limit and canonical input, and the measurement `settings` (the policy's retries and repeats,
-    rounds, seeds, protocol). Rows of one ranking share it; rows measured differently never do."""
+    """Identity of the inputs, limits, witnesses, references, checker and measurement settings.
+    Rows of one fallback ranking share it."""
     import hashlib
     import json
 
-    from fora import suites
+    from fora import required, suites
 
     listed = []
     for c in cases:
         found = suites.hashes(c.path) if c.path else None
-        listed.append([c.name, c.kind, int(c.time_limit), found[0] if found else None])
+        listed.append([c.name, c.kind, c.reference, found[0] if found else None, required.frozen(c)])
     return hashlib.sha256(json.dumps({"cases": listed, "settings": settings}, sort_keys=True,
                                      default=str).encode()).hexdigest()
 
 
+def gate_signature(cases: list[Case], policy, protocol: str) -> str:
+    """Public and required cases that must still match when a comparison supplies a fallback ranking."""
+    gates = [c for c in cases if c.kind == PUBLIC or
+             (c.kind == REGRESSION and (c.expected or {}).get("feasible") is not False)]
+    return evidence_signature(sorted(gates, key=lambda c: c.name), {"policy": policy.record(), "protocol": protocol})
+
+
 def from_decision(decision: dict, cases: list[Case], *, direction: str, known_feasible: set[str] = frozenset(),
                   sealed: set[str] = frozenset(), shas: dict[str, str] | None = None,
-                  signature: str | None = None) -> list[dict]:
+                  signature: str | None = None, gates: str | None = None) -> list[dict]:
     """The fallback ranking of a fora.selection.head_to_head decision's contenders (every one that ran, a suspended
     incumbent included). `signature`: the decision's evidence_signature, kept on every row (fora.coordinator chain
     reuses the ranking only when every pool member carries the same one)."""
     runs, profiles = decision.get("runs") or {}, decision.get("profiles") or {}
     rows = [row_of(n, runs[n], cases, direction=direction, profile=profiles.get(n), known_feasible=known_feasible,
-                   sealed=sealed, sha256=(shas or {}).get(n)) | {"evidence_signature": signature} for n in runs]
+                   sealed=sealed, sha256=(shas or {}).get(n)) | {"evidence_signature": signature,
+                                                               "gate_signature": gates} for n in runs]
     return rank(rows)
 
 
@@ -508,23 +515,33 @@ def record_row(settings, key: dict, sha: str, *, public: list[str] | None = None
     entry = registry.record(settings, key, sha) or {}
     folder = registry.record_dir(settings, key, sha)
     c5 = _json(folder / "evidence" / "release.json")
-    docker = (c5.get("docker") or {}).get("status") or _json(folder / "evidence" / "docker.json").get("status")
+    replay = _json(folder / "evidence" / "docker.json")
+    docker = (c5.get("docker") or {}).get("status") or replay.get("status")
     results = c5.get("public") if isinstance(c5.get("public"), dict) else {}
-    outcomes = {n: FAIL if not isinstance(v, (int, float)) or isinstance(v, bool) else PASS for n, v in results.items()}
+    outcomes = {n: UNMEASURED if v in (HOST_SLEPT, CHECKER_ERROR) else
+                PASS if isinstance(v, (int, float)) and not isinstance(v, bool) else FAIL for n, v in results.items()}
     evidence = designation_evidence(settings, key, sha)
     docker_status = True if docker == "pass" else False if docker in ("fail", "failed", "block") else None
     docker_note = None
-    if not outcomes:  # the designations' own public runs
-        for e in evidence:
-            for name, outcome in (e.get("public") or {}).items():
-                outcomes[name] = _merge(outcomes.get(name, UNMEASURED), str(outcome))
+    # A C5 pass can predate a suspension. Reconcile all matching observations per case, even with a C5 record.
+    for e in evidence:
+        for name, outcome in (e.get("public") or {}).items():
+            outcomes[name] = _merge(outcomes.get(name, UNMEASURED), str(outcome))
     names = sorted(set(public_names(settings, key) if public is None else public) | set(outcomes))
     failed = sorted(n for n in names if outcomes.get(n) == FAIL)
     unmeasured_public = (sorted(n for n in names if outcomes.get(n, UNMEASURED) == UNMEASURED) if names
                          else ["(no recorded public run)"])
     public = names
-    if docker_status is None and evidence:
-        statuses = [(e.get("docker") or {}).get("status") for e in evidence]
+    if isinstance(replay.get("report"), dict):
+        # C5's aggregate Docker verdict includes final and regression cases. Use the public rows when available.
+        try:
+            measured = [r for r in Report.from_dict(replay["report"]).of(PUBLIC) if _measured(r)]
+            passed = {r.case for r in measured if r.ok}
+            docker_status = False if any(not r.ok for r in measured) else (True if names and passed >= set(names) else None)
+        except (KeyError, TypeError, ValueError):
+            docker_status = None
+    if evidence:
+        statuses = [docker_status] + [(e.get("docker") or {}).get("status") for e in evidence]
         docker_status = False if False in statuses else True if True in statuses else None
         docker_note = next((str((e.get("docker") or {}).get("note")) for e in reversed(evidence)
                             if (e.get("docker") or {}).get("note")), None) if docker_status is None else None

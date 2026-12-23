@@ -126,9 +126,6 @@ def finalize_with(h: Paired, seconds_left: float, ran: set | None = None):
     def late(problem, run_dir, **kw):
         path = run_dir / "budget.json"
         data = json.loads(path.read_text())
-        path.chmod(0o644)
-        data["deadline"] = time.time() + seconds_left
-        path.write_text(json.dumps(data))
 
         def evaluate(source, cases, *, slug, python, checker, workers=2, keep=None):
             where = Path(str(keep or ""))
@@ -136,7 +133,8 @@ def finalize_with(h: Paired, seconds_left: float, ran: set | None = None):
                 ran.add(where.parent.name)
             return h.evaluate(source, cases, slug=slug, python=python, checker=checker, workers=workers, keep=keep)
 
-        with mock.patch.object(engine, "evaluate", side_effect=evaluate):
+        with mock.patch.object(engine, "evaluate", side_effect=evaluate), \
+                mock.patch.object(time, "time", return_value=data["deadline"] - seconds_left):
             return original(problem, run_dir, **kw)
 
     return [mock.patch.object(paired, "finalize", side_effect=late),

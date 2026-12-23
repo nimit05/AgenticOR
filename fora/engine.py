@@ -35,7 +35,7 @@ from pathlib import Path
 from typing import Sequence
 
 from fora.types import (CHECKER_ERROR, CRASH, HOST_SLEPT, INFEASIBLE, INVALID_JSON, MEMORY, NO_OUTPUT, OK,
-                        TIMEOUT, TOO_LARGE, Case, Report, RunResult)
+                        TIMEOUT, TOO_LARGE, BudgetExceeded, Case, Report, RunResult)
 
 MEMORY_MB = 4096
 MEMORY_POLL_S = 1.0  # how often a capped run's resident memory is sampled (the sandbox's 4 GB is enforced live)
@@ -419,7 +419,17 @@ def check(python: str, checker: str, instance: str, solution: Path) -> tuple[str
     return found["status"], found["message"], found["objective"]
 
 
-def check_measured(python: str, checker: str, instance: str, solution: Path) -> dict:
+def _remaining(limit: float, deadline: float | None) -> float:
+    """Keep the case's declared limit. An earlier stage deadline interrupts the study, never scores a timeout."""
+    if deadline is None:
+        return limit
+    left = deadline - time.time()
+    if left <= 0:
+        raise BudgetExceeded("evaluation deadline reached")
+    return min(limit, left)
+
+
+def check_measured(python: str, checker: str, instance: str, solution: Path, *, deadline: float | None = None) -> dict:
     """check() with the checker's own resources (plan task 3: the checker is monitored apart from the solver):
     {"status", "message", "objective", "seconds", "peak_mb"}. The checker runs under fora/infra_checkrun.py, which
     stops it past CHECKER_MEMORY_MB (its container's limit) on every platform and reports its resident peak;
@@ -439,11 +449,14 @@ def check_measured(python: str, checker: str, instance: str, solution: Path) -> 
                    "--instance_path", "in/instance.json", "--solution_path", "in/solution.json",
                    "--result_path", "out/result.json"]
         start = time.monotonic()
+        timeout = _remaining(CHECKER_TIMEOUT_S, deadline)
         try:
             done = subprocess.run(command, cwd=root, capture_output=True, text=True, errors="replace",
-                                  timeout=CHECKER_TIMEOUT_S,
+                                  timeout=timeout,
                                   env={"HOME": str(root), "LANG": "C.UTF-8", "PYTHONDONTWRITEBYTECODE": "1"})
         except subprocess.TimeoutExpired:
+            if timeout < CHECKER_TIMEOUT_S:
+                raise BudgetExceeded("evaluation deadline reached during checker") from None
             return out | {"message": f"The checker did not finish within {CHECKER_TIMEOUT_S} s.",
                           "seconds": round(time.monotonic() - start, 3)}
         except OSError as error:
@@ -478,13 +491,14 @@ def check_measured(python: str, checker: str, instance: str, solution: Path) -> 
 
 
 def run_case(program: Path, case: Case, *, slug: str, python: str, checker: str | None,
-             keep: Path | None = None) -> RunResult:
+             keep: Path | None = None, deadline: float | None = None) -> RunResult:
     """Run one case. `program` is a composed solve.py on disk. A run during which the host slept is repeated
     (HOST_SLEEP_RERUNS times at most); after that the row is HOST_SLEPT (not measured)."""
     slept, attempts = 0.0, 0
     while True:
         attempts += 1
-        result = _attempt(program, case, slug=slug, python=python, checker=checker, keep=keep)
+        _remaining(case.time_limit, deadline)
+        result = _attempt(program, case, slug=slug, python=python, checker=checker, keep=keep, deadline=deadline)
         slept += result.slept
         if result.slept <= HOST_SLEEP_S:
             result.slept, result.attempts = round(slept, 1), attempts
@@ -501,7 +515,7 @@ def run_case(program: Path, case: Case, *, slug: str, python: str, checker: str 
 
 
 def _attempt(program: Path, case: Case, *, slug: str, python: str, checker: str | None,
-             keep: Path | None = None) -> RunResult:
+             keep: Path | None = None, deadline: float | None = None) -> RunResult:
     with tempfile.TemporaryDirectory(prefix="fora-run-") as scratch:
         root = Path(scratch)
         algorithm, out, home = root / "algorithm", root / "out", root / "home"
@@ -511,8 +525,11 @@ def _attempt(program: Path, case: Case, *, slug: str, python: str, checker: str 
         output, log = out / "solution.json", root / "log.txt"
         command = [python, "solve.py", "--problem", slug, "--instance", str(Path(case.path).resolve()),
                    "--output", str(output), "--time-limit", str(case.time_limit)]
+        timeout = _remaining(case.time_limit, deadline)
         run = run_process(command, cwd=algorithm, env=candidate_env(python, slug, case.time_limit, home),
-                          limit=case.time_limit, log=log, memory_mb=MEMORY_MB)
+                          limit=timeout, log=log, memory_mb=MEMORY_MB)
+        if timeout < case.time_limit and run["timed_out"]:
+            raise BudgetExceeded("evaluation deadline reached during solver")
         tail = _tail(log)
         kept = None
         if keep is not None:
@@ -559,21 +576,24 @@ def _attempt(program: Path, case: Case, *, slug: str, python: str, checker: str 
         claimed = float(claimed)
         if not checker:
             return result(OK, "no published checker: objective as reported", claimed, claimed)
-        judged = check_measured(python, checker, case.path, output)
+        judged = check_measured(python, checker, case.path, output, deadline=deadline)
         return result(judged["status"], judged["message"], judged["objective"], claimed, checked=True,
                       checker_seconds=judged["seconds"], checker_mb=judged["peak_mb"])
 
 
 def evaluate(source: str, cases: Sequence[Case], *, slug: str, python: str, checker: str | None,
-             workers: int = 2, keep: Path | None = None) -> Report:
-    """Run a composed solve.py text on every case (up to `workers` at once). Results follow case order."""
+             workers: int = 2, keep: Path | None = None, deadline: float | None = None) -> Report:
+    """Evaluate in case order. An optional absolute wall-clock deadline aborts the batch, including queued cases."""
     with tempfile.TemporaryDirectory(prefix="fora-prog-") as scratch:
         program = Path(scratch) / "solve.py"
         program.write_text(source)
         with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
-            futures = [pool.submit(run_case, program, c, slug=slug, python=python, checker=checker, keep=keep)
+            futures = [pool.submit(run_case, program, c, slug=slug, python=python, checker=checker, keep=keep,
+                                   deadline=deadline)
                        for c in cases]
-            return Report([f.result() for f in futures])
+            report = Report([f.result() for f in futures])
+            _remaining(float("inf"), deadline)
+            return report
 
 
 def run_helper(python: str, script: Path, args: list[str], *, timeout: float, cwd: Path | None = None) -> dict:

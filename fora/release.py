@@ -535,7 +535,7 @@ def recheck(settings, slug: str, problem, python: str, text: str, *, extra=(), w
     out = {"sha256": sha256(text), "regression": len(reg.regression_rows(settings, key)), "public": len(problem.public),
            "regression_cases": required_list.registry_names(record),
            "required": {k: record.get(k) for k in ("count", "digest", "inputs_digest", "seal", "version")},
-           "inputs": required_list.inputs(suite)}
+           "regression_digest": record["registry"]["digest"], "inputs": required_list.inputs(suite)}
     before = list(record.get("problems") or []) + required_list.verify(suite, record)
     if before:
         return out | {"ok": False, "held": before, "failed": [], "unmeasured": [], "cases": 0,

@@ -142,6 +142,7 @@ class StockSimReplay(unittest.TestCase):
     def test_the_rotation_carries_deferred_hashes_forward_until_every_one_was_compared(self):
         s, inc, historical = self.stocksim()
         seen = []
+        previous_deferred = []
         for run in range(5):
             budget = s.declare(s.pin(inc), run=f"R{run}")
             admitted = budget["contenders"]["historical_hashes"]
@@ -790,6 +791,41 @@ class ReferenceCostAndAvailability(unittest.TestCase):
                 self.assertTrue(record["decision"].get("released") or (record.get("fallback") or {}).get("tier"),
                                 record["decision"])
 
+    def test_a_reference_too_expensive_at_admission_cannot_trim_or_hold_nominees(self):
+        h = Paired(self, sets=[ARITHMETIC])
+        inc = h.seed_incumbent("inc")
+        key = registry.key_of(h.problem, h.base)
+        expensive = {"reference_s": 1e9, "c5_s": 300.0, "calibrated": False}
+        with mock.patch.object(paired, "reference_cost", return_value=expensive), \
+                mock.patch.object(paired, "reference_seconds", return_value=expensive):
+            record = h.run(before_tracks=lambda: registry.suspend(h.base, key, inc, why="confirmed failure (test)"))
+        self.assertTrue(record["contenders"])
+        self.assertFalse(record["time_check"]["held"])
+        self.assertFalse(record["time_check"]["reference"]["counted"])
+        self.assertEqual(record["reductions"], [])
+        self.assertEqual(record["reference"]["comparison"], "unavailable")
+
+    def test_a_slow_diagnostic_stops_at_the_c5_reserve_even_during_retries(self):
+        h = Paired(self, sets=[ARITHMETIC])
+        inc = h.seed_incumbent("inc")
+        key = registry.key_of(h.problem, h.base)
+        cutoffs = []
+
+        def evaluate(*args, **kwargs):
+            if "/final/runs/reference/" in str(kwargs.get("keep")):
+                cutoffs.append(kwargs["deadline"])
+                raise BudgetExceeded("reference cutoff reached")
+            return h.evaluate(*args, **kwargs)
+
+        with mock.patch.object(engine, "evaluate", side_effect=evaluate):
+            record = h.run(before_tracks=lambda: registry.suspend(h.base, key, inc, why="confirmed failure (test)"))
+        check = record["time_check"]
+        ref = record["reference"]
+        self.assertEqual(cutoffs, [h.budget["deadline"] - check["fallback_reserve_s"] - ref["seconds"]["c5_s"]])
+        self.assertEqual((ref["comparison"], ref["evidence"]), ("unavailable", selection.INSUFFICIENT))
+        self.assertIn("interrupted", ref["skipped"])
+        self.assertTrue(record["decision"].get("released") or (record.get("fallback") or {}).get("tier"))
+
 
 class AdmissionAtFinalize(unittest.TestCase):
     """Reviewer P0 (22 December): Nagy's comparison needed 2375 s with 7374 s left, yet both deferred historical
@@ -888,18 +924,8 @@ class AdmissionAtFinalize(unittest.TestCase):
         h = Paired(self, sets=[ARITHMETIC])
         [h.seed_incumbent(f"old{i}") for i in range(3)]
         h.seed_incumbent("inc")
-        original = paired.declare_budget
-
-        def without_rule(*a, **k):
-            budget = original(*a, **k)
-            path = h.run_dir / "budget.json"
-            path.chmod(0o644)
-            data = json.loads(path.read_text())
-            data.pop("admission_rule")
-            path.write_text(json.dumps(data))
-            return budget
-
-        with flat_estimate(1300.0), mock.patch.object(paired, "declare_budget", side_effect=without_rule):
+        # Declare the old policy at launch. Editing a dispatched budget now invalidates its evidence.
+        with flat_estimate(1300.0), mock.patch.object(paired, "ADMISSION_RULE", None):
             record = h.run()
         self.assertEqual(record["time_check"]["admitted"], [])
         self.assertIn("declares no admission rule", record["time_check"]["admission"]["why"])
@@ -1135,6 +1161,29 @@ class ReplayOfTheFourEligibleIncumbents(unittest.TestCase):
                     self.assertEqual(turn["protected_s"], 900.0)
                     for hold in turn["later"]:
                         self.assertTrue(hold["guaranteed"], (slug, name, hold))
+
+    def test_fast_public_observation_is_honoured_at_the_pre_reference_boundary(self):
+        spec = REPLAY["problems"]["barnhart2000"]
+        s, sha, candidate = self.scratch("barnhart2000", spec)
+        for hybrid in (False, True):
+            with self.subTest(hybrid=hybrid):
+                run = self.track(s, NAMES[0], spec, candidate, sha, seconds=0.0, work=None)
+                switches = dict(plan=hybrid, alns=hybrid, relaxation=hybrid, hybrid=hybrid)
+                settings = config.load(overrides={"strategy": switches})
+                settings.root = s.tmp
+                run.ctx.settings = settings
+                run.strategy, run.strategy_on = switches, hybrid
+                # Unknown edit boundaries at launch and C0. Both lines may require all enabled variants.
+                run.pin.pop("candidate")
+                run._work = work = paired.track_work(
+                    settings, s.problem, run.pin, {"lines": ["incumbent", "fresh"]}, measured=1.0,
+                    regressions=0, observed={"prepare_s": 900, "build_s": 600}, level="full")
+                with mock.patch.object(time, "time", return_value=1000.0):
+                    run.ctx.budget.deadline = 1000 + work["minimum_s"] - 900
+                    boundary = run.build_boundary("C0")
+                self.assertEqual(boundary["build_s"], 600.0)
+                for tag in ("incumbent", "fresh"):
+                    self.assertEqual(boundary["parts"][tag + "_reserve_s"], work["lines"][tag]["reserve_s"])
 
 
 # ------------------------------------------------------------------- plan task 9: routes of historical versions

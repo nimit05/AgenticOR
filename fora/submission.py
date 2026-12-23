@@ -381,6 +381,21 @@ def choose(settings, slug: str, key: dict, snap_row: dict) -> tuple[dict, list[s
                 "coordinator for it"] + skipped
 
 
+def _builder_changes(settings, row: dict, snap: dict) -> list[str]:
+    """Saving a new candidate or attaching evidence need not advance the eligibility generation.
+    Recheck the builder's own choice, including its reported coverage gaps, before hand-off."""
+    if row.get("status") not in registry.FALLBACK_TIERS or (row.get("fallback") or {}).get("serial") is not None:
+        return []
+    slug = row["problem"]
+    current, refused = choose(settings, slug, snap["key"], snap)
+    if refused:
+        return [f"{slug}: stale: the builder cannot reproduce its fallback choice: " + "; ".join(refused)]
+    if any(current.get(k) != row.get(k) for k in ("key_id", "sha256", "status", "fallback", "unresolved")):
+        return [f"{slug}: stale: the builder's fallback choice or its evidence changed "
+                f"({row['sha256'][:12]} -> {current['sha256'][:12]}): rebuild"]
+    return []
+
+
 def packaging_revision(settings) -> dict:
     """The commit of the code that builds the package (a commit hash and a dirty flag; never a branch name). It says
     nothing about the solvers inside: each one's lineage is its own row's "provenance"."""
@@ -498,7 +513,11 @@ def build(settings, slugs: list[str], out: Path, *, data_dir: Path, snapshot: di
     marker = path.with_name(path.stem + ".INVALIDATED.json")
 
     def moved() -> list[str]:
-        return registry.stale(settings, {"problems": {s: snap["problems"][s] for s in slugs}})
+        stale = registry.stale(settings, {"problems": {s: snap["problems"][s] for s in slugs}})
+        if not stale:
+            for row in rows:
+                stale.extend(_builder_changes(settings, row, snap["problems"][row["problem"]]))
+        return stale
 
     package = registry.register_package(settings, path, {r["problem"]: r["sha256"] for r in rows}, snap.get("digest"),
                                         status=registry.PACKAGE_PENDING, designations={
@@ -775,6 +794,8 @@ def _verify(settings, out: Path, path: Path, raw: bytes, data_dir: Path | None) 
             if digest is not None and registered is not None and "designations" in registered \
                     and (registered.get("designations") or {}).get(slug) != digest:
                 problems.append(f"{slug}: the designation digest is not the one registered with the package")
+        elif snap and snap.get("key"):
+            stale.extend(_builder_changes(settings, row, snap))
     # --- freshness (issue 24): each requested problem's key, generation, incumbent, designation, required evidence
     data = Path(data_dir or manifest.get("data") or settings.data_dir)
     for slug in sorted(requested):

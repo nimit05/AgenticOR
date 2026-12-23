@@ -142,9 +142,9 @@ hybrid = false        # also "hybrid": price-guided ALNS (plan task 13, fora/hyb
                       # priced removal operators mixed with unpriced ones (ALNS_CONFIG["pricing"]["share"] < 1),
                       # refreshed only with time left, falling back to the unpriced search on any pricing failure
                       #   With hybrid on, each strategy line of a paired run ends its development comparison with
-                      #   the five-variant ablation (fora.ablation.five: parent, fixed weights, ALNS, relaxation,
-                      #   hybrid) on development cases only, with the seed schedule below; HR is nominated only when
-                      #   the ablation shows it beats the stronger individual method, and the nominee is frozen with
+                      #   the development ablation (fora.ablation.five: parent, fixed weights, ALNS, relaxation,
+                      #   hybrid and a pricing-off control) on development cases only. HR is nominated only when
+                      #   complete trials beat both the stronger individual method and its unpriced control, and frozen with
                       #   the ablation's digest. The launch plan reserves the ablation (budget.json work) and drops it
                       #   first ("no-ablation" level) when time is short.
 seed = 1              # the first seed of the development variants' seed schedule (seed, seed + 1, ...)
@@ -222,8 +222,8 @@ gate = 2
 # them: the most distant and the median). Bytes are diagnostics only, never a size multiplier. Each near-failure tier
 # is planned from bounded probes of the generator (its growth per dimension), then redrawn with adjusted dimensions
 # and new seeds until every dimension is within scale_tolerance of its target; a shape the generator cannot produce is
-# labelled MISSING (recorded in state.json "scale" gaps) and gets one new draw from a generator A6 revises to honour
-# knobs["dimensions"] (scale_revise calls of role a6:scale, written under cases/scale/ with its own lineage). TRAIN of
+# labelled MISSING (recorded in state.json "scale" gaps) and gets bounded new draws from generators A6 revises to honour
+# knobs["dimensions"] (scale_revise calls of role a6:scale, saved under cases/scale/ and cases/scale-rN/). TRAIN of
 # A6's lineage: disjoint from and never drawn by A5's validation or final generators. scale_gate: the witnessed scale
 # case(s) joining A2's feasibility gate, chosen by structure (an achieved near-failure shape first, then large,
 # extreme, medium; never an undersized survivor; 0: the ladder is TRAIN only).

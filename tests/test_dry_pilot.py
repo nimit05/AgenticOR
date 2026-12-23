@@ -215,7 +215,7 @@ class Pilot(Paired):
             raise Killed(f"{problem.slug} {ctx.run_dir.name}: killed during A3")
         return super().evolve(problem, baseline, f, train, refs, ctx, **kw)
 
-    def evaluate(self, source, cases, *, slug, python, checker, workers=2, keep=None):
+    def evaluate(self, source, cases, *, slug, python, checker, workers=2, keep=None, deadline=None):
         report = super().evaluate(source, cases, slug=slug, python=python, checker=checker, workers=workers, keep=keep)
         where = str(keep or "")
         if f"/{paired.FINAL}/" in where:
@@ -471,6 +471,10 @@ class DryPairedPilot(unittest.TestCase):
         # held in every report: paired.json, the final step's state, the launch summary and its table, the registry
         self.assertEqual((record["decision"]["released"], record["decision"]["outcome"]), (None, "hold"))
         self.assertIn("silent provider fallback", record["decision"]["why"])
+        winner_report = record["report"]["challengers"]["O/fresh"]
+        self.assertTrue(winner_report["comparison"]["accepted"])
+        self.assertFalse(winner_report["accepted"])
+        self.assertEqual(winner_report["verdict"], "held")
         self.assertIs(record["release"]["passed"], False)
         self.assertEqual(record["release"]["approval"]["decision"], HOLD)
         releases = coordinator.load_state(final)["releases"]

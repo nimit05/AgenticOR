@@ -31,6 +31,9 @@ Plan task 13, the five-variant development ablation (five_variants, five, contri
                                                                  individual method? (hybrid vs the stronger of alns
                                                                  and relaxation against the parent)
 
+When HR differs from the standalone ALNS body, also run HR with just pricing disabled. A gain must survive
+this control and include actual priced moves. An incomplete study or a hidden hybrid failure cannot qualify HR.
+
 fixed and alns run the unpriced ALNS body (A3's best or the parent with a valid ALNS layout; a hybrid body's pricing
 switched off when no separate one exists) with ALNS_CONFIG overrides; every variant runs the same DEVELOPMENT cases
 (development_only refuses validation, adversarial-validation and sealed stress cases and any case of a scored A5 suite:
@@ -50,11 +53,13 @@ from typing import Callable
 
 import hashlib
 import json
+import math
+import time
 
-from fora import alns, engine
-from fora.types import ADV_VALIDATION, STRESS, VALIDATION, Case, Report, RunResult, score
+from fora import alns, engine, relaxation
+from fora.types import ADV_VALIDATION, STRESS, VALIDATION, BudgetExceeded, Case, Report, RunResult, score
 
-VERSION = 1
+VERSION = 2
 
 
 def program(variant: dict, seed: int | None = None) -> str:
@@ -159,7 +164,7 @@ def _paired(mine: list[dict], base: list[dict], direction: str) -> dict:
 
 def compare(variants: dict[str, dict], cases: list[Case], *, slug: str, python: str, checker: str | None,
             direction: str, baseline: str, seeds=(), retries: int = 1, workers: int = 1, keep=None,
-            label: str = "ablation", evaluate: Callable = engine.evaluate) -> dict:
+            label: str = "ablation", evaluate: Callable = engine.evaluate, deadline: float | None = None) -> dict:
     """Run `variants` (name -> variant) on `cases` under equal limits, seeds and caps (module docstring) and compare
     each with `baseline`. `seeds`: the repeat rounds' seeds (fora.strategy.seed_schedule's variant seeds); `keep`: a
     folder for the answers and logs (<keep>/<variant>/<round>/); `evaluate`: engine.evaluate (tests pass a fake).
@@ -174,13 +179,18 @@ def compare(variants: dict[str, dict], cases: list[Case], *, slug: str, python: 
     seeded = {n: _takes_seed(variants[n]["body"]) for n in names}
 
     def run(name: str, batch: list[Case], tag: str, k: int | None) -> Report:
+        if deadline is not None and time.time() >= deadline:
+            raise BudgetExceeded(f"ablation deadline before {name} {tag}")
         seed = schedule[k] if k else None
         folder = Path(keep) / name / tag if keep is not None else None
-        return evaluate(program(variants[name], seed), batch, slug=slug, python=python, checker=checker,
-                        workers=workers, keep=folder)
+        report = evaluate(program(variants[name], seed), batch, slug=slug, python=python, checker=checker,
+                          workers=workers, keep=folder, **({"deadline": deadline} if deadline is not None else {}))
+        if deadline is not None and time.time() >= deadline:
+            raise BudgetExceeded(f"ablation deadline during {name} {tag}")
+        return report
 
     measured = selection.measure(names, list(cases), list(cases), run, rounds=len(schedule) - 1,
-                                 retries=retries, seeded=seeded, label=label)
+                                 retries=retries, seeded=seeded, label=label, propagate_budget=True)
     rows: dict[str, list[dict]] = {n: [] for n in names}
     for name in names:
         for k, report in enumerate(measured["runs"][name]):
@@ -198,7 +208,7 @@ def compare(variants: dict[str, dict], cases: list[Case], *, slug: str, python: 
             "summary": {n: _summary(rows[n]) for n in names},
             "paired": {n: _paired(rows[n], rows[baseline], direction) for n in names if n != baseline},
             "order": measured["order"], "retried": measured["retried"], "incomplete": measured["incomplete"],
-            "attempts": measured["attempts"]}
+            "attempts": measured["attempts"], "superseded": measured["superseded"]}
 
 
 ADAPTIVE, FIXED = "adaptive", "fixed"
@@ -206,7 +216,8 @@ ADAPTIVE, FIXED = "adaptive", "fixed"
 
 def adaptive_vs_fixed(body: str, cases: list[Case], *, slug: str, python: str, checker: str | None, direction: str,
                       seeds=(), strengthening: str | None = None, fixed_weights: str = "initial", retries: int = 1,
-                      workers: int = 1, keep=None, evaluate: Callable = engine.evaluate) -> dict:
+                      workers: int = 1, keep=None, evaluate: Callable = engine.evaluate,
+                      deadline: float | None = None) -> dict:
     """Plan task 11: adaptive operator selection against the same operators with fixed weights, the same body under
     equal time, inputs, seeds and caps; the fixed variant is the baseline. `fixed_weights`: "initial" (the body's own
     initial weights, never updated) or "equal" (every operator at 1.0: the equal-weight control). Raises ValueError
@@ -222,7 +233,8 @@ def adaptive_vs_fixed(body: str, cases: list[Case], *, slug: str, python: str, c
     variants = {ADAPTIVE: {"body": body, "strengthening": strengthening, "overrides": {"adaptive": True}},
                 FIXED: {"body": body, "strengthening": strengthening, "overrides": fixed}}
     result = compare(variants, cases, slug=slug, python=python, checker=checker, direction=direction, baseline=FIXED,
-                     seeds=seeds, retries=retries, workers=workers, keep=keep, label="alns-vs-fixed", evaluate=evaluate)
+                     seeds=seeds, retries=retries, workers=workers, keep=keep, label="alns-vs-fixed", evaluate=evaluate,
+                     deadline=deadline)
     result["question"] = ("Does adaptive operator selection repay its overhead against the same operators with fixed "
                           f"({fixed_weights}) weights under equal time?")
     return result
@@ -232,6 +244,7 @@ def adaptive_vs_fixed(body: str, cases: list[Case], *, slug: str, python: str, c
 
 PARENT, ALNS, RELAXATION, HYBRID = "parent", "alns", "relaxation", "hybrid"
 FIVE = (PARENT, FIXED, ALNS, RELAXATION, HYBRID)
+PRICE_OFF = "hybrid_unpriced"
 STRONGER = "stronger"  # the stronger of alns and relaxation against the parent (the combination's reference)
 QUESTIONS = {
     "moves": (FIXED, PARENT, "Do the new moves help? (the same operators with fixed weights against the parent)"),
@@ -290,6 +303,11 @@ def five_variants(parent: dict, *, alns_body: dict | None = None, relaxation: di
         if found["ok"]:
             variants[HYBRID] = {"body": hybrid["body"], "strengthening": hybrid.get("strengthening"),
                                 "bound_verified": bool(hybrid.get("bound_verified"))}
+            # Reuse ALNS only when it executes the same code and the only changed setting is pricing.
+            if (source is None or source["body"] != hybrid["body"]
+                    or source.get("strengthening") != hybrid.get("strengthening") or not found["config"]["adaptive"]):
+                variants[PRICE_OFF] = {"body": hybrid["body"], "strengthening": hybrid.get("strengthening"),
+                                       "overrides": alns.unpriced(hybrid["body"]), "from": "HR with pricing disabled"}
         else:
             missing[HYBRID] = "the hybrid breaks the priced ALNS layout: " + "; ".join(found["problems"][:2])
     else:
@@ -321,6 +339,57 @@ def _rank(paired: dict) -> tuple:
             paired.get("mean_score") or 0.0, paired.get("wins", 0) - paired.get("losses", 0))
 
 
+def _combination(result: dict, rows: dict[str, list], answer: dict, margin: float) -> dict:
+    """Require complete matched evidence and a pricing-off control for the exact HR body."""
+    from fora.selection import SOLVER_FAILURE
+
+    variants = result.get("variants") or {}
+    control = PRICE_OFF if PRICE_OFF in variants else ALNS
+    hr, off = variants.get(HYBRID) or {}, variants.get(control) or {}
+    cases, seeds = result.get("cases") or [], result.get("seeds") or []
+    expected = {(k, case) for k in range(len(seeds)) for case in cases}
+
+    def unavailable(reason: str) -> dict:
+        return answer | {"verdict": "unmeasured", "why": reason}
+
+    if not expected or result.get("incomplete") or len(expected) != len(cases) * len(seeds):
+        return unavailable("incomplete or duplicate case/round measurements")
+    for name in dict.fromkeys((*FIVE, control)):
+        observed = rows.get(name, [])
+        if (len(observed) != len(expected)
+                or {(r["round"], r["case"]) for r in observed if r["measured"]} != expected
+                or any(r["seed"] != (seeds[r["round"]] if variants[name]["seeded"] else None) for r in observed)):
+            return unavailable(f"missing matched case/round for {name}")
+    if any(a["contender"] == HYBRID and a["cause"] == SOLVER_FAILURE for a in result.get("attempts", [])):
+        return unavailable("a hybrid solver failure was observed, including retries")
+    if result.get("superseded"):
+        return unavailable("a group retry superseded a solver failure")
+    if (not hr.get("source_sha256") or hr["source_sha256"] != off.get("source_sha256")
+            or ((off.get("overrides") or {}).get("pricing") or {}).get("enabled") is not False):
+        return unavailable("missing same-body pricing-off control")
+    names = set(hr.get("priced") or [])
+
+    def attempted(row: dict) -> bool:
+        return any((row["operators"].get(n) or {}).get("attempted", 0) > 0 for n in names)
+
+    if any((r.get("pricing") or {}).get("enabled") is not False or attempted(r) for r in rows[control]):
+        return unavailable("pricing-off control did not demonstrate unpriced search")
+    active = []
+    for r in rows[HYBRID]:
+        p = r.get("pricing") or {}
+        if (p.get("enabled") and p.get("refreshes") and not p.get("fallback") and not p.get("failures")
+                and attempted(r)):
+            active.append(r)
+    if not active:
+        return unavailable("no successful price refresh and priced operator use")
+    paired = _paired(rows[HYBRID], rows[control], result["direction"])
+    used = _paired(active, rows[control], result["direction"])
+    answer = answer | {"pricing_control": control, "pricing_pairs": paired, "priced_runs": len(active)}
+    if answer["verdict"] == "helps" and (verdict(paired, margin) != "helps" or verdict(used, margin) != "helps"):
+        return answer | {"verdict": "no measurable difference", "why": "gain did not survive the pricing-off control"}
+    return answer
+
+
 def contributions(result: dict, *, margin: float = 0.0) -> dict:
     """Each method's contribution apart (QUESTIONS), from compare()'s rows: {question: {"question", "variant",
     "against", "verdict", "pairs", "mean_score", "wins", "losses", "ties", "worst_score", "worst_case",
@@ -346,17 +415,20 @@ def contributions(result: dict, *, margin: float = 0.0) -> dict:
         paired = _paired(rows[variant], rows[target], direction)
         out[key] = {"question": question, "variant": variant, "against": target, "verdict": verdict(paired, margin)} \
             | paired
+        if key == "combination":
+            out[key] = _combination(result, rows, out[key], margin)
     return out
 
 
 def gaps(result: dict, cases: list[Case], variants: dict) -> dict:
     """Verified gaps per variant: "optimum" against an independently proven optimum on the cases that carry one (case
     expected "objective" with "feasible" true: A5's tiny cases), and "bound" against the bound a solver reports in its
-    ALNS_STATS, only for a variant whose decomposition claims were PROVED ("bound_verified"); any other reported bound
-    is guidance only. Direction-correct relative gaps (0 = optimal; > 0 worse)."""
+    ALNS_STATS, only for a proved claim and independently known optimum. A reported value on the wrong side of a
+    feasible cost or optimum is invalid even with a general proof. Other values are guidance only."""
     direction = result["direction"]
     optima = {c.name: float(c.expected["objective"]) for c in cases
-              if (c.expected or {}).get("feasible") is True and isinstance((c.expected or {}).get("objective"), (int, float))}
+              if (c.expected or {}).get("feasible") is True and type(c.expected.get("objective")) in (int, float)
+              and math.isfinite(c.expected["objective"])}
 
     def gap(value: float, reference: float) -> float:
         loss = (reference - value) if direction == "maximize" else (value - reference)
@@ -366,19 +438,37 @@ def gaps(result: dict, cases: list[Case], variants: dict) -> dict:
     for name, spec in variants.items():
         mine = [r for r in result["rows"] if r["variant"] == name and r["measured"] and r["objective"] is not None]
         found = [gap(r["objective"], optima[r["case"]]) for r in mine if r["case"] in optima]
-        bounds = [gap(r["objective"], r["bound"]) for r in mine if r.get("bound") is not None]
+        bounds, invalid, guidance = [], [], 0
+        for r in mine:
+            bound = r.get("bound")
+            if bound is None:
+                continue
+            optimum = optima.get(r["case"])
+            refs = [r["objective"]] + ([optimum] if optimum is not None else [])
+            if not math.isfinite(bound) or not all(
+                    relaxation.at_most(ref, bound) if direction == "maximize" else relaxation.at_most(bound, ref)
+                    for ref in refs):
+                invalid.append({"case": r["case"], "round": r.get("round"), "bound": bound})
+            elif spec.get("bound_verified") and optimum is not None:
+                bounds.append(max(0.0, gap(r["objective"], bound)))
+            else:
+                guidance += 1
         row = {"optimum": _stats(found) | {"cases": sorted({r["case"] for r in mine if r["case"] in optima})}}
-        if bounds and spec.get("bound_verified"):
-            row["bound"] = _stats(bounds) | {"status": "verified (proved claims)"}
+        if invalid:
+            row["bound"] = {"status": "invalid bound ordering", "invalid": invalid, "n": 0}
         elif bounds:
-            row["bound"] = {"status": "guidance only: the bound rests on no proved claim", "n": len(bounds)}
+            row["bound"] = _stats(bounds) | {"status": "verified (proved claims)"}
+        elif guidance:
+            row["bound"] = {"status": "guidance only: missing proved claim or independent optimum", "n": guidance}
+        if guidance:
+            row["bound"]["guidance_only"] = guidance
         out[name] = row
     return out
 
 
 def five(variants: dict, cases: list[Case], *, slug: str, python: str, checker: str | None, direction: str,
          seeds=(), retries: int = 1, workers: int = 1, keep=None, margin: float = 0.0, missing: dict | None = None,
-         evaluate: Callable = engine.evaluate) -> dict:
+         evaluate: Callable = engine.evaluate, deadline: float | None = None) -> dict:
     """Plan task 13: the five-variant development ablation (five_variants' variants, the parent the baseline) on
     DEVELOPMENT cases only (development_only) with the seed schedule, one limit per case and equal caps; compare()'s
     result plus "contributions" (each method apart), "gaps" (verified gaps), "unavailable" (variants that could not
@@ -387,16 +477,32 @@ def five(variants: dict, cases: list[Case], *, slug: str, python: str, checker: 
         raise ValueError("the ablation needs the unchanged parent")
     cases = development_only(list(cases))
     runnable = {n: {k: v for k, v in variants[n].items() if k in ("body", "strengthening", "overrides")}
-                for n in FIVE if n in variants}
+                for n in (*FIVE, PRICE_OFF) if n in variants}
     result = compare(runnable, cases, slug=slug, python=python, checker=checker, direction=direction, baseline=PARENT,
                      seeds=seeds, retries=retries, workers=workers, keep=keep, label="five-variant-ablation",
-                     evaluate=evaluate)
+                     evaluate=evaluate, deadline=deadline)
     for name, spec in runnable.items():
         result["variants"][name]["from"] = variants[name].get("from")
+        source = engine.compose(spec["body"], spec.get("strengthening"))
+        result["variants"][name]["source_sha256"] = hashlib.sha256(source.encode()).hexdigest()
+    if HYBRID in runnable:
+        result["variants"][HYBRID]["priced"] = (alns.layout(runnable[HYBRID]["body"])["pricing"] or {}).get("priced", [])
     result.update(contributions=contributions(result, margin=margin), gaps=gaps(result, cases, variants),
                   unavailable=dict(missing or {}), questions={k: q for k, (_v, _a, q) in QUESTIONS.items()},
                   margin=margin)
     return result
+
+
+def supports_hybrid(result: dict) -> bool:
+    """Recompute the nomination decision from the frozen rows, including all failed attempts."""
+    try:
+        if result.get("version") != VERSION or not result.get("attempts"):
+            return False
+        verdicts = contributions(result, margin=result["margin"])
+        return (verdicts["combination"]["verdict"] == "helps" and verdicts == result["contributions"]
+                and not (result["gaps"][HYBRID].get("bound") or {}).get("invalid"))
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError, ArithmeticError):
+        return False
 
 
 def digest(result: dict) -> str:

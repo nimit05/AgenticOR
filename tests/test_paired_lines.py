@@ -418,6 +418,25 @@ class BoundaryTests(unittest.TestCase):
         review = 60.0 * 8 / 2
         self.assertAlmostEqual(reduced - review, 2 / 5 * (full - review), places=3)
 
+    def test_a_worker_rejected_before_its_first_call_is_an_attempt_not_a_run(self):
+        run = self.run
+        run.ctx.budget.calls.update(a3=0, a4=0)
+        with mock.patch.object(run, "a3_rounds", side_effect=lambda *a, **kw: run.ctx.budget.charge("a3")):
+            run.searches(Candidate(solver="x", origin="A2"), [], {}, {}, [], tag="incumbent",
+                         reserve=0.0, window=900.0, iterations=(1, 0))
+        self.assertTrue(run.search_record["attempted"])
+        self.assertFalse(run.search_record["ran"])
+        self.assertIn("0 model calls used", run.search_record["why"])
+        self.assertEqual(run.search_record["calls"], {"a3": 0, "a4": 0})
+
+    def test_completed_iterations_include_current_restarts_and_exclude_stale_results(self):
+        folder = self.run.ctx.run_dir / "evolution"
+        self.assertIsNone(self.run.completed_iterations(folder, 100))
+        for path, at, count in ((folder, 101, 3), (folder / "restart-1", 102, 1), (folder / "restart-2", 99, 12)):
+            path.mkdir(parents=True, exist_ok=True)
+            (path / "result.json").write_text(json.dumps({"time": at, "phases": [{"completed": count}]}))
+        self.assertEqual(self.run.completed_iterations(folder, 100), 4)
+
     def test_a_primary_fresh_repair_keeps_its_old_behaviour(self):
         run = self.run
         run.ctx.budget.deadline = time.time() + 1000.0

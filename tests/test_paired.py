@@ -30,8 +30,8 @@ from fora.agents import a4_research as a4
 from fora.agents import a5_audit
 from fora.agents import a5_checker as a5
 from fora.agents import a6_adversary as a6
-from fora.types import (ADV_VALIDATION, HOLD, OK, PASS, PUBLIC, REGRESSION, STRESS, TINY, VALIDATION, Budget, Candidate,
-                        Case, Context, Finding, Kit, Report, Review, RunResult)
+from fora.types import (ADV_VALIDATION, HOLD, OK, PASS, STRESS, TINY, VALIDATION, Budget, Candidate,
+                        Case, Context, Kit, Report, Review, RunResult)
 from tests.support import algo_python, as_json, toy_problem
 from tests.test_coord_flow import formulation
 
@@ -309,7 +309,7 @@ class Paired:
                            "review_release": "C5"}[name], decision, "subject")
         return fn
 
-    def evaluate(self, source, cases, *, slug, python, checker, workers=2, keep=None):
+    def evaluate(self, source, cases, *, slug, python, checker, workers=2, keep=None, deadline=None):
         tag = tag_of(source)
         value = next((v for prefix, v in sorted(self.values.items(), key=lambda kv: -len(kv[0])) if tag.startswith(prefix)),
                      10.0)
@@ -458,10 +458,8 @@ class PairedAcceptanceTests(unittest.TestCase):
         def late(problem, run_dir, **kw):  # the tracks ran long: a few seconds of the problem's budget remain
             budget_path = Path(run_dir) / "budget.json"
             data = json.loads(budget_path.read_text())
-            budget_path.chmod(0o644)
-            data["deadline"] = time.time() + 40.0
-            budget_path.write_text(json.dumps(data))
-            return original(problem, run_dir, **kw)
+            with mock.patch.object(time, "time", return_value=data["deadline"] - 40.0):
+                return original(problem, run_dir, **kw)
 
         with mock.patch.object(paired, "finalize", side_effect=late):
             record = h.run()

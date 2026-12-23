@@ -399,6 +399,27 @@ class DesignationRoundTripTests(unittest.TestCase):
         self.assertEqual(reread["tier"], "fallback")
         self.assertFalse(any("not measured" in u or "no Docker" in u for u in reread["unresolved"]))
 
+    def test_an_old_c5_pass_never_overrides_a_new_public_or_docker_failure(self):
+        sha = self.f.record("old-pass")
+        failed = self.public[0].name
+        self.designate(measured_row("new-run", sha, self.public, failing=[failed], docker=False))
+        row = fallback.rank_records(self.settings, self.key)[0]
+        self.assertEqual((row["tier"], row["public_native"], row["public_docker"]), ("last-resort", False, False))
+        self.assertEqual(row["public_failed"], [failed])
+        self.assertEqual(row["public_unmeasured"], [])
+
+    def test_unmeasured_c5_and_a_docker_regression_failure_do_not_invent_public_failures(self):
+        other = self.f.case("reg", A)
+        replay = Report([*(result(c, OK) for c in self.public), result(other, INFEASIBLE)])
+        sha = registry.save_record(self.settings, self.key, b"# different cases\n", info={"origin": "A2"}, evidence={
+            "release.json": {"public": {self.public[0].name: HOST_SLEPT}, "docker": {"status": "fail"}},
+            "docker.json": {"status": "fail", "report": replay.to_dict()}})["sha256"]
+        self.designate(measured_row("eligible-public", sha, self.public))
+        row = fallback.record_row(self.settings, self.key, sha)
+        self.assertTrue(row["public_native"])
+        self.assertTrue(row["public_docker"])
+        self.assertFalse(row["public_failed"])
+
     def test_a_stocksim_shaped_designation_round_trips_without_blockers(self):
         cases = self.regression(("a", A))
         sha = self.bare("O/fresh")

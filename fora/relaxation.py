@@ -468,14 +468,15 @@ def sample_prices(norm: Normalized, *, seed: int = 0, count: int = 3, scale: flo
 
 
 def check(model: dict, relaxed, *, prices=None, feasible_point=None, claimed=None, optimum_value=None,
-          requirements: dict | None = None, orientation: dict | None = None) -> dict:
+          requirements: dict | None = None, orientation: dict | None = None, sense: str | None = None) -> dict:
     """Check the bound ordering of a declared relaxation on one tiny instance.
 
     `prices`: price vectors ({row index: value} or lists; default `sample_prices`); `feasible_point`: a {name: value}
     point of a validated original solution (to_variables); `claimed`: [(prices, value)] bounds an author claims at those
     prices (original sense); `optimum_value`: an independently proven optimum (e.g. A5's enumeration of a tiny case),
     compared with the model's own; `orientation`: {requirement id: "<=" | ">=" | "=="} as declared by the proposal,
-    compared with the relaxed rows. Minimization: every d <= optimum <= feasible cost and every claim <= its exact d;
+    compared with all relaxed rows. `sense`: the proposal's objective direction, independently of the model's.
+    Minimization: every d <= optimum <= feasible cost and every claim <= its exact d;
     maximization reversed. Returns {"status": "valid" | "refuted" | "unchecked", "sense", "bound": "lower"|"upper",
     "optimum", "model_optimum", "feasible", "duals": [{prices, value, bound}], "claims": [...], "violations",
     "why"}: "refuted" names every violated ordering, "unchecked" says why nothing could be decided (a malformed model,
@@ -489,6 +490,13 @@ def check(model: dict, relaxed, *, prices=None, feasible_point=None, claimed=Non
         return out
     out.update(sense=norm.sense, bound=norm.bound_kind())
     violations = out["violations"]
+    if sense is not None and norm.sense != sense:
+        violations.append(f"the declared model uses {norm.sense} but the proposal uses {sense}")
+    if orientation is not None:
+        covered = {row.requirement for row in norm.relaxed}
+        if not covered or covered != set(orientation):
+            violations.append("the relaxed rows must cover exactly the proposed coupling requirements "
+                              f"{sorted(orientation)} (found {sorted(map(str, covered))})")
     for row in norm.relaxed:
         declared = (orientation or {}).get(row.requirement) if row.requirement else None
         if declared is not None and declared != row.orientation:
@@ -532,7 +540,10 @@ def check(model: dict, relaxed, *, prices=None, feasible_point=None, claimed=Non
     for vector, value, found in claims:
         exact = found.bound(norm)
         row = {"prices": price_map(norm, vector), "claimed": value, "exact": exact}
-        if not ordered(value, exact):
+        if not math.isfinite(value) or not math.isfinite(exact):
+            violations.append(f"non-finite claimed or exact bound at prices {price_map(norm, vector)}")
+            row["valid"] = False
+        elif not ordered(value, exact):
             violations.append(f"the claimed {norm.bound_kind()} bound {value:g} at prices {price_map(norm, vector)} is "
                               f"beyond the exact dual value {exact:g}: not a bound (an approximately solved, restricted "
                               "or interrupted subproblem, or a missing constant)")

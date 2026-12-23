@@ -15,6 +15,7 @@ import itertools
 import json
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -24,7 +25,8 @@ from fora.agents import a2_programmer as a2
 from fora.agents import a3_evolution as a3
 from fora.agents import a4_research as a4
 from fora.agents import a5_checker as a5
-from fora.types import (ADV_VALIDATION, OK, STRESS, TINY, TRAIN, VALIDATION, Candidate, Case, Kit, Report, RunResult)
+from fora.types import (ADV_VALIDATION, CHECKER_ERROR, OK, STRESS, TIMEOUT, TINY, TRAIN, VALIDATION, BudgetExceeded,
+                        Candidate, Case, Kit, Report, RunResult)
 from tests.support import FIXTURES, ROOT, Script, algo_python, make_ctx
 from tests.test_a1a2_samples import GREEDY, a2_reply
 from tests.test_alns import KNAPSACK_ALNS  # an ALNS-layout body for the paired harness (toy knapsack)
@@ -403,6 +405,13 @@ def fixture_variants():
     return ablation.five_variants({"body": GREEDY_UMCF}, relaxation={"body": LAGRANGIAN}, hybrid={"body": BODY})
 
 
+def pricing_log(enabled, operator="contested_removal", failed=False):
+    stats = {"operators": {operator: {"attempted": int(enabled and not failed)}},
+             "pricing": {"enabled": enabled, "priced": [operator], "refreshes": int(enabled and not failed),
+                         "failures": int(failed), "fallback": failed}}
+    return f"{alns.MARK} {json.dumps(stats)}"
+
+
 class AblationTest(unittest.TestCase):
     def test_the_five_variants_on_the_fixtures_separate_each_methods_contribution(self):
         """The rollout acceptance "an ablation separates the value of each method" (FIXTURE results): the unchanged
@@ -469,7 +478,8 @@ class AblationTest(unittest.TestCase):
                 key = next(k for k in ("GREEDY", "LAGRANGE", "HYBRID") if f"# {k}" in source)
             first = 0.1 if key == "LAGRANGE" else 0.3
             return Report([RunResult(case=c.name, kind=c.kind, status=OK, message="", objective=values[key],
-                                     claimed=values[key], seconds=1.0, limit=c.time_limit, first_feasible_s=first)
+                                     claimed=values[key], seconds=1.0, limit=c.time_limit, first_feasible_s=first,
+                                     log=pricing_log(key == "HYBRID"))
                            for c in batch])
 
         variants, missing = ablation.five_variants({"body": "# GREEDY\n" + GREEDY_UMCF},
@@ -487,6 +497,84 @@ class AblationTest(unittest.TestCase):
         self.assertEqual(found["combination"]["against"], "alns")  # alns (90) is stronger than relaxation (92)
         self.assertAlmostEqual(found["combination"]["mean_score"], 90 / 85, places=5)
         self.assertEqual({v["verdict"] for v in found.values()}, {"helps"})
+        self.assertEqual(found["combination"]["pricing_control"], ablation.PRICE_OFF)
+        self.assertTrue(ablation.supports_hybrid(result))
+
+    def test_a_hybrid_must_have_complete_measurements_and_a_gain_from_actual_prices(self):
+        from collections import Counter
+        from fora import coordinator
+
+        variants, _ = fixture_variants()
+        for fault in ("missing", "retry", "fallback", "same objective"):
+            calls = Counter()
+
+            def fake(source, batch, **kw):
+                if "ALNS_CONFIG.update" in source:
+                    name = "fixed" if "'adaptive': False" in source else "alns"
+                elif BODY.strip() in source:
+                    name = "hybrid"
+                else:
+                    name = "parent" if GREEDY_UMCF.strip() in source else "relaxation"
+                calls[name] += 1
+                status = OK
+                if fault == "missing" and name == "hybrid" and calls[name] > 1:
+                    status = CHECKER_ERROR
+                if fault == "retry" and calls[name] == 1:
+                    status = {"hybrid": TIMEOUT, "fixed": CHECKER_ERROR}.get(name, OK)
+                value = {"fixed": 95, "parent": 100, "alns": 90, "hybrid": 80, "relaxation": 91}[name]
+                log = pricing_log(name == "hybrid", failed=fault == "fallback" and name == "hybrid")
+                return Report([RunResult(c.name, c.kind, status, "", value if status == OK else None,
+                                         None, 1, c.time_limit, log=log) for c in batch])
+
+            if fault == "same objective":
+                variants, _ = ablation.five_variants({"body": GREEDY_UMCF}, alns_body={"body": UNPRICED},
+                                                     relaxation={"body": LAGRANGIAN}, hybrid={"body": BODY})
+
+            def evaluate(source, batch, **kw):
+                report = fake(source, batch, **kw)
+                if fault == "same objective" and "ALNS_CONFIG.update" in source and BODY.strip() in source:
+                    report.results[0].objective = 80
+                return report
+
+            result = ablation.five(variants, [contested()], slug="toy", python="", checker=None,
+                                   direction="minimize", seeds=[1, 2], evaluate=evaluate)
+            with self.subTest(fault=fault):
+                if fault == "missing":
+                    self.assertEqual(len(result["incomplete"]), 2)
+                if fault == "retry":
+                    self.assertEqual(result["superseded"][0]["status"], TIMEOUT)
+                answer = result["contributions"]["combination"]
+                self.assertNotEqual(answer["verdict"], "helps", answer)
+                self.assertIn("why", answer)
+                self.assertEqual(answer["mean_score"], 1.125)
+                rows = [{"variant": "HR", "blockers": []}]
+                coordinator._Run.ablation_blockers(rows, result)
+                self.assertTrue(rows[0]["blockers"])
+
+    def test_deadline_stops_batches_retries_and_running_solvers(self):
+        variants = {"parent": {"body": GREEDY_UMCF}}
+        clock, calls = [0], []
+
+        def fake(source, batch, **kw):
+            calls.append(kw["deadline"])
+            clock[0] = 4
+            return Report([])
+
+        with mock.patch.object(ablation.time, "time", side_effect=lambda: clock[0]), self.assertRaises(BudgetExceeded):
+            ablation.five(variants, [contested()], slug="toy", python="", checker=None, direction="minimize",
+                          seeds=[1, 2], deadline=3, evaluate=fake)
+        self.assertEqual(calls, [3])
+        with self.assertRaises(BudgetExceeded):
+            engine.evaluate("import time\ntime.sleep(5)\n", [contested(), contested()], slug="toy",
+                            python=algo_python(), checker=None, deadline=time.time() + 0.2, workers=1)
+
+    def test_checker_deadline_interrupts_the_study_without_a_solver_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            checker = Path(tmp) / "slow.py"
+            checker.write_text("import time\ntime.sleep(5)\n")
+            with self.assertRaises(BudgetExceeded):
+                engine.check_measured(algo_python(), str(checker), str(CONTESTED), CONTESTED,
+                                      deadline=time.time() + 0.2)
 
     def test_missing_variants_are_named_and_their_questions_unavailable(self):
         variants, missing = ablation.five_variants({"body": GREEDY_UMCF}, alns_body={"body": GREEDY})
@@ -520,6 +608,15 @@ class AblationTest(unittest.TestCase):
         self.assertEqual(found["relaxation"]["bound"]["status"], "verified (proved claims)")
         self.assertIn("guidance only", found["hybrid"]["bound"]["status"])
         self.assertAlmostEqual(found["hybrid"]["optimum"]["max"], 5 / 45)
+        for sense, wrong in (("minimize", 48.0), ("maximize", 40.0)):
+            rows[0]["bound"] = wrong
+            found = ablation.gaps({"direction": sense, "rows": rows}, [contested()],
+                                  {"relaxation": {"bound_verified": True}})
+            self.assertEqual(found["relaxation"]["bound"]["status"], "invalid bound ordering")
+        rows[0]["bound"] = 40.0
+        unknown = ablation.gaps({"direction": "minimize", "rows": rows}, [],
+                                {"relaxation": {"bound_verified": True}})
+        self.assertIn("guidance only", unknown["relaxation"]["bound"]["status"])
 
     def test_a_frozen_record_binds_the_evidence_and_the_nominee(self):
         result = {"rows": [], "seeds": [None, 1]}
@@ -578,15 +675,15 @@ class WorkPlanTest(unittest.TestCase):
         before = track_lines.work_plan({}, **self.COMMON, decomposition=relax)
         self.assertEqual(track_lines.work_plan({}, **self.COMMON, decomposition=relax, hybrid=None, ablation=None),
                          before)  # every hybrid switch off: the plan of plan task 12, unchanged
-        study = {"rounds": 4, "variants": 5}
+        study = {"rounds": 4, "variants": 6}
         full = track_lines.work_plan({}, **self.COMMON, decomposition=relax, hybrid=relax, ablation=study)
         stage = track_lines.stage_s([10, 10], workers=1)
         for tag in ("incumbent", "fresh"):
             row, old = full["lines"][tag], before["lines"][tag]
             self.assertEqual(row["variants"], old["variants"] + 1)  # HR
-            self.assertEqual(row["ablation"], {"reserved": True, "rounds": 4, "variants": 5, "s": round(20 * stage, 1)})
+            self.assertEqual(row["ablation"], {"reserved": True, "rounds": 4, "variants": 6, "s": round(24 * stage, 1)})
             self.assertAlmostEqual(row["reserve_s"], old["reserve_s"] + track_lines.stage_s([10, 10, 10], workers=1)
-                                   + 20 * stage, places=0)
+                                   + 24 * stage, places=0)
         lean = track_lines.work_plan({}, **self.COMMON, decomposition=relax, hybrid=relax, ablation=study,
                                      level="no-ablation")
         self.assertIsNone(lean["variants_cap"])  # every variant kept ...
@@ -618,7 +715,7 @@ class WorkPlanTest(unittest.TestCase):
         done = dict(study, contributions=dict(study["contributions"], combination={"verdict": "helps"}))
         rows = [dict(r, blockers=[]) for r in rows]
         coordinator._Run.ablation_blockers(rows, done)
-        self.assertEqual(rows[3]["blockers"], [])
+        self.assertIn("incomplete", rows[3]["blockers"][0])  # a summary alone cannot qualify HR
 
     def test_no_ablation_on_an_opened_comparison(self):
         from types import SimpleNamespace
@@ -647,6 +744,21 @@ class PairedHybridRunTest(unittest.TestCase):
         body = mock.patch.object(tp, "BODY", KNAPSACK_ALNS)
         body.start()
         self.addCleanup(body.stop)
+        original = tp.Paired.evaluate
+
+        def evaluate(harness, source, cases, *, deadline=None, **kwargs):
+            report = original(harness, source, cases, **kwargs)
+            if tp.tag_of(source).startswith("hr-"):
+                priced = "ALNS_CONFIG.update" not in source
+                for row in report.results:
+                    row.log = pricing_log(priced, "drop")
+                    if not priced:
+                        row.objective = 11.0
+            return report
+
+        evaluator = mock.patch.object(tp.Paired, "evaluate", evaluate)
+        evaluator.start()
+        self.addCleanup(evaluator.stop)
         h = tp.Paired(self, sets=list(sets))
         h.seed_incumbent("inc")
         h.values.update({"relax": 12.0, "hr": 13.0, "inc-h": 11.0, "opus-author-m1-h": 11.0, "gpt-author-m1-h": 11.0})
@@ -728,6 +840,7 @@ class PairedHybridRunTest(unittest.TestCase):
         self.assertEqual(work["levels"][0]["level"], "full")
         for tag in ("incumbent", "fresh"):  # the ablation's time is in the launch plan
             self.assertEqual(work["lines"][tag]["ablation"]["rounds"], 4)  # round 0 + [strategy] repeats (3)
+            self.assertEqual(work["lines"][tag]["ablation"]["variants"], 6)
             self.assertEqual(work["lines"][tag]["ablation"]["reserved"], work["level"] == "full")
         # HR only after its parts were measured in the same comparison
         self.assertEqual(len(seen["combine"]), 4, seen["combine"])
@@ -748,7 +861,7 @@ class PairedHybridRunTest(unittest.TestCase):
                 self.assertTrue(study["ran"])
                 self.assertEqual(study["seeds"], [None, 1, 2, 3])  # the [strategy] seed schedule
                 self.assertEqual(study["variants"], {"parent": "B", "fixed": "H", "alns": "H", "relaxation": "R",
-                                                     "hybrid": "HR"})
+                                                     "hybrid": "HR", "hybrid_unpriced": "HR"})
                 self.assertEqual({k: c["verdict"] for k, c in study["contributions"].items()},
                                  {"moves": "helps", "adaptation": "no measurable difference", "pricing": "helps",
                                   "combination": "helps"})
@@ -770,8 +883,31 @@ class PairedHybridRunTest(unittest.TestCase):
                                      .read_text())
                 self.assertEqual((binding["checkpoint"], binding["decision"]), ("C3", "PASS"))
                 self.assertTrue(binding["proposal_sha256"])  # bound to the approved proposal like R
+                self.assertEqual(binding["ablation_sha256"], study["sha256"])
         self.assertEqual([e for e in record.get("held") or [] if e.get("variant") == "HR"], [])  # finalize admits HR
         self.assertEqual(list((h.run_dir / "final").rglob("ablation.json")), [])  # never an ablation at finalize
+
+    def test_finalize_requires_the_exact_frozen_evidence_in_the_c3_binding(self):
+        from fora import paired
+        from tests import test_paired as tp
+
+        h, _record, _seen = self.run_paired()
+        track = tp.NAMES[0]
+        folder, rec = h.run_dir / track, h.state(track)["paired"]
+        nominee = next(row for row in rec["nominees"] if row["variant"] == "HR")
+        frozen = nominee["ablation"]
+        path = folder / frozen["file"]
+
+        def reasons(entry):
+            return paired.check_nominee(folder, entry, pin=h.pin, settings=h.settings(track), track_rec=rec)
+
+        self.assertEqual(reasons(nominee), [])
+        self.assertIn("missing or changed", " ".join(reasons(dict(nominee, ablation=None))))
+        changed = json.loads(path.read_text()) | {"margin": 0.0, "modified": True}
+        path.write_text(json.dumps(changed))
+        self.assertIn("missing or changed", " ".join(reasons(nominee)))
+        altered = dict(nominee, ablation=dict(frozen, sha256=ablation.digest(changed)))
+        self.assertIn("bound to these bytes", " ".join(reasons(altered)))
 
     def test_without_ablation_evidence_the_hybrid_is_not_nominated(self):
         from tests import test_paired as tp

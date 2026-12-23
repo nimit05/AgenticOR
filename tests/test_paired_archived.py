@@ -13,12 +13,14 @@ or a winner. A qualified winner goes through the historical C5 path with the opp
 
 import json
 import unittest
+from dataclasses import replace
+from pathlib import Path
 from unittest import mock
 
 from fora import coordinator, engine, registry
 from fora import release as releases
 from fora.agents import a5_checker as a5
-from fora.types import HOLD, OK, PASS, REGRESSION, REVISE, Candidate, Case
+from fora.types import HOLD, OK, PASS, REGRESSION, REVISE, Candidate, Case, Report, RunResult
 from tests.support import ROOT, make_ctx
 from tests.test_coord_flow import Harness
 from tests.test_paired import ASTRA, OPUS, Paired, tagged
@@ -125,6 +127,28 @@ class ArchivedInThePairedComparison(unittest.TestCase):
 class ArchivedInTheReleaseContest(unittest.TestCase):
     """The release contest (a rebuilt version meets the registry's published one) qualifies awaiting candidates too,
     and its own qualification never blocks the publication of the version that won it."""
+
+    def test_a_replacement_input_cannot_be_credited_to_an_earlier_archived_run(self):
+        h = Harness(self)
+        coordinator.save_state(h.ctx.run_dir, coordinator.new_state("toyknap", "r1"))
+        run = coordinator._Run(h.problem, h.ctx)
+        settings, key = h.ctx.settings, run.key
+        authors = registry._authorship([ASTRA], ["test archive"])
+        entry = registry.import_candidate(settings, key, b"# archived\n",
+                                          provenance={"source": "test", "authorship": authors})
+        case = Case("original", h.variant("original"), 60, REGRESSION, expected=h.witnessed("original"))
+        run.kit = replace(h.kit, regression=[case])
+        required = run.required_set()
+        cases = [*h.problem.public, *required[0]]
+        report = Report([RunResult(c.name, c.kind, OK, "", 10.0, None, 0.1, c.time_limit) for c in cases])
+        Path(case.path).write_bytes(Path(h.variant("replacement")).read_bytes())
+        registry.add_regressions(settings, key, [replace(case, name="new-regression", time_limit=5)])
+        settled = run.settle_archived({"runs": {"old": [report]}}, cases, {"old": entry | {"authors": authors}},
+                                      required=required)
+        self.assertEqual(settled[0]["outcome"], "not qualified")
+        self.assertIn("input content changed", settled[0]["why"])
+        self.assertIn(entry["sha256"], registry.view(settings, key)["awaiting"])
+        self.assertEqual(registry.authorizations(settings, key, entry["sha256"]), [])
 
     def test_the_release_contest_qualifies_an_awaiting_candidate_and_publishes_the_winner(self):
         h = Harness(self)

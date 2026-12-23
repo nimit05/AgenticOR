@@ -588,6 +588,21 @@ class AlwaysASolverTests(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertTrue(any("entry counts" in p for p in result["problems"]), result)
 
+    def test_a_better_record_without_a_designation_invalidates_the_builders_choice(self):
+        key = self.keys["pz"]
+        registry.save_record(self.settings, key, b"# failed\n", info={"origin": "A2"})
+        before = registry.view(self.settings, key)["generation"]
+        self.assertEqual(self.build(["pz"])["problems"][0]["status"], "last-resort")
+        self.assertTrue(submission.verify(self.settings, self.root / "pkg")["ok"])
+        better = registry.save_record(self.settings, key, b"# passed\n", info={"origin": "A2"},
+                                      evidence={"release.json": {"public": {"tiny_instance": 10.0},
+                                                                 "docker": {"status": "pass"}}})
+        self.assertEqual(before, registry.view(self.settings, key)["generation"])
+        result = submission.verify(self.settings, self.root / "pkg")
+        self.assertFalse(result["ok"])
+        self.assertIn("builder's fallback choice", str(result["problems"]))
+        self.assertEqual(self.build(["pz"], "fresh")["problems"][0]["sha256"], better["sha256"])
+
     def test_a_problem_without_solver_bytes_is_reported_and_no_package_of_it_verifies(self):
         with self.assertRaises(submission.Refused) as raised:
             self.build(self.SLUGS + ["pz"])

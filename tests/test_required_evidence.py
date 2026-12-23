@@ -157,6 +157,32 @@ class SealedEvidenceTests(unittest.TestCase):
             "source": "submission 2", "label": "submission 2",
             "authorship": registry._authorship(["gpt-6.3-astra"], ["its call records"])})
 
+    def test_limit_and_expectation_drift_invalidates_existing_snapshot(self):
+        snap = registry.snapshot(self.settings, {self.problem.slug: self.key})
+        for k, value in (("time_limit", 600), ("feasible", False), ("witness_objective", -42)):
+            with self.subTest(k=k):
+                rows = json.loads(self.good)
+                target = rows[0] if k == "time_limit" else rows[0]["expected"]
+                target[k] = value
+                self.index.write_text(json.dumps(rows))
+                self.assertFalse(registry.regression_evidence(self.settings, self.key)["ok"])
+                self.assertTrue(registry.stale(self.settings, snap))
+        self.index.write_bytes(self.good)
+
+    def test_legacy_seal_upgrade_is_explicit_and_idempotent(self):
+        path = self.folder / registry.REGRESSION_SEAL
+        legacy = json.loads(path.read_text())
+        legacy["version"] = 1
+        legacy["entries"] = [{k: e[k] for k in ("canonical", "content", "witness", "name", "checker")}
+                             for e in legacy["entries"]]
+        legacy["digest"] = registry._seal_digest(legacy["entries"], 1)
+        path.write_text(json.dumps(legacy))
+        self.assertEqual(registry.seal_regressions(self.settings, dry_run=True)[0]["action"], "would seal")
+        self.assertEqual(json.loads(path.read_text())["version"], 1)
+        self.assertEqual(registry.seal_regressions(self.settings)[0]["action"], "sealed")
+        self.assertEqual(json.loads(path.read_text())["version"], 2)
+        self.assertEqual(registry.seal_regressions(self.settings)[0]["action"], "nothing to do")
+
     def run_recheck(self):
         ran = []
 
@@ -473,10 +499,12 @@ class DuplicateInputTests(unittest.TestCase):
         self.assertEqual(frozen[0][0].time_limit, 5)
         index = registry.home(self.settings, registry.key_of(self.problem, self.settings)) / "regression" / "cases.json"
         rows = json.loads(index.read_text())
-        rows[0]["time_limit"] = 2  # the registry now requires the same input within 2 s
-        index.write_text(json.dumps(rows))
-        self.assertEqual(registry.regression_evidence(self.settings, registry.key_of(self.problem, self.settings))["state"],
-                         "verified")  # the seal binds inputs and witnesses, not limits: only the frozen list sees it
+        key = registry.key_of(self.problem, self.settings)
+        snap = registry.snapshot(self.settings, {self.problem.slug: key})
+        result = registry.add_regressions(self.settings, key, [dict(rows[0], time_limit=2)])
+        self.assertEqual(result["updated"], [rows[0]["name"]])
+        self.assertTrue(registry.stale(self.settings, snap))
+        self.assertEqual(registry.regression_evidence(self.settings, key)["state"], "verified")
         _, record = self.build(base=frozen)
         self.assertTrue(any("requires 2 s, stricter than the frozen list's 5 s" in p for p in record["problems"]),
                         record["problems"])
@@ -489,6 +517,16 @@ class DuplicateInputTests(unittest.TestCase):
         self.assertEqual(ran, [])
         fresh, record = self.build([kit])  # a list built now takes the stricter limit
         self.assertEqual((fresh[0].time_limit, record["problems"]), (2, []))
+
+    def test_duplicate_conflicting_evidence_holds(self):
+        key = registry.key_of(self.problem, self.settings)
+        case = self.plain("a", instance(self.problem, 3), 60, feasible=True)
+        registry.add_regressions(self.settings, key, [case])
+        registry.add_regressions(self.settings, key, [replace(case, time_limit=5, expected={"feasible": False})])
+        self.assertFalse(registry.regression_evidence(self.settings, key)["ok"])
+        cases, record = self.build()
+        self.assertEqual(cases[0].time_limit, 5)
+        self.assertIn("contradictory", str(record["problems"]))
 
     def test_same_name_different_content_is_resolved_once(self):
         first = self.plain("clash", instance(self.problem, 1), 5)

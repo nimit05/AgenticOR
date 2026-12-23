@@ -684,11 +684,11 @@ def _probe(ctx: Context, program: str, instance: str, prices: list | None = None
 def check_bounds(record: dict, cases: list[Case], optima: dict[str, float], ctx: Context) -> dict:
     """The tiny-case checks of a proposal's bound claims (fora.relaxation.check). The model program runs in the
     algorithm runtime (relaxation_probe.py): relaxation_model(instance) declares the model and its relaxed rows, and
-    claimed_bound(instance, prices), when defined, the bound the solver would claim; the framework enumerates the
+    claimed_bound(instance, prices) supplies the actual bound the solver would claim. The framework enumerates the
     declared model exactly and orders dual values and claims against the INDEPENDENTLY proven optimum of each case
     (`optima`: A5's tiny expectations), at zero prices, seeded prices in the multipliers' domains and the reference
     price loop's best prices. Returns {"status": "valid" | "refuted" | "unchecked", "cases": {name: check}, "why"}:
-    refuted on any violated ordering; valid only when at least one case was fully checked and none refuted."""
+    refuted on any violated ordering; valid only when all usable cases and their claims were fully checked."""
     program = record.get("program")
     proposal = record.get("proposal") or {}
     if not program:
@@ -705,29 +705,37 @@ def check_bounds(record: dict, cases: list[Case], optima: dict[str, float], ctx:
             found[case.name] = {"status": "unchecked", "why": f"the model program failed: {str(first.get('error'))[:400]}"}
             continue
         model, relaxed = declared.get("model"), declared.get("relaxed")
-        requirements = {int(k): v for k, v in (declared.get("requirements") or {}).items()}
         try:
+            requirements = {int(k): str(v) for k, v in (declared.get("requirements") or {}).items()}
             norm = relaxation.normalize(model, relaxed, requirements=requirements)
+            if not model.get("sense") or norm.sense != proposal.get("sense"):
+                found[case.name] = {"status": "refuted", "why": "the model and proposal have different objective senses"}
+                continue
+            if (not norm.relaxed or set(requirements) != {r.index for r in norm.relaxed}
+                    or set(requirements.values()) != set(orientation)):
+                found[case.name] = {"status": "unchecked", "why": "relaxed rows must cover exactly the proposed "
+                                                                   "coupling requirements"}
+                continue
             vectors = relaxation.sample_prices(norm, seed=len(found))
             loop = relaxation.price_loop(norm, iterations=60, stagnation=20)
             if loop.get("prices"):
                 vectors.append(relaxation.prices_of(norm, loop["prices"]))
-        except relaxation.RelaxationError as error:
-            found[case.name] = relaxation.check(model, relaxed, requirements=requirements)
-            found[case.name].setdefault("why", str(error))
+        except (relaxation.RelaxationError, TypeError, ValueError, OverflowError) as error:
+            found[case.name] = {"status": "unchecked", "why": str(error)}
             continue
         prices = [relaxation.price_map(norm, v) for v in vectors]
-        claims = None
-        if first.get("claimed_bound"):
-            second = _probe(ctx, program, str(Path(case.path).resolve()), [{str(k): v for k, v in p.items()}
-                                                                          for p in prices])
-            values = second.get("claims") if second.get("ok") else None
-            if not isinstance(values, list) or len(values) != len(prices):
-                found[case.name] = {"status": "unchecked", "why": f"claimed_bound failed: {str(second.get('error'))[:400]}"}
-                continue
-            claims = list(zip(prices, values))
+        if not first.get("claimed_bound") or not prices:
+            found[case.name] = {"status": "unchecked", "why": "no claimed_bound values to check"}
+            continue
+        second = _probe(ctx, program, str(Path(case.path).resolve()), [{str(k): v for k, v in p.items()} for p in prices])
+        values = second.get("claims") if second.get("ok") else None
+        if second.get("declared") != declared or not isinstance(values, list) or len(values) != len(prices):
+            found[case.name] = {"status": "unchecked", "why": "claimed_bound failed or model changed: "
+                                                               + str(second.get("error"))[:400]}
+            continue
+        claims = list(zip(prices, values))
         found[case.name] = relaxation.check(model, relaxed, requirements=requirements, prices=prices, claimed=claims,
-                                            optimum_value=optima[case.name], orientation=orientation)
+                                            optimum_value=optima[case.name], orientation=orientation, sense=proposal["sense"])
     statuses = [row.get("status") for row in found.values()]
     if "refuted" in statuses:
         status = "refuted"

@@ -709,6 +709,28 @@ class BoundCheckTest(unittest.TestCase):
         self.assertEqual(a4.check_bounds(self.record(self.program), self.cases[:1], {"tiny_instance": 7.0},
                                          self.ctx)["status"], "refuted")
 
+    def test_the_program_must_check_the_claim_in_the_proposals_sense_and_cover_its_coupling(self):
+        # Both objective directions give 0 at x=0, so comparing just the optimum cannot catch the wrong bound.
+        program = """def relaxation_model(instance):
+    model = {"sense": "maximize", "objective": {"x": 1}, "variables": {"x": [0, 1, "B"]},
+             "constraints": [[{"x": 1}, None, 0]]}
+    return {"model": model, "relaxed": [0], "requirements": {0: "R2"}}
+
+def claimed_bound(instance, prices):
+    return max(0, 1-prices[0])
+"""
+
+        def check(source):
+            return a4.check_bounds(self.record(source), self.cases[:1], {"tiny_instance": 0}, self.ctx)
+
+        self.assertEqual(check(program)["status"], "refuted")
+        correct = program.replace("maximize", "minimize").replace("max(0, 1-prices[0])", "0")
+        self.assertEqual(check(correct)["status"], "valid")
+        for variant in (correct.replace("R2", "R9"), correct.replace('"relaxed": [0]', '"relaxed": []'),
+                        correct.replace('{0: "R2"}', '{}'), correct.split("def claimed_bound")[0]):
+            self.assertEqual(check(variant)["status"], "unchecked")
+        self.assertEqual(check(correct.replace("return 0", "return float('-inf')"))["status"], "refuted")
+
     def test_without_a_program_an_optimum_or_a_working_model_nothing_is_checked(self):
         self.assertEqual(a4.check_bounds(self.record(None), self.cases, self.optima, self.ctx)["status"], "unchecked")
         self.assertEqual(a4.check_bounds(self.record(self.program), self.cases, {}, self.ctx)["status"], "unchecked")
@@ -965,7 +987,7 @@ class PairedDecompositionCheckTest(unittest.TestCase):
         v2.update(review="reviews/C4-1.json", reviewed_sha256=v2["sha256"])
         self.v2 = v2
         (self.dir / "reviews").mkdir()
-        (self.dir / "reviews" / "C4-1.json").write_text("{}")
+        (self.dir / "reviews" / "C4-1.json").write_text(json.dumps({"checkpoint": "C4", "decision": PASS}))
         self.binding = {"checkpoint": "C4", "decision": PASS, "artifact_sha256": v2["sha256"],
                         "reviewer_models_used": ["gpt-6.3-astra"], "author_models_used": ["claude-opus-5-5"]}
         self.write(versions=[v1, v2], final=v2["sha256"], binding=self.binding)
@@ -987,6 +1009,15 @@ class PairedDecompositionCheckTest(unittest.TestCase):
     def test_the_admitted_version_with_an_independent_c4_passes(self):
         self.assertEqual(self.reasons(), [])
 
+    def test_rehashes_the_proposal_and_reads_the_c4_decision_as_well_as_the_binding(self):
+        changed = json.loads(json.dumps(self.v2))
+        changed["proposal"]["sense"] = "maximize"
+        self.write(versions=[changed], final=changed["sha256"], binding=self.binding)
+        self.assertIn("changed after review", self.reasons()[0])
+        self.write(versions=[self.v2], final=self.v2["sha256"], binding=self.binding)
+        (self.dir / "reviews" / "C4-1.json").write_text(json.dumps({"checkpoint": "C4", "decision": "HOLD"}))
+        self.assertIn("PASS", self.reasons()[0])
+
     def test_a_changed_version_a_same_family_review_or_an_unproved_claim_holds(self):
         self.cand.metrics["decomposition"]["sha256"] = "0" * 64
         self.assertIn("not its line's admitted proposal version", self.reasons()[0])
@@ -995,7 +1026,7 @@ class PairedDecompositionCheckTest(unittest.TestCase):
             "reviewer_models_used": ["claude-opus-5-5"]})
         self.assertIn("self-review", " ".join(self.reasons()))
         self.write(versions=[self.v2], final=self.v2["sha256"], binding=self.binding | {"decision": "HOLD"})
-        self.assertIn("not PASS", " ".join(self.reasons()))
+        self.assertIn("PASS", " ".join(self.reasons()))
         claimed = json.loads(json.dumps(self.v2))
         claimed["proposal"]["claims"] = [{"id": "K1", "kind": "lower-bound", "status": "claimed", "statement": "d"}]
         self.write(versions=[claimed], final=claimed["sha256"], binding=self.binding)

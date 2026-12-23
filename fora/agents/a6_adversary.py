@@ -705,7 +705,7 @@ rather than by products of them), the published checker within its limits, and t
 linear in the instance. Reply with one ```python block holding the complete module."""
 
 
-def _revise(problem: Problem, ctx: Context, code: str, rows: list[dict], missing: list[dict]) -> str:
+def _revise(problem: Problem, ctx: Context, code: str, rows: list[dict], missing: list[dict], *, deadline: float) -> str:
     """One a6:scale call: the generator revised to honour knobs["dimensions"] (safety-checked). Raises Unavailable."""
     paths = sorted({p for t in missing for p in t["dimensions"]})
     text = "\n".join(f"- {t['tier']}: " + ", ".join(f"{p} = {n}" for p, n in t["dimensions"].items())
@@ -724,7 +724,7 @@ def _revise(problem: Problem, ctx: Context, code: str, rows: list[dict], missing
             raise ValueError(f"the revised generator is rejected: {error}") from None
         return found
 
-    return _ask(ctx, f"{ROLE}:scale", messages, parse)
+    return _ask(ctx, f"{ROLE}:scale", messages, parse, reasks=0, deadline=deadline)
 
 
 def _draw(problem: Problem, ctx: Context, code: str, *, folder: Path, prefix: str, index: int, seed: int,
@@ -764,7 +764,7 @@ def scale_cases(problem: Problem, ctx: Context, *, out_dir: Path, seed: int, tar
     when the generator declares those paths in DIMENSIONS), then redrawn with adjusted dimensions and new seeds within
     [data] scale_draws and scale_minutes until its achieved dimensions are within scale_tolerance (shape_status). A
     shape the size knob cannot reach is not drawn (the byte-ratio overshoot): it is labelled missing. Missing tiers
-    get one NEW DRAW from a generator A6 revises to honour knobs["dimensions"] ([data] scale_revise calls of role
+    get bounded new draws from a generator A6 revises to honour knobs["dimensions"] ([data] scale_revise calls of role
     a6:scale), written with its own generator.py under <out_dir>/scale/ (its own TRAIN lineage). A small survivor never
     satisfies a large tier; an overshooting valid case is kept labelled "extreme".
 
@@ -814,12 +814,28 @@ def scale_cases(problem: Problem, ctx: Context, *, out_dir: Path, seed: int, tar
         report["tiers"].append({k: v for k, v in row.items() if k not in ("case", "note")})
     missing = [(i, t, row) for i, (t, row) in enumerate(zip(targets, report["tiers"]))
                if row["status"] != "achieved" and t.get("dimensions")]
-    if missing and cfg["revise"] > 0 and ctx.budget.remaining_s() > 0:
-        revised = _scale_revision(problem, ctx, code, report, missing, first=first, folder=scale_dir, cfg=cfg,
-                                  deadline=max(deadline, time.time() + 60.0 * float(cfg["minutes"]) / 2))
+    # Share the revision deadline across all attempts. Keep every earlier draw
+    # beside the exact generator that produced it, including undersized draws.
+    until = min(max(deadline, time.time() + 30.0 * float(cfg["minutes"])),
+                time.time() + ctx.budget.remaining_s())
+    revisions = []
+    for attempt in range(1, cfg["revise"] + 1):
+        if not missing or time.time() >= until:
+            break
+        folder = scale_dir if attempt == 1 else out_dir / f"scale-r{attempt}"
+        revised = _scale_revision(problem, ctx, code, report, missing, first=first, folder=folder, cfg=cfg,
+                                  deadline=until, attempt=attempt)
         problems += revised.pop("problems", [])
         cases += revised.pop("cases", [])
-        report["revision"] = revised
+        revisions.append(revised)
+        for (_, _, original), drawn in zip(missing, revised["tiers"]):
+            if drawn["status"] != "achieved":
+                original["missing"] = f"revision {attempt}: {drawn.get('missing')} (achieved {drawn.get('actual')})"
+        missing = [item for item in missing if item[2]["status"] != "achieved"]
+        if (folder / "generator.py").is_file() and revised["adopted"]:
+            code = (folder / "generator.py").read_text()
+        report["revision"] = dict(revised, calls=sum(r["calls"] for r in revisions), attempts=revisions,
+                                  adopted=any(r["adopted"] for r in revisions))
     if notes:
         instances._merge_records(train_dir, {n: dict(instances.records(train_dir).get(n) or {}) | v
                                              for n, v in notes.items() if n in instances.records(train_dir)})
@@ -929,15 +945,15 @@ def _ladder_tier(problem: Problem, ctx: Context, code: str, target: dict, *, ind
 
 
 def _scale_revision(problem: Problem, ctx: Context, code: str, report: dict, missing: list, *, first: int,
-                    folder: Path, cfg: dict, deadline: float) -> dict:
+                    folder: Path, cfg: dict, deadline: float, attempt: int = 1) -> dict:
     """A NEW DRAW for missing tiers: one a6:scale call revises the generator to honour knobs["dimensions"], then the
     missing tiers are drawn from it into `folder` (its generator.py beside them: its own TRAIN lineage). Never
     raises: a failed revision leaves the tiers missing (recorded)."""
     out = {"calls": 0, "adopted": False, "cases": [], "problems": [], "tiers": []}
     targets = [dict(t, missing=row.get("missing", "")) for _, t, row in missing]
     try:
-        revised = _revise(problem, ctx, code, report["probes"], targets)
         out["calls"] = 1
+        revised = _revise(problem, ctx, code, report["probes"], targets, deadline=deadline)
     except (Unavailable, BudgetExceeded) as error:
         out["why"] = f"revision unavailable: {str(error)[:300]}"
         return out
@@ -949,8 +965,8 @@ def _scale_revision(problem: Problem, ctx: Context, code: str, report: dict, mis
     out["generator"] = digest(revised)
     notes = {}
     for index, target, row in missing:
-        drawn = _ladder_tier(problem, ctx, revised, target, index=index, first=first + REVISED_SEED, folder=folder,
-                             prefix="scale-r1", rows=[], declared=set(target.get("dimensions") or {}), cfg=cfg,
+        drawn = _ladder_tier(problem, ctx, revised, target, index=index, first=first + attempt * REVISED_SEED,
+                             folder=folder, prefix=f"scale-r{attempt}", rows=[], declared=set(target.get("dimensions") or {}), cfg=cfg,
                              deadline=deadline)
         out["problems"] += drawn.pop("problems", [])
         if drawn.get("case") is not None:

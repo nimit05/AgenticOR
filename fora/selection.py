@@ -63,7 +63,8 @@ from fora import feasibility
 import logging
 
 from fora.types import (ADV_VALIDATION, CHECKER_ERROR, CRASH, HOST_SLEPT, INVALID_JSON, KINDS, MEMORY, NO_OUTPUT, PUBLIC,
-                        REGRESSION, STRESS, TIMEOUT, TINY, TOO_LARGE, TRAIN, VALIDATION, Case, Report, RunResult, score)
+                        REGRESSION, STRESS, TIMEOUT, TINY, TOO_LARGE, TRAIN, VALIDATION, BudgetExceeded, Case, Report,
+                        RunResult, score)
 
 MISSING = frozenset({CRASH, TIMEOUT, MEMORY, NO_OUTPUT, INVALID_JSON, TOO_LARGE})  # no usable output
 ORDINARY, ADVERSARIAL = "ordinary", "adversarial"
@@ -348,7 +349,7 @@ def _complete(report: Report, cases: list[Case]) -> Report:
 
 
 def measure(names: list[str], cases: list[Case], repeat: list[Case], run: Callable, *, rounds: int, retries: int,
-            seeded: dict[str, bool] | None = None, label: str = "compare") -> dict:
+            seeded: dict[str, bool] | None = None, label: str = "compare", propagate_budget: bool = False) -> dict:
     """Paired measurement. `run(name, cases, label, seed)` evaluates one contender and returns a Report. Round 0:
     every case; rounds 1..`rounds`: the repeat subset, with seed k for a contender whose solve() takes one. The
     order of the contenders alternates by round. Rows not measured (host slept, runner failed, row missing, an
@@ -377,6 +378,8 @@ def measure(names: list[str], cases: list[Case], repeat: list[Case], run: Callab
         try:
             report = _complete(run(name, batch, tag, seed if seeded.get(name) else None), batch)
         except Exception as error:  # noqa: BLE001 - an unavailable runner is a missing measurement, never a failure
+            if propagate_budget and isinstance(error, BudgetExceeded):
+                raise  # an interrupted development study cannot be retried within its deadline
             report = Report([_unmeasured(c, f"runner unavailable: {type(error).__name__}: {str(error)[:200]}")
                              for c in batch])
         observed[name].append(report)  # append-only: nothing below ever removes or rewrites an observation
@@ -1073,7 +1076,8 @@ def generalization(profiles: dict[str, dict], cases: list[Case], plan_: dict, po
 def head_to_head(names: list[str], cases: list[Case], run: Callable, *, incumbent: str | None, direction: str,
                  policy: Policy, known_feasible: set[str] = frozenset(), sealed: set[str] = frozenset(),
                  seeded: dict[str, bool] | None = None, extra_blockers: dict[str, list[str]] | None = None,
-                 rounds: int | None = None, label: str = "compare") -> dict:
+                 rounds: int | None = None, label: str = "compare", shas: dict[str, str] | None = None,
+                 protocol: str | None = None) -> dict:
     """The whole comparison rule (module docstring) for contenders `names` (the incumbent among them, or None).
     `run(name, cases, label, seed)` -> Report. Nothing runs when the plan holds. Returns decide()'s result plus
     "plan", "runs", "profiles", "blockers", "measurement" and "incumbent_failures"."""
@@ -1084,7 +1088,14 @@ def head_to_head(names: list[str], cases: list[Case], run: Callable, *, incumben
         held = decide({}, {}, incumbent=incumbent, plan_=plan_, policy=policy)
         return held | base | {"report": generalization({}, cases, plan_, policy, incumbent=None, decision=held,
                                                        sealed=set(sealed))}  # issue 16: insufficient, said so
+    from fora import fallback
+
     rounds = policy.repeats if rounds is None else rounds
+    # Capture the actual contenders and inputs before any solver runs. The pool can change before designation.
+    shas = dict(shas or {})
+    settings = {"policy": policy.record(), "rounds": rounds if plan_["repeat"] else 0, "protocol": protocol,
+                "seeded": sorted(n for n, s in (seeded or {}).items() if s), "label": label, "shas": shas}
+    frozen = fallback.evidence_signature(cases, settings) if shas and protocol else None
     measurement = measure(list(names), cases, plan_["repeat"], run, rounds=rounds if plan_["repeat"] else 0,
                        retries=policy.retries, seeded=seeded, label=label)
     runs = measurement["runs"]  # matched attempts: quality
@@ -1106,16 +1117,11 @@ def head_to_head(names: list[str], cases: list[Case], run: Callable, *, incumben
     decision = decide(profiles, blockers, incumbent=incumbent, plan_=plan_, policy=policy,
                       incomplete=measurement["incomplete"], incumbent_failures=failures, sealed=set(sealed))
     if decision["outcome"] == UNRESOLVED and runs:  # decision 3: never unresolved while a contender ran
-        from fora import fallback
-
-        # plan task 5: the rows carry the identity of this one measurement (cases, limits, policy, rounds, seeds), so a
-        # caller reuses them only for a pool that holds exactly these contenders (fora.coordinator chain)
-        signature = fallback.evidence_signature(cases, {"policy": policy.record(), "rounds": rounds,
-                                                        "seeded": sorted(n for n, s in (seeded or {}).items() if s),
-                                                        "label": label})
+        signature = fallback.evidence_signature(cases, settings)
+        gate_digest = fallback.gate_signature(cases, policy, protocol) if frozen == signature else None
         ranked = [r for r in fallback.from_decision({"runs": observed, "profiles": profiles}, cases,
                                                     direction=direction, known_feasible=required, sealed=set(sealed),
-                                                    signature=signature)]
+                                                    shas=shas, signature=signature, gates=gate_digest)]
         best = ranked[0]
         decision = decision | {"outcome": FALLBACK, "winner": best["name"], "fallback": ranked,
                                "why": f"{decision['why']}; FALLBACK: {best['name']} ({best['tier']}: "

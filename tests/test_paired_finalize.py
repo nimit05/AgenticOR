@@ -297,9 +297,17 @@ class FallbackIdenticalConditionsTests(unittest.TestCase):
         self.h.ctx.settings.run["docker"] = True
         pool = [self.entry("only", "paired contender")]
         # plan task 5: reused only with the recorded measurement every row shares (selection.head_to_head's signature)
-        ranked = [{"name": "only", "sha256": pool[0]["sha256"], "tier": "fallback", "public_native": True,
-                   "public_docker": None, "public_failed": [], "blocking_count": 0, "unresolved": [], "Q": 1.0,
-                   "incomplete": [], "evidence_signature": "one-measurement"}]
+        cases = [*h.problem.public, *self.run.required_set()[0], *self.run.validation_cases(purpose="comparison")]
+
+        def measure(name, batch, label, seed):
+            return Report([RunResult(c.name, c.kind, OK, "", 10.0, None, 0.1, c.time_limit) for c in batch])
+
+        choice = selection.head_to_head(["only"], cases, measure, incumbent=None, direction="maximize",
+                                        policy=self.run.policy, extra_blockers={"only": ["no release approval"]},
+                                        shas={"only": pool[0]["sha256"]}, protocol=coordinator.protocol_digest(h.ctx.settings))
+        self.assertEqual(choice["outcome"], selection.FALLBACK, choice["why"])
+        ranked = choice["fallback"]
+        self.assertEqual(ranked[0]["sha256"], pool[0]["sha256"])
         chosen = self.run.chain(pool, "no eligible solver", ranked=ranked)
         self.assertEqual(h.evaluations, [])  # nothing measured again: the decision's rows are all comparable
         self.assertEqual(len(h.replayed), 1)  # but its leader's public cases are replayed in Docker like any other
@@ -315,7 +323,9 @@ class FallbackIdenticalConditionsTests(unittest.TestCase):
                "incomplete": [], "evidence_signature": "one-measurement"}
         variants = {"no recorded measurement": {k: v for k, v in row.items() if k != "evidence_signature"},
                     "incomplete": row | {"incomplete": ["block-r"]},
-                    "different bytes": row | {"sha256": "0" * 64}}
+                    "different bytes": row | {"sha256": "0" * 64},
+                    "different bytes under": {k: v for k, v in row.items() if k != "sha256"},
+                    "comparison protocol": row | {"gate_signature": "old-protocol"}}
         for why, variant in variants.items():
             self.h.evaluations.clear()
             chosen = self.run.chain(pool, "no eligible solver", ranked=[variant])
@@ -515,14 +525,30 @@ class FallbackReviewFixTests(unittest.TestCase):
         self.assertTrue(chosen.get("registry"))  # and designated: re-measuring never holds the designation
         # a ranking whose measurement ran the registry's current regression cases is reused as before
         self.h.evaluations.clear()
-        cases = [*self.h.problem.public, *registry.regression_cases(self.settings, self.key)]
+        cases = [*self.h.problem.public, *self.run.required_set()[0]]
         runs = [Report([RunResult(case=c.name, kind=c.kind, status=OK, message="", objective=10.0, claimed=None,
                                   seconds=0.1, limit=c.time_limit) for c in cases])]
         row = fallback.row_of("only", runs, cases, direction="maximize", sha256=pool[0]["sha256"],
                               known_feasible=selection.required_feasible(cases)) | {"evidence_signature": "m2"}
+        row["gate_signature"] = fallback.gate_signature(cases, self.run.policy, coordinator.protocol_digest(self.settings))
         chosen = self.run.chain(pool, "no eligible solver", ranked=[row])
         self.assertEqual(self.h.evaluations, [])
         self.assertTrue(chosen["reuse"]["why"].startswith("reused"))
+
+    def test_a_new_shorter_limit_on_the_same_input_requires_remeasurement(self):
+        pool = [self.entry("only", "paired contender")]
+        case = replace(self.run.kit.regression[0], time_limit=60)
+        self.run.kit = replace(self.run.kit, regression=[case])
+        cases = [*self.h.problem.public, case]
+        runs = [Report([RunResult(c.name, c.kind, OK, "", 10.0, None, 15 if c == case else 0.1, c.time_limit)
+                        for c in cases])]
+        row = fallback.row_of("only", runs, cases, direction="maximize", sha256=pool[0]["sha256"])
+        row["evidence_signature"] = fallback.evidence_signature(cases, self.run.policy.record())
+        row["gate_signature"] = fallback.gate_signature(cases, self.run.policy, coordinator.protocol_digest(self.settings))
+        registry.add_regressions(self.settings, self.key, [replace(case, name="stricter", time_limit=5)])
+        result = self.run.chain(pool, "updated registry", ranked=[row])
+        self.assertIn("limits", result["reuse"]["why"])
+        self.assertEqual([c.time_limit for _, batch in self.h.evaluations for c in batch if c.kind == REGRESSION], [5])
 
     def test_a_designation_the_registry_refused_is_reported_as_not_designated(self):
         """Fix 5. Before: after a Conflict the state's fallback, final_status() and the reports still named the tier

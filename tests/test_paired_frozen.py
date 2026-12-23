@@ -196,6 +196,32 @@ class FrozenProtocolIntegrity(unittest.TestCase):
         self.assertFalse(record["protocol"]["held"], record["protocol"])
         self.assertTrue(ran)
 
+    def test_changed_budget_with_original_protocol_digest_cannot_reach_validation(self):
+        h, record, ran = self.run_with(lambda folder: rewrite_json(
+            folder / paired.BUDGET, lambda b: b | {"deadline": b["deadline"] + 3600}))
+        self.assert_held_unopened(h, record, ran, "budget.json changed after dispatch")
+
+    def test_each_track_must_close_and_authenticate_both_phases_before_common_validation(self):
+        for change in ("not closed", "missing digest", "missing phase"):
+            with self.subTest(change=change):
+                def break_track(folder):
+                    path = folder / "gpt-author" / coordinator.STATE
+                    state = json.loads(path.read_text())
+                    if change == "not closed":
+                        state["paired"].pop("closed")
+                    elif change == "missing digest":
+                        state["protocol"]["baseline"].pop("digest")
+                    else:
+                        state["protocol"].pop("improve")
+                    state["paired"]["nominees"] = []  # a direction without a nominee must still close
+                    path.write_text(json.dumps(state))
+
+                _, record, ran = self.run_with(break_track)
+                self.assertEqual(record["outcome"]["outcome"], "hold")
+                self.assertIn("gpt-author", record["decision"]["why"])
+                self.assertNotIn("suites", record["evidence"])
+                self.assertFalse(ran)
+
     def test_a_rewritten_launch_record_holds(self):
         h, record, ran = self.run_with(lambda run_dir: rewrite_json(
             run_dir / "launch.json", lambda d: d | {"protocol_digest": "f" * 64}))
@@ -211,6 +237,7 @@ class FrozenProtocolIntegrity(unittest.TestCase):
         old = paired.FREEZING_SINCE - 3600.0
 
         def twentieth(run_dir: Path, *, declared: float = old, extra: dict | None = None) -> None:
+            (run_dir / paired.DISPATCH).unlink()
             (run_dir / "protocol.json").unlink()
             (run_dir / "launch.json").unlink()
             rewrite_json(run_dir / "budget.json", lambda b: {k: v for k, v in b.items() if k in legacy_keys}
@@ -390,10 +417,20 @@ class WorkerProtocolTests(unittest.TestCase):
         self.assertTrue(check["held"])
         self.assertIn("worker (run.protocol_digest)", check["why"])
 
+    def test_worker_limits_must_match_the_dispatched_grant(self):
+        h = Paired(self)
+        h.pin, h.budget = paired.prepare(h.base, h.problem, h.run_dir, python=algo_python(), log=lambda m: None)
+        settings = h.ctx("gpt-author").settings
+        settings.run["deadline_at"] += 3600
+        self.assertTrue(paired.worker_check(h.run_dir, settings, h.problem)["held"])
+        settings.run["deadline_at"] -= 3600
+        settings.budget["calls"]["a3"] = 9999
+        self.assertTrue(paired.worker_check(h.run_dir, settings, h.problem)["held"])
+
     def test_a_track_that_ran_under_another_protocol_loses_its_nominees(self):
-        state = {"protocol": {"baseline": {"digest": "a" * 64, "held": False}, "improve": {"digest": "b" * 64}}}
+        state = {"protocol": {"baseline": {"digest": "a" * 64, "held": False}, "improve": {"digest": "b" * 64, "held": False}}}
         self.assertIn("ran under protocol bbbbbbbbbbbb", paired.track_protocol(state, "a" * 64))
-        self.assertIsNone(paired.track_protocol({"protocol": {"baseline": {"digest": "a" * 64}}}, "a" * 64))
+        self.assertIsNotNone(paired.track_protocol({"protocol": {"baseline": {"digest": "a" * 64}}}, "a" * 64))
         self.assertIn("held", paired.track_protocol({"protocol": {"improve": {"held": True, "why": "x"}}}, "a" * 64))
 
 
@@ -464,6 +501,38 @@ class QueueAndResumeTests(unittest.TestCase):
                          {f"{n}:{p}": "held" for n in ("opus-author", "gpt-author") for p in ("baseline", "improve")})
         self.assertEqual(json.loads((folder / "protocol.json").read_text())["selection"]["min_gain"], 0.5)  # kept as
         # found, never re-frozen
+
+    def test_a_dispatched_run_with_missing_or_changed_files_cannot_restart(self):
+        self.schedule(["p1"])
+        folder = self.tmp / "runs" / "p1" / "S1"
+        for name in (paired.BUDGET, paired.PIN, paired.DISPATCH):
+            with self.subTest(name=name):
+                path = folder / name
+                before = path.read_bytes()
+                path.unlink()
+                _, launched = self.schedule(["p1"], run_id="S1")
+                self.assertFalse(launched)
+                self.assertFalse(path.exists())
+                path.write_bytes(before)
+        rewrite_json(folder / paired.BUDGET, lambda b: b | {"tracks_deadline": b["tracks_deadline"] + 48000})
+        _, launched = self.schedule(["p1"], run_id="S1")
+        self.assertFalse(launched)
+        with self.assertRaisesRegex(ValueError, "changed after dispatch"):
+            paired.resumed_budget(folder)
+
+    def test_a_queued_resume_keeps_the_original_pin_and_launch_budget(self):
+        from fora import problem
+        from tests.test_run_sched import fake_pin
+
+        folder = self.tmp / "runs" / "p1" / "S1"
+        p = problem.load(self.data / "problems" / "p1")
+        paired.freeze_protocol(self.settings, p, folder, log=lambda _: None)
+        pin = fake_pin(self.settings, p, folder, python="py")
+        self.settings.extra["paired"]["compute_minutes"] = 999
+        _, launched = self.schedule(["p1"], run_id="S1")
+        self.assertTrue(launched)
+        self.assertEqual(json.loads((folder / paired.PIN).read_text()), pin)
+        self.assertEqual(paired.resumed_budget(folder)["compute_minutes"], 300)
 
 
 class BudgetHoldRescueTests(unittest.TestCase):

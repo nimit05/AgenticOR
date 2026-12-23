@@ -318,8 +318,9 @@ removal operators mixed with unpriced ones, prices refreshed only with time left
 fallback). Each strategy line of a paired run then ends its development comparison with `fora.ablation.five`: the
 unchanged parent, fixed weights, ALNS, relaxation and the hybrid on development cases with the `[strategy]` seed
 schedule, each method's contribution reported apart (`development/<line>/ablation.json`). The hybrid is nominated only
-when it beats the stronger individual method there, the nominee is frozen with the ablation's digest before validation
-opens, and the ablation's time is part of the launch plan (`budget.json` work; dropped first when time is short).
+when the matched measurements are complete, pricing was used and it beats both the stronger individual method
+and the same solver with pricing disabled. The planner reserves up to six variants for that control. The coordinator
+freezes the nominee with the study digest before validation and checks the evidence again at finalization.
 When A3 stops early with time and calls left (`fora/plateau.py`, `[plateau]`), the coordinator restarts it
 from the best program with a new seed at the level it has not tried, or, when every program tied the seed
 (the training cases do not discriminate), on harder TRAIN cases from A6's generator; otherwise it stops and
@@ -338,9 +339,47 @@ problems waiting for a slot keep their whole window.
 
 ## Rollout
 
-Implementation plan task 15, offline first: no model call, no Docker, no upload, and the live registry, saved
-submissions and generated solvers are never written. Run from the worktree root with `FORA_REGISTRY` unset (the tests
-use their own temporary registries):
+### Rehearse the eight-problem run
+
+Run these commands from the checkout that will perform the experiment. The plain preflight is offline. The second
+command also inspects the installed Docker images and reads the proxy's model list. Neither command starts a paid
+job or uploads a package. Set `FORA_LLM_KEY` in your shell if the proxy requires authentication.
+
+```sh
+starter/.venv/bin/python -B -m fora.preflight
+starter/.venv/bin/python -B -m fora.preflight --docker --models
+```
+
+Preflight copies the registry to a temporary directory, redirects package paths, upgrades verified v1 regression
+seals and recovers historical authorship there. It checks all 16 worker configurations, both reviewer directions,
+each designated repair parent, full budget reservations and a dry package build and verification. The temporary
+package uses the current registry choices. This rehearsal skips solver qualification, model generation and scoring.
+A model list confirms route names only. The live workers verify which model actually answered.
+
+The full profile in [preflight.py](fora/preflight.py) leaves development defaults unchanged. It enables ALNS,
+Lagrangian relaxation and the hybrid, allows two attempts to revise missing training shapes and reserves 30 minutes
+for fallback when needed. It considers up to eight candidates per source. It uses the case limits for planning,
+so the estimate is independent of previous runs stored in sibling checkouts. The default is 540 minutes per
+problem shared by both directions. Four coordinator slots permit two problems at a time, or about 36 hours for
+four full waves before setup, rechecks and shutdown. Use `--minutes N` to rehearse another budget. A reduced plan
+fails preflight. Real timing or a failed incumbent qualification may change the live plan.
+
+**For a future authorized run**, the successful preflight prints three commands. The first upgrades regression
+seals in the selected registry, committing the current time limits and expectations. The second attaches recovered
+authorship, without changing eligibility. The third starts a fresh paid paired run. Check the first two commands'
+reports for refusals or missing authors before starting the third. Keep the checkout fixed throughout the run.
+Use its original run ID and settings for an interrupted run. The worker checks the pin and budget against
+`dispatch.json`. Never reuse an old run ID for a new experiment.
+
+Inspect `runs/summary-*-paired.json` and each `final/paired.json`. Check the final release decision, C5 and C5A,
+actual search calls, missing scale tiers in track state, and unresolved fallback cases. A missing high-route
+case remains a coverage gap. Before submission, take a new snapshot and build a clean package from all eight
+problems. Use the commands below for a disposable rehearsal. The contest upload is a separate action.
+
+### Regression tests
+
+Run from the worktree root with `FORA_REGISTRY` unset. Tests use temporary registries and fake model replies.
+The Docker smoke test runs a toy fixture when the installed images and daemon are available.
 
 ```sh
 starter/.venv/bin/python -B -m unittest discover -s tests -t . -p 'test_*.py' -v

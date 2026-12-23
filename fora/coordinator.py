@@ -721,7 +721,9 @@ class _Run:
         if unranked:
             return (f"the decision ranked {len(names & set(items))} of {len(items)} pool member(s); unranked: "
                     f"{unranked[:8]}")
-        wrong = sorted(r["name"] for r in ranked if r.get("sha256") and r["sha256"] != items[r["name"]]["sha256"])
+        wrong = sorted(r["name"] for r in ranked if not r.get("sha256") or
+                       r["sha256"] != items[r["name"]]["sha256"] or
+                       r["sha256"] != releases.sha256(items[r["name"]]["text"]))
         if wrong:
             return f"different bytes under the pool's names: {wrong[:8]}"
         signatures = {r.get("evidence_signature") for r in ranked}
@@ -737,6 +739,13 @@ class _Run:
         if missing:
             return (f"its measurement never ran the registry's regression case(s) {missing[:8]} (added since, or "
                     "outside its cases): it is not valid for the registry as it is now")
+        # Agreement among old rows says nothing about a tighter limit or changed witness in the current suite.
+        required, record = self.required_set()
+        if record.get("problems"):
+            return "the required regression evidence changed or is incomplete"
+        current = fallbacks.gate_signature([*self.p.public, *required], self.policy, protocol_digest(self.ctx.settings))
+        if any(r.get("gate_signature") != current for r in ranked):
+            return "the measured public or required cases, limits, witnesses or comparison protocol cannot be matched"
         return None
 
     def unmeasured_regressions(self, ranked: list[dict]) -> list[str]:
@@ -789,7 +798,7 @@ class _Run:
         # task 6: the designation is written only against the registry this ranking starts from (designate)
         self.designation_seen = registry.view(self.ctx.settings, self.key) if self.shared else None
         if ranked:
-            ranked = [dict(r, sha256=r.get("sha256") or items[r["name"]]["sha256"], source=items[r["name"]].get("source"),
+            ranked = [dict(r, source=items[r["name"]].get("source"),
                            candidate=items[r["name"]].get("candidate"), origin=items[r["name"]].get("origin"))
                       for r in ranked if r["name"] in items]
             refused = self.reusable(ranked, items)
@@ -817,14 +826,22 @@ class _Run:
         pair of validation suites (criterion 3). Regression cases: with other kits to answer to (a paired finalize: both
         tracks' kits, self.regression_kits), the ONE required list (required_set: both kits and the registry's suite,
         by content, the comparison's ids kept), less the cases known infeasible, exactly as the comparison's gates ran
-        them; else the kit's known-feasible cases and the registry's suite. `validation`: a zero-argument callable that
+        them; a shared run also deduplicates its kit with the registry under the strictest limits. `validation`: a callable that
         supplies the scored cases instead of this run's own A5 draw (fora.paired: fresh suites from a track's
         generator, the final step having none of its own), called only when `scored` holds."""
         kit = self.kit or Kit(invariants=[], verifier="", tiny=[], stress=[])
         regression = None
-        if self.regression_kits:
+        if self.regression_kits or self.shared:
             try:
-                required, _record = self.required_set()
+                required, record = self.required_set()
+                if record.get("problems") and self.required_base is not None:
+                    # A change can invalidate the earlier comparison. Rebuild limits from both kits and the
+                    # registry for this new fallback measurement instead of running the obsolete frozen limit.
+                    required, record = required_regressions(self.p, self.ctx.settings,
+                                                            [("kit", kit), *self.regression_kits],
+                                                            reserved={c.name for c in self.p.public})
+                if record.get("problems"):
+                    self.ctx.log(f"fallback: incomplete regression evidence: {record['problems'][:3]}")
                 regression = [c for c in required if (c.expected or {}).get("feasible") is not False]
             except Exception as error:  # noqa: BLE001 - the kit's and the registry's cases below
                 self.ctx.log(f"fallback: required regression list unavailable: {type(error).__name__}: {error}")
@@ -3272,7 +3289,8 @@ class _Run:
     def build_boundary(self, before: str) -> dict:
         """The fresh build's boundary (fora.track_lines.build_keep) from now: the improve phase's shared steps (the
         audit of A5's tests, A6's adversarial loop against both starting solvers at its declared [data.adversary]
-        minutes each, the two blocking checks, and A2's migration C2 when the pin has no editable source), the
+        minutes each, the blocking checks of the pin and both parents, and A2's migration C2 when the pin has no
+        editable source), the
         incumbent line's claim and the fresh line's own claim, on the development cases known now (limits: no
         reference run yet). Returns the record kept in state "paired" "schedule" "build"."""
         cfg = self.schedule["settings"]
@@ -3286,7 +3304,8 @@ class _Run:
                                         hybrid=self.combinable(None), tag="fresh")
         adversary = dict(a6.ADVERSARY) | dict((self.ctx.settings.data or {}).get("adversary") or {})
         probes = 2 * 60.0 * float(adversary.get("minutes", 10))
-        checks = 2 * self.blocking_check_s()
+        # Both the pinned bytes and their working copy are checked, then the fresh parent at its turn.
+        checks = 3 * self.blocking_check_s()
         migration = 0.0
         if not self.pin.get("editable") and self.kit is not None:
             migration = self.estimate([*self.p.public, *self.kit.tiny, *self.kit.regression, *self.kit.stress,
@@ -3731,8 +3750,16 @@ class _Run:
         cap = self.planned_work.get("variants_cap")
         if isinstance(cap, int) and cap > 0:
             variants = min(variants, cap)
-        return variants * self.expect([*cases, *sealed]) + 60.0 * float(
+        return variants * self.nomination_stage_s([*cases, *sealed]) + 60.0 * float(
             self.ctx.settings.paired.get("nominate_minutes", 8)) / 2 + self.ablation_reserve(cases, tag)
+
+    def nomination_stage_s(self, cases: list[Case]) -> float:
+        """Before reference runs, price the actual cases with the same observation and formula as work_plan.
+        Replacing a fast observed parent with full limits here can cancel a fully reserved fresh build at C0."""
+        seen = (self.planned_work.get("per_case") or {}).get("seen_s")
+        if self.measured or seen is None:
+            return self.expect(cases)
+        return track_lines.stage_s([c.time_limit for c in cases], workers=self.ctx.workers, seen=seen)
 
     def ablation_plan(self, tag: str | None) -> dict:
         """Plan task 13: line `tag`'s five-variant development ablation as the launch plan fixed it (budget.json work
@@ -3748,7 +3775,8 @@ class _Run:
         plan = self.ablation_plan(tag)
         if not plan.get("reserved"):
             return 0.0
-        return int(plan.get("rounds") or 1) * int(plan.get("variants") or len(ablations.FIVE)) * self.expect(list(cases))
+        variants = int(plan.get("variants") or (len(ablations.FIVE) + 1))  # include HR's pricing-off control
+        return int(plan.get("rounds") or 1) * variants * self.nomination_stage_s(cases)
 
     def develop_line(self, tag: str, line: dict, *, later=()) -> None:
         """One starting point: its references on development cases, A3/A4 from the parent (its own folders,
@@ -3828,11 +3856,13 @@ class _Run:
                     # what A3/A4 actually did (implementation plan task 1: verified from the worker calls, the
                     # iterations A3 was given and the elapsed time, never from the plan)
                     "search": {"ran": bool(done.get("ran")), "why": done.get("why"), "window_s": done.get("window_s"),
+                               **{k: done[k] for k in ("attempted", "failures", "a4_paths", "proposals",
+                                                       "completed_iterations") if k in done},
                                "iterations": done.get("iterations"), "candidates": done.get("candidates"),
                                "calls": {r: calls.get(r, 0) for r in ("a3", "a4")}, "started": done.get("started"),
                                "ended": done.get("ended") or _now(),
                                "elapsed_s": round(float(done.get("ended") or _now()) - float(done["started"]), 1),
-                               "rounds": [{k: d.get(k) for k in ("round", "action", "folder")}
+                               "rounds": [{k: d.get(k) for k in ("round", "action", "folder", "facts")}
                                           for d in self.st.get("search_decisions") or []
                                           if d.get("line") == tag and float(d.get("time") or 0) >= float(done["started"])]}}
             # Admission and nomination never consume a later line's hold (fora.track_lines rule point 2): they stop
@@ -4025,7 +4055,9 @@ class _Run:
                 review = self.review(checkpoint, a5.review_candidate, self.p, kit, parent, cand, evidence, self.ctx,
                                      checkpoint=checkpoint, formulation=self.reviewed, cases=dev, subject=cand.id,
                                      author=cand.origin, artifact=cand, **({"bind": {
-                                         "proposal_sha256": bound["sha256"], "proposal_review": bound["review"]}}
+                                         "proposal_sha256": bound["sha256"], "proposal_review": bound["review"],
+                                         **({"ablation_sha256": ablations.digest(study)}
+                                            if study is not None and row["variant"] == hybrids.NAME else {})}}
                                          if bound else {}))
             except BudgetExceeded as error:
                 row["decision"] = f"unreviewed: {error}"
@@ -4163,7 +4195,8 @@ class _Run:
             return None
 
         def spec(cand: Candidate) -> dict:
-            proved = bool(((cand.metrics or {}).get("decomposition") or {}).get("claims"))
+            proof = (cand.metrics or {}).get("decomposition") or {}
+            proved = proof.get("proof") == "proved" and bool(proof.get("claims"))
             return {"body": cand.solver, "strengthening": cand.strengthening, "bound_verified": proved}
 
         name, body, _why = self._tested_alns(rows, reports)
@@ -4171,11 +4204,11 @@ class _Run:
             spec(parent), alns_body=spec(body) if body is not None else None,
             relaxation=spec(measured["R"]) if "R" in measured else None,
             hybrid=spec(measured[hybrids.NAME]) if hybrids.NAME in measured else None)
-        cost = (1 + len(seeds)) * len(variants) * self.expect(cases)
+        cost = (1 + len(seeds)) * len(variants) * self.nomination_stage_s(cases)
         review_s = 60.0 * float(self.ctx.settings.paired.get("nominate_minutes", 8)) / 2
         record["cost_s"] = round(cost, 1)
         try:
-            self.need(f"development ablation {tag}", cost if record["reserved"] else cost + review_s)
+            self.need(f"development ablation {tag}", cost + review_s)
         except BudgetExceeded as error:
             line["ablation"] = record | {"ran": False, "why": f"no time: {error}" + (
                 "" if record["reserved"] else " (the launch plan did not reserve it: it runs only on time left beyond "
@@ -4183,11 +4216,15 @@ class _Run:
             self.event("ablation", "skipped", why=f"{tag}: {line['ablation']['why']}"[:600])
             return None
         started = time.time()
+        # Preserve the nominee review even when a slow solver, checker or retry exhausts the estimate.
+        deadline = started + self.ctx.budget.remaining_s() - review_s
+        if record["reserved"] and plan.get("s"):
+            deadline = min(deadline, started + float(plan["s"]))
         try:
             result = ablations.five(variants, cases, slug=self.p.slug, python=self.ctx.python, checker=self.p.checker,
                                     direction=self.p.direction, seeds=seeds, workers=self.ctx.workers,
                                     keep=self.ctx.run_dir / "development" / tag / "ablation",
-                                    margin=float(self.policy.min_gain), missing=missing,
+                                    margin=float(self.policy.min_gain), missing=missing, deadline=deadline,
                                     evaluate=lambda source, batch, **kw: engine.evaluate(source, batch, **kw))
         except BudgetExceeded as error:
             line["ablation"] = record | {"ran": False, "why": f"no time: {error}"}
@@ -4200,7 +4237,7 @@ class _Run:
             return None
         source = name if body is not None else hybrids.NAME  # without a tested ALNS body: the hybrid's, pricing off
         names = {ablations.PARENT: "B", ablations.FIXED: source, ablations.ALNS: source, ablations.RELAXATION: "R",
-                 ablations.HYBRID: hybrids.NAME}
+                 ablations.HYBRID: hybrids.NAME, ablations.PRICE_OFF: hybrids.NAME}
         result["candidates"] = {v: {"variant": names[v], "candidate": measured[names[v]].id,
                                     "sha256": self.sha_of(measured[names[v]])} for v in variants}
         result["line"], result["parent"] = tag, parent.id
@@ -4231,6 +4268,9 @@ class _Run:
                 keys = ("moves", "adaptation") + tuple(keys)
             if keys and found:
                 row["ablation"] = {k: found[k]["verdict"] for k in keys if k in found}
+            variant = {"R": ablations.RELAXATION, hybrids.NAME: ablations.HYBRID}.get(row["variant"])
+            if variant and (((study or {}).get("gaps") or {}).get(variant, {}).get("bound") or {}).get("invalid"):
+                row["blockers"].append("reported bound contradicts a feasible cost or independently known optimum")
             if row["variant"] != hybrids.NAME:
                 continue
             if study is None:
@@ -4238,10 +4278,14 @@ class _Run:
                                        "stronger individual method on matched development seeds")
                 continue
             c = found.get("combination") or {}
+            if c.get("verdict") == "helps" and not ablations.supports_hybrid(study):
+                row["blockers"].append("the hybrid's matched development evidence is incomplete or inconsistent")
+                continue
             if c.get("verdict") != "helps":
                 row["blockers"].append(f"the development ablation shows {c.get('verdict')} against the stronger "
                                        f"individual method ({c.get('against')}): mean matched score "
-                                       f"{c.get('mean_score')} over {c.get('pairs', 0)} pair(s); a hybrid must beat it")
+                                       f"{c.get('mean_score')} over {c.get('pairs', 0)} pair(s); "
+                                       f"{c.get('why') or 'a hybrid must beat it'}")
 
     def freeze_ablation(self, line: dict, study: dict, nominee: dict | None) -> None:
         """Freeze the line's development evidence and the nominee chosen on it before independent validation
@@ -4442,7 +4486,10 @@ class _Run:
     def scale_records(self) -> dict[str, dict]:
         """Generation records of the scale ladder's cases: A6's training folder and the revised scale generator's."""
         cases_dir = self.ctx.run_dir / "cases"
-        return instances.records(cases_dir / "train") | instances.records(cases_dir / "scale")
+        records = instances.records(cases_dir / "train") | instances.records(cases_dir / "scale")
+        for folder in cases_dir.glob("scale-r[0-9]*"):
+            records.update(instances.records(folder))
+        return records
 
     def record_datasets(self, train: list[Case], adversarial: dict) -> list[Case]:
         """Drop cases repeating another dataset (name or content), record TRAIN in state.json and in the suite store
@@ -4976,6 +5023,23 @@ class _Run:
         self.event("strategy", sel["variant"], why=(f"{tag}: " if tag else "") + sel["why"][:600])
         return sel
 
+    @staticmethod
+    def completed_iterations(folder: Path, started: float) -> int | None:
+        """Read actual OpenEvolve completions, including restarts. Never infer counts from iteration grants.
+        An older result left by an interrupted invocation is not evidence for the current search."""
+        counts = []
+        for path in (folder / "result.json", *folder.glob("restart-*/result.json")):
+            result = evolve_store.read_json(path)
+            if not isinstance(result, dict) or not isinstance(result.get("time"), (int, float)) or result["time"] < started:
+                continue
+            for phase in result.get("phases") or []:
+                if isinstance(phase, dict) and not phase.get("skipped"):
+                    completed = phase.get("completed")
+                    if type(completed) is not int or completed < 0:
+                        return None
+                    counts.append(completed)
+        return sum(counts) if counts else None
+
     def searches(self, base: Candidate, cases: list[Case], refs: dict, known: dict,
                  selection: list[Case], *, tag: str = "", reserve: float | None = None, window: float | None = None,
                  iterations: tuple[int, int] | None = None, note: str = "",
@@ -4996,6 +5060,7 @@ class _Run:
             strategy = self.strategy_selection(base, [self.reviewed], tag=tag)
         planned = {"strategy": strategy} if self.strategy_on and strategy is not None else {}
         self.search_record = {"ran": False, "why": None, "window_s": None, "iterations": None,
+                              "attempted": False, "failures": {},
                               "candidates": {"a3": 0, "a4": 0}, "started": _now(), "ended": None}
         evolution_dir = ctx.run_dir / "evolution" / tag if tag else ctx.run_dir / "evolution"
         research_dir = ctx.run_dir / "research" / tag if tag else ctx.run_dir / "research"
@@ -5044,6 +5109,8 @@ class _Run:
         if dev is not None:
             ctx.budget.deadline = min(dev - reserve, time.time() + window)
         evolved, modules = [], []
+        before = {role: ctx.budget.used.get(role, 0) for role in ("a3", "a4")}
+        self.search_record["attempted"] = True
         try:
             with ThreadPoolExecutor(max_workers=2) as pool:
                 f3 = pool.submit(self.a3_rounds, base, cases, refs, iterations3, window, folder=evolution_dir, tag=tag,
@@ -5061,9 +5128,11 @@ class _Run:
                         found = list(future.result() or [])
                     except BudgetExceeded as error:
                         found = []
+                        self.search_record["failures"][name] = str(error)[:300]
                         self.event(name, "budget", why=str(error))
                     except Exception as error:
                         found = []
+                        self.search_record["failures"][name] = f"{type(error).__name__}: {str(error)[:300]}"
                         self.event(name, "failed", why=f"{type(error).__name__}: {str(error)[:300]}")
                     if name == "A3":
                         evolved = found
@@ -5071,7 +5140,15 @@ class _Run:
                         modules = found
         finally:
             ctx.budget.deadline = dev
-            self.search_record.update(ran=True, ended=_now(), candidates={"a3": len(evolved), "a4": len(modules)})
+            calls = {role: ctx.budget.used.get(role, 0) - used for role, used in before.items()}
+            completed = {role: self.completed_iterations(folder, self.search_record["started"])
+                         for role, folder in (("a3", evolution_dir), ("a4", research_dir))}
+            ran = bool(evolved or modules or self.proposals or any(calls.values()) or any(completed.values()))
+            failures = self.search_record["failures"]
+            why = "; ".join(f"{role}: {message}" for role, message in failures.items())
+            self.search_record.update(ran=ran, calls=calls, completed_iterations=completed, ended=_now(),
+                                      why=why or (None if ran else "no worker calls, candidates or proposals recorded"),
+                                      candidates={"a3": len(evolved), "a4": len(modules)})
             if decomposable:
                 self.search_record["proposals"] = [{k: r.get(k) for k in ("version", "sha256", "proof")}
                                                    for r in self.proposals]
@@ -5182,7 +5259,8 @@ class _Run:
             review = self.review("C4", a5.review_decomposition, self.p, self.kit, self.reviewed, reviewed, checks,
                                  self.ctx, subject=f"decomposition {reviewed['sha256'][:12]}", author="A4",
                                  bind={"artifact_sha256": reviewed["sha256"], "artifact": "decomposition proposal",
-                                       "proposal_version": reviewed["version"], "parent": base.id})
+                                       "proposal_version": reviewed["version"], "parent": base.id,
+                                       "program_sha256": reviewed.get("program_sha256")})
             proof = _proof_of(review, self.last_record)
             reviewed["review"] = self.last_record
             reviewed["review_decision"] = review.decision
@@ -6461,7 +6539,8 @@ class _Run:
         return archived_versions(self.ctx.settings, self.key, exclude, prefix=prefix) if self.shared else []
 
     def settle_archived(self, decision: dict, cases: list[Case], archived: dict[str, dict], *,
-                        sealed: set[str] = frozenset(), label: str = "comparison") -> list[dict]:
+                        required: tuple[tuple[Case, ...], dict], sealed: set[str] = frozenset(),
+                        label: str = "comparison") -> list[dict]:
         """Issue 03: what a comparison establishes about each archived candidate it was given, whatever won.
           - a confirmed feasibility failure (in any attempt, issue 05) on a case feasible independently of it (public,
             a witnessed or known-feasible case, a restored regression): SUSPENDED, the failing cases as witnesses
@@ -6473,18 +6552,24 @@ class _Run:
             unknown authorship it was measured only and stays awaiting (never eligible).
         Never eligible, never the incumbent: only a win, C5 and publication do that. Returns one row per candidate
         (also state.json "archived")."""
+        if not archived:
+            return []
         settings, key = self.ctx.settings, self.key
         observed = decision.get("observed") or decision.get("runs") or {}
         matched = decision.get("runs") or {}
         meta = {c.name: c for c in cases}
         strict = selection.required_feasible(cases, strict=True)
-        public = [c.name for c in cases if c.kind == PUBLIC]
-        suite = registry.regression_suite(settings, key)
-        contents: dict[str, list[str]] = {}
-        for c in cases:
-            hashed = suites.hashes(c.path) if c.path else None
-            if hashed:
-                contents.setdefault(hashed[0], []).append(c.name)
+        public = [c.name for c in self.p.public]
+        frozen, record = required
+        # Do not infer what ran by hashing paths after execution. A valid replacement file can have the same
+        # name and even match a newly registered case. Only the original comparison can attest to its inputs.
+        drift = list(record.get("problems") or []) + required_list.verify(frozen, record)
+        active = [c for c in frozen if (c.expected or {}).get("feasible") is not False]
+        for c in active:
+            if meta.get(c.name) != c:
+                drift.append(f"the comparison did not include the frozen required case {c.name}")
+        ran = required_list.registry_names(record)
+        inputs = sorted(e["content"] for e in record.get("cases", []) if e.get("id") in meta)
         rows = []
         for name, entry in archived.items():
             sha = entry["sha256"]
@@ -6496,6 +6581,13 @@ class _Run:
                                    "the declared time rule): still awaiting qualification"})
                 continue
             reps = observed[name]
+            matched_first = (matched.get(name) or [])[:1]
+            results = {r.case: r for rep in matched_first for r in rep.results}
+            incomplete = [c.name for c in active if c.name not in results or results[c.name].limit != c.time_limit]
+            if drift or incomplete:
+                rows.append(row | {"outcome": "not qualified", "why": "required evidence changed or incomplete: "
+                                   + ("; ".join(drift) if drift else f"missing or changed limits {incomplete[:8]}")[:600]})
+                continue
             failing = sorted(set(selection.feasibility_failures(reps, cases, known_feasible=strict,
                                                                 direction=self.p.direction))
                              | {r.case for rep in reps for r in rep.results
@@ -6511,28 +6603,20 @@ class _Run:
             if gates:
                 rows.append(row | {"outcome": "not qualified", "why": "hard gates: " + "; ".join(gates)[:600]})
                 continue
-            ok_cases = {r.case for rep in (matched.get(name) or [])[:1] for r in rep.results
-                        if selection.measured(r) and r.ok}
-            unmeasured = [c for c in public if c not in ok_cases]
-            missing = [m["name"] for m in suite["missing"]]
-            ran, inputs = [], []
-            for c in suite["cases"]:
-                hashed = suites.hashes(c.path)
-                if hashed and any(n in ok_cases for n in contents.get(hashed[0], [])):
-                    ran.append(c.name)
-                    inputs.append(hashed[0])  # what it executed, by content (registry._check_recheck)
-                else:
-                    unmeasured.append(f"registry regression {c.name}")
-            if unmeasured or missing:
+            ok_cases = {r.case for r in results.values() if selection.measured(r) and r.ok}
+            unmeasured = [name for name in public if name not in ok_cases]
+            unmeasured.extend(c.name for c in active if c.name not in ok_cases)
+            if unmeasured:
                 rows.append(row | {"outcome": "not qualified", "why": "incomplete evidence: not measured "
-                                   f"{unmeasured[:10]}" + (f"; registry regression input missing {missing[:10]}"
-                                                           if missing else "")})
+                                   f"{unmeasured[:10]}"})
                 continue
             if row["authorship"] != "known":
                 rows.append(row | {"outcome": "measured only", "why": UNKNOWN_AUTHORS})
                 continue
-            recheck = {"ok": True, "sha256": sha, "regression": suite["size"], "regression_cases": ran,
-                       "inputs": sorted(inputs), "public": len(public), "cases": len(cases), "time": _now(),
+            recheck = {"ok": True, "sha256": sha, "regression": len(ran), "regression_cases": ran,
+                       "regression_digest": record["registry"]["digest"],
+                       "required": {k: record.get(k) for k in ("count", "digest", "inputs_digest", "seal", "version")},
+                       "inputs": inputs, "public": len(public), "cases": len(cases), "time": _now(),
                        "source": f"{label} of {self.run_key}: every hard gate passed on the public cases, the required "
                                  "regressions and the sealed gates, the same limits and attempts as every contender"}
             try:
@@ -6582,7 +6666,8 @@ class _Run:
         validation = self.validation_cases(purpose="the release contest")
         # the ONE required regression list (this run's kit and the registry's suite, deduplicated by content): the
         # same hard gates for every contender, and what qualifies an archived candidate (issue 03)
-        required = list(self.required_set()[0]) if self.shared else list(kit.regression)
+        frozen = self.required_set() if self.shared else None
+        required = list(frozen[0]) if frozen is not None else list(kit.regression)
         cases = self.labelled([*self.p.public, *kit.tiny, *required, *validation,
                                *(kit.stress if policy.sealed else [])])
         sealed = {c.name for c in (*kit.stress, *validation)}
@@ -6653,13 +6738,17 @@ class _Run:
                                           incumbent="published", direction=direction, policy=policy, sealed=sealed,
                                           seeded={n: selection.takes_seed(t) for n, t in texts.items()},
                                           extra_blockers=blocked, rounds=repeats, label="contest")
+        drift = list(frozen[1].get("problems") or []) + required_list.verify(*frozen) if frozen is not None else []
+        if drift:
+            decision.update(outcome=selection.HOLD, winner=None, suspend=None, fallback=None, rows={},
+                            why="required evidence changed or incomplete: " + " / ".join(drift)[:600])
         if decision["suspend"] and published["sha256"] not in suspended:
             failing = [c for c in cases if c.name in decision["incumbent_failures"]]
             self.suspend_hash(published["sha256"], f"confirmed feasibility failure in a release head-to-head on "
                               f"{selection.alias(decision['incumbent_failures'], sealed)}", witnesses=failing,
                               candidate=published.get("candidate"))
-        settled = self.settle_archived(decision, cases, archived, sealed=sealed, label="release contest") \
-            if archived else []
+        settled = self.settle_archived(decision, cases, archived, required=frozen, sealed=sealed,
+                                       label="release contest") if archived and frozen is not None else []
         qualified_now = {r["name"] for r in settled if r["outcome"] == "qualified"}
         own_token = own_record = None
         if before is not None and (settled or decision["suspend"]):  # this contest's own registry updates only

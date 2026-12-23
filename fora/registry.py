@@ -873,24 +873,31 @@ def _read_seal(folder: Path) -> tuple[dict | None, str | None]:
 
 def _seal_entry(folder: Path, row: dict) -> dict:
     """What the seal holds for one row: its canonical input, the bytes of its input file and of its witness (sha256;
-    "missing" when a named witness is gone, content None when the input is) and its checker version."""
+    "missing" when a named witness is gone, content None when the input is), checker, expectations and limit."""
     path = _located(folder, row.get("path"))
     witness = (row.get("expected") or {}).get("witness")
     found = _located(folder, witness) if witness else None
     return {"canonical": _row_identity(folder, row), "name": row.get("name"),
             "content": sha256(path.read_bytes()) if path else None,
             "witness": None if not witness else (sha256(found.read_bytes()) if found else "missing"),
-            "checker": row.get("checker")}
+            "checker": row.get("checker"), "time_limit": row.get("time_limit"),
+            "feasible": (row.get("expected") or {}).get("feasible"),
+            "witness_objective": (row.get("expected") or {}).get("witness_objective"),
+            "expected_checker": (row.get("expected") or {}).get("checker"),
+            "conflict": row.get("conflict")}
 
 
-def _seal_digest(entries: list[dict]) -> str:
+def _seal_digest(entries: list[dict], version: int = 2) -> str:
+    if version == 2:
+        return _digest(sorted(_digest(e) for e in entries))
+    # Read old seals with their original formula before upgrading them under the key lock.
     return _digest(sorted("|".join(str(e.get(k)) for k in ("canonical", "content", "witness", "checker"))
                           for e in entries))
 
 
 def _write_seal(folder: Path, entries: list[dict], *, how: str, actor: str = "") -> dict:
     entries = sorted(entries, key=lambda e: str(e.get("canonical")))
-    seal = {"version": 1, "count": len(entries), "digest": _seal_digest(entries), "entries": entries, "time": _now(),
+    seal = {"version": 2, "count": len(entries), "digest": _seal_digest(entries), "entries": entries, "time": _now(),
             "how": how, "actor": actor or None}
     _write_json(folder / REGRESSION_SEAL, seal)
     return seal
@@ -976,7 +983,9 @@ def _evidence(folder: Path, *, unsealed: str = "hold") -> dict:
                             f"issue 07): backfill it with `{SEAL_COMMAND} --dry-run`, then without --dry-run")
         return out | {"state": "needs-backfill", "ok": unsealed == "accept"}
     entries = list(seal["entries"])
-    if _seal_digest(entries) != seal.get("digest") or int(seal.get("count", -1)) != len(entries):
+    version = seal.get("version")
+    if version not in (1, 2) or not all(isinstance(e, dict) for e in entries) or \
+            _seal_digest(entries, version) != seal.get("digest") or seal.get("count") != len(entries):
         problems.append(f"the regression seal {REGRESSION_SEAL} does not match its own count and digest")
         return out | {"state": "corrupt"}
     sealed = {str(e.get("canonical")): e for e in entries}
@@ -993,9 +1002,23 @@ def _evidence(folder: Path, *, unsealed: str = "hold") -> dict:
         entry = _seal_entry(folder, row)
         found[str(entry["canonical"])] = entry
     lost = [e.get("name") for c, e in sealed.items() if c not in found]
-    changed = [f"{e.get('name')} ({', '.join(k for k in ('content', 'witness', 'checker') if found[c][k] != e.get(k))})"
-               for c, e in sealed.items() if c in found and any(found[c][k] != e.get(k)
-                                                               for k in ("content", "witness", "checker"))]
+    if len(found) != len(rows) or len(sealed) != len(entries):
+        problems.append("duplicate canonical input in the regression index or seal")
+    changed = []
+    for c, e in sealed.items():
+        if c not in found:
+            continue
+        fields = ("content", "witness", "checker", "name") if version == 1 else tuple(found[c])
+        diff = [k for k in fields if k not in e or _digest(found[c][k]) != _digest(e[k])]
+        if diff:
+            changed.append(f"{e.get('name')} ({', '.join(diff)})")
+    for entry in found.values():
+        if entry["conflict"]:
+            problems.append(f"{entry['name']}: contradictory feasibility evidence, investigate before release")
+    # Bind current limits even on a read-only legacy registry. The rollout explicitly upgrades
+    # legacy seals before dispatch, so future edits are also detected across launches.
+    out["version"] = version
+    out["digest"] = _seal_digest(list(found.values()))
     out["unsealed"] = [e["name"] for c, e in found.items() if c not in sealed]
     if lost:
         problems.append(f"the regression index lacks {len(lost)} of {len(sealed)} sealed case(s): {lost[:8]}")
@@ -1023,9 +1046,16 @@ def _reseal(folder: Path, seal: dict | None, before: str, names: list[str], acto
         if before == "empty":
             _write_seal(folder, [_seal_entry(folder, r) for r in rows], how="add", actor=actor)
         return
+    repair = before not in ("verified", "empty")
+    if repair and (seal.get("version") != 2 or seal.get("count") != len(seal["entries"])
+                   or not all(isinstance(e, dict) for e in seal["entries"])
+                   or seal.get("digest") != _seal_digest(seal["entries"])):
+        return  # never launder a damaged seal or upgrade a damaged legacy store
     entries = {str(e.get("canonical")): e for e in seal.get("entries") or []}
     for row in rows:
-        if row.get("name") in names:
+        if repair and str(_row_identity(folder, row)) in entries:
+            continue  # preserve old commitments while sealing any new additions
+        if seal.get("version") == 1 or row.get("name") in names:
             entry = _seal_entry(folder, row)
             entries[str(entry["canonical"])] = entry
     _write_seal(folder, list(entries.values()), how="add", actor=actor)
@@ -1034,8 +1064,8 @@ def _reseal(folder: Path, seal: dict | None, before: str, names: list[str], acto
 def seal_regressions(settings, slugs=None, *, dry_run: bool = False, actor: str = "migration") -> list[dict]:
     """Issue 07 migration (idempotent): every regression index of the registry written before the seal existed
     ("needs-backfill") gets its seal from its current rows, after checking that every row's input and witness is
-    readable and that the history records no case the index lacks; anything else is left alone and reported (a
-    sealed or empty store: nothing to do; a damaged one: refused, restore it first). `dry_run`: report only, write
+    readable and that the history records no case the index lacks. Verified v1 seals are upgraded to v2
+    using the current time limits and expectations. Damaged evidence is refused. `dry_run`: report only, write
     nothing. Returns one row per key."""
     root = location(settings)
     out: list[dict] = []
@@ -1051,9 +1081,10 @@ def seal_regressions(settings, slugs=None, *, dry_run: bool = False, actor: str 
                 found = _evidence(folder, unsealed="hold")
                 row = {"problem": slug, "key_id": folder.name, "state": found["state"], "index": found["index"],
                        "count": found["count"]}
-                if found["state"] in ("verified", "empty"):
+                upgrade = found["state"] == "verified" and found.get("version") == 1
+                if found["state"] in ("verified", "empty") and not upgrade:
                     return row | {"action": "nothing to do"}
-                if found["state"] != "needs-backfill":
+                if found["state"] != "needs-backfill" and not upgrade:
                     return row | {"action": "refused", "why": "; ".join(found["problems"])[:600]}
                 _, rows, _ = _index_state(folder)
                 entries = [_seal_entry(folder, r) for r in rows]
@@ -1064,7 +1095,7 @@ def seal_regressions(settings, slugs=None, *, dry_run: bool = False, actor: str 
                     return row | {"action": "would seal", "sealed": len(entries), "digest": _seal_digest(entries)}
                 seal = _write_seal(folder, entries, how="backfill", actor=actor)
                 _history(folder, "regression-seal", count=seal["count"], digest=seal["digest"], actor=actor,
-                         why="issue 07 backfill: the seal of an index written before it existed")
+                         why="verified v1 to v2 seal upgrade" if upgrade else "backfill of an unsealed index")
                 return row | {"action": "sealed", "sealed": seal["count"], "digest": seal["digest"]}
 
             if dry_run:  # no lock file, no write
@@ -1089,7 +1120,7 @@ def _add_regression(folder: Path, witnesses: list, *, failed_by: str | None = No
     index_path = folder / "regression" / "cases.json"
     index = _regression_rows(folder)
     by_id = {_row_identity(folder, row): row for row in index}
-    out = {"added": [], "noted": [], "present": [], "skipped": []}
+    out = {"added": [], "noted": [], "present": [], "updated": [], "skipped": []}
     changed = False
     for item in witnesses or []:
         row_in = item.to_dict() if hasattr(item, "to_dict") else dict(item)
@@ -1125,6 +1156,30 @@ def _add_regression(folder: Path, witnesses: list, *, failed_by: str | None = No
             changed = True
         else:
             out["present"].append(row["name"])
+            # One canonical input may arrive via multiple kits or the replay ledger.
+            # Preserve the strictest limit and the strongest available witness.
+            previous = _digest(row)
+            expected = dict(row.get("expected") or {})
+            incoming = dict(row_in.get("expected") or {})
+            old = True if expected.get("witness") else expected.get("feasible")
+            new = True if incoming.get("witness") else incoming.get("feasible")
+            if old is not None and new is not None and old != new:
+                row["conflict"] = True
+            elif incoming.get("witness") and not expected.get("witness"):
+                witness = Path(str(incoming["witness"]))
+                if witness.is_file():
+                    copy = folder / "regression" / f"{row['name']}.witness.json"
+                    _write(copy, witness.read_bytes())
+                    row["expected"] = expected | incoming | {"feasible": True, "witness": str(copy)}
+                else:
+                    out["skipped"].append(f"{row_in.get('name')}: missing witness")
+            elif new is not None and old is None:
+                row["expected"] = expected | incoming
+            if row_in.get("time_limit") is not None:
+                row["time_limit"] = min(int(row["time_limit"]), int(row_in["time_limit"]))
+            if _digest(row) != previous:
+                out["updated"].append(row["name"])
+                changed = True
             alias = row_in.get("name")
             if alias and alias != row.get("source") and alias not in (row.get("aliases") or []):
                 row.setdefault("aliases", []).append(alias)
@@ -1279,14 +1334,15 @@ def add_regressions(settings, key: dict, witnesses: list, *, failed_by: str | No
                                  checker=key.get("checker"))
         if result["added"] or result["present"] or result["noted"]:
             _reseal(folder, seal, before, result["added"] + result["present"] + result["noted"], actor)
-        if result["added"]:
+        moved = result["added"] + result["updated"]
+        if moved:
             _save_eligibility(folder, data, key)
-        if result["added"] or result["noted"]:
+        if moved or result["noted"]:
             _history(folder, "regression", sha=failed_by, why=why, actor=actor, witnesses=result["added"],
-                     failed_by_noted=result["noted"], generation=data["generation"])
-    if result["added"]:
+                     updated=result["updated"], failed_by_noted=result["noted"], generation=data["generation"])
+    if moved:
         result["invalidated"] = invalidate_problem_packages(
-            settings, key["problem"], f"regression evidence changed: {result['added']} added ({why[:200]})")
+            settings, key["problem"], f"regression evidence changed: {moved} added or updated ({why[:200]})")
         _expose_regressions(settings, key, result["added"])
     if failed_by and (result["added"] or result["noted"]) and record(settings, key, failed_by) is not None:
         attach(settings, key, failed_by, "failures", {"why": why, "actor": actor,
@@ -1299,7 +1355,6 @@ def _expose_regressions(settings, key: dict, names: list[str]) -> None:
     shared exposure records (fora.suites.Exposure), so no worktree can draw one as a scored case. Best effort."""
     try:
         from fora import suites
-        from fora.types import Case
 
         exposure = suites.Exposure(location(settings) / key["problem"] / "exposure" / key["spec"][:16], key["problem"],
                                    key["spec"], str(Path(settings.root).resolve()))
@@ -1366,6 +1421,9 @@ def _check_recheck(key: dict, folder: Path, sha: str, recheck: dict, what: str, 
     missing = sorted({r["name"] for r in rows} - set(ran))
     if missing:
         problems.append(f"not run: {missing}")
+    if rows and (not evidence["digest"] or not isinstance(recheck, dict)
+                 or recheck.get("regression_digest") != evidence["digest"]):
+        problems.append("the measured regression seal does not match the current suite and limits")
     if rows and not isinstance(executed, list):
         problems.append("it records no input digests it executed")
     elif rows:
@@ -2049,7 +2107,8 @@ def package_regression_digest(settings, key: dict) -> dict:
                                    f"(digest {digest[:12]}, sealed {str(evidence['digest'])[:12]})")
         else:
             cases = [{"name": e["name"], "canonical": e["canonical"], "input": e["content"], "witness": e["witness"],
-                      "checker": e["checker"]} for e in entries]
+                      **{k: e[k] for k in ("checker", "expected_checker", "feasible", "witness_objective", "time_limit")}}
+                     for e in entries]
             return out | {"count": len(cases), "digest": digest, "state": "ok" if cases else "empty", "cases": cases}
     return out | {"count": None, "digest": _digest(["held", out["evidence"], out["problems"]]), "state": "held",
                   "cases": []}
