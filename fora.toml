@@ -109,6 +109,25 @@ harder = [
   { size = 0.9,  density = 0.6, tightness = 0.85, hardness = 0.8, features = "all" },
 ]
 
+[strategy]
+# SOLVER STRATEGIES (implementation plan task 10; fora/strategy.py). Every switch is off by default: the current
+# behaviour is the control, and with all of them off no prompt, job, record or selection changes. When on, A1 gives the
+# rank-1 method (and any other it can) a strategy plan: the strategy family its search follows (constructive, exact,
+# local-search, alns, decomposition, hybrid), why each family fits or was skipped, the requirement ids it keeps, the
+# feasible construction, editable decisions, moves with their cost, separable and coupling constraint requirements,
+# recovery, stopping, a resource estimate and an experiment (hypothesis, baseline, measure, abandonment rule). The
+# plan of the method in use reaches A2's builds and repairs, A3's component and strategy levels (in full, with the
+# job's "strategy": variant, configuration, parent, seed), A4's prompts (coupling and recovery, guidance only) and A5
+# (C0: every plan; C1-C4: the candidate's). A parent without safe edit boundaries (fora.strategy.boundaries) stays a
+# control. Existing roles and call limits only. Fixed in state.json "strategy" at the run's first enabled use; a
+# paired run's protocol binds fora.strategy.protocol_entry (settings, template digests, seed schedule, disabled mode).
+plan = false          # strategy plans on, with the control families only (constructive, exact, local-search)
+alns = false          # also "alns": adaptive large neighbourhood search (plan task 11); implies plan
+relaxation = false    # also "decomposition": Lagrangian relaxation with recovery (plan task 12); implies plan
+hybrid = false        # also "hybrid": price-guided ALNS (plan task 13); needs alns and relaxation
+seed = 1              # the first seed of the development variants' seed schedule (seed, seed + 1, ...)
+repeats = 3           # seeds per development variant in the experiments' comparisons
+
 [release]
 # Release ledger (fora/release.py, state/releases/<slug>/). post_check after publishing the submitted file:
 # "public" (bytes + replay of the public cases; a failure rolls back), "bytes" (hash only) or "off".

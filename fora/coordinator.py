@@ -96,6 +96,7 @@ from fora import evidence as evidence_reuse  # the P2 evidence store, by a name 
 from fora import problem as problem_loader
 from fora import release as releases
 from fora import required as required_list
+from fora import strategy as strategies
 from fora import track_lines
 from fora import wrappers
 from fora.agents import a1_formulation as a1
@@ -366,6 +367,13 @@ class _Run:
         self._evidence: evidence.Store | None = None  # the problem's evidence store (P2), opened on first use
         self.search_record: dict = {}  # what the last searches() call actually ran (paired line budgets: "search")
         self._work: dict | None = None  # a paired run's planned work (budget.json "work"), read on first use
+        # Plan task 10: the run's [strategy] settings, fixed in state.json "strategy" at the first ENABLED use (every
+        # later phase and resume uses them; the agents read them from ctx.settings). With every switch off nothing is
+        # recorded and nothing changes: the control.
+        self.strategy = strategies.freeze(self.st, ctx.settings)
+        self.strategy_on = strategies.on(self.strategy)
+        if self.strategy_on:
+            ctx.settings.extra.setdefault("sections", {})["strategy"] = {k: self.strategy[k] for k in strategies.DEFAULTS}
 
     # ----------------------------------------------------------------- records
 
@@ -3527,11 +3535,18 @@ class _Run:
                 if value is not None:
                     budget.calls[r] = used[r] + max(0, value)
             self.search_record = {"ran": False, "why": "the search did not start", "started": _now()}
+            planned = {}
+            if self.strategy_on:  # plan task 10: the line's formulation first, then the track's reviewed one
+                planned["strategy"] = self.strategy_selection(
+                    parent, [formulation, saved], tag=tag, labels=["the line's formulation", "the track's reviewed formulation"])
+                line["strategy"] = {k: planned["strategy"].get(k) for k in (
+                    "variant", "selected", "plan_sha256", "method", "source", "parent", "why")}
             try:
                 evolved, modules = self.searches(parent, search, {k: v for k, v in refs.items() if k in names},
                                                  {k: v for k, v in known.items() if k in {c.name for c in dev}}, dev,
                                                  tag=tag, reserve=reserve, window=window, iterations=iterations,
-                                                 note=self.window_note(plan), floor=track_lines.floor_of(cfg["search_min_s"]))
+                                                 note=self.window_note(plan), floor=track_lines.floor_of(cfg["search_min_s"]),
+                                                 **planned)
             finally:
                 moved = {r: budget.calls.get(r, 0) - (used[r] + max(0, share[r])) for r in caps if share[r] is not None}
                 for r, cap in caps.items():
@@ -3675,7 +3690,9 @@ class _Run:
             prof = selection.profile([report], full, selection.plan(full, policy), direction, policy)
             rows.append({"variant": name, "candidate": cand.id, "origin": cand.origin, "skipped": None,
                          "sha256": self.sha_of(cand), "score": self.dev_score(report, refs, names),
-                         "margin": prof["margin"], "failures": prof["failures"], "blockers": blockers})
+                         "margin": prof["margin"], "failures": prof["failures"], "blockers": blockers}
+                        | ({"strategy": (cand.metrics.get("strategy") or {}).get("variant", strategies.CONTROL)}
+                           if self.strategy_on else {}))
         base = next((r for r in rows if r["variant"] == "B" and not r["skipped"]), None)
         line["variants"] = [dict(r) for r in rows]
         if dropped:
@@ -4455,18 +4472,40 @@ class _Run:
             return []
         return [suites.Store.case_of(row) for row in rows[-1]["cases"]] if rows else []
 
+    def strategy_selection(self, parent: Candidate, formulations: list, *, tag: str = "", labels=None) -> dict:
+        """Plan task 10 (enabled runs only): the strategy a search from `parent` follows (fora.strategy.select: the
+        plan of the parent's method in the first of `formulations` with one, else the primary plan; "control" without
+        a plan, for a family disabled in this run, or for a parent without safe edit boundaries), recorded in state.json
+        "strategy" "searches" and as an event."""
+        sel = strategies.select(parent, formulations, self.strategy, labels=labels)
+        row = {"time": _now(), "line": tag or None, "parent": parent.id, "method": parent.method,
+               "variant": sel["variant"], "selected": sel["selected"], "plan_sha256": sel["plan_sha256"],
+               "source": sel["source"], "safe": sel["boundaries"]["safe"], "why": sel["why"]}
+        with self.lock:
+            record = self.st.setdefault("strategy", {"version": strategies.PLAN_VERSION, "settings": dict(self.strategy)})
+            record.setdefault("searches", []).append(row)
+        self.event("strategy", sel["variant"], why=(f"{tag}: " if tag else "") + sel["why"][:600])
+        return sel
+
     def searches(self, base: Candidate, cases: list[Case], refs: dict, known: dict,
                  selection: list[Case], *, tag: str = "", reserve: float | None = None, window: float | None = None,
                  iterations: tuple[int, int] | None = None, note: str = "",
-                 floor: float | None = None) -> tuple[list[Candidate], list]:
+                 floor: float | None = None, strategy: dict | None = None) -> tuple[list[Candidate], list]:
         """A3 and A4 from the same frozen parent in two threads. A paired run calls it once per starting point
         (`tag`: its own evolution/<tag>/ and research/<tag>/ folders, populations and seeds), with that line's
         `reserve` (its development comparison), its window (fora.track_lines: protected part included) and its share
         of the iterations; `note` says how the window was set (logged when the search cannot start); `floor`: the
         smallest window worth starting (default SEARCH_MIN_S; a paired line passes fora.track_lines.floor_of its
         protected window, so a deliberately reduced window is used, not refused). What actually ran is kept in
-        `search_record` (ran or why not, the window, iterations given, candidates, start and end)."""
+        `search_record` (ran or why not, the window, iterations given, candidates, start and end).
+
+        Plan task 10, only when [strategy] is on: `strategy` (a paired line passes its selection; else
+        strategy_selection from the reviewed formulation) goes to A3 (every round) and A4 and into `search_record`.
+        With every switch off neither receives one: the control's calls, unchanged."""
         ctx, b = self.ctx, self.b
+        if self.strategy_on and strategy is None:
+            strategy = self.strategy_selection(base, [self.reviewed], tag=tag)
+        planned = {"strategy": strategy} if self.strategy_on and strategy is not None else {}
         self.search_record = {"ran": False, "why": None, "window_s": None, "iterations": None,
                               "candidates": {"a3": 0, "a4": 0}, "started": _now(), "ended": None}
         evolution_dir = ctx.run_dir / "evolution" / tag if tag else ctx.run_dir / "evolution"
@@ -4493,6 +4532,9 @@ class _Run:
         minimum = SEARCH_MIN_S if floor is None else max(0.0, float(floor))
         self.search_record.update(window_s=round(max(window, 0.0), 1),
                                   iterations={"a3": iterations3, "a4": iterations4 if applicable else 0})
+        if planned:
+            self.search_record["strategy"] = {k: strategy.get(k) for k in ("variant", "selected", "plan_sha256",
+                                                                          "method", "source", "parent", "why")}
         if window < minimum or window <= 0:
             why = (f"{max(window, 0):.0f} s for searches after reserving the comparison" + (f" ({tag})" if tag else "")
                    + (f"; {note}" if note else ""))
@@ -4508,9 +4550,10 @@ class _Run:
         evolved, modules = [], []
         try:
             with ThreadPoolExecutor(max_workers=2) as pool:
-                f3 = pool.submit(self.a3_rounds, base, cases, refs, iterations3, window, folder=evolution_dir, tag=tag)
+                f3 = pool.submit(self.a3_rounds, base, cases, refs, iterations3, window, folder=evolution_dir, tag=tag,
+                                 **planned)
                 f4 = pool.submit(a4.research, self.p, self.reviewed, base, cases, refs, known, ctx,
-                                 out_dir=research_dir, iterations=iterations4) if applicable else None
+                                 out_dir=research_dir, iterations=iterations4, **planned) if applicable else None
                 for name, future in (("A3", f3), ("A4", f4)):
                     if future is None:
                         continue
@@ -4547,14 +4590,16 @@ class _Run:
                 + (1 + policy.finalists) * full + DECISION_ALLOWANCE_S)
 
     def a3_rounds(self, base: Candidate, cases: list[Case], refs: dict, iterations: int, window: float, *,
-                  folder: Path | None = None, tag: str = "") -> list[Candidate]:
+                  folder: Path | None = None, tag: str = "", strategy: dict | None = None) -> list[Candidate]:
         """A3's search, then the plateau decision on its unused budget (fora.plateau): restart from the best
         program with a new seed, restart on harder TRAIN cases, or stop (spare time to selection). Every
-        decision is recorded. Returns every round's candidates, the latest round first."""
+        decision is recorded. Returns every round's candidates, the latest round first. `strategy` (plan task 10,
+        enabled runs only): the selected plan, passed to every round."""
         ctx = self.ctx
         root = Path(folder) if folder is not None else ctx.run_dir / "evolution"
+        planned = {"strategy": strategy} if strategy is not None else {}
         found = list(a3.evolve(self.p, base, self.reviewed, cases, refs, ctx, out_dir=root,
-                               iterations=iterations) or [])
+                               iterations=iterations, **planned) or [])
         out, restarts, harder = root, 0, 0
         cases, refs = list(cases), dict(refs)
         while True:
@@ -4592,7 +4637,7 @@ class _Run:
             try:
                 new = list(a3.evolve(self.p, seed, self.reviewed, cases, refs, ctx, out_dir=out,
                                      iterations=int(decision["iterations"]), seed_offset=restarts,
-                                     start_level=decision.get("level")) or [])
+                                     start_level=decision.get("level"), **planned) or [])
             except BudgetExceeded as error:
                 self.event("A3", "restart stopped", why=str(error))
                 return found

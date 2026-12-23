@@ -31,7 +31,7 @@ design document.
 | Algorithm | `ctx.python` = `.envs/python-3.14-*/venv/bin/python` | candidate `solve.py`, published checkers, A5 verifier and brute force, generators, `cut_validator.py` | numpy, scipy, pandas, networkx, ortools, pulp, highspy, pyomo |
 
 Run tests from the worktree root: `starter/.venv/bin/python -m unittest discover -s tests -t . -p 'test_<x>*.py' -v`.
-Stdlib-only modules must also import under `.venv-evolve/bin/python`.
+Stdlib-only modules must also import under `.venv-evolve/bin/python` (`fora.strategy` among them).
 
 ## Module ownership
 
@@ -108,6 +108,11 @@ helpers and optional keyword arguments.
 - `fora.problem`: `load(dir)`, `load_all(data_dir, slugs)`, `instance_stats(path)` (structural summary
   for prompts; never send raw instance data).
 - `fora.config.load()` → `Settings` (`models(role)`, `reasoning`, `budget`, `data`, `run`, paths).
+- `fora.strategy` (plan task 10; standard library only): `[strategy]` settings (`settings`, `enabled`, `allowed`,
+  `freeze`), the strategy plan (`parse_plan`, `valid`, `plan_digest`, `plan_for`, `primary`), the edit-boundary check
+  (`boundaries`), the selection for a search (`select`, `job_record`, `candidate_plan`), the prompt sections
+  (`a1_section`, `a2_section`, `a3_section`, `a4_section`, `plans_section`, `a5_section`) and the protocol entry
+  (`protocol_entry`). See "Strategy plans" below.
 
 ## Generated solver contract (A2 writes it; A3 must preserve it)
 
@@ -169,7 +174,11 @@ A solver body is Python source that:
   official image; `scipy.optimize.milp` uses its own bundled HiGHS and is fine with either);
 - marks the parts worth evolving with `# EVOLVE-BLOCK-START` / `# EVOLVE-BLOCK-END` (one or more blocks).
   Input parsing, output reconstruction, feasibility validation and objective recomputation stay OUTSIDE
-  the blocks (the start clock too).
+  the blocks (the start clock too);
+- keeps `solve(instance, time_limit_s)`; a solver that draws random numbers may add ONE optional keyword parameter
+  `seed` with a default (the existing seed convention: the released loader calls `solve(instance, limit)`, evaluation
+  reruns pass `seed=` through `engine.compose(seed=)`, `selection.takes_seed`). A strategy (ALNS, relaxation, hybrid)
+  is written into the body itself: no runtime dependency on `fora` or a new package, under the same safety allowlist.
 
 Checks: `a2_static.clock_gaps` (no module-level monotonic start clock, one taken after a third-party import, or one
 never read) and `a2_programmer.late_gaps` (a run that answered but ended after `time_budget(limit)` + 1 s, i.e. 90% of
@@ -209,6 +218,71 @@ admitted families: at admission the framework appends `_FORA_ADMITTED_FAMILIES =
 (`a4_research.restrict`; A4 never writes it), and `engine.compose` then appends a fixed guard (`engine.FAMILY_GUARD`)
 that wraps `separate`: a cut that is not a 4-tuple/list with a `str` family among the admitted ones is dropped before
 the solver sees it. Solvers keep calling `separate(instance, point, r)` unchanged.
+
+## Strategy plans (implementation plan task 10; `fora/strategy.py`, `[strategy]`)
+
+A further ranked method never reaches search (the first frozen baseline ends method cycling), so the strategy a
+search follows is attached to the method: `Method.strategy`, a plain dict, `{}` for none. `Formulation.to_dict` leaves
+an empty plan out and the field is hidden from `repr`: a legacy record loads with empty plans and serializes byte for
+byte as before.
+
+**Schema** (`strategy.parse_plan`, `PLAN_VERSION` 1; A1's reply key `"strategy"` of a method):
+
+| Field | Type | Rule |
+|---|---|---|
+| `version` | int | 1 (added by the parser) |
+| `selected` | str | one of `families`, and allowed in this run (`strategy.allowed`) |
+| `families` | list[str] | applicable families, best first, from `FAMILIES` = constructive, exact, local-search, alns, decomposition, hybrid; each must "fit" in `considered` |
+| `considered` | list[{family: str, fits: bool, why: str}] | exactly one row per family of `FAMILIES`, in that order: why it fits or why it was skipped |
+| `requirements` | list[str] | requirement ids the search keeps satisfied (non-empty, known ids) |
+| `construction` | str | the feasible construction the search starts from |
+| `decisions` | list[str] | editable decisions (non-empty) |
+| `moves` | list[{name: str, cost: str}] | moves with their evaluation cost; at least one for local-search, alns, hybrid |
+| `separable` | list[str] | constraint requirement ids that decompose by entity |
+| `coupling` | list[str] | constraint requirement ids that link entities (pricing candidates, plan task 12); disjoint from `separable`; at least one for decomposition, hybrid |
+| `recovery`, `stopping`, `resources` | str | recovery to a fully validated answer; stopping criteria; resource estimate |
+| `experiment` | {hypothesis, baseline, measure, abandon: str} | all four required (the baseline and the abandonment rule) |
+
+**Switches** (`fora.toml [strategy]`, all off by default; the current behaviour is the control): `plan` (plans with the
+control families constructive, exact, local-search), `alns` (adds alns), `relaxation` (adds decomposition), `hybrid`
+(adds hybrid; needs alns and relaxation), `seed` and `repeats` (the variants' seed schedule `seed .. seed+repeats-1`).
+Any experiment switch implies `plan`. A malformed section raises `strategy.StrategyError` at the run start
+(`_Run.__init__`). The run's settings are fixed in state.json `"strategy"` at its first ENABLED use; later phases and
+resumes use them (also through `ctx.settings`). With every switch off nothing is recorded.
+
+**Who gets the plan** (only when on; the plan of the method in use):
+
+- A1 (`formulate`, `revise`): `strategy.a1_section` (STRATEGY_FORMAT with the allowed families and the time available)
+  after the reply format, and the failure history as evidence; `parse_formulation(strategy=)` validates every plan and
+  requires one on the rank-1 method; a revision that leaves a plan out keeps the method's earlier plan (checked again).
+- A2 (`build`, `repair`, `repair_feasibility`): `strategy.a2_section(method)`: the plan after the method section and
+  `A2_RULES` after the contract; the candidate records `metrics["strategy"]` (variant, method, plan_sha256, plan,
+  requirements, parent, origin).
+- A3: the coordinator selects per search (`_Run.strategy_selection` -> `strategy.select`: the plan of the parent's
+  method in the line's formulation, then in the track's reviewed formulation, else the primary plan of the first with
+  any; `"control"` without a plan, for a family disabled in this run, or for a parent without safe edit boundaries)
+  and passes `strategy=` to `a3.evolve` (every round) and `a4.research`. `a3.build_job` puts `strategy.a3_section`
+  (the plan in full) in the components and strategy levels and records `job["strategy"]` (`strategy.job_record`:
+  variant, parent (the job's seed program), line_parent, seed, configuration {selected, plan_sha256, method, source,
+  phases, safe}, why); `a3.select` copies it with the phase and the plan into each candidate's `metrics["strategy"]`,
+  although the candidate inherits its parent's method name.
+- A4 (`seed_module`, `research`): `strategy.a4_section`: coupling and separable constraints and recovery, guidance
+  only (cuts must still be valid; no pruning or optimality claim); `job["strategy"]` likewise.
+- A5: C0 `strategy.plans_section` (every method's plan; findings owned by A1); C1-C4 `strategy.a5_section` (the plan
+  in the candidate's `metrics["strategy"]`, else its method's plan) with the safety rules; the review evidence keeps
+  the plan digests.
+
+**Edit boundaries** (`strategy.boundaries`): safe when the body parses, its EVOLVE-BLOCKs are well formed and each lies
+between top-level statements or inside one, the monotonic start clock and `solve` are outside every block, no block
+inside `solve` encloses one of its `return`s, and no top-level definition named for validation or objective
+recomputation is inside a block or holds one. A parent without safe boundaries stays a control: its search gets no
+plan; a migration is a separately reviewed child (A2, then C2), never an edit of the parent.
+
+**Protocol** (`strategy.protocol_entry`, the paired protocol's `"strategy"`): `settings`, `enabled`, `families`
+(all, control, allowed), `budgets` (the existing roles a1-a5 and their `[budget]` call limits; no new role, no extra
+call; `repeats`), `templates` (full SHA-256 of every model-facing strategy template and of the family table), `seeds`
+(variant seeds, the search seed rule, the solve seed convention), `disabled` (what every switch off leaves unchanged).
+Malformed settings are recorded under `invalid`, never raised.
 
 ## Feasibility failures and repair (improvements 6 and 14)
 

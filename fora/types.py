@@ -220,6 +220,9 @@ class Method:
     sources: list[str] = field(default_factory=list)  # literature dossier ids it follows (L1, ...); [] = own design
     feasibility: str = ""  # feasibility-first strategy: the construction that honours every hard constraint family
     anytime: str = ""  # time budget and anytime behaviour: an answer at ANY size by the contract deadline, then improvement
+    # Plan task 10: the optional strategy plan its search follows (fora.strategy.parse_plan; [strategy] in fora.toml).
+    # {} = no plan: the legacy form, never serialized (Formulation.to_dict), so legacy records round-trip unchanged.
+    strategy: dict = field(default_factory=dict, repr=False)
 
 
 @dataclass
@@ -260,10 +263,15 @@ class Formulation:
         )
 
     def to_dict(self) -> dict:
-        return asdict(self)
+        data = asdict(self)
+        for method in data["methods"]:  # a method without a strategy plan serializes exactly as before plan task 10
+            if not method.get("strategy"):
+                method.pop("strategy", None)
+        return data
 
     @staticmethod
     def from_dict(d: dict) -> "Formulation":
+        """A saved formulation; a legacy record (no "strategy" on its methods) loads with empty plans."""
         d = dict(d)
         d["requirements"] = [Requirement(**r) for r in d["requirements"]]
         d["methods"] = [Method(**m) for m in d["methods"]]

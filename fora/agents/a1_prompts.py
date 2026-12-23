@@ -113,7 +113,11 @@ def plan_messages(problem: Problem, hint: str | None) -> list[dict]:
 
 
 def formulation_messages(problem: Problem, stats: list[str], hint: str | None, plan: dict,
-                         literature: str, memory: str, dossier: str = "") -> list[dict]:
+                         literature: str, memory: str, dossier: str = "", strategy: str = "",
+                         history: str = "") -> list[dict]:
+    """A1's formulation prompt. Plan task 10, only when [strategy] is on: `strategy` (fora.strategy.a1_section, the
+    STRATEGY PLAN format) follows the reply format, and `history` (the failure history, the evidence the strategy is
+    chosen from) precedes the task. Both empty: the prompt is exactly the control's."""
     parts = [problem.spec_text()]
     parts.append("## Public instances (structure only)\n" + _stats(problem, stats) +
                  "\nHidden instances may be much larger: plan for at least ten times these sizes.")
@@ -131,8 +135,10 @@ def formulation_messages(problem: Problem, stats: list[str], hint: str | None, p
     if memory:
         parts.append("## Research memory from earlier problems (check that the assumptions hold here before "
                      "reusing anything; unreviewed items are hypotheses)\n" + memory)
+    if history:
+        parts.append(history)
     parts.append("## Task\nWrite the mathematical formulation and the ranked method portfolio for this "
-                 "challenge.\n\n" + FORMAT)
+                 "challenge.\n\n" + FORMAT + ("\n\n" + strategy if strategy else ""))
     return [{"role": "system", "content": SYSTEM}, {"role": "user", "content": "\n\n".join(parts)}]
 
 
@@ -168,9 +174,11 @@ def failure_evidence(review: Review) -> str:
 
 
 def revision_messages(problem: Problem, formulation: Formulation, review: Review, findings: list,
-                      feedback: str, history: str = "") -> list[dict]:
+                      feedback: str, history: str = "", strategy: str = "") -> list[dict]:
     """A1's revision prompt. `history`: the failure history section (fora.lessons.section(run, "a1"); reviewer item
-    P1-c): which methods and builds failed which cases before, in this run and earlier runs."""
+    P1-c): which methods and builds failed which cases before, in this run and earlier runs. `strategy` (plan task 10,
+    only when [strategy] is on): the STRATEGY PLAN format after the reply format; a method whose "strategy" is left
+    out keeps its earlier plan."""
     lines = []
     for number, finding in enumerate(findings, 1):
         lines.append(
@@ -203,6 +211,7 @@ def revision_messages(problem: Problem, formulation: Formulation, review: Review
         "Return the complete revised formulation in the format below, plus a key \"responses\": "
         '[{"finding": "F1", "action": "changed | explained", "detail": "what changed, or which constraint '
         'enforces it"}] with one entry per finding.\n\n' + FORMAT
+        + ("\n\n" + strategy + "\nA method whose \"strategy\" you leave out keeps its current plan." if strategy else "")
     )
     return [{"role": "system", "content": SYSTEM}, {"role": "user", "content": user}]
 
