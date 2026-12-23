@@ -600,6 +600,39 @@ class DisabledModeTest(unittest.TestCase):
         self.assertTrue({"relaxation_a4_proposal", "relaxation_a2_integration", "relaxation_a5_review"} <= set(templates))
 
 
+    def test_no_hybrid_variant_ablation_or_planned_ablation_even_with_a_hybrid_plan(self):
+        """Plan task 13 with every switch off: a formulation whose plan selects hybrid, ALNS-layout parents, and still
+        no A4 proposal, no HR, no ablation, no ablation in the launch plan, no frozen record on any nominee, A3 called
+        exactly as before; the hybrid templates are still bound by the protocol (their digests, like every template's)."""
+        from tests.test_hybrid import PairedHybridRunTest
+
+        test = PairedHybridRunTest("test_with_the_hybrid_switch_off_there_is_no_hr_and_no_ablation")
+        with mock.patch.object(a4, "propose_decomposition", side_effect=AssertionError("never called")) as propose:
+            h, _record, seen = test.run_paired(sets=[], selected="hybrid")
+        self.addCleanup(test.doCleanups)
+        self.assertFalse(propose.called)
+        self.assertEqual((seen["combine"], seen["integrate"]), ([], []))
+        work = json.loads((h.run_dir / "budget.json").read_text())["work"]
+        self.assertFalse(any("ablation" in row for row in work["lines"].values()))
+        self.assertNotIn("no-ablation", [t["level"] for t in work["levels"]])
+        from tests import test_paired as tp
+
+        for track in tp.NAMES:
+            state = h.state(track)
+            self.assertNotIn("strategy", state)
+            for line in state["paired"]["lines"].values():
+                self.assertNotIn("ablation", line)
+                self.assertNotIn("strategy", line)
+                self.assertFalse({"R", "HR"} & {v["variant"] for v in line.get("variants") or []})
+                self.assertNotIn("ablation", line.get("nominee") or {})
+            self.assertFalse(list((h.run_dir / track).rglob("ablation.json")))
+        entry = strategy.protocol_entry(make_ctx().settings)
+        self.assertIn("no development ablation", entry["disabled"]["hybrid"])
+        self.assertTrue({"hybrid_a2_integration", "hybrid_a5_candidate"} <= set(entry["templates"]))
+        self.assertTrue(seen["evolve"])
+        self.assertEqual(seen["evolve"], [{}] * len(seen["evolve"]))  # a3.evolve is called exactly as before
+
+
 class ProtocolTest(unittest.TestCase):
     def test_the_entry_is_a_plain_dict_of_settings_budgets_templates_seeds_and_disabled_mode(self):
         entry = strategy.protocol_entry(make_ctx(overrides=ALL).settings)

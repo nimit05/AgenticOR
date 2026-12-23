@@ -315,8 +315,11 @@ removed, and A2 integrates the approved version into the solver body (variant `R
 With `hybrid` on as well, a plan that selects `hybrid` (plan task 13, `fora/hybrid.py`) is built as the unpriced ALNS
 first and priced by the same reviewed proposal; A2 then combines the tested ALNS body with the approved prices (priced
 removal operators mixed with unpriced ones, prices refreshed only with time left, the unpriced search kept as the
-fallback), and `fora.ablation.five` compares the unchanged parent, fixed weights, ALNS, relaxation and the hybrid on
-development cases with each method's contribution reported apart.
+fallback). Each strategy line of a paired run then ends its development comparison with `fora.ablation.five`: the
+unchanged parent, fixed weights, ALNS, relaxation and the hybrid on development cases with the `[strategy]` seed
+schedule, each method's contribution reported apart (`development/<line>/ablation.json`). The hybrid is nominated only
+when it beats the stronger individual method there, the nominee is frozen with the ablation's digest before validation
+opens, and the ablation's time is part of the launch plan (`budget.json` work; dropped first when time is short).
 When A3 stops early with time and calls left (`fora/plateau.py`, `[plateau]`), the coordinator restarts it
 from the best program with a new seed at the level it has not tried, or, when every program tied the seed
 (the training cases do not discriminate), on harder TRAIN cases from A6's generator; otherwise it stops and

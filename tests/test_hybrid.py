@@ -556,3 +556,236 @@ class ProtocolTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ------------------------------------------------------------------------- placement: plan, line, freeze
+
+from tests.test_alns import KNAPSACK_ALNS  # noqa: E402 - an ALNS-layout body for the paired harness (toy knapsack)
+
+KNAPSACK_PRICED = KNAPSACK_ALNS.replace(
+    '"acceptance": {"rule": "greedy"}, "restart": 0}',
+    '"acceptance": {"rule": "greedy"}, "restart": 0,\n               "pricing": {"enabled": True, "priced": ["drop"], '
+    '"share": 0.5, "refresh": {"every": 10, "min_left": 0.2}}}')
+HYBRID_SETS = ["strategy.alns=true", "strategy.relaxation=true", "strategy.hybrid=true"]
+
+
+class WorkPlanTest(unittest.TestCase):
+    COMMON = dict(lines=["incumbent", "fresh"], dev=[10, 10], sealed=[10], checks=[10], workers=1, seen=None,
+                  finalists=1, cuts={"incumbent": False, "fresh": True}, prepare_s=60.0, build_s=60.0, probe_s=60.0)
+
+    def test_the_launch_plan_reserves_hr_and_the_ablation_and_drops_the_ablation_first(self):
+        from fora import track_lines
+
+        relax = {"incumbent": True, "fresh": True}
+        before = track_lines.work_plan({}, **self.COMMON, decomposition=relax)
+        self.assertEqual(track_lines.work_plan({}, **self.COMMON, decomposition=relax, hybrid=None, ablation=None),
+                         before)  # every hybrid switch off: the plan of plan task 12, unchanged
+        study = {"rounds": 4, "variants": 5}
+        full = track_lines.work_plan({}, **self.COMMON, decomposition=relax, hybrid=relax, ablation=study)
+        stage = track_lines.stage_s([10, 10], workers=1)
+        for tag in ("incumbent", "fresh"):
+            row, old = full["lines"][tag], before["lines"][tag]
+            self.assertEqual(row["variants"], old["variants"] + 1)  # HR
+            self.assertEqual(row["ablation"], {"reserved": True, "rounds": 4, "variants": 5, "s": round(20 * stage, 1)})
+            self.assertAlmostEqual(row["reserve_s"], old["reserve_s"] + track_lines.stage_s([10, 10, 10], workers=1)
+                                   + 20 * stage, places=0)
+        lean = track_lines.work_plan({}, **self.COMMON, decomposition=relax, hybrid=relax, ablation=study,
+                                     level="no-ablation")
+        self.assertIsNone(lean["variants_cap"])  # every variant kept ...
+        self.assertFalse(lean["lines"]["fresh"]["ablation"]["reserved"])  # ... the ablation dropped first
+        self.assertTrue(any("ablation is not reserved" in r for r in lean["reduced"]))
+        self.assertLess(lean["minimum_s"], full["minimum_s"])
+        self.assertEqual(track_lines.levels_for(["incumbent", "fresh"]), ["full", "variants", "incumbent"])
+        self.assertEqual(track_lines.levels_for(["incumbent", "fresh"], ablation=True),
+                         ["full", "no-ablation", "variants", "incumbent"])
+
+    def test_selection_on_development_evidence_blocks_an_unproven_hybrid(self):
+        from fora import coordinator
+
+        rows = [{"variant": "B", "blockers": []}, {"variant": "H", "blockers": []}, {"variant": "R", "blockers": []},
+                {"variant": "HR", "blockers": []}]
+        coordinator._Run.ablation_blockers(rows, None)
+        self.assertIn("no development ablation ran", rows[3]["blockers"][0])
+        study = {"candidates": {"alns": {"variant": "H"}},
+                 "contributions": {"moves": {"verdict": "helps"}, "adaptation": {"verdict": "hurts"},
+                                   "pricing": {"verdict": "helps"},
+                                   "combination": {"verdict": "no measurable difference", "against": "relaxation",
+                                                   "mean_score": 1.0, "pairs": 8}}}
+        rows = [dict(r, blockers=[]) for r in rows]
+        coordinator._Run.ablation_blockers(rows, study)
+        self.assertEqual([r["blockers"] for r in rows[:3]], [[], [], []])
+        self.assertIn("against the stronger individual method (relaxation)", rows[3]["blockers"][0])
+        self.assertEqual(rows[1]["ablation"], {"moves": "helps", "adaptation": "hurts"})
+        self.assertEqual(rows[2]["ablation"], {"pricing": "helps"})
+        done = dict(study, contributions=dict(study["contributions"], combination={"verdict": "helps"}))
+        rows = [dict(r, blockers=[]) for r in rows]
+        coordinator._Run.ablation_blockers(rows, done)
+        self.assertEqual(rows[3]["blockers"], [])
+
+    def test_no_ablation_on_an_opened_comparison(self):
+        from types import SimpleNamespace
+
+        from fora import coordinator
+
+        final = SimpleNamespace(ctx=SimpleNamespace(settings=SimpleNamespace(run={"paired_final": True})))
+        with self.assertRaises(RuntimeError) as caught:
+            coordinator._Run.development_ablation(final, "incumbent", {}, [], {}, [contested()])
+        self.assertIn("opened comparison", str(caught.exception))
+
+
+class PairedHybridRunTest(unittest.TestCase):
+    """A paired run (tests.test_paired.Paired, the toy knapsack, every parent an ALNS-layout body) with [strategy] alns,
+    relaxation and hybrid on and A1's plan selecting hybrid: on both lines of both tracks R is measured, then HR is
+    combined from the tested ALNS body and the approved prices, the five-variant ablation runs on development cases with
+    the seed schedule, its time is in the launch plan, the nominee is selected on it and frozen with its digest."""
+
+    def run_paired(self, sets=HYBRID_SETS, selected="hybrid"):
+        from fora import tracks
+        from fora.agents import a1_formulation as a1
+        from tests import test_coord_flow as flow
+        from tests import test_paired as tp
+        from tests.test_strategy_plan import harness_plan
+
+        body = mock.patch.object(tp, "BODY", KNAPSACK_ALNS)
+        body.start()
+        self.addCleanup(body.stop)
+        h = tp.Paired(self, sets=list(sets))
+        h.seed_incumbent("inc")
+        h.values.update({"relax": 12.0, "hr": 13.0, "inc-h": 11.0, "opus-author-m1-h": 11.0, "gpt-author-m1-h": 11.0})
+        plan = harness_plan(selected)
+        seen = {"combine": [], "integrate": [], "evolve": []}
+
+        def formulate(problem, ctx):
+            ctx.ask("a1", [{"role": "user", "content": "formulate"}])
+            f = flow.formulation(1)
+            f.methods[0].strategy = dict(plan)
+            return f
+
+        def propose(problem, formulation, baseline, ctx, *, strategy, out_dir, attempts=2):
+            ctx.ask("a4:decomposition", [{"role": "user", "content": "propose"}])
+            data = {"sense": "maximize", "retained": [], "claims": [],
+                    "coupling": [{"requirement": "R1", "orientation": "<=", "expression": "sum_i w_i x_i <= C",
+                                  "multiplier": "nonnegative"}],
+                    "feasible_set": "every item chosen or not", "subproblems": [
+                        {"name": "item i", "decomposes_by": "item", "method": "choose when the priced value is positive",
+                         "accuracy": "exact", "pool": "full"}],
+                    "recovery": {"algorithm": ["repair"], "description": "drop the least dense items until R1 holds",
+                                 "keeps_best": True},
+                    "steps": {"initial": "zero price on the capacity", "rule": "lambda <- max(0, lambda + t g)",
+                              "bounded": "t = 1/(1+k) / max(1, |g|)", "gap_based": False},
+                    "stop": ["time", "numeric"], "argument": ""}
+            proposal = R.parse_proposal(data, direction="maximize", requirements={"R1": "constraint"}, coupling=["R1"])
+            return a4.proposal_record(proposal, parent=baseline, selection=strategy, program=None,
+                                      author={"role": "a4", "models": tracks.models_used(ctx.run_dir, ["a4"])})
+
+        def judge(problem, kit, formulation, record, found, ctx):
+            from fora.types import PASS, Review
+
+            ctx.ask("a5:decomposition", [{"role": "user", "content": "review"}])
+            return Review("C4", PASS, f"decomposition {record['sha256'][:12]}", untested=["x binary"],
+                          evidence={"verdict": {"guidance": "acceptable", "verdict": "none", "covered": True, "gaps": [],
+                                                "assumptions": ["x binary"]}, "claims": "none"})
+
+        def bound(record) -> dict:
+            return {"sha256": record["sha256"], "version": record["version"], "proof": record["proof"], "claims": [],
+                    "removed": [], "review": record.get("review")}
+
+        def integrate(problem, formulation, parent, record, ctx, gate=()):
+            ctx.ask("a2:decomposition", [{"role": "user", "content": "integrate"}])
+            seen["integrate"].append(record["sha256"])
+            return Candidate(solver=tp.tagged(f"relax-{tp.tag_of(parent.solver)}-{ctx.run_dir.name}"), origin="A2+A4",
+                             method=parent.method, parent=parent.id, metrics={"decomposition": bound(record)})
+
+        def combine(problem, formulation, base, record, ctx, gate=()):
+            ctx.ask("a2:hybrid", [{"role": "user", "content": "combine"}])
+            measured = sorted(p.name for p in ctx.run_dir.glob("solutions/*/dev-*.json"))
+            seen["combine"].append((ctx.run_dir.name, tp.tag_of(base.solver), measured))
+            code = f"# TAG:hr-{tp.tag_of(base.solver)}-{ctx.run_dir.name}\n" + KNAPSACK_PRICED
+            return Candidate(solver=code, origin="A2+A4", method=base.method, parent=base.id,
+                             metrics={"decomposition": bound(record), "hybrid": hybrid.record(base, record, code),
+                                      "strategy": {"variant": "hybrid", "plan": dict(plan)}})
+
+        def evolve(problem, baseline, f, train, refs, ctx, *, out_dir, iterations, top=3, seed_offset=0,
+                   start_level=None, **kw):  # the harness's A3, which takes no strategy= (enabled runs pass one)
+            seen["evolve"].append(dict(kw))
+            return h.evolve(problem, baseline, f, train, refs, ctx, out_dir=out_dir, iterations=iterations, top=top,
+                            seed_offset=seed_offset, start_level=start_level)
+
+        with mock.patch.object(a1, "formulate", side_effect=formulate), \
+                mock.patch.object(a3, "evolve", side_effect=evolve), \
+                mock.patch.object(a4, "propose_decomposition", side_effect=propose), \
+                mock.patch.object(a5, "review_decomposition", side_effect=judge), \
+                mock.patch.object(a2, "integrate_decomposition", side_effect=integrate), \
+                mock.patch.object(a2, "integrate_hybrid", side_effect=combine):
+            record = h.run()
+        return h, record, seen
+
+    def test_hr_after_its_parts_then_the_ablation_selects_and_freezes_the_nominee(self):
+        from tests import test_paired as tp
+
+        h, record, seen = self.run_paired()
+        budget = json.loads((h.run_dir / "budget.json").read_text())
+        work = budget["work"]
+        self.assertIn(work["level"], ("full", "no-ablation"))
+        self.assertEqual(work["levels"][0]["level"], "full")
+        for tag in ("incumbent", "fresh"):  # the ablation's time is in the launch plan
+            self.assertEqual(work["lines"][tag]["ablation"]["rounds"], 4)  # round 0 + [strategy] repeats (3)
+            self.assertEqual(work["lines"][tag]["ablation"]["reserved"], work["level"] == "full")
+        # HR only after its parts were measured in the same comparison
+        self.assertEqual(len(seen["combine"]), 4, seen["combine"])
+        for _run, base_tag, measured in seen["combine"]:
+            line = "incumbent" if base_tag.startswith("inc") else "fresh"
+            self.assertIn(f"dev-{line}-R.json", measured)
+            self.assertIn(f"dev-{line}-H.json", measured)
+            self.assertNotIn(f"dev-{line}-HR.json", measured)
+            self.assertIn("-h-", base_tag)  # the tested ALNS body is A3's best
+        for track in tp.NAMES:
+            state = h.state(track)
+            for tag, line in state["paired"]["lines"].items():
+                variants = {v["variant"]: v for v in line.get("variants") or []}
+                self.assertTrue(variants["R"].get("candidate") and variants["HR"].get("candidate"), variants)
+                self.assertEqual(variants["HR"]["blockers"], [])
+                self.assertEqual(variants["HR"]["ablation"], {"combination": "helps"})
+                study = line["ablation"]
+                self.assertTrue(study["ran"])
+                self.assertEqual(study["seeds"], [None, 1, 2, 3])  # the [strategy] seed schedule
+                self.assertEqual(study["variants"], {"parent": "B", "fixed": "H", "alns": "H", "relaxation": "R",
+                                                     "hybrid": "HR"})
+                self.assertEqual({k: c["verdict"] for k, c in study["contributions"].items()},
+                                 {"moves": "helps", "adaptation": "no measurable difference", "pricing": "helps",
+                                  "combination": "helps"})
+                self.assertEqual(study["contributions"]["combination"]["against"], "relaxation")
+                saved = json.loads((h.run_dir / track / study["file"]).read_text())
+                self.assertEqual(ablation.digest(saved), study["sha256"])
+                self.assertEqual(set(saved["cases"]), set(study["cases"]))
+                self.assertFalse(any(name.startswith(("val-", "adv-")) or "-val-" in name or "-adv-" in name
+                                     for name in saved["cases"]))  # development cases only
+                self.assertEqual(saved["seeds"], [None, 1, 2, 3])
+                self.assertEqual(len({tuple(o) for o in saved["order"]}), 2)  # alternating order by round
+                frozen = study["frozen"]
+                self.assertEqual(frozen["sha256"], study["sha256"])
+                nominee = line["nominee"]
+                self.assertEqual((nominee["variant"], frozen["nominee"]["variant"]), ("HR", "HR"))
+                self.assertEqual(frozen["nominee"]["sha256"], nominee["sha256"])
+                self.assertEqual(nominee["ablation"], {"file": study["file"], "sha256": study["sha256"]})
+                binding = json.loads((h.run_dir / track / nominee["review_record"]).with_suffix(".binding.json")
+                                     .read_text())
+                self.assertEqual((binding["checkpoint"], binding["decision"]), ("C3", "PASS"))
+                self.assertTrue(binding["proposal_sha256"])  # bound to the approved proposal like R
+        self.assertEqual([e for e in record.get("held") or [] if e.get("variant") == "HR"], [])  # finalize admits HR
+        self.assertEqual(list((h.run_dir / "final").rglob("ablation.json")), [])  # never an ablation at finalize
+
+    def test_with_the_hybrid_switch_off_there_is_no_hr_and_no_ablation(self):
+        from tests import test_paired as tp
+
+        h, _record, seen = self.run_paired(sets=["strategy.alns=true", "strategy.relaxation=true"],
+                                           selected="decomposition")
+        self.assertEqual(seen["combine"], [])
+        work = json.loads((h.run_dir / "budget.json").read_text())["work"]
+        self.assertFalse(any("ablation" in row for row in work["lines"].values()))
+        self.assertNotIn("no-ablation", [t["level"] for t in work["levels"]])
+        for track in tp.NAMES:
+            for line in h.state(track)["paired"]["lines"].values():
+                self.assertNotIn("ablation", line)
+                self.assertNotIn("HR", {v["variant"] for v in line.get("variants") or []})
+                self.assertNotIn("ablation", line.get("nominee") or {})

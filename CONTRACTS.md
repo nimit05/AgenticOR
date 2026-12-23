@@ -272,7 +272,8 @@ byte as before.
 
 **Switches** (`fora.toml [strategy]`, all off by default; the current behaviour is the control): `plan` (plans with the
 control families constructive, exact, local-search), `alns` (adds alns), `relaxation` (adds decomposition), `hybrid`
-(adds hybrid; needs alns and relaxation), `seed` and `repeats` (the variants' seed schedule `seed .. seed+repeats-1`).
+(adds hybrid; needs alns and relaxation), `seed` and `repeats` (the variants' seed schedule `seed .. seed+repeats-1`,
+used by the five-variant development ablation of plan task 13: "Hybrid" below).
 Any experiment switch implies `plan`. A malformed section raises `strategy.StrategyError` at the run start
 (`_Run.__init__`). The run's settings are fixed in state.json `"strategy"` at its first ENABLED use; later phases and
 resumes use them (also through `ctx.settings`). With every switch off nothing is recorded.
@@ -509,6 +510,37 @@ hurts, no measurable difference, unmeasured, unavailable), `gaps` (to an indepen
 one; to a solver-reported bound only for a variant flagged `bound_verified`, i.e. proved claims, else "guidance only"),
 `unavailable`, `questions`. `digest(result)` and `frozen(result, nominee, file=, time=)` freeze a line's ablation and its
 nominee before independent validation.
+
+**Development comparison** (a paired line's `_Run.nominate`, enabled runs with `[strategy] hybrid` only):
+
+1. B, H.., C, HC and R are measured as before (`measure`).
+2. HR (`_Run.hybrid_variant`, line variant `hybrid` only): built only after its parts were tested HERE: R was measured,
+   and the unpriced ALNS body (A3's best with a valid ALNS layout, else B) passed every development gate
+   (`_tested_alns`); A2 combines that body with the line's ADMITTED proposal version (read from its
+   `research/<line>/decomposition-<n>.json`). Otherwise HR is skipped with the reason. HR is then measured like every
+   variant (gates, `decomposition_blockers`).
+3. The ablation (`_Run.development_ablation`, line variant alns, decomposition or hybrid): `ablation.five` on the line's
+   development cases (public, TRAIN, tiny, regression; never the sealed set, a validation or adversarial case or a
+   scored suite) with the seed schedule `strategy.seed_schedule` (round 0 unseeded, then `seed .. seed+repeats-1`),
+   each case's limit and the engine's caps; B is the parent, the tested ALNS body gives `fixed` and `alns`, R
+   `relaxation`, HR `hybrid` (missing ones are listed under `unavailable`). Saved as `development/<line>/ablation.json`
+   (with `candidates`: variant -> line variant, candidate, SHA-256); the line records `ablation` (file, digest, seeds,
+   cases, cost, the variants, each contribution's verdict). It refuses to run in finalize (`run.paired_final`).
+4. Selection on development evidence (`_Run.ablation_blockers`): HR is blocked unless the ablation's `combination`
+   verdict is "helps" (it beats the stronger of ALNS and relaxation on matched seeds); no ablation (skipped for time)
+   blocks HR too. Each measured row shows the contributions that concern it (`ablation`).
+5. Freeze (`_Run.freeze_ablation`): `line.ablation.frozen` = `ablation.frozen(...)` (file, digest, the nominee's variant
+   and full SHA-256); the nominee entry carries `ablation` {file, sha256}. Finalize never runs an ablation; the common
+   comparison measures the frozen bytes. An HR nominee passes finalize's `paired.decomposition_reasons` exactly as R.
+
+**Budget**: `_Run.nominate_reserve(..., hybrid=, tag=)` adds HR as a variant (`_Run.combinable(parent)`, like
+`decomposable`) and the line's ablation only when the launch plan reserved it (`ablation_plan`, `ablation_reserve`:
+rounds x variants x one development stage). The launch plan (`track_lines.work_plan(hybrid=, ablation=)`, from
+`paired.track_work` when `[strategy] hybrid` is on: rounds = 1 + repeats, 5 variants) reserves HR and, at the `full`
+level, each line's ablation; the `no-ablation` level (`track_lines.levels_for(lines, ablation=True)`) drops the
+ablation before any variant is reduced. Unreserved, the ablation runs only when the nominee reviews still fit after it
+(`need(cost + reviews)`), else it is recorded as skipped. With `hybrid` off: no HR, no ablation, the plan and every
+reserve unchanged (`DisabledModeTest`).
 
 **Test assets**: `tests/fixtures/hybrid/umcf_hybrid.py` (a hand-written price-guided ALNS on `toyumcf`: valid priced
 layout, safe, safe boundaries, standard library only), `umcf_greedy.py` (the parent's construction), and

@@ -96,7 +96,9 @@ from fora import evidence as evidence_reuse  # the P2 evidence store, by a name 
 from fora import problem as problem_loader
 from fora import release as releases
 from fora import required as required_list
+from fora import ablation as ablations
 from fora import alns
+from fora import hybrid as hybrids
 from fora import strategy as strategies
 from fora import track_lines
 from fora import wrappers
@@ -3278,8 +3280,10 @@ class _Run:
         refs = self.estimate(dev)
         pinned = self.pinned_candidate()
         n_inc = self.nominate_reserve(dev, cuts=a4_applicable_safe(pinned) if pinned is not None else True,
-                                      decomposition=self.decomposable(pinned))
-        n_fresh = self.nominate_reserve(dev, cuts=True, decomposition=self.decomposable(None))
+                                      decomposition=self.decomposable(pinned), hybrid=self.combinable(pinned),
+                                      tag="incumbent")
+        n_fresh = self.nominate_reserve(dev, cuts=True, decomposition=self.decomposable(None),
+                                        hybrid=self.combinable(None), tag="fresh")
         adversary = dict(a6.ADVERSARY) | dict((self.ctx.settings.data or {}).get("adversary") or {})
         probes = 2 * 60.0 * float(adversary.get("minutes", 10))
         checks = 2 * self.blocking_check_s()
@@ -3421,7 +3425,8 @@ class _Run:
         search = self.schedule["settings"]["search_min_s"] if protected is None else max(0.0, float(protected))
         return track_lines.claim(references_s=self.estimate(dev), check_s=0.0 if after_check else self.blocking_check_s(),
                                  reserve_s=self.nominate_reserve(dev, cuts=a4_applicable_safe(parent) if parent else True,
-                                                                 decomposition=self.decomposable(parent)),
+                                                                 decomposition=self.decomposable(parent),
+                                                                 hybrid=self.combinable(parent), tag="fresh"),
                                  search_min_s=search)
 
     def granted_protection(self, tag: str, lines: dict) -> float | None:
@@ -3494,7 +3499,7 @@ class _Run:
             parent = (self.lines.get(m) or {}).get("parent")
             claims.append({"tag": m, "share": weights.get(m, 0.0), "claim_s": self.estimate(dev) + self.nominate_reserve(
                 dev, cuts=a4_applicable_safe(parent) if parent is not None else True,
-                decomposition=self.decomposable(parent))
+                decomposition=self.decomposable(parent), hybrid=self.combinable(parent), tag=m)
                 + (self.blocking_check_s() if m == "fresh" and track_lines.role(m, active) == track_lines.SECONDARY else 0.0)})
         plan = base | track_lines.window(left, reserve=reserve, search_min_s=cfg["search_min_s"],
                                          share=weights.get(tag, 1.0), later=claims) | {"left_s": round(left, 1)}
@@ -3713,19 +3718,37 @@ class _Run:
                     self._work = {}
         return self._work
 
-    def nominate_reserve(self, cases: list[Case], *, cuts: bool = True, decomposition: bool = False) -> float:
+    def nominate_reserve(self, cases: list[Case], *, cuts: bool = True, decomposition: bool = False,
+                         hybrid: bool = False, tag: str | None = None) -> float:
         """Time a line's development comparison needs: B, `finalists` A3 candidates and, when A4 applies to the parent
         (`cuts`; otherwise C and HC are never run), C and HC on the development cases (with the sealed C2 set), and R
-        when A4's decomposition path applies (`decomposition`, plan task 12), then the nominee reviews ([paired]
-        nominate_minutes / 2). A paired plan that reduced the variants (budget.json work
+        when A4's decomposition path applies (`decomposition`, plan task 12), HR when the hybrid applies (`hybrid`, plan
+        task 13), then the nominee reviews ([paired] nominate_minutes / 2), and line `tag`'s five-variant ablation when
+        the launch plan reserved it (ablation_reserve). A paired plan that reduced the variants (budget.json work
         "variants_cap") reserves only that many: the others run only on time left (need() skips them otherwise)."""
         sealed = list(self.kit.stress) if self.policy.sealed and self.kit else []
-        variants = 1 + self.policy.finalists + (2 if cuts else 0) + (1 if decomposition else 0)
+        variants = 1 + self.policy.finalists + (2 if cuts else 0) + (1 if decomposition else 0) + (1 if hybrid else 0)
         cap = self.planned_work.get("variants_cap")
         if isinstance(cap, int) and cap > 0:
             variants = min(variants, cap)
         return variants * self.expect([*cases, *sealed]) + 60.0 * float(
-            self.ctx.settings.paired.get("nominate_minutes", 8)) / 2
+            self.ctx.settings.paired.get("nominate_minutes", 8)) / 2 + self.ablation_reserve(cases, tag)
+
+    def ablation_plan(self, tag: str | None) -> dict:
+        """Plan task 13: line `tag`'s five-variant development ablation as the launch plan fixed it (budget.json work
+        lines.<tag>.ablation: reserved or not, rounds, variants); {} with [strategy] hybrid off or no such line."""
+        if not (self.strategy_on and self.strategy.get("hybrid")) or tag is None:
+            return {}
+        row = ((self.planned_work.get("lines") or {}).get(tag) or {}).get("ablation")
+        return dict(row) if isinstance(row, dict) else {}
+
+    def ablation_reserve(self, cases: list[Case], tag: str | None) -> float:
+        """The ablation's time in the nomination reserve: rounds x variants x one development stage, only when the launch
+        plan reserved it for `tag` (otherwise it runs only on time left beyond the nominee reviews: never stolen)."""
+        plan = self.ablation_plan(tag)
+        if not plan.get("reserved"):
+            return 0.0
+        return int(plan.get("rounds") or 1) * int(plan.get("variants") or len(ablations.FIVE)) * self.expect(list(cases))
 
     def develop_line(self, tag: str, line: dict, *, later=()) -> None:
         """One starting point: its references on development cases, A3/A4 from the parent (its own folders,
@@ -3763,7 +3786,8 @@ class _Run:
                 line["strategy"] = {k: planned["strategy"].get(k) for k in (
                     "variant", "selected", "plan_sha256", "method", "source", "parent", "why")}
             reserve = self.nominate_reserve(dev, cuts=a4_applicable_safe(parent), decomposition=bool(
-                planned and a4.decomposition_applicable(parent, planned["strategy"])))
+                planned and a4.decomposition_applicable(parent, planned["strategy"])), hybrid=bool(
+                planned and self.strategy.get("hybrid") and hybrids.applies(planned["strategy"])), tag=tag)
             plan = self.line_window(tag, dev, reserve, list(later))
             window = plan.get("window_s")
             b, budget = self.b, ctx.budget
@@ -3887,7 +3911,12 @@ class _Run:
         objectives; a variant must beat B by more than min_gain. The best (then the next) gets A5's C3/C4 review; the
         first PASS is the line's nominee. Every skipped, blocked, rejected or unchosen variant keeps its reason. Plan task
         12: `decomposition` (admit_decomposition) adds R, the parent with A4's approved decomposition integrated by A2;
-        its changed solver gets C3 (the mathematics passed C4 at admission) bound to the proposal's digest."""
+        its changed solver gets C3 (the mathematics passed C4 at admission) bound to the proposal's digest. Plan task 13
+        (enabled runs with [strategy] hybrid): for a hybrid line, HR (hybrid_variant: A2 combines the tested unpriced
+        ALNS with R's approved prices) only after the ALNS body passed every development gate here and R was measured;
+        then the five-variant ablation (development_ablation) on the same development cases with the seed schedule,
+        whose combination verdict an HR must win to be nominated (ablation_blockers); the nominee is frozen with the
+        ablation's digest (freeze_ablation) before the track closes."""
         policy, direction, kit = self.policy, self.p.direction, self.kit
         variants: list[tuple[str, Candidate | None, str | None]] = [("B", parent, None)]
         hs = list(evolved)[:policy.finalists]
@@ -3917,19 +3946,20 @@ class _Run:
         allowed = ({parent.strengthening.strip()} if parent.strengthening else set()) | (
             {module.code.strip()} if module is not None and module.admitted() else set())
         rows, reports, seen = [], {}, {}
-        for name, cand, skipped in variants:
+
+        def measure(name: str, cand: Candidate | None, skipped: str | None) -> None:
             if cand is None:
                 rows.append({"variant": name, "candidate": None, "skipped": skipped})
-                continue
+                return
             if cand.id in seen:
                 rows.append({"variant": name, "candidate": cand.id, "skipped": f"same solver as {seen[cand.id]}"})
-                continue
+                return
             seen[cand.id] = name
             try:
                 self.need(f"development comparison {tag} {name}", self.expect(full))
             except BudgetExceeded as error:
                 rows.append({"variant": name, "candidate": cand.id, "skipped": f"no time: {error}"})
-                continue
+                return
             report = self.evaluate(cand, full, f"dev-{tag}-{name}")
             reports[name] = (cand, report)
             blockers = selection.gates([report], full, known_feasible=known_feasible, sealed=sealed, policy=policy,
@@ -3946,6 +3976,15 @@ class _Run:
                            if self.strategy_on else {})
                         | ({"alns": alns.development_row(cand)}  # plan task 11: its training diagnostics (A3)
                            if self.strategy_on and alns.development_row(cand) else {}))
+
+        for name, cand, skipped in variants:
+            measure(name, cand, skipped)
+        study = None
+        if self.combining(line):  # plan task 13: combine only after testing each part in this comparison
+            measure(hybrids.NAME, *self.hybrid_variant(tag, parent, evolved, decomposition, rows, reports))
+        if self.ablation_wanted(line):  # plan task 13: the five-variant development ablation
+            study = self.development_ablation(tag, line, rows, reports, dev)
+            self.ablation_blockers(rows, study)
         base = next((r for r in rows if r["variant"] == "B" and not r["skipped"]), None)
         line["variants"] = [dict(r) for r in rows]
         if dropped:
@@ -4025,10 +4064,183 @@ class _Run:
             except BudgetExceeded as error:
                 line["why"] = f"{line['why']}; no review of the recomposed copy: {error}"
         line["variants"] = [dict(r) for r in rows] + [v for v in line["variants"] if v.get("variant") == "H*"]
+        if study is not None:  # plan task 13: frozen with the development evidence it was selected on
+            self.freeze_ablation(line, study, nominee)
         self.event("paired", "nominee" if nominee else "no new nominee",
                    why=f"{tag}: " + (nominee["why"] if nominee else "; ".join(
                        f"{r['variant']}: {r.get('skipped') or r.get('decision') or 'parent'}" for r in rows))[:900])
         return nominee
+
+    # ------------------------------------------------- plan task 13: the hybrid and the development ablation
+
+    def combining(self, line: dict) -> bool:
+        """The line's search followed a hybrid plan in a run with [strategy] hybrid on: HR may be built."""
+        return bool(self.strategy_on and self.strategy.get("hybrid")
+                    and hybrids.applies((line.get("strategy") or {}).get("variant")))
+
+    def ablation_wanted(self, line: dict) -> bool:
+        """The line's development comparison runs the five-variant ablation: [strategy] hybrid on and the line's search
+        followed a strategy (alns, decomposition or hybrid), never the control."""
+        return bool(self.strategy_on and self.strategy.get("hybrid")
+                    and (line.get("strategy") or {}).get("variant") in ("alns", "decomposition", hybrids.VARIANT))
+
+    @staticmethod
+    def _tested_alns(rows: list[dict], reports: dict) -> tuple[str | None, Candidate | None, str]:
+        """(variant, candidate, why) of the unpriced ALNS body measured in this comparison: A3's best with a valid ALNS
+        layout, else the parent; one that failed a development gate is no tested fallback."""
+        order = [r for r in rows if r["variant"].startswith("H") and r["variant"] not in ("HC", hybrids.NAME)]
+        order += [r for r in rows if r["variant"] == "B"]
+        why = []
+        for row in order:
+            if row.get("skipped") or row["variant"] not in reports:
+                continue
+            cand = reports[row["variant"]][0]
+            if (cand.metrics or {}).get("decomposition") or not alns.layout(cand.solver)["ok"]:
+                continue
+            if row.get("blockers"):
+                why.append(f"{row['variant']} failed a development gate ({'; '.join(row['blockers'])[:200]})")
+                continue
+            return row["variant"], cand, ""
+        return None, None, "; ".join(why) or "no measured variant has a valid ALNS layout (neither A3's best nor B)"
+
+    def hybrid_variant(self, tag: str, parent: Candidate, evolved: list[Candidate], decomposition: dict | None,
+                       rows: list[dict], reports: dict) -> tuple[Candidate | None, str | None]:
+        """Plan task 13, "combine methods only after testing each one": HR = A2's combination (a2.integrate_hybrid) of
+        the unpriced ALNS body that passed every development gate of this comparison (A3's best, else the parent) with
+        the prices of the line's ADMITTED decomposition proposal, only when R (relaxation with recovery from the same
+        proposal) was measured here too. (candidate, None) or (None, why it was not built)."""
+        if not decomposition or not decomposition.get("record"):
+            return None, ("no approved decomposition to price the hybrid: "
+                          + str((decomposition or {}).get("why") or "A4 proposed none"))
+        relax = next((r for r in rows if r["variant"] == "R"), None)
+        if relax is None or relax.get("skipped"):
+            return None, ("relaxation with recovery (R) was not measured in this comparison"
+                          + (f" ({relax['skipped']})" if relax and relax.get("skipped") else "")
+                          + ": combine methods only after testing each one")
+        name, body, why = self._tested_alns(rows, reports)
+        if body is None:
+            return None, f"no tested unpriced ALNS to combine: {why}"
+        try:
+            record = json.loads((self.ctx.run_dir / decomposition["record"]).read_text())
+            final = next(v for v in record.get("versions") or [] if v.get("sha256") == record.get("final"))
+        except (OSError, ValueError, StopIteration) as error:
+            return None, f"the admitted proposal version cannot be read ({type(error).__name__})"
+        if not record.get("admitted"):
+            return None, "the decomposition proposal was not admitted"
+        try:
+            cand = a2.integrate_hybrid(self.p, self.reviewed, body, final, self.ctx)
+        except BudgetExceeded as error:
+            return None, f"no time or A2 call left to combine them: {error}"
+        except Exception as error:  # noqa: BLE001 - no combination: the variant is skipped with the reason
+            return None, f"A2 could not combine the ALNS and the prices: {type(error).__name__}: {str(error)[:300]}"
+        cand.metrics.setdefault("hybrid", {})["tested"] = {"alns": name, "relaxation": "R", "line": tag}
+        self.store(cand)
+        self.event("hybrid", "combined", why=f"{tag}: HR {cand.id} = {name} ({body.id}) priced by proposal "
+                                             f"{final['sha256'][:12]} v{final['version']}; R measured")
+        return cand, None
+
+    def development_ablation(self, tag: str, line: dict, rows: list[dict], reports: dict, dev: list[Case]) -> dict | None:
+        """Plan task 13: the five-variant ablation (fora.ablation.five) of the line's parent (B), the tested unpriced
+        ALNS body with fixed and with adaptive weights, R and HR, on the line's DEVELOPMENT cases only
+        (ablation.development_only; never a scored or sealed suite, never in finalize), with the [strategy] seed schedule,
+        each case's one limit and the engine's caps. Its time is what the launch plan reserved for the line
+        (ablation_reserve); unreserved, it runs only when the nominee reviews still fit after it. Saved as
+        development/<line>/ablation.json; the line records where, the digest and each method's contribution. Returns the
+        result, or None (skipped, with why in line["ablation"])."""
+        if (self.ctx.settings.run or {}).get("paired_final"):
+            raise RuntimeError("no development ablation on an opened comparison: nominees were frozen before "
+                               "validation (plan task 13)")
+        cases = ablations.development_only(list(dev))
+        measured = {r["variant"]: reports[r["variant"]][0] for r in rows
+                    if not r.get("skipped") and r["variant"] in reports}
+        plan = self.ablation_plan(tag)
+        seeds = strategies.seed_schedule(self.strategy)["variant_seeds"]
+        record = {"file": f"development/{tag}/ablation.json", "seeds": [None, *seeds], "reserved": bool(plan.get("reserved")),
+                  "plan": plan or None, "cases": [c.name for c in cases]}
+        parent = measured.get("B")
+        if parent is None:
+            line["ablation"] = record | {"ran": False, "why": "the parent itself was not measured"}
+            return None
+
+        def spec(cand: Candidate) -> dict:
+            proved = bool(((cand.metrics or {}).get("decomposition") or {}).get("claims"))
+            return {"body": cand.solver, "strengthening": cand.strengthening, "bound_verified": proved}
+
+        name, body, _why = self._tested_alns(rows, reports)
+        variants, missing = ablations.five_variants(
+            spec(parent), alns_body=spec(body) if body is not None else None,
+            relaxation=spec(measured["R"]) if "R" in measured else None,
+            hybrid=spec(measured[hybrids.NAME]) if hybrids.NAME in measured else None)
+        cost = (1 + len(seeds)) * len(variants) * self.expect(cases)
+        review_s = 60.0 * float(self.ctx.settings.paired.get("nominate_minutes", 8)) / 2
+        record["cost_s"] = round(cost, 1)
+        try:
+            self.need(f"development ablation {tag}", cost if record["reserved"] else cost + review_s)
+        except BudgetExceeded as error:
+            line["ablation"] = record | {"ran": False, "why": f"no time: {error}" + (
+                "" if record["reserved"] else " (the launch plan did not reserve it: it runs only on time left beyond "
+                                              "the nominee reviews)")}
+            self.event("ablation", "skipped", why=f"{tag}: {line['ablation']['why']}"[:600])
+            return None
+        started = time.time()
+        result = ablations.five(variants, cases, slug=self.p.slug, python=self.ctx.python, checker=self.p.checker,
+                                direction=self.p.direction, seeds=seeds, workers=self.ctx.workers,
+                                keep=self.ctx.run_dir / "development" / tag / "ablation",
+                                margin=float(self.policy.min_gain), missing=missing,
+                                evaluate=lambda source, batch, **kw: engine.evaluate(source, batch, **kw))
+        source = name if body is not None else hybrids.NAME  # without a tested ALNS body: the hybrid's, pricing off
+        names = {ablations.PARENT: "B", ablations.FIXED: source, ablations.ALNS: source, ablations.RELAXATION: "R",
+                 ablations.HYBRID: hybrids.NAME}
+        result["candidates"] = {v: {"variant": names[v], "candidate": measured[names[v]].id,
+                                    "sha256": self.sha_of(measured[names[v]])} for v in variants}
+        result["line"], result["parent"] = tag, parent.id
+        self.ctx.save(record["file"], result)
+        line["ablation"] = record | {
+            "ran": True, "seconds": round(time.time() - started, 1), "sha256": ablations.digest(result),
+            "variants": {v: result["candidates"][v]["variant"] for v in variants}, "unavailable": result["unavailable"],
+            "contributions": {k: {f: c.get(f) for f in ("variant", "against", "verdict", "pairs", "mean_score", "wins",
+                                                          "losses", "worst_score", "worst_case", "why")}
+                              for k, c in result["contributions"].items()}}
+        self.event("ablation", "done", why=f"{tag}: " + "; ".join(
+            f"{k} {c['verdict']}" for k, c in result["contributions"].items()))
+        return result
+
+    @staticmethod
+    def ablation_blockers(rows: list[dict], study: dict | None) -> None:
+        """Select on development evidence: HR may be nominated only when the ablation shows that combining beats the
+        stronger individual method on matched seeds (its "combination" contribution helps); each measured row shows the
+        contributions that concern it."""
+        found = (study or {}).get("contributions") or {}
+        concern = {"B": (), "R": ("pricing",), hybrids.NAME: ("combination",)}
+        alns_name = ((study or {}).get("candidates") or {}).get(ablations.ALNS, {}).get("variant")
+        for row in rows:
+            if row.get("skipped"):
+                continue
+            keys = concern.get(row["variant"], ())
+            if row["variant"] == alns_name:
+                keys = ("moves", "adaptation") + tuple(keys)
+            if keys and found:
+                row["ablation"] = {k: found[k]["verdict"] for k in keys if k in found}
+            if row["variant"] != hybrids.NAME:
+                continue
+            if study is None:
+                row["blockers"].append("no development ablation ran: a hybrid is nominated only when it beats the "
+                                       "stronger individual method on matched development seeds")
+                continue
+            c = found.get("combination") or {}
+            if c.get("verdict") != "helps":
+                row["blockers"].append(f"the development ablation shows {c.get('verdict')} against the stronger "
+                                       f"individual method ({c.get('against')}): mean matched score "
+                                       f"{c.get('mean_score')} over {c.get('pairs', 0)} pair(s); a hybrid must beat it")
+
+    def freeze_ablation(self, line: dict, study: dict, nominee: dict | None) -> None:
+        """Freeze the line's development evidence and the nominee chosen on it before independent validation
+        (fora.ablation.frozen): the ablation file's digest and the nominee's variant and full SHA-256 in the line record
+        and the nominee entry. Finalize never runs an ablation and never tunes again."""
+        frozen = ablations.frozen(study, nominee, file=line["ablation"]["file"], time=_now())
+        line["ablation"]["frozen"] = frozen
+        if nominee is not None:
+            nominee["ablation"] = {"file": frozen["file"], "sha256": frozen["sha256"]}
 
     def test_audit(self) -> None:
         """The opposite-model audit of A5's test logic (fora.agents.a5_audit): once per track, in a fresh context of
@@ -4896,6 +5108,20 @@ class _Run:
         except Exception:  # noqa: BLE001 - an estimate only
             return False
         return a4.decomposition_applicable(parent, found)
+
+    def combinable(self, parent: Candidate | None) -> bool:
+        """Plan task 13, for the budget plan: whether the hybrid variant HR is expected for `parent` (its plan, or the
+        track's primary plan, selects hybrid, with [strategy] hybrid on), without recording a selection. A parent not
+        built yet (None) counts when the hybrid switch is on. False with the switch off."""
+        if not self.strategy_on or not self.strategy.get("hybrid"):
+            return False
+        if parent is None:
+            return True
+        try:
+            found = strategies.select(parent, [f for f in (self.reviewed,) if f is not None], self.strategy)
+        except Exception:  # noqa: BLE001 - an estimate only
+            return False
+        return hybrids.applies(found)
 
     def admit_decomposition(self, base: Candidate, records: list[dict], *, folder: str = "research") -> dict:
         """Plan task 12: A4's decomposition proposals (best first) through their checks, C4 and A2's integration.
