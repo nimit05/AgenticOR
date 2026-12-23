@@ -32,6 +32,9 @@ Where a plan goes (enabled runs):
        a "decomposition" selection opens A4's decomposition path (plan task 12: fora.relaxation, a4_research.paths), whose
        model-facing templates (relaxation.TEMPLATES) are bound with these
   A5   C0: every method's plan (plans_section); C1-C4: the candidate's plan (candidate_plan, a5_section)
+  hybrid  a "hybrid" selection (plan task 13, fora.hybrid) follows the ALNS contract and opens A4's decomposition path;
+       the paired development comparison combines the two as variant HR and runs the five-variant ablation
+       (fora.ablation.five) with the seed schedule below
 The protocol of a paired run binds protocol_entry(settings): the settings, template digests, seed schedule and the
 disabled-mode behaviour (fora.paired.resolved_protocol "strategy").
 """
@@ -44,6 +47,7 @@ import json
 import re
 
 from fora import alns as _alns
+from fora import hybrid as _hybrid
 from fora import relaxation
 
 PLAN_VERSION = 1
@@ -566,6 +570,9 @@ TEMPLATES = {"a1": STRATEGY_FORMAT, "a2": A2_RULES, "a3": A3_RULES, "a4": A4_RUL
 # Plan task 12: the decomposition path's model-facing templates (A4's proposal, A2's integration rules, A5's C4 task)
 # are bound by the same digests.
 TEMPLATES.update({f"relaxation_{name}": text for name, text in relaxation.TEMPLATES.items()})
+# Plan task 13: the hybrid's model-facing templates (A2's unpriced build note and integration rules, A3's pricing rules,
+# A4's note, A5's C3 check) are bound likewise.
+TEMPLATES.update({f"hybrid_{name}": text for name, text in _hybrid.TEMPLATES.items()})
 
 
 def templates() -> dict[str, str]:
@@ -660,11 +667,14 @@ DISABLED = {
     "selection": "unchanged: development comparison, nomination and the common comparison ignore strategies",
     "state": "nothing recorded (no \"strategy\" entry in state.json)",
     "alns": "no ALNS contract or layout gaps (A2), no reward rules (A3), no development diagnostics in any evaluation",
+    "hybrid": "no hybrid build note, integration, pricing rules or variant HR, and no development ablation; the work "
+              "plan and every nomination reserve are unchanged",
 }
 
 
 def seed_schedule(values: dict) -> dict:
-    """The seeds of the strategy experiments: the development variants' seeds and the search seed rule."""
+    """The seeds of the strategy experiments: the development variants' seeds (the five-variant ablation's repeat
+    rounds, plan task 13: round 0 without a seed, then one round per seed) and the search seed rule."""
     return {"variant_seeds": [int(values["seed"]) + k for k in range(int(values["repeats"]))],
             "repeats": int(values["repeats"]),
             "search": "A3/A4 job seed = fora.evolve_run.search_seed(ctx, role) + 7919 x restart (per run folder and "

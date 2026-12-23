@@ -550,3 +550,18 @@ def decomposition_messages(problem: Problem, formulation: Formulation, method: M
                  "the solver body, and keep everything the parent already does that works. The result must remain a "
                  "complete, standalone solver under the contract.\n\n" + REPLY)
     return [{"role": "system", "content": SYSTEM}, {"role": "user", "content": "\n\n".join(p for p in parts if p)}]
+
+
+def hybrid_messages(problem: Problem, formulation: Formulation, method: Method, candidate: Candidate, proposal: str,
+                    rules: str, task: str, stats: list[str], literature: str = "", gate=(),
+                    history: str = "") -> list[dict]:
+    """A2's combination of a tested unpriced ALNS (`candidate`) with the prices of an APPROVED A4 decomposition
+    proposal (plan task 13, fora.hybrid: `rules` and `task` are its model-facing templates). Its own function: the
+    shared builders above are unchanged."""
+    parts = _context(problem, formulation, method, stats, literature, gate, history)
+    parts.append("## Current solver (candidate " + candidate.id + ", the tested unpriced ALNS)\n```python\n"
+                 + candidate.solver.rstrip() + "\n```")
+    parts.append("## Approved decomposition proposal (A4, reviewed by A5 at C4): its prices guide the search\n" + proposal
+                 + "\n\n" + rules)
+    parts.append(task + "\n\n" + REPLY)
+    return [{"role": "system", "content": SYSTEM}, {"role": "user", "content": "\n\n".join(p for p in parts if p)}]

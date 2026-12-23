@@ -26,7 +26,7 @@ import dataclasses
 import json
 from pathlib import Path
 
-from fora import alns, dossier, engine, feasibility, lessons, safety
+from fora import alns, dossier, engine, feasibility, hybrid, lessons, safety
 from fora import strategy as strategies
 from fora.agents import a2_prompts as prompts
 from fora.agents import a2_static as static
@@ -140,7 +140,7 @@ def _gate_record(gate: list[Case], report: Report, failures: list) -> dict:
 
 def _attempt(reply: str, *, problem: Problem, formulation: Formulation, method: Method, ctx: Context,
              origin: str, parent: str | None, strengthening: str | None, previous: str | None,
-             needs_mip: bool, gate: list[Case] = ()) -> _Attempt:
+             needs_mip: bool, gate: list[Case] = (), priced: bool = False) -> _Attempt:
     try:
         code = code_block(reply)
     except ValueError as error:
@@ -167,7 +167,8 @@ def _attempt(reply: str, *, problem: Problem, formulation: Formulation, method: 
     result = report.results[0]
     if result.status not in RUNNABLE:
         return _Attempt(prompts.failure_message(result), candidate, report)
-    gaps = static.contract_gaps(facts, needs_mip=needs_mip) + late_gaps(report) + _alns_gaps(ctx, method, code)
+    gaps = static.contract_gaps(facts, needs_mip=needs_mip) + late_gaps(report) + (
+        alns.gaps(code, priced=True) if priced else _alns_gaps(ctx, method, code))  # priced: the hybrid (task 13)
     candidate.metrics = {"first_run": _first_run(result), "gaps": gaps,
                          "unmapped": [r.id for r in formulation.requirements if r.id not in mapping]}
     failures: list = []
@@ -188,11 +189,13 @@ def _attempt(reply: str, *, problem: Problem, formulation: Formulation, method: 
 
 def _develop(problem: Problem, formulation: Formulation, method: Method, ctx: Context, messages: list[dict], *,
              role: str, origin: str, parent: str | None = None, strengthening: str | None = None,
-             previous: str | None = None, needs_mip: bool = False, gate: list[Case] = ()) -> Candidate:
+             previous: str | None = None, needs_mip: bool = False, gate: list[Case] = (),
+             priced: bool = False) -> Candidate:
     """Ask, check and run; on a defect of A2's own (no code, unsafe, crash, timeout, memory, no or invalid
     output, a failed feasibility gate, contract gaps) send it back, at most settings.budget["repairs"] times.
     A runnable candidate that fails the gate or has contract gaps is kept as the fallback (fewest gate
-    failures first, then fewest gaps)."""
+    failures first, then fewest gaps). `priced` (plan task 13, the hybrid integration): the ALNS layout with its
+    pricing section is part of the contract (fora.alns.gaps(priced=True))."""
     if not problem.public:
         raise BuildFailed(f"{problem.slug} has no public instance to run")
     repairs = max(0, int(ctx.settings.budget.get("repairs", 3)))
@@ -204,7 +207,7 @@ def _develop(problem: Problem, formulation: Formulation, method: Method, ctx: Co
     while True:
         outcome = _attempt(reply, problem=problem, formulation=formulation, method=method, ctx=ctx,
                            origin=origin, parent=parent, strengthening=strengthening, previous=previous,
-                           needs_mip=needs_mip, gate=gate)
+                           needs_mip=needs_mip, gate=gate, priced=priced)
         status = outcome.report.results[0].status if outcome.report else "rejected"
         history.append({"attempt": attempt, "candidate": outcome.candidate.id if outcome.candidate else None,
                         "status": status, "gate_failures": outcome.gate_failures,
@@ -235,13 +238,16 @@ def _develop(problem: Problem, formulation: Formulation, method: Method, ctx: Co
 def _strategy(ctx: Context, method: Method) -> tuple:
     """Plan task 10: (plan section, rules) of `method`'s strategy plan for A2's prompt when [strategy] is on; () else
     (the control's prompt, unchanged). Plan task 11: for the alns variant (its plan selects alns and [strategy] alns is
-    on) the rules end with the ALNS contract (fora.alns.A2_CONTRACT)."""
+    on) the rules end with the ALNS contract (fora.alns.A2_CONTRACT); plan task 13: for the hybrid variant (its plan
+    selects hybrid, every switch it needs on) the ALNS contract and the hybrid's build note (fora.hybrid.A2_BUILD: the
+    unpriced ALNS first)."""
     if not strategies.enabled(ctx.settings):
         return ()
     section = strategies.a2_section(method)
     if not section[0]:
         return ()
-    contract = alns.a2_section(method, strategies.settings(ctx.settings))
+    values = strategies.settings(ctx.settings)
+    contract = "\n\n".join(t for t in (alns.a2_section(method, values), hybrid.a2_section(method, values)) if t)
     return (section[0], section[1] + "\n\n" + contract) if contract else section
 
 
@@ -484,6 +490,43 @@ def integrate_decomposition(problem: Problem, formulation: Formulation, parent: 
         candidate.metrics["strategy"] = {
             "variant": "decomposition", "method": parent.method, "plan_sha256": record.get("plan_sha256"),
             "plan": dict(record["plan"]), "requirements": dict(record.get("requirements") or {}), "parent": parent.id,
+            "origin": candidate.origin}
+    ctx.save(f"a2/candidate-{candidate.id}.json", candidate.to_dict())
+    return candidate
+
+
+def integrate_hybrid(problem: Problem, formulation: Formulation, base: Candidate, record: dict, ctx: Context,
+                     *, gate: list[Case] | tuple = ()) -> Candidate:
+    """Plan task 13: combine the tested unpriced ALNS `base` (a body with a valid ALNS layout: A3's best or the parent)
+    with the prices of the APPROVED A4 decomposition proposal `record` (the version variant R integrates) through a
+    recorded reply (role a2:hybrid, charged to A2): priced removal operators mixed with the unpriced ones, the refresh
+    rule and the fallback (fora.hybrid.INTEGRATION). Checked like build() with the ALNS layout and its pricing section
+    as part of the contract (fora.alns.gaps(priced=True)). Candidate.origin "A2+A4", parent = base.id, base's method and
+    cut module unchanged; metrics["decomposition"] binds the proposal exactly as for R (so its C3 review, nomination
+    and finalize admission check the same approved version), metrics["hybrid"] the ALNS body and the pricing section
+    (fora.hybrid.record), metrics["strategy"] the variant "hybrid"."""
+    from fora import relaxation
+
+    method = _method_of(formulation, base)
+    proposal = record["proposal"]
+    texts = {r.id: f"[{r.kind}] {r.text}" for r in formulation.requirements}
+    messages = prompts.hybrid_messages(problem, formulation, method, base, relaxation.render(proposal, texts),
+                                       relaxation.A2_RULES + "\n\n" + hybrid.INTEGRATION + "\n\n" + alns.A2_CONTRACT,
+                                       hybrid.TASK, public_stats(problem), dossier.section(ctx.run_dir, "a2", method=method),
+                                       gate=gate, history=lessons.section(ctx.run_dir, "a2"))
+    candidate = _develop(problem, formulation, method, ctx, messages, role="a2:hybrid", origin="A2+A4", parent=base.id,
+                         strengthening=base.strengthening, previous=base.solver, needs_mip=method.uses_mip,
+                         gate=list(gate), priced=True)
+    candidate.metrics["decomposition"] = {
+        "sha256": record["sha256"], "version": record["version"], "proof": proposal.get("proof"),
+        "claims": [c["id"] for c in relaxation.claims_allowed(proposal)],
+        "removed": [{"id": c["id"], "status": c["status"]} for c in proposal.get("removed") or []],
+        "review": record.get("review"), "parent": base.id, "boundaries": strategies.boundaries(candidate.solver)}
+    candidate.metrics["hybrid"] = hybrid.record(base, record, candidate.solver)
+    if strategies.valid(record.get("plan")):
+        candidate.metrics["strategy"] = {
+            "variant": hybrid.VARIANT, "method": base.method, "plan_sha256": record.get("plan_sha256"),
+            "plan": dict(record["plan"]), "requirements": dict(record.get("requirements") or {}), "parent": base.id,
             "origin": candidate.origin}
     ctx.save(f"a2/candidate-{candidate.id}.json", candidate.to_dict())
     return candidate

@@ -265,7 +265,8 @@ def describe(tag: str, plan: dict) -> str:
 PREPARE_MINUTES = 20.0  # [paired] prepare_minutes: the shared preparation (A5's kit and suites, A1's formulation, C0,
 #                         A6's TRAIN) when no earlier run of the problem observed it (22 December: 6-27 minutes)
 BUILD_MINUTES = 30.0  # [paired] build_minutes: the fresh line's A2 build through C1-C2, when not observed (8-41 minutes)
-LEVELS = ("full", "variants", "incumbent")  # the work levels tried in order (WORK_RULE); then "short", then a hold
+LEVELS = ("full", "no-ablation", "variants", "incumbent")  # the work levels tried in order (WORK_RULE); then
+#                                                            "short", then a hold ("no-ablation" only with an ablation)
 WORK_RULE = (
     "plan the work before dispatch (budget.json work): the shared preparation (A5's kit and suites, A1's formulation, "
     "C0, A6's TRAIN: the largest one observed in the problem's recent runs under the same registry key, else [paired] "
@@ -279,7 +280,10 @@ WORK_RULE = (
     "reserves B and one finalist only); incumbent (beside a usable incumbent line, the secondary fresh line is not "
     "reserved: it builds and searches only on the time the incumbent line leaves). None fits: short (the 5fb0fb2 rule: "
     "the development minimum alone; each line records its shortfall), else the budget holds. Every unreserved line and "
-    "reduced variant is listed with its reason")
+    "reduced variant is listed with its reason. Plan task 13, with [strategy] hybrid on: HR joins each line's variants "
+    "and the full level also reserves each line's five-variant development ablation (rounds x variants x one "
+    "development stage at the same per-case rate); the no-ablation level drops it first (it then runs only on time "
+    "left beyond the nominee reviews), before any variant is reduced")
 
 
 def stage_s(limits, *, workers: int, seen: float | None = None, factor: float = 1.5) -> float:
@@ -294,13 +298,18 @@ def stage_s(limits, *, workers: int, seen: float | None = None, factor: float = 
 
 def work_plan(cfg: dict | None, *, lines, dev, sealed, checks, workers: int, seen: float | None, finalists: int,
               cuts: dict, prepare_s: float, build_s: float, probe_s: float, audit_s: float = AUDIT_ALLOWANCE_S,
-              migration_s: float = 0.0, level: str = "full", decomposition: dict | None = None) -> dict:
+              migration_s: float = 0.0, level: str = "full", decomposition: dict | None = None,
+              hybrid: dict | None = None, ablation: dict | None = None) -> dict:
     """The work a track's starting points `lines` need at `level` (WORK_RULE), on the case limits known at launch:
     `dev` (a line's development cases), `sealed` (the sealed C2 set), `checks` (the known-feasible blocking regression
     cases), `seen` (the incumbent's observed seconds per case, or None), `cuts` ({line: whether C/HC may run}),
-    `decomposition` ({line: whether A4's decomposition variant R may run}, plan task 12; None: never).
+    `decomposition` ({line: whether A4's decomposition variant R may run}, plan task 12; None: never), `hybrid`
+    ({line: whether the hybrid variant HR may run}, plan task 13; None: never) and `ablation` ({"rounds": 1 + the
+    [strategy] repeats, "variants": 5, "lines": {line: bool}}, plan task 13; None: never): reserved at the "full" level
+    only, as rounds x variants x one development stage; every other level records it as not reserved.
     Returns {"level", "minimum_s", "shared": {...}, "lines": {line: {"reserved", "references_s", "check_s",
-    "search_min_s", "variants", "reserve_s", "claim_s", "why"}}, "reduced": [reasons], "variants_cap"}."""
+    "search_min_s", "variants", "reserve_s", "claim_s", "why"} (+ "ablation" with an ablation)}, "reduced": [reasons],
+    "variants_cap"}."""
     p = params(cfg)
     review_s = 60.0 * float((cfg or {}).get("nominate_minutes", 8)) / 2
     lines = [t for t in ORDER if t in lines] + [t for t in lines if t not in ORDER]
@@ -309,12 +318,13 @@ def work_plan(cfg: dict | None, *, lines, dev, sealed, checks, workers: int, see
     nominated = stage_s([*dev, *sealed], workers=workers, seen=seen)
     check = stage_s(checks, workers=workers)
     reduced: list[str] = []
-    cap = None if level == "full" else 2
+    cap = None if level in ("full", "no-ablation") else 2  # no-ablation: every variant, no ablation reserved
     out_lines: dict = {}
     for tag in lines:
         reserved = not (level == "incumbent" and both and tag == FRESH)
         full_variants = 1 + int(finalists) + (2 if cuts.get(tag, True) else 0) + (1 if (decomposition or {}).get(tag)
-                                                                                 else 0)
+                                                                                 else 0) + (1 if (hybrid or {}).get(tag)
+                                                                                            else 0)
         variants = full_variants if cap is None else min(full_variants, cap)
         if variants < full_variants:
             reduced.append(f"{tag}: the nomination reserves {variants} of {full_variants} variants (B and one finalist; "
@@ -322,10 +332,21 @@ def work_plan(cfg: dict | None, *, lines, dev, sealed, checks, workers: int, see
         # the incumbent line checks the pinned bytes and its copy; the fresh line its own parent
         checks_s = (2 if tag == INCUMBENT else 1) * check
         reserve = variants * nominated + review_s
+        study = None
+        if ablation and (ablation.get("lines") or {}).get(tag, True):  # plan task 13: the development ablation
+            rounds, many = int(ablation.get("rounds") or 1), int(ablation.get("variants") or 5)
+            study = {"reserved": level == "full", "rounds": rounds, "variants": many,
+                     "s": round(rounds * many * stage_s(dev, workers=workers, seen=seen), 1)}
+            if study["reserved"]:
+                reserve += study["s"]
+            else:
+                study["why"] = (f"{level}: not reserved (dropped before any variant); it runs only on time left beyond "
+                                "the nominee reviews")
+                reduced.append(f"{tag}: the five-variant development ablation is not reserved ({study['s']:.0f} s)")
         claim_s = references + checks_s + p["search_min_s"] + reserve
         row = {"reserved": reserved, "references_s": round(references, 1), "check_s": round(checks_s, 1),
                "search_min_s": p["search_min_s"], "variants": variants, "reserve_s": round(reserve, 1),
-               "claim_s": round(claim_s, 1), "why": None}
+               "claim_s": round(claim_s, 1), "why": None} | ({"ablation": study} if study is not None else {})
         if not reserved:
             row["why"] = ("not reserved: the work of both lines does not fit the window even with reduced variants; "
                           "beside the usable incumbent line the fresh line builds and searches only on the time the "
@@ -343,7 +364,9 @@ def work_plan(cfg: dict | None, *, lines, dev, sealed, checks, workers: int, see
                                               "check_s": check, "seen_s": seen}}
 
 
-def levels_for(lines) -> list[str]:
-    """The work levels that apply to these starting points (the incumbent level only beside a fresh line)."""
+def levels_for(lines, *, ablation: bool = False) -> list[str]:
+    """The work levels that apply to these starting points (the incumbent level only beside a fresh line; the
+    no-ablation level only when a development ablation is planned, plan task 13)."""
     lines = list(lines)
-    return [lv for lv in LEVELS if lv != "incumbent" or (INCUMBENT in lines and FRESH in lines)]
+    return [lv for lv in LEVELS if (lv != "incumbent" or (INCUMBENT in lines and FRESH in lines))
+            and (lv != "no-ablation" or ablation)]

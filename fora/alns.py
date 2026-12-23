@@ -21,11 +21,21 @@ the framework's side of the alns variant (a method whose strategy plan selects "
        submitted bytes neither contain the reporting nor depend on it (the tail runs after the answer is written).
   cmp  configured(source, overrides): a development program whose ALNS_CONFIG is updated before solve() runs, e.g.
        {"adaptive": False} for the same operators with fixed weights (fora.ablation.adaptive_vs_fixed).
+  hyb  plan task 13: the hybrid variant (price-guided ALNS, fora.hybrid) follows this contract and layout too, with the
+       PRICING section below; its development diagnostics report the priced operators' use apart (summarize).
 
 The layout (A2_CONTRACT, checked by layout): a module-level dict literal ALNS_CONFIG inside an EVOLVE-BLOCK with
 CONFIG_KEYS; a module-level ALNS_STATS outside every block that solve() resets and fills (STAT_KEYS; per operator
 OPERATOR_KEYS); solve(instance, time_limit_s, seed=0); no printing; the start clock, input parsing, construction,
 incremental checks, complete validator, objective recomputation, main loop, saved answer and output outside the blocks.
+
+The pricing section (plan task 13; optional for an alns body, required for a hybrid body that integrates approved prices,
+layout(code, priced=True)): ALNS_CONFIG["pricing"] = {"enabled": bool, "priced": [operator names of "weights", not all
+of them], "share": the most selection probability the priced operators may take together, in (0, 1), "refresh":
+{"every": moves >= 1, "min_left": the share of the search window that must remain to refresh, in [0, 1)}} (more keys,
+e.g. the price loop's iterations and step, may follow); and ALNS_STATS["pricing"] = {"enabled", "priced",
+"refreshes", "skipped", "failures", "fallback", "seconds", "contested"} (PRICING_STATS). unpriced(code) is the override
+that switches pricing off: the unpriced search the hybrid falls back to.
 """
 
 from __future__ import annotations
@@ -37,13 +47,18 @@ import math
 from fora import engine
 
 VERSION = 1
-VARIANTS = ("alns",)  # strategy variants that follow this contract (plan task 13 may add "hybrid")
+VARIANTS = ("alns", "hybrid")  # strategy variants that follow this contract (plan task 13 added "hybrid")
+SWITCHES = {"alns": ("alns",), "hybrid": ("alns", "hybrid")}  # the [strategy] switches each variant needs
 CONFIG, STATS = "ALNS_CONFIG", "ALNS_STATS"
 CONFIG_KEYS = ("adaptive", "weights", "floor", "reaction", "decay", "segment", "remove", "acceptance", "restart")
 STAT_KEYS = ("operators", "first_feasible_s", "first_objective", "best_objective", "last_improvement_s", "moves",
              "restarts", "drift")
 OPERATOR_KEYS = ("attempted", "accepted", "repaired", "improving", "seconds")
 EVOLVABLE = ("operator choice", "weights", "neighbourhood size", "acceptance", "update interval", "restart policy")
+PRICING = "pricing"  # the optional pricing section of ALNS_CONFIG and ALNS_STATS (plan task 13, the hybrid)
+PRICING_KEYS = ("enabled", "priced", "share", "refresh")
+REFRESH_KEYS = ("every", "min_left")
+PRICING_STATS = ("enabled", "priced", "refreshes", "skipped", "failures", "fallback", "seconds", "contested")
 MARK = "FORA_ALNS_STATS"  # the development tail's stdout line; a solver body may not contain it
 STATS_CHARS = 3200  # the line fits in the engine's log tail (engine.LOG_TAIL) with room for other output
 START, END = "# EVOLVE-BLOCK-START", "# EVOLVE-BLOCK-END"
@@ -126,7 +141,8 @@ unchanged (the official score of the answers).
 # What a frozen protocol binds of this module (fora.strategy.templates): the model-facing texts, the layout and the
 # development tail that diagnosed runs execute.
 LAYOUT = {"config": CONFIG, "stats": STATS, "config_keys": list(CONFIG_KEYS), "stat_keys": list(STAT_KEYS),
-          "operator_keys": list(OPERATOR_KEYS), "mark": MARK, "variants": list(VARIANTS)}
+          "operator_keys": list(OPERATOR_KEYS), "mark": MARK, "variants": list(VARIANTS),
+          "pricing": {"keys": list(PRICING_KEYS), "refresh": list(REFRESH_KEYS), "stats": list(PRICING_STATS)}}
 
 
 # ------------------------------------------------------------------------------------------- variant checks
@@ -139,10 +155,12 @@ def applies(selection_or_variant) -> bool:
 
 
 def method_applies(method, values: dict) -> bool:
-    """A2 builds `method` as an ALNS solver: its plan selects an ALNS variant and [strategy] alns is on (`values`: the
-    effective settings, fora.strategy.settings)."""
+    """A2 builds `method` as an ALNS solver: its plan selects an ALNS variant and that variant's switches are on
+    (SWITCHES: alns for "alns", alns and hybrid for "hybrid"; `values`: the effective settings,
+    fora.strategy.settings)."""
     plan = getattr(method, "strategy", None)
-    return isinstance(plan, dict) and plan.get("selected") in VARIANTS and bool((values or {}).get("alns"))
+    selected = plan.get("selected") if isinstance(plan, dict) else None
+    return selected in VARIANTS and all(bool((values or {}).get(s)) for s in SWITCHES[selected])
 
 
 # ------------------------------------------------------------------------------------------------ the layout
@@ -206,13 +224,63 @@ def _config_problems(config: dict) -> list[str]:
     return problems
 
 
-def layout(code: str) -> dict:
+def pricing_problems(pricing, operators) -> list[str]:
+    """The defects of an ALNS_CONFIG["pricing"] section (module docstring) against the operators of "weights"."""
+    where = f'{CONFIG}["{PRICING}"]'
+    if not isinstance(pricing, dict):
+        return [f'{where} must be a dict {{"enabled", "priced", "share", "refresh"}}']
+    problems = []
+    missing = [k for k in PRICING_KEYS if k not in pricing]
+    if missing:
+        problems.append(f"{where} misses the key(s) {missing}")
+    if "enabled" in pricing and not isinstance(pricing["enabled"], bool):
+        problems.append(f'{where}["enabled"] must be true or false')
+    priced = pricing.get("priced")
+    if "priced" in pricing:
+        if not isinstance(priced, list) or not priced or not all(isinstance(n, str) for n in priced):
+            problems.append(f'{where}["priced"] must list the price-guided operators (names in "weights")')
+        else:
+            unknown = [n for n in priced if n not in operators]
+            if unknown:
+                problems.append(f'{where}["priced"] names operators without a weight: {unknown}')
+            if operators and set(priced) >= set(operators):
+                problems.append(f'{where}["priced"] names every operator: unpriced operators must stay (a misleading '
+                                "price must not monopolize the search)")
+    if "share" in pricing and not (_number(pricing["share"]) and 0.0 < pricing["share"] < 1.0):
+        problems.append(f'{where}["share"] (the priced operators\' largest joint selection probability) must be a number '
+                        "in (0, 1)")
+    refresh = pricing.get("refresh")
+    if "refresh" in pricing:
+        if not isinstance(refresh, dict) or any(k not in refresh for k in REFRESH_KEYS):
+            problems.append(f'{where}["refresh"] must be {{"every": moves, "min_left": share of the window}}')
+        else:
+            every, left = refresh["every"], refresh["min_left"]
+            if not (isinstance(every, int) and not isinstance(every, bool) and every >= 1):
+                problems.append(f'{where}["refresh"]["every"] must be an integer number of moves >= 1')
+            if not (_number(left) and 0.0 <= left < 1.0):
+                problems.append(f'{where}["refresh"]["min_left"] (the share of the search window that must remain to '
+                                "refresh prices) must be a number in [0, 1)")
+    return problems
+
+
+def unpriced(code: str) -> dict:
+    """The ALNS_CONFIG override that switches a body's pricing off (the unpriced search it falls back to): {"pricing":
+    its section with "enabled": False}; {} for a body without a readable pricing section."""
+    config = layout(code)["config"] or {}
+    pricing = config.get(PRICING)
+    return {PRICING: dict(pricing) | {"enabled": False}} if isinstance(pricing, dict) else {}
+
+
+def layout(code: str, *, priced: bool = False) -> dict:
     """The ALNS layout of a solver body (static): {"ok", "problems", "config", "operators", "control", "seeded",
-    "blocks"}. ok when the body parses, a module-level dict literal ALNS_CONFIG with valid CONFIG_KEYS lies inside an
-    EVOLVE-BLOCK, a module-level ALNS_STATS lies outside every block, solve() takes `seed`, nothing prints and the body
-    does not contain MARK. "control": every initial weight is equal (the equal-weight control)."""
+    "blocks", "pricing"}. ok when the body parses, a module-level dict literal ALNS_CONFIG with valid CONFIG_KEYS lies
+    inside an EVOLVE-BLOCK, a module-level ALNS_STATS lies outside every block, solve() takes `seed`, nothing prints and
+    the body does not contain MARK. "control": every initial weight is equal (the equal-weight control). "pricing": the
+    pricing section ({"enabled", "priced", "share", "refresh"}) when ALNS_CONFIG has one, else None; a section that is
+    present must be valid, and `priced` (a hybrid body that integrates approved prices, plan task 13) requires one that
+    is enabled."""
     out = {"ok": False, "problems": [], "config": None, "operators": [], "control": False, "seeded": False,
-           "blocks": 0}
+           "blocks": 0, "pricing": None}
     try:
         tree = ast.parse(code or "")
     except (SyntaxError, ValueError) as error:
@@ -247,6 +315,18 @@ def layout(code: str) -> dict:
             out["operators"] = sorted(weights)
             values = [float(v) for v in weights.values() if _number(v)]
             out["control"] = bool(values) and len(values) == len(weights) and max(values) == min(values)
+            if PRICING in config:  # plan task 13: the pricing section of a hybrid body
+                found = pricing_problems(config[PRICING], out["operators"])
+                problems += found
+                if not found:
+                    out["pricing"] = {k: config[PRICING][k] for k in PRICING_KEYS}
+            elif priced:
+                problems.append(f'{CONFIG} has no "{PRICING}" section: a hybrid integrates approved prices as '
+                                f'{CONFIG}["{PRICING}"] = {{"enabled": true, "priced": [...], "share": ..., "refresh": '
+                                '{"every": ..., "min_left": ...}}')
+    if priced and out["pricing"] is not None and not out["pricing"]["enabled"]:
+        problems.append(f'{CONFIG}["{PRICING}"]["enabled"] must be true in the hybrid (the framework switches it off '
+                        "for the unpriced comparison)")
     stats = [n for n in tree.body if _assigned(n, STATS)]
     if not stats:
         problems.append(f"no module-level {STATS} (the per-operator statistics solve() fills)")
@@ -270,10 +350,11 @@ def layout(code: str) -> dict:
     return out
 
 
-def gaps(code: str) -> list[str]:
+def gaps(code: str, *, priced: bool = False) -> list[str]:
     """ALNS layout gaps of an A2 build (model-facing, like fora.agents.a2_static.contract_gaps): the layout problems,
-    and initial weights that are not equal (A2 writes the equal-weight control)."""
-    found = layout(code)
+    and initial weights that are not equal (A2 writes the equal-weight control). `priced`: the hybrid integration of
+    approved prices (plan task 13), whose pricing section is required (layout(priced=True))."""
+    found = layout(code, priced=priced)
     out = [f"ALNS layout (contract point E): {p}." for p in found["problems"]]
     if found["config"] is not None and found["operators"] and not found["control"]:
         out.append(f'ALNS layout (contract point E): the initial {CONFIG}["weights"] must all be equal (the '
@@ -302,7 +383,8 @@ def job_section(selection: dict | None, seed_program: str, phases: list[str]) ->
         return None
     found = layout(seed_program)
     return {"version": VERSION, "diagnostics": True, "phases": list(phases), "evolvable": list(EVOLVABLE),
-            "layout": {k: found[k] for k in ("ok", "problems", "operators", "control", "seeded")},
+            "variant": selection.get("variant"),
+            "layout": {k: found[k] for k in ("ok", "problems", "operators", "control", "seeded", "pricing")},
             "control": "equal initial weights" if found["control"] else "the parent's initial weights (not equal)"}
 
 
@@ -325,7 +407,13 @@ def rejected(job: dict, code: str) -> str | None:
     section = _job_section(job)
     if section is None or not (section.get("layout") or {}).get("ok"):
         return None
-    problems = layout(code)["problems"]
+    found = layout(code)
+    problems = list(found["problems"])
+    # plan task 13: a seed with a pricing section (a hybrid) holds its children to one (priced operators mixed with
+    # unpriced ones, the refresh rule, the switch the unpriced comparison and the fallback use)
+    if (section.get("layout") or {}).get("pricing") and found["config"] is not None and found["pricing"] is None \
+            and not any(PRICING in p for p in problems):
+        problems.append(f'{CONFIG}["{PRICING}"] is gone: the parent is a hybrid whose pricing section stays')
     if not problems:
         return None
     return ("Rejected before running: the change breaks the ALNS layout the parent kept (fix every point, inside the "
@@ -447,11 +535,30 @@ def parse_stats(stats) -> dict | None:
     out = {"operators": operators}
     for key in ("first_feasible_s", "first_objective", "best_objective", "last_improvement_s"):
         out[key] = _float(stats.get(key))
+    if _float(stats.get("bound")) is not None:  # a bound the solver reports (verified only by a proved claim)
+        out["bound"] = _float(stats.get("bound"))
     for key in ("moves", "restarts", "drift", "errors"):
         out[key] = _count(stats.get(key))
+    pricing = parse_pricing(stats.get(PRICING))
+    if pricing is not None:
+        out[PRICING] = pricing
     if stats.get("truncated"):
         out["truncated"] = True
     return out
+
+
+def parse_pricing(record) -> dict | None:
+    """A normalized ALNS_STATS["pricing"] (plan task 13: PRICING_STATS; counts >= 0, the priced operator names, the
+    contested resources trimmed to 16); None for anything else."""
+    if not isinstance(record, dict):
+        return None
+    priced = record.get("priced") if isinstance(record.get("priced"), list) else []
+    contested = record.get("contested") if isinstance(record.get("contested"), list) else []
+    return {"enabled": record.get("enabled") is True, "priced": [str(n) for n in priced][:32],
+            "refreshes": _count(record.get("refreshes")), "skipped": _count(record.get("skipped")),
+            "failures": _count(record.get("failures")), "fallback": record.get("fallback") is True,
+            "seconds": round(max(0.0, _float(record.get("seconds")) or 0.0), 6),
+            "contested": [str(c)[:40] for c in contested][:16]}
 
 
 def diagnostics_of(row) -> dict | None:
@@ -487,7 +594,8 @@ def case_record(row, stats: dict | None, direction: str) -> dict:
             "improvement_s": round(max(0.0, last - first), 6) if first is not None and last is not None else None,
             "after_first_s": round(max(0.0, float(row.seconds) - first), 6) if first is not None else None,
             "moves": stats.get("moves", 0), "restarts": stats.get("restarts", 0), "drift": stats.get("drift", 0),
-            "errors": stats.get("errors", 0), "operators": dict(stats.get("operators") or {})}
+            "errors": stats.get("errors", 0), "operators": dict(stats.get("operators") or {}),
+            **({PRICING: dict(stats[PRICING])} if isinstance(stats.get(PRICING), dict) else {})}
 
 
 def _mean(values: list[float]) -> float | None:
@@ -510,12 +618,45 @@ def summarize(records: list[dict]) -> dict:
         tried = row["attempted"]
         row["accept_rate"] = round(row["accepted"] / tried, 4) if tried else None
         row["improve_rate"] = round(row["improving"] / tried, 4) if tried else None
-    return {"runs": len(records), "feasible": sum(1 for r in records if r.get("final_objective") is not None),
-            "first_feasible_s": {"mean": _mean(firsts), "max": max(firsts) if firsts else None,
-                                 "missing": len(records) - len(firsts)},
-            "improvement": {"mean": _mean(gains), "min": min(gains) if gains else None, "runs": len(gains)},
-            "moves": sum(int(r.get("moves") or 0) for r in records),
-            "drift": sum(int(r.get("drift") or 0) for r in records), "operators": operators}
+    out = {"runs": len(records), "feasible": sum(1 for r in records if r.get("final_objective") is not None),
+           "first_feasible_s": {"mean": _mean(firsts), "max": max(firsts) if firsts else None,
+                                "missing": len(records) - len(firsts)},
+           "improvement": {"mean": _mean(gains), "min": min(gains) if gains else None, "runs": len(gains)},
+           "moves": sum(int(r.get("moves") or 0) for r in records),
+           "drift": sum(int(r.get("drift") or 0) for r in records), "operators": operators}
+    pricing = pricing_use(records, operators)
+    if pricing is not None:
+        out[PRICING] = pricing
+    return out
+
+
+def pricing_use(records: list[dict], operators: dict) -> dict | None:
+    """Plan task 13: what pricing did over case records that carry ALNS_STATS["pricing"] (None when none does): runs,
+    refreshes, refreshes skipped for lack of time, failures, runs that fell back to the unpriced search, seconds spent
+    pricing, and the moves of the priced operators apart from those of the unpriced ones."""
+    rows = [r[PRICING] for r in records if isinstance(r.get(PRICING), dict)]
+    if not rows:
+        return None
+    priced = sorted({n for r in rows for n in r.get("priced") or []})
+
+    def total(names) -> dict:
+        found = {k: 0 for k in OPERATOR_KEYS}
+        for name in names:
+            for k in OPERATOR_KEYS:
+                found[k] = round(found[k] + (operators[name].get(k) or 0), 6) if k == "seconds" else \
+                    found[k] + int(operators[name].get(k) or 0)
+        return found
+
+    use, other = total([n for n in operators if n in priced]), total([n for n in operators if n not in priced])
+    every = use["attempted"] + other["attempted"]
+    return {"runs": len(rows), "enabled": sum(1 for r in rows if r.get("enabled")), "priced": priced,
+            "refreshes": sum(int(r.get("refreshes") or 0) for r in rows),
+            "skipped": sum(int(r.get("skipped") or 0) for r in rows),
+            "failures": sum(int(r.get("failures") or 0) for r in rows),
+            "fallbacks": sum(1 for r in rows if r.get("fallback")),
+            "seconds": round(sum(float(r.get("seconds") or 0.0) for r in rows), 6),
+            "priced_moves": use, "unpriced_moves": other,
+            "priced_share": round(use["attempted"] / every, 4) if every else None}
 
 
 def collect(results, direction: str) -> dict | None:
@@ -547,6 +688,12 @@ def artifact(found: dict | None, limit: int = 3000) -> str:
             if r["improvement_s"] is not None:
                 head += f" (last improvement {r['improvement_s']:.3f} s after the first answer)"
         head += f"; {r['moves']} moves, {r['restarts']} restarts, {r['drift']} drift, {r['errors']} errors"
+        pricing = r.get(PRICING)
+        if pricing:  # plan task 13: the hybrid's prices
+            head += (f"; pricing {'on' if pricing['enabled'] else 'off'}: {pricing['refreshes']} refreshes, "
+                     f"{pricing['skipped']} skipped for time, {pricing['failures']} failures"
+                     + (" (fell back to the unpriced search)" if pricing["fallback"] else "")
+                     + (f", contested {pricing['contested'][:4]}" if pricing["contested"] else ""))
         lines.append(head)
     ops = found["summary"]["operators"]
     if ops:
@@ -569,7 +716,8 @@ def development_row(candidate) -> dict | None:
     return {"first_feasible_s": summary.get("first_feasible_s"), "improvement": summary.get("improvement"),
             "moves": summary.get("moves"), "drift": summary.get("drift"),
             "operators": {k: {f: v.get(f) for f in ("attempted", "accepted", "repaired", "improving", "seconds")}
-                          for k, v in (summary.get("operators") or {}).items()}}
+                          for k, v in (summary.get("operators") or {}).items()},
+            **({PRICING: summary[PRICING]} if isinstance(summary.get(PRICING), dict) else {})}
 
 
 TEMPLATES = {"a2_alns": A2_CONTRACT, "a3_alns": A3_EVOLUTION, "alns_development": DEVELOPMENT_TAIL,

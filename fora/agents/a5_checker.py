@@ -2187,6 +2187,10 @@ def review_candidate(problem: Problem, kit: Kit, incumbent: Candidate, candidate
         from fora import relaxation
 
         extra += "\n\n" + relaxation.c3_section(candidate.metrics["decomposition"])
+    if (candidate.metrics or {}).get("hybrid"):  # plan task 13: a price-guided ALNS and what to check in it
+        from fora import hybrid
+
+        extra += "\n\n" + hybrid.c3_section(candidate.metrics["hybrid"])
     context = _scrub(_context(problem, kit, formulation=formulation, candidate=candidate, rows=rows, extra=extra), aliases)
     scrubbed = [replace(i, finding=replace(i.finding, observation=_scrub(i.finding.observation, aliases))) for i in issues]
     critique, unavailable = _critique_or_none(ctx, checkpoint, context, scrubbed,

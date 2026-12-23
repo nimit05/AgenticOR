@@ -1,5 +1,5 @@
 """Timed development comparisons of solver variants (implementation plan task 11: adaptive operator selection against
-the same operators with fixed weights; plan task 13 extends it to the five-variant ablation). Standard library only.
+the same operators with fixed weights; plan task 13: the five-variant ablation, five()). Standard library only.
 
 A comparison runs every variant on the SAME development cases with the same limits (equal time: each case's
 time_limit), the same seed schedule and the engine's resource caps (fora.engine: 2 threads, 4 GB, 1,024 files, the
@@ -17,6 +17,30 @@ objectives per case, the worst case, runtime, memory, output size and the moves 
 the baseline the matched official scores (fora.types.score, the baseline's objective as reference) over every
 (round, case) both measured, wins and losses, feasibility only one of them reached and the difference in time to
 first feasible. adaptive_vs_fixed() is the plan task 11 comparison.
+
+Plan task 13, the five-variant development ablation (five_variants, five, contributions):
+
+  variant      what changes relative to the same parent          question (QUESTIONS)
+  parent       nothing                                           the baseline under identical limits
+  fixed        the ALNS body's operators, fixed weights          "moves": do the new moves help? (fixed vs parent)
+  alns         adaptive operator weights and restarts            "adaptation": does adaptation repay its overhead?
+                                                                 (alns vs fixed)
+  relaxation   prices, subproblems and feasible recovery (R)     "pricing": does pricing improve the feasible objective
+                                                                 or the time to feasibility? (relaxation vs parent)
+  hybrid       price-guided ALNS (HR)                            "combination": does combining them beat the stronger
+                                                                 individual method? (hybrid vs the stronger of alns
+                                                                 and relaxation against the parent)
+
+fixed and alns run the unpriced ALNS body (A3's best or the parent with a valid ALNS layout; a hybrid body's pricing
+switched off when no separate one exists) with ALNS_CONFIG overrides; every variant runs the same DEVELOPMENT cases
+(development_only refuses validation, adversarial-validation and sealed stress cases and any case of a scored A5 suite:
+the ablation never sees an opened comparison) with the seed schedule of [strategy] (round 0 without a seed, then one
+round per seed), one time limit per case and the engine's caps. Each question compares its two variants on every
+(round, case) both measured: matched scores, wins, losses, the worst case, feasibility reached by only one, the
+difference in time to the first feasible answer, and a verdict ("helps", "hurts", "no measurable difference",
+"unmeasured", "unavailable"). gaps(): the gap to an independently proven optimum on cases that have one (A5's tiny
+cases), and the gap to a solver-reported bound only for a variant whose decomposition claims were PROVED (otherwise
+"guidance only"). frozen(): the digest that freezes a line's ablation and its nominee before independent validation.
 """
 
 from __future__ import annotations
@@ -24,8 +48,11 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Callable
 
+import hashlib
+import json
+
 from fora import alns, engine
-from fora.types import Case, Report, RunResult, score
+from fora.types import ADV_VALIDATION, STRESS, VALIDATION, Case, Report, RunResult, score
 
 VERSION = 1
 
@@ -58,7 +85,8 @@ def _row(name: str, k: int, seed: int | None, row: RunResult, direction: str) ->
             "peak_mb": row.peak_mb, "output_bytes": row.output_bytes, "first_feasible_s": _first(row, stats),
             "first_objective": record.get("first_objective"), "improvement": record.get("improvement"),
             "improvement_s": record.get("improvement_s"), "moves": record.get("moves"),
-            "operators": record.get("operators") or {}}
+            "operators": record.get("operators") or {}, "bound": (stats or {}).get("bound"),
+            **({"pricing": record["pricing"]} if record.get("pricing") else {})}
 
 
 def _stats(values: list[float]) -> dict:
@@ -73,22 +101,34 @@ def _summary(rows: list[dict]) -> dict:
     objectives: dict[str, list[float]] = {}
     for r in feasible:
         objectives.setdefault(r["case"], []).append(r["objective"])
-    operators = alns.summarize([{"operators": r["operators"]} for r in rows])["operators"]
+    used = alns.summarize([{"operators": r["operators"], **({"pricing": r["pricing"]} if r.get("pricing") else {})}
+                           for r in rows])
+    operators = used["operators"]
     return {"runs": len(rows), "measured": len(measured), "feasible": len(feasible),
             "feasibility_rate": round(len(feasible) / len(measured), 6) if measured else None,
             "first_feasible_s": _stats([r["first_feasible_s"] for r in feasible if r["first_feasible_s"] is not None])
             | {"missing": len(feasible) - sum(1 for r in feasible if r["first_feasible_s"] is not None)},
             "improvement": _stats([r["improvement"] for r in feasible if r["improvement"] is not None]),
-            "objectives": objectives, "seconds": _stats([float(r["seconds"]) for r in measured]),
+            "objectives": objectives, "distribution": {case: _spread(values) for case, values in objectives.items()},
+            "seconds": _stats([float(r["seconds"]) for r in measured]),
             "peak_mb": max((r["peak_mb"] for r in measured if r["peak_mb"] is not None), default=None),
             "output_bytes": max((r["output_bytes"] for r in measured if r["output_bytes"] is not None), default=None),
-            "moves": sum(int(r["moves"] or 0) for r in rows), "operators": operators}
+            "moves": sum(int(r["moves"] or 0) for r in rows), "operators": operators,
+            **({"pricing": used["pricing"]} if used.get("pricing") else {})}
+
+
+def _spread(values: list[float]) -> dict:
+    """The objective distribution of one case over the rounds: min, median, max, n."""
+    ordered = sorted(values)
+    n = len(ordered)
+    middle = ordered[n // 2] if n % 2 else (ordered[n // 2 - 1] + ordered[n // 2]) / 2
+    return {"min": ordered[0], "median": round(middle, 9), "max": ordered[-1], "n": n}
 
 
 def _paired(mine: list[dict], base: list[dict], direction: str) -> dict:
     """The variant against the baseline on every (round, case) both measured."""
     theirs = {(r["round"], r["case"]): r for r in base}
-    scores, firsts, only_mine, only_theirs, both_failed, worst = [], [], [], [], 0, None
+    scores, firsts, only_mine, only_theirs, both_failed, worst, where_worst = [], [], [], [], 0, None, None
     for r in mine:
         b = theirs.get((r["round"], r["case"]))
         if b is None or not (r["measured"] and b["measured"]):
@@ -102,16 +142,17 @@ def _paired(mine: list[dict], base: list[dict], direction: str) -> dict:
             continue
         if r["objective"] is None:
             only_theirs.append(where)
-            worst = 0.0
+            worst, where_worst = 0.0, where
             continue
         value = score(r["objective"], b["objective"], direction)
         scores.append(value)
-        worst = value if worst is None else min(worst, value)
+        if worst is None or value < worst:
+            worst, where_worst = value, where
         if r["first_feasible_s"] is not None and b["first_feasible_s"] is not None:
             firsts.append(r["first_feasible_s"] - b["first_feasible_s"])
     return {"pairs": len(scores), "mean_score": round(sum(scores) / len(scores), 6) if scores else None,
             "wins": sum(1 for v in scores if v > 1.0), "losses": sum(1 for v in scores if v < 1.0),
-            "ties": sum(1 for v in scores if v == 1.0), "worst_score": worst,
+            "ties": sum(1 for v in scores if v == 1.0), "worst_score": worst, "worst_case": where_worst,
             "feasible_only_here": only_mine, "feasible_only_baseline": only_theirs, "both_failed": both_failed,
             "first_feasible_delta_s": _stats(firsts)}
 
@@ -185,3 +226,189 @@ def adaptive_vs_fixed(body: str, cases: list[Case], *, slug: str, python: str, c
     result["question"] = ("Does adaptive operator selection repay its overhead against the same operators with fixed "
                           f"({fixed_weights}) weights under equal time?")
     return result
+
+
+# ------------------------------------------------------------------------------ plan task 13: five variants
+
+PARENT, ALNS, RELAXATION, HYBRID = "parent", "alns", "relaxation", "hybrid"
+FIVE = (PARENT, FIXED, ALNS, RELAXATION, HYBRID)
+STRONGER = "stronger"  # the stronger of alns and relaxation against the parent (the combination's reference)
+QUESTIONS = {
+    "moves": (FIXED, PARENT, "Do the new moves help? (the same operators with fixed weights against the parent)"),
+    "adaptation": (ALNS, FIXED, "Does adaptation repay its overhead? (adaptive weights and restarts against fixed "
+                                "weights)"),
+    "pricing": (RELAXATION, PARENT, "Does pricing improve the feasible objective or the time to feasibility? "
+                                    "(prices, subproblems and recovery against the parent)"),
+    "combination": (HYBRID, STRONGER, "Does combining them beat the stronger individual method? (price-guided ALNS "
+                                      "against the stronger of ALNS and relaxation)"),
+}
+SCORED = (VALIDATION, ADV_VALIDATION, STRESS)  # never in a development ablation
+
+
+def development_only(cases: list[Case]) -> list[Case]:
+    """The cases unchanged when every one is a development case; ValueError naming the first that is not: a validation,
+    adversarial-validation or sealed stress case, or any case of a scored A5 suite (expected "suite_id"). The ablation
+    selects nominees on development evidence only and never runs on an opened comparison (plan task 13)."""
+    for case in cases:
+        if case.kind in SCORED or (case.expected or {}).get("suite_id"):
+            raise ValueError(f"the development ablation runs development cases only: {case.name} is a {case.kind} case"
+                             + (" of a scored suite" if (case.expected or {}).get("suite_id") else "")
+                             + " (scored and sealed suites are opened only by the common comparison)")
+    return list(cases)
+
+
+def five_variants(parent: dict, *, alns_body: dict | None = None, relaxation: dict | None = None,
+                  hybrid: dict | None = None) -> tuple[dict, dict]:
+    """The five development variants of one parent (module docstring) as compare() variants, and {name: why} for each
+    one that cannot run. Each argument is {"body", "strengthening"?, "bound_verified"?: the variant's decomposition
+    claims were proved}; `alns_body` is the tested unpriced ALNS (its pricing, if any, switched off; without it the
+    hybrid's own body with pricing off stands in, labelled so)."""
+    variants: dict[str, dict] = {PARENT: {"body": parent["body"], "strengthening": parent.get("strengthening")}}
+    missing: dict[str, str] = {}
+    source, label = alns_body, "the tested unpriced ALNS body"
+    if source is not None and not alns.layout(source["body"])["ok"]:
+        missing[ALNS] = "the ALNS body has no valid ALNS layout: " + "; ".join(alns.layout(source["body"])["problems"][:2])
+        source = None
+    if source is None and hybrid is not None and alns.layout(hybrid["body"])["pricing"]:
+        source, label = hybrid, "the hybrid's body with pricing switched off (no separate ALNS body)"
+    if source is not None:
+        off = alns.unpriced(source["body"])
+        for name, adaptive in ((FIXED, False), (ALNS, True)):
+            variants[name] = {"body": source["body"], "strengthening": source.get("strengthening"),
+                              "overrides": {"adaptive": adaptive} | off, "from": label}
+        missing.pop(ALNS, None)
+    else:
+        why = missing.get(ALNS) or "no body with a valid ALNS layout (neither A3's best nor the parent)"
+        missing[FIXED] = missing[ALNS] = why
+    if relaxation is not None:
+        variants[RELAXATION] = {"body": relaxation["body"], "strengthening": relaxation.get("strengthening"),
+                                "bound_verified": bool(relaxation.get("bound_verified"))}
+    else:
+        missing[RELAXATION] = "no relaxation with recovery (variant R) was built"
+    if hybrid is not None:
+        found = alns.layout(hybrid["body"], priced=True)
+        if found["ok"]:
+            variants[HYBRID] = {"body": hybrid["body"], "strengthening": hybrid.get("strengthening"),
+                                "bound_verified": bool(hybrid.get("bound_verified"))}
+        else:
+            missing[HYBRID] = "the hybrid breaks the priced ALNS layout: " + "; ".join(found["problems"][:2])
+    else:
+        missing[HYBRID] = "no hybrid (variant HR) was built"
+    return variants, missing
+
+
+def verdict(paired: dict, margin: float = 0.0) -> str:
+    """"helps", "hurts", "no measurable difference" or "unmeasured" from one matched comparison (_paired): helps when the
+    variant reached feasibility where the other did not (and never the reverse), or its mean matched score is above 1
+    + margin with more wins than losses; hurts in the mirror cases."""
+    mine, theirs = paired.get("feasible_only_here") or [], paired.get("feasible_only_baseline") or []
+    if not paired.get("pairs") and not mine and not theirs:
+        return "unmeasured"
+    if mine and not theirs:
+        return "helps"
+    if theirs and not mine:
+        return "hurts"
+    mean = paired.get("mean_score")
+    if mean is not None and mean > 1.0 + margin and paired["wins"] > paired["losses"]:
+        return "helps"
+    if mean is not None and mean < 1.0 - margin and paired["losses"] > paired["wins"]:
+        return "hurts"
+    return "no measurable difference"
+
+
+def _rank(paired: dict) -> tuple:
+    return (len(paired.get("feasible_only_here") or []) - len(paired.get("feasible_only_baseline") or []),
+            paired.get("mean_score") or 0.0, paired.get("wins", 0) - paired.get("losses", 0))
+
+
+def contributions(result: dict, *, margin: float = 0.0) -> dict:
+    """Each method's contribution apart (QUESTIONS), from compare()'s rows: {question: {"question", "variant",
+    "against", "verdict", "pairs", "mean_score", "wins", "losses", "ties", "worst_score", "worst_case",
+    "feasible_only_here", "feasible_only_baseline", "first_feasible_delta_s"}} or {"verdict": "unavailable", "why"}.
+    The combination is measured against the stronger of alns and relaxation (the one better against the parent)."""
+    direction = result["direction"]
+    rows: dict[str, list] = {}
+    for row in result["rows"]:
+        rows.setdefault(row["variant"], []).append(row)
+    out = {}
+    stronger = None
+    if PARENT in rows:
+        ranked = sorted((n for n in (ALNS, RELAXATION) if n in rows),
+                        key=lambda n: _rank(_paired(rows[n], rows[PARENT], direction)), reverse=True)
+        stronger = ranked[0] if ranked else None
+    for key, (variant, against, question) in QUESTIONS.items():
+        target = stronger if against == STRONGER else against
+        if variant not in rows or target not in rows:
+            absent = [n for n in (variant, target if target else "alns or relaxation") if n not in rows]
+            out[key] = {"question": question, "variant": variant, "against": target or against,
+                        "verdict": "unavailable", "why": f"{', '.join(map(str, absent))} did not run"}
+            continue
+        paired = _paired(rows[variant], rows[target], direction)
+        out[key] = {"question": question, "variant": variant, "against": target, "verdict": verdict(paired, margin)} \
+            | paired
+    return out
+
+
+def gaps(result: dict, cases: list[Case], variants: dict) -> dict:
+    """Verified gaps per variant: "optimum" against an independently proven optimum on the cases that carry one (case
+    expected "objective" with "feasible" true: A5's tiny cases), and "bound" against the bound a solver reports in its
+    ALNS_STATS, only for a variant whose decomposition claims were PROVED ("bound_verified"); any other reported bound
+    is guidance only. Direction-correct relative gaps (0 = optimal; > 0 worse)."""
+    direction = result["direction"]
+    optima = {c.name: float(c.expected["objective"]) for c in cases
+              if (c.expected or {}).get("feasible") is True and isinstance((c.expected or {}).get("objective"), (int, float))}
+
+    def gap(value: float, reference: float) -> float:
+        loss = (reference - value) if direction == "maximize" else (value - reference)
+        return round(loss / max(abs(reference), 1e-9), 9)
+
+    out = {}
+    for name, spec in variants.items():
+        mine = [r for r in result["rows"] if r["variant"] == name and r["measured"] and r["objective"] is not None]
+        found = [gap(r["objective"], optima[r["case"]]) for r in mine if r["case"] in optima]
+        bounds = [gap(r["objective"], r["bound"]) for r in mine if r.get("bound") is not None]
+        row = {"optimum": _stats(found) | {"cases": sorted({r["case"] for r in mine if r["case"] in optima})}}
+        if bounds and spec.get("bound_verified"):
+            row["bound"] = _stats(bounds) | {"status": "verified (proved claims)"}
+        elif bounds:
+            row["bound"] = {"status": "guidance only: the bound rests on no proved claim", "n": len(bounds)}
+        out[name] = row
+    return out
+
+
+def five(variants: dict, cases: list[Case], *, slug: str, python: str, checker: str | None, direction: str,
+         seeds=(), retries: int = 1, workers: int = 1, keep=None, margin: float = 0.0, missing: dict | None = None,
+         evaluate: Callable = engine.evaluate) -> dict:
+    """Plan task 13: the five-variant development ablation (five_variants' variants, the parent the baseline) on
+    DEVELOPMENT cases only (development_only) with the seed schedule, one limit per case and equal caps; compare()'s
+    result plus "contributions" (each method apart), "gaps" (verified gaps), "unavailable" (variants that could not
+    run, with why) and "questions"."""
+    if PARENT not in variants:
+        raise ValueError("the ablation needs the unchanged parent")
+    cases = development_only(list(cases))
+    runnable = {n: {k: v for k, v in variants[n].items() if k in ("body", "strengthening", "overrides")}
+                for n in FIVE if n in variants}
+    result = compare(runnable, cases, slug=slug, python=python, checker=checker, direction=direction, baseline=PARENT,
+                     seeds=seeds, retries=retries, workers=workers, keep=keep, label="five-variant-ablation",
+                     evaluate=evaluate)
+    for name, spec in runnable.items():
+        result["variants"][name]["from"] = variants[name].get("from")
+    result.update(contributions=contributions(result, margin=margin), gaps=gaps(result, cases, variants),
+                  unavailable=dict(missing or {}), questions={k: q for k, (_v, _a, q) in QUESTIONS.items()},
+                  margin=margin)
+    return result
+
+
+def digest(result: dict) -> str:
+    """Full SHA-256 of an ablation result's canonical JSON (what freezes it)."""
+    return hashlib.sha256(json.dumps(result, sort_keys=True, separators=(",", ":"), default=str).encode()).hexdigest()
+
+
+def frozen(result: dict, nominee: dict | None, *, file: str, time: float) -> dict:
+    """The record that freezes a line's development evidence before independent validation (plan task 13): the
+    ablation file and its digest, the nominee chosen on it (variant and full SHA-256, or None) and when. Finalize never
+    runs an ablation and never tunes again: the nominee's bytes are what the common comparison measures."""
+    return {"file": file, "sha256": digest(result), "time": time,
+            "nominee": {k: nominee.get(k) for k in ("variant", "sha256", "candidate")} if nominee else None,
+            "rule": "nominees are selected on this development evidence and frozen before independent validation; no "
+                    "second tuning on the opened comparison (scored suites are never in an ablation)"}

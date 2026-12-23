@@ -32,7 +32,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from fora import dossier, engine, evolve_eval, evolve_run, evolve_store, llm, relaxation, safety, tracks
+from fora import dossier, engine, evolve_eval, evolve_run, evolve_store, hybrid, llm, relaxation, safety, tracks
 from fora import strategy as strategies
 from fora.types import (BudgetExceeded, Candidate, Case, Context, Formulation, Problem, Strengthening,
                         cut_check_gaps, cut_run_inconclusive)
@@ -527,11 +527,15 @@ def cut_applicable(baseline: Candidate) -> bool:
     return applicable(baseline)
 
 
+DECOMPOSITION_VARIANTS = ("decomposition", "hybrid")  # plan task 13: a hybrid search is priced by the same proposal
+
+
 def decomposition_applicable(baseline: Candidate, selection: dict | None) -> bool:
-    """The decomposition path: the parent's search follows A1's "decomposition" plan (fora.strategy.select: the
-    [strategy] relaxation switch is on, the plan names coupling constraints and the parent has safe edit boundaries).
-    Neither a MIP export nor a cut hook is needed: a decomposable non-MIP parent reaches A4 this way."""
-    if not selection or selection.get("variant") != "decomposition":
+    """The decomposition path: the parent's search follows A1's "decomposition" plan, or its "hybrid" plan (plan task 13:
+    the same proposal prices the hybrid) (fora.strategy.select: the [strategy] switches are on, the plan names coupling
+    constraints and the parent has safe edit boundaries). Neither a MIP export nor a cut hook is needed: a decomposable
+    non-MIP parent reaches A4 this way."""
+    if not selection or selection.get("variant") not in DECOMPOSITION_VARIANTS:
         return False
     plan = selection.get("plan") or {}
     return bool(strategies.valid(plan) and plan.get("coupling") and (selection.get("boundaries") or {}).get("safe"))
@@ -549,7 +553,7 @@ def paths(baseline: Candidate, selection: dict | None = None) -> dict:
     why.setdefault("cuts", "MIP model export and cut hook" if cuts else "no MIP model export / cut hook")
     decomposition = decomposition_applicable(baseline, selection)
     if decomposition:
-        why["decomposition"] = ("A1's plan selects decomposition (coupling "
+        why["decomposition"] = (f"A1's plan selects {selection.get('variant')} (coupling "
                                 + ", ".join(selection["plan"].get("coupling") or []) + ")")
     elif not selection:
         why["decomposition"] = "no strategy selection (the [strategy] relaxation switch is off or no plan applies)"
@@ -567,7 +571,8 @@ def _proposal_prompt(problem: Problem, formulation: Formulation, baseline: Candi
             + strategies.a4_section(selection) + literature_text(literature)
             + f"# The current solver (fixed; A2 will integrate your approved proposal into its body)\n"
             f"```python\n{_clip(baseline.solver, SOLVER_CHARS)}\n```\n\n"
-            + relaxation.proposal_prompt(problem.direction, (selection.get("plan") or {}).get("coupling") or []))
+            + relaxation.proposal_prompt(problem.direction, (selection.get("plan") or {}).get("coupling") or [])
+            + hybrid.a4_section(selection))  # plan task 13: "" unless the search follows the hybrid plan
 
 
 def _program_problems(code: str) -> list[str]:

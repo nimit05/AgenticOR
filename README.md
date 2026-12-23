@@ -312,6 +312,14 @@ sign conventions, the retained set, the multipliers, the subproblems and their a
 stop conditions and the status of any bound claim), A5 reviews its mathematics at C4, any bound claim must pass the
 exact tiny-case checks (`fora.relaxation.check`: dual bound <= optimum <= feasible cost) and a sound review or it is
 removed, and A2 integrates the approved version into the solver body (variant `R`, reviewed at C3 like any change).
+With `hybrid` on as well, a plan that selects `hybrid` (plan task 13, `fora/hybrid.py`) is built as the unpriced ALNS
+first and priced by the same reviewed proposal; A2 then combines the tested ALNS body with the approved prices (priced
+removal operators mixed with unpriced ones, prices refreshed only with time left, the unpriced search kept as the
+fallback). Each strategy line of a paired run then ends its development comparison with `fora.ablation.five`: the
+unchanged parent, fixed weights, ALNS, relaxation and the hybrid on development cases with the `[strategy]` seed
+schedule, each method's contribution reported apart (`development/<line>/ablation.json`). The hybrid is nominated only
+when it beats the stronger individual method there, the nominee is frozen with the ablation's digest before validation
+opens, and the ablation's time is part of the launch plan (`budget.json` work; dropped first when time is short).
 When A3 stops early with time and calls left (`fora/plateau.py`, `[plateau]`), the coordinator restarts it
 from the best program with a new seed at the level it has not tried, or, when every program tied the seed
 (the training cases do not discriminate), on harder TRAIN cases from A6's generator; otherwise it stops and
@@ -352,6 +360,12 @@ comparison opens and that the held release stays held in every report.
 ```sh
 starter/.venv/bin/python -B -m unittest tests.test_dry_pilot -v
 ```
+
+**Regression counts at launch** (plan task 14): `python -m fora.registry counts [SLUG ...] [--json]` prints, read-only,
+each problem key's required regression cases, its restored cases and the other additions; every paired run records its
+problem's counts in `budget.json` `"regressions"`. `tests/test_regression_counts.py` recomputes them on a disposable copy
+of the registry (repointed first, as below) and compares them with the plan's; `docs/evaluation-matrix.md` holds the
+plan's per-problem experiment matrix for pilot review (production code stays generic).
 
 **Dry build** on a disposable copy of the registry. `tests/test_dry_build.py` runs it, plus one tampered copy each for
 a missing, duplicate, substituted and stale row, and skips when `../registry` or `data/` is absent. By hand, every

@@ -41,8 +41,10 @@ one winner (fora.coordinator._Run.release).
    the rule without such a step (budget.json "calibration": sources, per-contender seconds, factor). The tracks'
    window must hold their planned work (implementation plan task 1, [paired] plan_work, fora.track_lines.WORK_RULE,
    budget.json "work": the shared preparation and fresh build as observed, the audit, A6's loop, every reserved line's
-   references, checks, protected window and nomination), tried at levels full, variants (B and one finalist reserved),
-   incumbent (the secondary fresh line not reserved), each with the comparison reduced first, then "short" (the
+   references, checks, protected window and nomination; plan task 13, with [strategy] hybrid on: HR and each line's
+   five-variant development ablation), tried at levels full, no-ablation (only with an ablation: it is dropped first),
+   variants (B and one finalist reserved), incumbent (the secondary fresh line not reserved), each with the comparison
+   reduced first, then "short" (the
    development minimum alone). Issue 13: the plan (plan_budget) counts only what can run (each track's real starting points, an ELIGIBLE control: never a
    suspended pin), keeps the [fallback] reserve apart when there is no eligible control and protects [paired]
    dev_min_minutes for the tracks: the historical batch is at most [paired] plan_historical (default 1) versions, the
@@ -1272,6 +1274,17 @@ def observe_track_work(settings, problem, run_dir: Path, *, key: dict | None = N
     return out
 
 
+def hybrid_on(settings) -> bool:
+    """[strategy] hybrid is on (plan task 13: HR and the development ablation are planned); False for malformed
+    settings (the run start refuses them)."""
+    try:
+        from fora import strategy as strategies
+
+        return bool(strategies.settings(settings)["hybrid"])
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def track_work(settings, problem, pin: dict, start: dict, *, measured: float | None, regressions: int,
                observed: dict, level: str) -> dict:
     """fora.track_lines.work_plan for a paired run's track at launch (WORK_RULE), on what is known before dispatch:
@@ -1303,14 +1316,18 @@ def track_work(settings, problem, pin: dict, start: dict, *, measured: float | N
             cuts["incumbent"] = bool(a4_research.applicable(cand))
         except Exception:  # noqa: BLE001 - unreadable: conservative
             cuts["incumbent"] = True
-    relax = {}
+    relax, combine, study = {}, {}, None
     try:  # plan task 12: with [strategy] relaxation on, either line may nominate A4's decomposition variant R
         from fora import strategy as strategies
 
-        if strategies.settings(settings)["relaxation"]:
+        values = strategies.settings(settings)
+        if values["relaxation"]:
             relax = {"fresh": True, "incumbent": True}
+        if values["hybrid"]:  # plan task 13: HR, and each line's five-variant development ablation
+            combine = {"fresh": True, "incumbent": True}
+            study = {"rounds": 1 + int(values["repeats"]), "variants": 5}
     except Exception:  # noqa: BLE001 - malformed settings: the run start refuses them; no R reserved here
-        relax = {}
+        relax, combine, study = {}, {}, None
     adversary = dict(a6_adversary.ADVERSARY) | dict(data.get("adversary") or {})
     prepare = observed.get("prepare_s")
     build = observed.get("build_s")
@@ -1323,11 +1340,13 @@ def track_work(settings, problem, pin: dict, start: dict, *, measured: float | N
                                                                            track_lines.PREPARE_MINUTES)),
         build_s=build if build is not None else 60.0 * float(cfg.get("build_minutes", track_lines.BUILD_MINUTES)),
         probe_s=60.0 * float(adversary.get("minutes", 10)), migration_s=migration, level=level,
-        **({"decomposition": relax} if relax else {}))
+        **({"decomposition": relax} if relax else {}), **({"hybrid": combine} if combine else {}),
+        **({"ablation": study} if study else {}))
     plan["sources"] = {"prepare": "observed" if prepare is not None else "[paired] prepare_minutes",
                        "build": "observed" if build is not None else "[paired] build_minutes",
                        "cases": {"dev": len(dev), "train": train, "sealed": len(sealed), "checks": len(checks)},
-                       "cuts": cuts, **({"decomposition": relax} if relax else {})}
+                       "cuts": cuts, **({"decomposition": relax} if relax else {}),
+                       **({"hybrid": combine, "ablation": study} if combine else {})}
     return plan
 
 
@@ -1386,11 +1405,14 @@ def declare_budget(settings, problem, pin: dict, run_dir: Path, *, started: floa
         measured = max(values)
     names = track_names(settings)
     key, rotation, view = None, {}, {}
+    counts: dict = {"why": "no readable registry"}
     try:  # every distinct historical version that may join the common comparison: its time is reserved too
         key = registry.key_of(problem, settings)  # eligible, qualified and awaiting archived ones, each once (issue 03)
         view = registry.view(settings, key)
         historical = [sha for sha, _ in registry.contenders(settings, key, exclude={pin.get("sha256")}, awaiting=True)]
         regressions = int(view.get("regression") or 0)
+        # plan task 14: the problem's regression and restored-case counts recomputed at launch (additions included)
+        counts = {"key_id": registry.key_id(key)} | registry.regression_tally(registry.home(settings, key))
         rotation = deferred_record(settings, key)
     except Exception:  # noqa: BLE001 - no readable registry: nothing historical to reserve for
         historical, regressions = [], 0
@@ -1433,7 +1455,7 @@ def declare_budget(settings, problem, pin: dict, run_dir: Path, *, started: floa
             observed = {"prepare_s": None, "build_s": None, "sources": [],
                         "why": f"observation failed ({type(error).__name__}: {error}): the allowances"}
         found = None
-        for level in track_lines.levels_for(start["lines"]):
+        for level in track_lines.levels_for(start["lines"], ablation=hybrid_on(settings)):
             found = track_work(settings, problem, pin, start, measured=measured, regressions=regressions,
                                observed=observed, level=level)
             need = max(dev_min_s, found["minimum_s"])
@@ -1527,6 +1549,7 @@ def declare_budget(settings, problem, pin: dict, run_dir: Path, *, started: floa
               "reduction_rule": REDUCTION_RULE,
               "admission_rule": ADMISSION_RULE,
               "work": work,
+              "regressions": counts,  # plan task 14: recomputed at launch (fora.registry.regression_counts)
               "plan": {"dev_min_s": dev_min_s, "work_level": work["level"], "fallback_reserve_s": fallback_s,
                        "final_min_s": 60.0 * float(cfg.get("final_minutes", 20)),
                        "control": {"count": start["control"], "why": start["why"]}, "lines": start["lines"],

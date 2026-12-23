@@ -136,9 +136,20 @@ relaxation = false    # also "decomposition": Lagrangian relaxation with recover
                       # recovery, steps, stops, claims); bound claims are checked on A5's tiny cases and need a sound
                       # C4 review, else they are removed; A2 integrates the approved version ("a2:decomposition"),
                       # variant R, reviewed at C3. A3 gets A4's share only when neither A4 path applies.
-hybrid = false        # also "hybrid": price-guided ALNS (plan task 13); needs alns and relaxation
+hybrid = false        # also "hybrid": price-guided ALNS (plan task 13, fora/hybrid.py); needs alns and relaxation.
+                      # A2 builds the method as the unpriced ALNS first; the same A4 decomposition path prices it; A2
+                      # then combines the tested ALNS body with the approved prices ("a2:hybrid", within A2's calls):
+                      # priced removal operators mixed with unpriced ones (ALNS_CONFIG["pricing"]["share"] < 1),
+                      # refreshed only with time left, falling back to the unpriced search on any pricing failure
+                      #   With hybrid on, each strategy line of a paired run ends its development comparison with
+                      #   the five-variant ablation (fora.ablation.five: parent, fixed weights, ALNS, relaxation,
+                      #   hybrid) on development cases only, with the seed schedule below; HR is nominated only when
+                      #   the ablation shows it beats the stronger individual method, and the nominee is frozen with
+                      #   the ablation's digest. The launch plan reserves the ablation (budget.json work) and drops it
+                      #   first ("no-ablation" level) when time is short.
 seed = 1              # the first seed of the development variants' seed schedule (seed, seed + 1, ...)
-repeats = 3           # seeds per development variant in the experiments' comparisons
+repeats = 3           # seeds per development variant in the experiments' comparisons (the ablation runs 1 + repeats
+                      # rounds: round 0 without a seed, then one round per seed)
 
 [release]
 # Release ledger (fora/release.py, state/releases/<slug>/). post_check after publishing the submitted file:
