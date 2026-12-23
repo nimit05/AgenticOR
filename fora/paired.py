@@ -973,6 +973,14 @@ def track_work(settings, problem, pin: dict, start: dict, *, measured: float | N
             cuts["incumbent"] = bool(a4_research.applicable(cand))
         except Exception:  # noqa: BLE001 - unreadable: conservative
             cuts["incumbent"] = True
+    relax = {}
+    try:  # plan task 12: with [strategy] relaxation on, either line may nominate A4's decomposition variant R
+        from fora import strategy as strategies
+
+        if strategies.settings(settings)["relaxation"]:
+            relax = {"fresh": True, "incumbent": True}
+    except Exception:  # noqa: BLE001 - malformed settings: the run start refuses them; no R reserved here
+        relax = {}
     adversary = dict(a6_adversary.ADVERSARY) | dict(data.get("adversary") or {})
     prepare = observed.get("prepare_s")
     build = observed.get("build_s")
@@ -984,11 +992,12 @@ def track_work(settings, problem, pin: dict, start: dict, *, measured: float | N
         prepare_s=prepare if prepare is not None else 60.0 * float(cfg.get("prepare_minutes",
                                                                            track_lines.PREPARE_MINUTES)),
         build_s=build if build is not None else 60.0 * float(cfg.get("build_minutes", track_lines.BUILD_MINUTES)),
-        probe_s=60.0 * float(adversary.get("minutes", 10)), migration_s=migration, level=level)
+        probe_s=60.0 * float(adversary.get("minutes", 10)), migration_s=migration, level=level,
+        **({"decomposition": relax} if relax else {}))
     plan["sources"] = {"prepare": "observed" if prepare is not None else "[paired] prepare_minutes",
                        "build": "observed" if build is not None else "[paired] build_minutes",
                        "cases": {"dev": len(dev), "train": train, "sealed": len(sealed), "checks": len(checks)},
-                       "cuts": cuts}
+                       "cuts": cuts, **({"decomposition": relax} if relax else {})}
     return plan
 
 

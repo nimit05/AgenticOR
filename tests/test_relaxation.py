@@ -27,7 +27,7 @@ from fora.agents import a2_programmer as a2
 from fora.agents import a4_research as a4
 from fora.agents import a5_checker as a5
 from fora.types import OK, PASS, REVISE, Candidate, Case, Finding, Formulation, Kit, Method, Requirement, Review
-from tests.support import FIXTURES, Script, algo_python, as_json, make_ctx
+from tests.support import FIXTURES, ROOT, Script, algo_python, as_json, make_ctx
 from tests.test_a1a2_samples import a2_reply
 
 HERE = FIXTURES / "relaxation"
@@ -147,6 +147,10 @@ class SignConventionTest(unittest.TestCase):
         result = R.check(model, [0], prices=[{0: p} for p in (0.0, 1.5, 2.5)], optimum_value=brute_knapsack(),
                          feasible_point={"x[0]": 1, "x[1]": 1})
         self.assertEqual((result["status"], result["bound"], result["feasible"]), ("valid", "upper", 12.0))
+        loop = R.price_loop(norm, iterations=100, stagnation=30)  # the best VALID bound kept: the smallest upper bound
+        exact = [h["value"] for h in loop["history"] if h["exact"]]
+        self.assertEqual(loop["bound"], -max(exact))
+        self.assertTrue(R.at_most(best.value, loop["bound"]))
         # a claimed upper bound below the exact dual value at its prices is no bound (the reversed ordering)
         exact = R.dual(norm, {0: 1.5}).bound(norm)
         bad = R.check(model, [0], prices=[{0: 1.5}], claimed=[({0: 1.5}, exact - 1.0)])
@@ -1070,6 +1074,62 @@ class PairedDecompositionRunTest(unittest.TestCase):
         held = [e for e in record.get("held") or [] if e.get("variant") == "R"]
         self.assertEqual(held, [], held)  # the C4 reviews were independent: finalize admits every R nominee
         self.assertEqual(len([c for c in record["contenders"] if c != "control"]), 4, record["contenders"])
+
+
+# The existing path search of the first experiment (a live submission beside this checkout; read-only, skipped when absent)
+EXISTING = ROOT.parent / "AgenticOR-five" / "submissions" / "20261222-paired" / "algorithms" / "barnhart2000" / "solve.py"
+
+
+class ComparisonHarnessTest(unittest.TestCase):
+    """tests/relaxation_compare.py (the first experiment's harness): the reference Lagrangian solver, and the existing
+    path search when it is present (read-only), under the framework's native runner on the fixture instances."""
+
+    def setUp(self):
+        import tempfile
+
+        self.out = Path(tempfile.mkdtemp(prefix="fora-relax-compare-"))
+        self.addCleanup(__import__("shutil").rmtree, self.out, ignore_errors=True)
+
+    def test_the_reference_solver_reaches_the_enumerated_optima_with_valid_bounds(self):
+        from tests import relaxation_compare
+
+        result = relaxation_compare.compare(self.out / "a", python=algo_python(), limit=10)
+        self.assertEqual(sorted(p.name for p in (self.out / "a").iterdir()), ["comparison.json"])
+        rows = {r["instance"]: r for r in result["rows"]}
+        self.assertEqual({k: r["optimum"]["value"] for k, r in rows.items()},
+                         {"tiny_instance": 9.0, "small_instance": 16.0})
+        for row in rows.values():
+            self.assertEqual(row["label"], "fixture")
+            self.assertTrue(row["lagrangian"]["ok"])
+            self.assertEqual(row["lagrangian"]["objective"], row["optimum"]["value"])
+            self.assertTrue(row["bound_valid"])
+            self.assertGreaterEqual(row["lagrangian_gap"], -R.slack(row["optimum"]["value"]))
+
+    @unittest.skipUnless(EXISTING.is_file(), "the existing path-search solver (live submission) is absent")
+    def test_the_existing_path_search_runs_read_only_on_the_same_instances(self):
+        from tests import relaxation_compare
+
+        before = hashlib.sha256(EXISTING.read_bytes()).hexdigest()
+        result = relaxation_compare.compare(self.out / "b", python=algo_python(), existing=EXISTING, limit=10)
+        self.assertEqual(hashlib.sha256(EXISTING.read_bytes()).hexdigest(), before)
+        self.assertEqual(result["solvers"]["existing"]["sha256"], before)
+        for row in result["rows"]:
+            self.assertTrue(row["existing"]["ok"], row)
+            self.assertTrue(R.at_most(row["optimum"]["value"], row["existing"]["objective"]))
+        self.assertEqual(sorted(p.name for p in (self.out / "b").iterdir()), ["comparison.json"])
+
+
+class WorkPlanTest(unittest.TestCase):
+    def test_the_launch_plan_reserves_the_decomposition_variant_only_when_it_may_run(self):
+        from fora import track_lines
+
+        common = dict(lines=["incumbent", "fresh"], dev=[10, 10], sealed=[10], checks=[10], workers=1, seen=None,
+                      finalists=1, cuts={"incumbent": False, "fresh": True}, prepare_s=60.0, build_s=60.0, probe_s=60.0)
+        control = track_lines.work_plan({}, **common)
+        relax = track_lines.work_plan({}, **common, decomposition={"incumbent": True, "fresh": True})
+        self.assertEqual(track_lines.work_plan({}, **common, decomposition=None), control)  # the control, unchanged
+        for tag in ("incumbent", "fresh"):
+            self.assertEqual(relax["lines"][tag]["variants"], control["lines"][tag]["variants"] + 1)
 
 
 class Python312Test(unittest.TestCase):

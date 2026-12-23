@@ -447,7 +447,8 @@ def integrate_decomposition(problem: Problem, formulation: Formulation, parent: 
     """Plan task 12: integrate an APPROVED A4 decomposition proposal (`record`, the version that passed C4 with every
     rejected or unchecked claim removed: fora.agents.a4_research.proposal_record) into `parent`'s generated body through
     a recorded reply (role a2:decomposition). Checked like build() (safe, runnable on the first public case under the
-    published checker, contract gaps, `gate`). Candidate.origin "A2+A4", parent = parent.id, the parent's method;
+    published checker, contract gaps, `gate`). Candidate.origin "A2+A4", parent = parent.id, the parent's method and
+    its reviewed cut module unchanged (strengthening);
     metrics["decomposition"] binds the proposal's version, SHA-256, proof status and the claims a solver may act on
     (fora.relaxation.claims_allowed); the edit boundaries are recorded (fora.strategy.boundaries)."""
     from fora import relaxation
@@ -460,7 +461,8 @@ def integrate_decomposition(problem: Problem, formulation: Formulation, parent: 
                                               dossier.section(ctx.run_dir, "a2", method=method), gate=gate,
                                               history=lessons.section(ctx.run_dir, "a2"))
     candidate = _develop(problem, formulation, method, ctx, messages, role="a2:decomposition", origin="A2+A4",
-                         parent=parent.id, previous=parent.solver, needs_mip=method.uses_mip, gate=list(gate))
+                         parent=parent.id, strengthening=parent.strengthening, previous=parent.solver,
+                         needs_mip=method.uses_mip, gate=list(gate))
     candidate.metrics["decomposition"] = {
         "sha256": record["sha256"], "version": record["version"], "proof": proposal.get("proof"),
         "claims": [c["id"] for c in relaxation.claims_allowed(proposal)],

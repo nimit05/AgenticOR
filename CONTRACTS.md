@@ -299,7 +299,9 @@ claim. A4 never writes solver code: A2 integrates an approved proposal into the 
 `decomposition` = `a4.decomposition_applicable`: the parent's strategy selection follows a `decomposition` plan (the
 relaxation switch on, coupling constraints named, safe edit boundaries); no MIP export needed. `_Run.searches` runs the
 proposal and then the cut search (when it applies too) in A4's thread (`_Run.a4_paths`), all charged to A4's share;
-A3 gets A4's iterations and calls only when neither path applies. `nominate_reserve(decomposition=)` reserves `R`.
+A3 gets A4's iterations and calls only when neither path applies. `nominate_reserve(decomposition=)` reserves `R`, and
+so does the launch-time work plan (`track_lines.work_plan(decomposition=)`, from `paired.track_work` when the
+relaxation switch is on).
 
 **Proposal** (`relaxation.parse_proposal`, `PROPOSAL_VERSION` 1; A4's reply to `relaxation.PROPOSAL_FORMAT`, role
 `a4:decomposition`, at most two attempts with feedback):
@@ -336,8 +338,9 @@ hypothesis, no variant. PASS: a remaining claim becomes `proved` only with A5's 
 and no gaps (`_proof_of`) on valid checks; otherwise it is removed as `rejected` before any variant is built. A2
 integrates the final version (`a2.integrate_decomposition`, role `a2:decomposition`, `relaxation.A2_RULES`: a price is
 never a hard constraint or an unverified pruning rule; only proved claims may prune, stop early or drive a gap-based
-step); the candidate (origin `A2+A4`) records `metrics["decomposition"]` (sha256, version, proof, claims allowed,
-removed claims, C4 record, boundaries) and `metrics["strategy"]` (variant `decomposition`).
+step); the candidate (origin `A2+A4`, the parent's reviewed cut module kept unchanged) records
+`metrics["decomposition"]` (sha256, version, proof, claims allowed, removed claims, C4 record, boundaries) and
+`metrics["strategy"]` (variant `decomposition`).
 
 **Competition**: variant `R` in the development nomination and the standalone comparison; its C3 review carries the
 proposal as evidence and binds `proposal_sha256` and `proposal_review`; a candidate claiming another proposal version
@@ -354,6 +357,14 @@ clock=, stagnation=, verified=)` (the reference projected subgradient: bounded s
 verified objective and a valid bound, stops on time, iterations, stagnation, zero residual, an empty X or a numeric
 error, keeping the best valid bound; an inexact oracle iteration is guidance only). Enumeration is capped
 (`MAX_BLOCK_POINTS`, `MAX_POINTS`): beyond it a check is `unchecked`, never valid.
+
+**First experiment** (unsplittable multicommodity flow; test assets only): `tests/fixtures/problems/toyumcf` (two tiny
+instances in Barnhart's instance schema, its own checker), `tests/fixtures/relaxation/umcf_model.py` (the declared
+node-arc relaxation with `claimed_bound` and a restricted-pool `pool_bound`) and `umcf_lagrangian.py` (a hand-written
+reference arc-pricing solver: price loop, pool, capacity restoration by pool paths, rerouting, rejection and a
+restricted master; only validated answers kept). `tests/relaxation_compare.py` runs it and, given `--existing`, another
+solver's bytes (read-only) under `fora.engine.evaluate` on the fixture and, with `--public`, a problem's public instances,
+writing only `<out>/comparison.json`.
 
 ## Feasibility failures and repair (improvements 6 and 14)
 
