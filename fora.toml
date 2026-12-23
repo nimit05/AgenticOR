@@ -274,8 +274,10 @@ history_runs = 6
 # Used at C1, C2, the repair checks, the feasibility-repair line and the guaranteed chain; never at C5, in a comparison
 # or its repeats, or for a timing reference. Every reused row is listed in the saved report with the run that measured it.
 reuse_evidence = true
-# A5's previous C1/C2 REVISE is reused (recorded as its own review with "reused_from") when a repaired candidate fails
-# exactly as the reviewed one did (same cases, failure classes and checker messages): no new A5 call.
+# A5's own previous C1/C2 REVISE is reused (recorded as its own review with "reused_from") only when nothing it was
+# given changed: the same checkpoint, formulation, method assumptions, case digests, complete checker messages,
+# failure classes, exits and outputs, and the same bytes when a finding is about the code (A2/A3/A4). Never an
+# approval or an overruled PASS/HOLD. The coarse failure signature only counts loops (same_failure_limit).
 reuse_reviews = true
 
 [run]

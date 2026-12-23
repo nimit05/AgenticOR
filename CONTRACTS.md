@@ -352,11 +352,19 @@ the solver sees it. Solvers keep calling `separate(instance, point, r)` unchange
   report, time}, "key", "output_sha256"}}`, `from` always the run that measured it; the fallback ranking writes
   `fallback/<name>/<label>/reused.json`), each adoption is appended to `<key>.trail.jsonl`, its kept output and log
   are copied into the new folder, and state.json `evidence_reused` counts them (`evidence_refreshed`: results that did
-  not verify and ran again, with why). A5's previous REVISE at C1/C2 (same develop loop) is reused instead of a new A5 call
-  when the next candidate fails EXACTLY as the reviewed one (same case list, failing cases, failure classes and checker
-  messages: `_Run.signature`); the reused review is written as its own `reviews/C<k>-<n>.json` (with `"reused"`) and
-  binding (`reused_from`, the candidate's SHA-256, the signature digest), only ever as a REVISE, and A2's feedback says
-  its change left every failure as it was.
+  not verify and ran again, with why). A5's previous REVISE at C1/C2 (same develop loop) is reused instead of a new A5
+  call only when nothing A5 was given has changed (plan task 7, `_Run.reuse_review`): A5's OWN decision was REVISE
+  (never an approval, nor a PASS or HOLD the blocking check overruled), and the diagnostic context
+  (`_Run.review_context`) is identical: the checkpoint, the reviewed formulation's digest, the method assumptions
+  (its formulation entry, the candidate's method, MIP flags and origin), every case's digests in order
+  (`required.frozen`: raw input and witness bytes, expectation, checker version, limit), every row's complete
+  diagnostics (`failure_diagnostics`: status, failure class, the COMPLETE checker message, exit code, signal), every
+  output's SHA-256 and A5's kit. A finding owned by a code author (A2, A3, A4) depends on the source: changed bytes
+  get a fresh review. The coarse `_Run.signature` (digits normalised, first 48 characters) only counts repeated
+  failures (`same_failure_limit`). The reused review is written as its own `reviews/C<k>-<n>.json` (with
+  `"reused"`) and binding (`reused_from`: the record A5 itself wrote, also through a chain of reuses; `reused`:
+  `from`, `via`, `subject`, `context` (SHA-256), `same_bytes`, `why`; the candidate's SHA-256), only ever as a
+  REVISE, and A2's feedback says its change left every failure as it was.
 - **Failure details** (issues 04, 19, 20; `fora/failures.py`): every engine run records the solver's termination
   apart from the published checker's outcome: `RunResult.exit_code`, `signal`, `seconds`/`limit`, `peak_mb`,
   `slept` (host sleep: never a failure), `output_bytes` and `output_sha256` of the exact solution file (kept under

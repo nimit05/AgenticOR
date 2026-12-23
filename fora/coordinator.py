@@ -87,7 +87,7 @@ import tomllib
 import traceback
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 
 from fora import (config, coverage, docker_gate, engine, evidence, evolve_store, fallback as fallbacks, feasibility,
@@ -2047,56 +2047,105 @@ class _Run:
 
     @staticmethod
     def signature(report: Report | None, review: Review) -> tuple:
-        """Failure signature: status + message prefix (digits normalised) per failed case; the confirmed
-        findings when every case passed."""
+        """The COARSE failure signature: status + message prefix (digits normalised, first 48 characters) per failed
+        case; the confirmed findings when every case passed. It only recognizes loops (same_failure_limit): plan task
+        7 found 14 parent/repair pairs sharing it with different diagnostics, so it never decides a review's reuse
+        (review_context does)."""
         rows = [] if report is None else [r for r in report.results if not r.ok]
         if rows:
             return tuple(sorted((r.case, _failure_class(r), re.sub(r"\d+", "#", r.message)[:48]) for r in rows))
         return tuple(sorted((f.owner, f.requirement or "", re.sub(r"\d+", "#", f.observation)[:48])
                             for f in review.findings if f.confirmed))
 
-    def review_memo(self, review: Review, report: Report) -> dict:
-        """What reuse_review compares a later review with: the reviewed candidate's case list and failure signature."""
-        return {"review": review, "record": self.last_record, "names": [r.case for r in report.results],
-                "signature": self.signature(report, review), "subject": review.subject}
+    def review_context(self, checkpoint: str, cand: Candidate, cases: list[Case], report: Report) -> dict:
+        """Plan task 7: everything an A5 C1/C2 review was given that a reused review would have to share: the
+        checkpoint, the reviewed formulation (digest of its whole record), the method assumptions (the method's own
+        entry in that formulation and the candidate's method, MIP flags and origin), every case's digests in order
+        (fora.required.frozen: raw input and witness bytes, expectation, checker version, limit), every row's complete
+        diagnostics (failure_diagnostics) and the SHA-256 of every output A5 inspects, and A5's own kit (invariants
+        and verifier)."""
+        formulation = self.reviewed.to_dict() if self.reviewed else None
+        method = next((m for m in (self.reviewed.methods if self.reviewed else []) if m.name == cand.method), None)
+        kit = self.kit
+        return {"checkpoint": checkpoint,
+                "formulation": _sha_json(formulation) if formulation is not None else None,
+                "method": {"name": cand.method, "entry": _sha_json(asdict(method)) if method else None,
+                           "uses_mip": cand.uses_mip, "exports_model": cand.exports_model, "origin": cand.origin},
+                "cases": [[c.name, c.kind, required_list.frozen(c)] for c in cases],
+                "diagnostics": failure_diagnostics(report),
+                "outputs": [[r.case, r.output_sha256] for r in report.results],
+                "kit": _sha_json({"invariants": kit.invariants, "verifier": kit.verifier}) if kit else None}
 
-    def reuse_review(self, checkpoint: str, previous: dict | None, report: Report, cand: Candidate) -> Review | None:
-        """P2: A5's previous review at this checkpoint (same develop loop), reused instead of a new A5 call when the new
-        candidate's results fail EXACTLY as the reviewed one's did: the same cases in the same order, the same failing
-        cases with the same failure classes and checker messages (signature()), and the previous decision REVISE. A
-        reused review is only ever a REVISE (never an approval); it carries the previous findings and tells A2 that
-        its change left every failure as it was. Recorded as its own reviews/C<k>-<n>.json with a binding naming the
-        reused record ("reused_from"), the candidate's SHA-256 and the signature digest. [repair] reuse_reviews."""
+    def review_memo(self, review: Review, report: Report, *, cand: Candidate | None = None,
+                    cases: list[Case] | None = None, checkpoint: str | None = None, decision: str | None = None) -> dict:
+        """What reuse_review compares a later review with: the review, its record and the record A5 itself wrote
+        ("origin": a reused review names the review it reused), the coarse signature (loops only), the diagnostic
+        context (review_context), the exact bytes reviewed and A5's own decision before the blocking check
+        (`decision`)."""
+        context = self.review_context(checkpoint or review.checkpoint, cand, cases, report) \
+            if cand is not None and cases is not None else None
+        origin = (review.evidence or {}).get("reused_from") if isinstance(review.evidence, dict) else None
+        return {"review": review, "record": self.last_record, "origin": origin or self.last_record,
+                "names": [r.case for r in report.results], "signature": self.signature(report, review),
+                "subject": review.subject, "context": context, "sha256": self.exact_sha(cand) if cand else None,
+                "a5": decision}
+
+    def reuse_review(self, checkpoint: str, previous: dict | None, report: Report, cand: Candidate, *,
+                     cases: list[Case] | None = None) -> Review | None:
+        """P2, plan task 7: A5's previous review at this checkpoint (same develop loop), reused instead of a new A5 call
+        only when nothing it was given has changed: A5's OWN decision was REVISE (never an approval, nor a PASS or
+        HOLD the blocking check overruled), the new candidate fails, its diagnostic context (review_context: the
+        checkpoint, formulation, method assumptions, case digests, every row's complete checker message, failure
+        class, exit and output) is identical, and no finding depends on changed source: a finding owned by a code
+        author (A2, A3, A4) was made about the bytes reviewed, so changed bytes get a fresh review. The coarse
+        signature never decides this. A reused review is only ever a REVISE; it carries the previous findings and
+        tells A2 that its change left every failure as it was. Recorded as its own reviews/C<k>-<n>.json with a
+        binding naming the A5 record it reuses ("reused_from"), the candidate's SHA-256 and the context's SHA-256.
+        [repair] reuse_reviews."""
         if not previous or not self._flag("reuse_reviews", True) or previous["review"].decision != REVISE:
             return None
-        if previous["names"] != [r.case for r in report.results] or report.all_ok():
+        if previous.get("a5") != REVISE or report.all_ok() or previous.get("context") is None or cases is None:
             return None
-        signature = self.signature(report, previous["review"])
-        if signature != previous["signature"]:
+        context = self.review_context(checkpoint, cand, cases, report)
+        changed = [k for k in context if context[k] != previous["context"].get(k)]
+        if changed:
+            self.ctx.log(f"{checkpoint} {cand.id}: A5 reviews again: its {', '.join(changed)} differ from "
+                         f"{previous['record']}")
             return None
+        sha = self.exact_sha(cand)
+        on_source = [f for f in previous["review"].findings if f.owner in CODE_AUTHORS]
+        if sha != previous.get("sha256") and on_source:
+            self.ctx.log(f"{checkpoint} {cand.id}: A5 reviews again: {len(on_source)} finding(s) of "
+                         f"{previous['record']} are about source that changed")
+            return None
+        origin = previous.get("origin") or previous["record"]
         old = previous["review"]
-        note = (f"A5's review {previous['record']} of {previous['subject']} is reused for {cand.id}: it fails exactly "
-                f"as {previous['subject']} did (the same cases, failure classes and checker messages), so the change "
-                "left every failure as it was. Change what the failing cases need.")
+        note = (f"A5's review {origin} of {previous['subject']} is reused for {cand.id}: it fails exactly "
+                f"as {previous['subject']} did (the same cases, failure classes, complete checker messages and outputs),"
+                " so the change left every failure as it was. Change what the failing cases need.")
         feedback = dict(old.feedback)
         feedback["A2"] = note + ("\n" + feedback["A2"] if feedback.get("A2") else "")
         review = replace(old, subject=cand.id, feedback=feedback,
-                         evidence=dict(old.evidence or {}) | {"reused_from": previous["record"]})
+                         evidence=dict(old.evidence or {}) | {"reused_from": origin})
         record = self._reserve(self.ctx.run_dir / "reviews", checkpoint)
         self._counter(checkpoint)
         name = str(record.relative_to(self.ctx.run_dir))
-        reused = {"from": previous["record"], "subject": previous["subject"],
-                  "signature": digest(json.dumps(signature, default=str)), "why": "identical failure signature"}
+        reused = {"from": origin, "subject": previous["subject"], "context": _sha_json(context),
+                  "same_bytes": sha == previous.get("sha256"),
+                  "why": "identical diagnostic context" + (" and bytes" if sha == previous.get("sha256") else
+                                                           "; no finding about the changed source")}
+        if previous["record"] != origin:
+            reused["via"] = previous["record"]
         record.write_text(json.dumps(review.to_dict() | {"reused": reused}, indent=2, default=str))
         binding = {"checkpoint": checkpoint, "record": name, "decision": review.decision, "subject": cand.id,
-                   "author": "A2", "reviewer": "A5", "reused_from": previous["record"], "reused": reused,
-                   "artifact_sha256": self.exact_sha(cand), "parent": cand.parent, "origin": cand.origin,
+                   "author": "A2", "reviewer": "A5", "reused_from": origin, "reused": reused,
+                   "artifact_sha256": sha, "parent": cand.parent, "origin": cand.origin,
                    "reviewer_models_used": [], "phase": self.st.get("phase"), "time": _now(),
                    "formulation_version": self.reviewed.version if self.reviewed else None}
         record.with_name(record.stem + ".binding.json").write_text(json.dumps(binding, indent=2))
         self.last_record = name
         self.event(checkpoint, "review reused", decision=review.decision, subject=cand.id, record=name,
-                   why=f"identical failures to {previous['subject']} ({previous['record']}): no new A5 call")
+                   why=f"identical diagnostic context to {previous['subject']} ({origin}): no new A5 call")
         return review
 
     def develop(self, method: Method, *, start: Candidate | None = None, repair: str | None = None) -> bool:
@@ -2128,11 +2177,13 @@ class _Run:
                 cases = [self.p.public[0], *self.kit.tiny, *self.kit.regression, *gate]
                 self.need("C1", self.estimate(cases))
                 report = self.evaluate(cand, cases, f"C1-{self.st['counters'].get('C1', 0) + 1}", reuse=True)
-                review = self.reuse_review("C1", last.get("C1"), report, cand) or self.review(
+                review = self.reuse_review("C1", last.get("C1"), report, cand, cases=cases) or self.review(
                     "C1", a5.review_first_run, self.p, self.kit, self.reviewed, cand, report, self.ctx,
                     cases=gate, subject=cand.id, author=cand.origin if repair else "A2", artifact=cand)
+                verdict = review.decision  # A5's own (a reused review is A5's earlier REVISE)
                 review = self.enforce_blocking(review, report)
-                last["C1"] = self.review_memo(review, report)
+                last["C1"] = self.review_memo(review, report, cand=cand, cases=cases, checkpoint="C1",
+                                                decision=verdict)
                 self.learn(cand, report, stage="C1", label=f"C1-{self.st['counters'].get('C1', 0)}", review=review)
                 self.route_feedback(review, "C1")
                 if review.decision in (PASS, HOLD):
@@ -2144,11 +2195,13 @@ class _Run:
                 cases = [*self.p.public, *self.kit.tiny, *self.kit.regression, *self.kit.stress, *gate]
                 self.need("C2", self.estimate(cases))
                 report = self.evaluate(cand, cases, f"C2-{self.st['counters'].get('C2', 0) + 1}", reuse=True)
-                review = self.reuse_review("C2", last.get("C2"), report, cand) or self.review(
+                review = self.reuse_review("C2", last.get("C2"), report, cand, cases=cases) or self.review(
                     "C2", a5.review_baseline, self.p, self.kit, self.reviewed, cand, report, self.ctx,
                     cases=gate, subject=cand.id, author=cand.origin if repair else "A2", artifact=cand)
+                verdict = review.decision  # A5's own (a reused review is A5's earlier REVISE)
                 review = self.enforce_blocking(review, report)
-                last["C2"] = self.review_memo(review, report)
+                last["C2"] = self.review_memo(review, report, cand=cand, cases=cases, checkpoint="C2",
+                                                decision=verdict)
                 self.learn(cand, report, stage="C2", label=f"C2-{self.st['counters'].get('C2', 0)}", review=review)
                 disclosed = [n for n in (review.evidence.get("disclosed") or []) if isinstance(n, str)]
                 if disclosed:
@@ -6114,6 +6167,23 @@ class _Run:
         elif {"highspy", "ortools"} <= names:
             info["problem"] = "imports both highspy and ortools (cannot load together in the official image)"
         return info
+
+
+CODE_AUTHORS = ("A2", "A3", "A4")  # a finding they own is about the reviewed source (review reuse, plan task 7)
+
+
+def failure_diagnostics(report: Report | None) -> list:
+    """Plan task 7: every row's complete diagnostics, in order: the case, the engine status, the failure class, the
+    COMPLETE checker message, the exit code and the signal. Unlike _Run.signature (digits normalised, the first 48
+    characters: loops only), another vehicle id, duration or the tail of a vector is another diagnosis."""
+    if report is None:
+        return []
+    return [[r.case, r.status, _failure_class(r), r.message, r.exit_code, r.signal] for r in report.results]
+
+
+def _sha_json(value) -> str:
+    """The full SHA-256 of a value's canonical JSON."""
+    return hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode()).hexdigest()
 
 
 def _failure_class(r) -> str:

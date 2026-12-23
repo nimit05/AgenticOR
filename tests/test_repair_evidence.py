@@ -9,6 +9,7 @@ unmeasured outcomes never stored; the trail of every reused row), the coordinato
 
 import hashlib
 import json
+import re
 import shutil
 import tempfile
 import unittest
@@ -17,9 +18,11 @@ from pathlib import Path
 from unittest import mock
 
 from fora import coordinator, engine, evidence
-from fora.types import (CHECKER_ERROR, HOST_SLEPT, INFEASIBLE, INVALID_JSON, OK, REGRESSION, TIMEOUT, Candidate, Case,
-                        Report, RunResult)
+from fora.types import (CHECKER_ERROR, HOST_SLEPT, INFEASIBLE, INVALID_JSON, OK, PASS, REGRESSION, REVISE, TIMEOUT,
+                        Candidate, Case, Finding, Report, Review, RunResult)
+from tests.support import ROOT
 from tests.test_coord_flow import Harness, tagged
+from tests.test_coord_flow import review as harness_review
 
 REUSE_ON = {"reuse_evidence": True, "reuse_reviews": True, "feasibility": False}
 
@@ -36,6 +39,11 @@ def row(case: str, status: str = OK, solution: str | None = None) -> RunResult:
     return RunResult(case=case, kind="regression", status=status, message="feasible" if status == OK else "x",
                      objective=10.0 if status == OK else None, claimed=10.0, seconds=1.5, limit=5, solution=solution,
                      checked=True, **judged(solution))
+
+
+def review_obj(checkpoint: str, decision: str, *owners: str, subject: str = "subject") -> Review:
+    return Review(checkpoint, decision, subject, findings=[Finding(observation=f"{o} defect", owner=o) for o in owners],
+                  feedback={o: f"fix it, {o}" for o in owners})
 
 
 def engine_sha(source: str) -> str:
@@ -354,25 +362,123 @@ class CoordinatorReuseTest(unittest.TestCase):
         h.outcome = lambda tag, c: (INFEASIBLE, None) if c.name == "reg-hard" else (OK, 10.0)
         return case
 
-    def test_identical_failures_reuse_the_previous_revise_without_an_a5_call(self):
-        h = self.harness(overrides={"data": {"gate": 0}, "budget": {"same_failure_limit": 3, "repairs": 3}})
-        self.blocking(h)
-        coordinator.baseline_phase(h.problem, h.ctx)
+    def c1_bindings(self, h: Harness) -> list[dict]:
         reviews = sorted((h.ctx.run_dir / "reviews").glob("C1-*.binding.json"),
                          key=lambda p: int(p.stem.split("-")[1].split(".")[0]))
-        bindings = [json.loads(p.read_text()) for p in reviews]
-        reused = [b for b in bindings if b.get("reused_from")]
-        self.assertTrue(reused)
-        self.assertEqual(len(bindings) - len(reused), [o[0] for o in h.order].count("review_first_run"))
-        first = reused[0]
+        return [json.loads(p.read_text()) for p in reviews]
+
+    def identical_revisions(self, h: Harness, *, messages: list[str] | None = None, decision: str = REVISE) -> None:
+        """A2's repairs return the reviewed bytes unchanged; A5 asks A2 to revise (or PASSes, `decision`); the engine
+        fails reg-hard with messages[i] at its i-th run (the last repeats) and passes everything else."""
+        self.blocking(h)
+        h.mock_repair.side_effect = lambda problem, f, cand, rev, ctx, report=None, gate=(): replace(cand, parent=cand.id)
+        h.reviews["C1"] = [harness_review("C1", decision, "A2") for _ in range(12)]
+        runs = []
+        messages = messages or ["Infeasible: weight 7 exceeds 10"]
+
+        def evaluate(source, cases, *, slug, python, checker, workers=2, keep=None):
+            runs.append(1)
+            message = messages[min(len(runs), len(messages)) - 1]
+            h.evaluations.append(("same", list(cases)))
+            return Report([RunResult(case=c.name, kind=c.kind, status=INFEASIBLE if c.name == "reg-hard" else OK,
+                                     message=message if c.name == "reg-hard" else "feasible",
+                                     objective=None if c.name == "reg-hard" else 10.0, claimed=10.0, seconds=0.2,
+                                     limit=c.time_limit, checked=True) for c in cases])
+
+        h.mock_evaluate.side_effect = evaluate
+
+    def test_identical_revisions_reuse_the_previous_revise_without_an_a5_call(self):
+        """Plan task 7: the same bytes failing with the same complete diagnostics reuse A5's own REVISE."""
+        h = self.harness(overrides={"data": {"gate": 0}, "budget": {"same_failure_limit": 3, "repairs": 3},
+                                    "repair": {"reuse_evidence": False}})
+        self.identical_revisions(h)
+        coordinator.baseline_phase(h.problem, h.ctx)
+        bindings = self.c1_bindings(h)
+        self.assertEqual([bool(b.get("reused_from")) for b in bindings[:3]], [False, True, True])
+        self.assertEqual(len(bindings) - sum(1 for b in bindings if b.get("reused_from")),
+                         [o[0] for o in h.order].count("review_first_run"))
+        first, second = bindings[1], bindings[2]
         self.assertEqual(first["decision"], "REVISE")
         self.assertEqual(len(first["artifact_sha256"]), 64)
+        self.assertEqual(len(first["reused"]["context"]), 64)
+        self.assertEqual(first["reused_from"], bindings[0]["record"])
+        self.assertEqual(second["reused_from"], bindings[0]["record"])  # a chain names A5's own record
         record = json.loads((h.ctx.run_dir / first["record"]).read_text())
         self.assertEqual(record["reused"]["from"], first["reused_from"])
         n = first["record"].split("-")[-1].split(".")[0]
         feedback = json.loads((h.ctx.run_dir / "a2" / f"feedback-C1-{n}.json").read_text())
         self.assertIn("is reused for", feedback["action"])
         self.assertTrue(any(e["event"] == "review reused" for e in h.state()["history"]))
+
+    def test_a_changed_vehicle_duration_or_vector_tail_gets_new_feedback(self):
+        """Plan task 7 acceptance: messages that differ only in a vehicle id, a duration or the tail of a passenger
+        vector share the coarse signature (digits normalised, first 48 characters) but not the diagnostics: A5
+        reviews again; the next identical failure reuses that new review."""
+        vector = ", ".join(["0"] * 30)
+        for first, changed in (
+                ("Infeasible: Constraint (10): Vehicle 8: route duration=94.508998 > T_max=60",
+                 "Infeasible: Constraint (10): Vehicle 33: route duration=94.508998 > T_max=60"),
+                ("Infeasible: Constraint (10): Vehicle 8: route duration=94.508998 > T_max=60",
+                 "Infeasible: Constraint (10): Vehicle 8: route duration=64.485584 > T_max=60"),
+                (f"Infeasible: Unserved passengers by stop at the last departure deadline: [{vector}, 3, 0]",
+                 f"Infeasible: Unserved passengers by stop at the last departure deadline: [{vector}, 0, 3]")):
+            with self.subTest(changed=changed[-30:]):
+                h = self.harness(overrides={"data": {"gate": 0}, "budget": {"same_failure_limit": 3, "repairs": 3},
+                                            "repair": {"reuse_evidence": False}})
+                self.identical_revisions(h, messages=[first, changed])
+                rows = [RunResult(case="reg-hard", kind=REGRESSION, status=INFEASIBLE, message=m, objective=None,
+                                  claimed=None, seconds=1.0, limit=5) for m in (first, changed)]
+                old = review_obj("C1", REVISE)
+                self.assertEqual(coordinator._Run.signature(Report(rows[:1]), old),
+                                 coordinator._Run.signature(Report(rows[1:]), old))  # one loop, coarsely
+                coordinator.baseline_phase(h.problem, h.ctx)
+                self.assertEqual([bool(b.get("reused_from")) for b in self.c1_bindings(h)[:3]], [False, False, True])
+
+    def test_an_approval_is_never_reused(self):
+        """A5 PASSed and the blocking check overruled it into REVISE: that verdict is not A5's REVISE, so an identical
+        revision gets a fresh review."""
+        h = self.harness(overrides={"data": {"gate": 0}, "budget": {"same_failure_limit": 3, "repairs": 3},
+                                    "repair": {"reuse_evidence": False}})
+        self.identical_revisions(h, decision=PASS)
+        coordinator.baseline_phase(h.problem, h.ctx)
+        bindings = self.c1_bindings(h)
+        self.assertGreaterEqual(len(bindings), 3)
+        self.assertEqual({b["decision"] for b in bindings}, {PASS})  # A5's own verdicts (each one overruled)
+        self.assertFalse(any(b.get("reused_from") for b in bindings))
+        self.assertEqual(len(bindings), [o[0] for o in h.order].count("review_first_run"))
+
+    def test_a_finding_on_changed_source_gets_a_fresh_review(self):
+        """A5's REVISE names A2's code; the repair changed the bytes and fails exactly as before: A5 reviews the new
+        source (identical diagnostics are not enough when a finding depends on the source)."""
+        h = self.harness(overrides={"data": {"gate": 0}, "budget": {"same_failure_limit": 3, "repairs": 3},
+                                    "repair": {"reuse_evidence": False}})
+        self.blocking(h)
+        h.reviews["C1"] = [harness_review("C1", REVISE, "A2") for _ in range(12)]
+        coordinator.baseline_phase(h.problem, h.ctx)
+        bindings = self.c1_bindings(h)
+        self.assertGreaterEqual(len(bindings), 3)
+        self.assertFalse(any(b.get("reused_from") for b in bindings))
+
+    def test_another_formulation_or_case_content_gets_a_fresh_review(self):
+        h = self.harness(overrides={"data": {"gate": 0}, "repair": {"reuse_evidence": False}})
+        self.identical_revisions(h)
+        run = coordinator._Run(h.problem, h.ctx)
+        run.load_kit = lambda: h.kit
+        run.kit = h.kit
+        run.reviewed = h.mock_formulate(h.problem, h.ctx)
+        cand = Candidate(solver=tagged("same"), origin="A2", method="m1")
+        cases = [h.problem.public[0], *h.kit.regression]
+        report = run.evaluate(cand, cases, "C1-1")
+        reviewed = review_obj("C1", REVISE, "A2", subject=cand.id)
+        run.last_record = "reviews/C1-1.json"
+        memo = run.review_memo(reviewed, report, cand=cand, cases=cases, checkpoint="C1", decision=REVISE)
+        self.assertIsNotNone(run.reuse_review("C1", memo, run.evaluate(cand, cases, "C1-2"), cand, cases=cases))
+        run.reviewed = replace(run.reviewed, objective="min v.x")  # another formulation
+        self.assertIsNone(run.reuse_review("C1", memo, run.evaluate(cand, cases, "C1-3"), cand, cases=cases))
+        run.reviewed = h.mock_formulate(h.problem, h.ctx)
+        Path(h.kit.regression[0].path).write_text(json.dumps({"capacity": 1, "items": []}))  # other case content
+        self.assertIsNone(run.reuse_review("C1", memo, run.evaluate(cand, cases, "C1-4"), cand, cases=cases))
+        self.assertIsNone(run.reuse_review("C2", memo, run.evaluate(cand, cases, "C2-1"), cand, cases=cases))
 
     def test_different_failures_get_a_new_review(self):
         h = self.harness(overrides={"data": {"gate": 0}, "budget": {"same_failure_limit": 3, "repairs": 3}})
@@ -390,6 +496,70 @@ class CoordinatorReuseTest(unittest.TestCase):
         # after that fail identically and may reuse it
         self.assertGreaterEqual(sum(1 for b in bindings if not b.get("reused_from")), 2)
 
+
+LIVE_RUNS = ROOT.parent / "AgenticOR-five" / "runs"  # the main checkout beside this worktree (read only)
+REPLAY = "20261222-101855"  # the last paired run before the plan's review (both tracks of two repaired problems)
+REPLAYED = ("cordeau2006", "wang2019_lmts")
+
+
+def saved_report(path: Path) -> Report | None:
+    """A saved report as fora.types.Report (fields this version does not know are left out)."""
+    try:
+        rows = json.loads(path.read_text())["results"]
+    except (OSError, ValueError, KeyError):
+        return None
+    names = set(RunResult.__dataclass_fields__)
+    return Report([RunResult(**{k: v for k, v in r.items() if k in names}) for r in rows])
+
+
+@unittest.skipUnless(all((LIVE_RUNS / slug / REPLAY).is_dir() for slug in REPLAYED),
+                     "the saved paired runs of 22 December are not on this machine")
+class HistoricalReplayTest(unittest.TestCase):
+    """Plan task 7: 'in the historical replay, 14 parent/repair pairs shared a coarse signature despite different
+    diagnostics'. Read-only over the saved run folders: each C1/C2 review of a repair whose parent was reviewed at
+    the same checkpoint, both failing, the same case list, the parent's decision REVISE (what the earlier rule reused).
+    """
+
+    def pairs(self) -> list[dict]:
+        out = []
+        for slug in REPLAYED:
+            for track in sorted((LIVE_RUNS / slug / REPLAY).glob("*-author")):
+                reviewed: dict[tuple, tuple] = {}
+                bindings = []
+                for path in (track / "reviews").glob("C[12]-*.binding.json"):
+                    binding = json.loads(path.read_text())
+                    label = Path(binding["record"]).stem
+                    bindings.append((binding["checkpoint"], int(label.split("-")[1]), label, binding))
+                for checkpoint, _n, label, binding in sorted(bindings, key=lambda b: (b[0], b[1])):
+                    report = saved_report(track / "solutions" / binding["subject"] / f"{label}.json")
+                    if report is None:
+                        continue
+                    parent = reviewed.get((checkpoint, binding.get("parent")))
+                    if parent and not report.all_ok() and not parent[1].all_ok() and parent[2] == REVISE and \
+                            [r.case for r in report.results] == [r.case for r in parent[1].results]:
+                        out.append({"track": f"{slug}/{track.name}", "pair": (parent[0], label),
+                                    "parent": parent[1], "repair": report})
+                    reviewed[(checkpoint, binding["subject"])] = (label, report, binding["decision"])
+        return out
+
+    def test_fourteen_pairs_share_a_coarse_signature_but_not_their_diagnostics(self):
+        """The replay's coarse signature: (case, engine status, digits normalised, the first 48 characters) per failing
+        case. 14 pairs (7 per problem) share it with different complete diagnostics; the coordinator's own coarse
+        signature, which also tells an empty answer apart, still lets 9 of them through. The diagnostic context
+        separates every one."""
+        def coarse(report: Report) -> tuple:
+            return tuple(sorted((r.case, r.status, re.sub(r"\d+", "#", r.message)[:48]) for r in report.results
+                                if not r.ok))
+
+        none = Review("C1", REVISE, "subject")
+        pairs = self.pairs()
+        differ = [p for p in pairs if coarse(p["parent"]) == coarse(p["repair"])
+                  and coordinator.failure_diagnostics(p["parent"]) != coordinator.failure_diagnostics(p["repair"])]
+        self.assertEqual(len(differ), 14, [(p["track"], p["pair"]) for p in differ])
+        self.assertEqual(sorted(p["track"].split("/")[0] for p in differ), sorted(REPLAYED * 7))
+        current = [p for p in differ
+                   if coordinator._Run.signature(p["parent"], none) == coordinator._Run.signature(p["repair"], none)]
+        self.assertEqual(len(current), 9)
 
 if __name__ == "__main__":
     unittest.main()
