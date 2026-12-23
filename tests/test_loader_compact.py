@@ -232,16 +232,110 @@ class LegacyWrapperTests(unittest.TestCase):
         self.assertEqual((found["outcome"], found["matches"]), ("ambiguous", ["legacy-generate-cuts-1", "twin"]))
         self.assertEqual(wrappers.recognize(b"\xff\xfe")["outcome"], "unreadable")
 
-    def test_a_too_large_legacy_record_is_reported_never_recomposed_by_the_loader_step(self):
+    def test_a_too_large_legacy_record_is_recomposed_under_fora_hooks_with_its_own_hook_kept(self):
+        """Plan task 9: the earlier pipeline's bytes recompose too. Everything of the original before its loader (its
+        generate_cuts hook and the body) is kept verbatim; fora's fixed hooks come first and the compact loader last.
+        The new bytes await qualification; the original stays suspended and immutable."""
+        for body in (LEGACY_BODY, LEGACY_BODY + LEGACY_MODULE):
+            r = Registry(self)
+            text = legacy(body)
+            registry.import_candidate(r.settings, r.key, text.encode(), provenance={
+                "source": "an old submission", "authorship": registry._authorship([ASTRA], ["its call records"])})
+            r.fail(sha(text), r.case("legacy"), TOO_LARGE)
+            expected = engine.compose(wrappers.LEGACY_CUT_HOOK + body)
+            before = tree(registry.location(r.settings))
+            row = {x["sha256"]: x for x in registry.requalify_loader(r.settings, r.key, dry_run=True)}[sha(text)]
+            self.assertEqual(tree(registry.location(r.settings)), before)  # the dry run writes nothing
+            self.assertEqual((row["outcome"], row["source"], row["loader_from"], row["new_sha256"]),
+                             ("would record", "recovered body", "legacy-generate-cuts-1", sha(expected)), row["why"])
+            view0 = registry.view(r.settings, r.key)
+            original0 = tree(registry.record_dir(r.settings, r.key, sha(text)))
+            row = {x["sha256"]: x for x in registry.requalify_loader(r.settings, r.key)}[sha(text)]
+            new = row["new_sha256"]
+            self.assertEqual(row["outcome"], "recorded", row["why"])
+            stored = registry.solver_bytes(r.settings, r.key, new).decode()
+            self.assertEqual(stored, expected)
+            kept = text[:-len(wrappers.STARTER_DATA_LOADER)]  # the original before its loader: hook and body
+            self.assertEqual(stored, engine.DEFAULT_HOOKS + kept + "\n" + engine.LOADER)
+            self.assertEqual(wrappers.compose("legacy-generate-cuts-1", body), text)  # the original still reproduces
+            evidence = json.loads((registry.record_dir(r.settings, r.key, new) / "evidence" /
+                                   registry.RECOMPOSED).read_text())
+            self.assertEqual((evidence["format"], evidence["identical_before_loader"], evidence["prefix_sha256"]),
+                             ("legacy-generate-cuts-1", False, sha(kept)))
+            self.assertEqual(evidence["prepended"]["sha256"], sha(engine.DEFAULT_HOOKS))
+            cand = Candidate.from_dict(json.loads((registry.record_dir(r.settings, r.key, new) / "parent" /
+                                                   "candidate.json").read_text()))
+            self.assertEqual(engine.compose(cand.solver, cand.strengthening), stored)  # its editable source
+            self.assertEqual(registry.record(r.settings, r.key, new)["info"]["authorship"]["models"], [ASTRA])
+            check = registry.verify_recomposition(r.settings, r.key, new)
+            self.assertTrue(check["ok"], check["why"])
+            view = registry.view(r.settings, r.key)
+            self.assertIn(new, view["awaiting"])
+            self.assertNotIn(new, view["eligible"] + view["qualified"])  # never eligible through recomposition
+            self.assertIn(sha(text), view["suspended"])  # the original: untouched, still suspended
+            self.assertEqual((view["generation"], view["token"]), (view0["generation"], view0["token"]))
+            after = tree(registry.record_dir(r.settings, r.key, sha(text)))
+            self.assertEqual({k: v for k, v in after.items() if not k.startswith("attachments")},
+                             {k: v for k, v in original0.items() if not k.startswith("attachments")})
+            # the same answer, written compactly; the hook the body calls is still the original's
+            code, original = run_composed(self, text)
+            code2, recomposed = run_composed(self, stored)
+            self.assertEqual((code, code2), (0, 0))
+            self.assertEqual(json.loads(recomposed), json.loads(original))
+            self.assertLess(len(recomposed), len(original))
+
+    def test_a_recomposition_that_would_change_what_the_solver_reads_is_refused(self):
+        """The fixed text that changes (fora's hooks put in front, the loader replaced) must bind no name the solver
+        reads: the earlier loader binds module globals (args, parser, ...) that a solve() could read at call time."""
+        reads_args = LEGACY_BODY.replace("cuts = generate_cuts(instance)", "cuts = generate_cuts(instance) + [args]")
+        reads_hook = LEGACY_BODY.replace("cuts = generate_cuts(instance)", "cuts = separate(instance, None, 0)")
+        for body, name in ((reads_args, "args"), (reads_hook, "separate")):
+            found = wrappers.recompose(legacy(body))
+            self.assertEqual(found["outcome"], "unsafe", found["why"])
+            self.assertIn(name, found["rebound"])
+            self.assertIsNone(found["text"])
+        found = wrappers.recompose(legacy())
+        self.assertEqual((found["outcome"], found["rebound"]), ("recomposable", []))
+        compact = wrappers.recompose(engine.compose(BODY))
+        self.assertEqual(compact["outcome"], "current loader")  # nothing to recompose
+        spaced = wrappers.recompose(engine.compose(BODY, loader="legacy-1"))
+        self.assertEqual((spaced["outcome"], spaced["identical_before_loader"], spaced["text"]),
+                         ("recomposable", True, engine.compose(BODY)))
+        self.assertEqual(wrappers.recompose(legacy()[:-3])["outcome"], "unknown")  # never guessed
         r = Registry(self)
-        text = legacy()
+        text = legacy(reads_args)
         registry.import_candidate(r.settings, r.key, text.encode(), provenance={"source": "an old submission"})
         r.fail(sha(text), r.case("legacy"), TOO_LARGE)
-        rows = {row["sha256"]: row for row in registry.requalify_loader(r.settings, r.key)}
-        row = rows[sha(text)]
-        self.assertEqual((row["outcome"], row["source"]), ("not recoverable", "recovered body"))
-        self.assertIn("legacy-generate-cuts-1", row["why"])
-        self.assertIn(sha(text), registry.view(r.settings, r.key)["suspended"])  # untouched
+        row = {x["sha256"]: x for x in registry.requalify_loader(r.settings, r.key)}[sha(text)]
+        self.assertEqual(row["outcome"], "not recoverable")
+        self.assertIn("args", row["why"])
+        self.assertEqual(registry.view(r.settings, r.key)["awaiting"], [])
+
+    def test_the_exact_byte_check_rederives_a_recomposition_and_refuses_a_changed_one(self):
+        """registry.verify_recomposition re-derives the new bytes from the ORIGINAL's stored bytes by the same route;
+        a recomposition that does not match is never offered to a comparison (archived_versions excludes it)."""
+        r = Registry(self)
+        big = r.solver("big")
+        r.fail(big, r.case("big"), TOO_LARGE)
+        new = {x["sha256"]: x for x in registry.requalify_loader(r.settings, r.key)}[big]["new_sha256"]
+        self.assertTrue(registry.verify_recomposition(r.settings, r.key, new)["ok"])
+        offered = {e["sha256"]: e for e in coordinator.archived_versions(r.settings, r.key, set())}
+        self.assertNotIn("excluded", offered[new])
+        self.assertEqual((offered[new]["recomposed_from"], offered[new]["exact"]["ok"]), (big, True))
+        # a record that claims to be a recomposition of `big` but holds other bytes
+        forged = engine.compose(tagged("big") + "\n# changed\n")
+        registry.save_record(r.settings, r.key, forged.encode(), info={
+            "origin": "A2", "recomposed_from": big, "loader": engine.LOADER_VERSION, "candidate": None})
+        with registry.locked(r.settings, r.key):
+            cands = registry._candidates(r.folder)
+            cands[sha(forged)] = {"status": registry.AWAITING, "since": 1.0, "why": "test"}
+            registry._write_json(r.folder / registry.CANDIDATES, cands)
+        check = registry.verify_recomposition(r.settings, r.key, sha(forged))
+        self.assertFalse(check["ok"])
+        self.assertIn("differ", check["why"])
+        offered = {e["sha256"]: e for e in coordinator.archived_versions(r.settings, r.key, set())}
+        self.assertIn("exact-byte check", offered[sha(forged)]["excluded"])
+        self.assertFalse(registry.verify_recomposition(r.settings, r.key, big)["ok"])  # not a recomposition at all
 
 
 @unittest.skipUnless(all((LIVE_REGISTRY / slug).is_dir() for slug in set(TEN_LEGACY.values())),
@@ -265,6 +359,78 @@ class LiveLegacyHashesTests(unittest.TestCase):
                 changed[len(wrappers.LEGACY_CUT_HOOK) + 10] ^= 1  # one byte of the body
                 self.assertEqual(wrappers.recognize(bytes(changed), sha256=path.parent.name)["outcome"], "mismatch")
         self.assertEqual(found, TEN_LEGACY)
+
+
+# Plan task 9: the two StockSim solvers whose answer was over 16 MiB under a spaced loader, and what their mechanical
+# recomposition with the compact loader gives (full SHA-256). 14e906614129 was the published incumbent (fora-legacy-1,
+# its recorded candidate); f3246e824cc7 the archived submission (legacy-generate-cuts-1, the recovered body).
+STOCKSIM_RECOMPOSED = {
+    "14e906614129880f8aeadf234f6b8dc32f51d7a7dfbdc0dc145cf74feeeaa738":
+        ("9ac89cd0acfb1725b428c1ba7e48ca57be0df6d82795ea4519209198c8d78611", "fora-legacy-1", "recorded candidate"),
+    "f3246e824cc76e873535835c51711829461042a1ee7837f66d6b6ee5d38a0b01":
+        ("6fba55fb0641ca2ca8215b5c0386376cc62edd241c4d8159bfb68d48c5e18e84", "legacy-generate-cuts-1",
+         "recovered body"),
+}
+
+
+def copy_key(test: unittest.TestCase, slug: str) -> Path:
+    """A writable COPY of the live registry's folders of `slug` under a temporary root (the regression inputs and
+    witnesses left out: their index is kept), for FORA_REGISTRY inside this process only. Returns the copy's root."""
+    tmp = Path(tempfile.mkdtemp(prefix="fora-live-copy-"))
+    test.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+    copy = tmp / "registry"
+
+    def skip(folder, names):
+        return [n for n in names if Path(folder).name == "regression" and n.startswith("reg-")] + \
+            [n for n in names if n.startswith("exposure")]
+
+    shutil.copytree(LIVE_REGISTRY / slug, copy / slug, ignore=skip)
+    for path in copy.rglob("*"):  # records are made read-only; the copy must be writable to record
+        path.chmod(path.stat().st_mode | 0o200)
+    return copy
+
+
+@unittest.skipUnless((LIVE_REGISTRY / "stocksim2026").is_dir(), "the live registry snapshot is not beside this worktree")
+class LiveStockSimRecomposition(unittest.TestCase):
+    """On a COPY of the live StockSim key: both affected archives recompose to the expected new bytes, each re-derived
+    exactly from the original's stored bytes; the originals stay immutable and suspended."""
+
+    def test_both_archives_recompose_exactly_and_the_originals_stay_as_they_were(self):
+        copy = copy_key(self, "stocksim2026")
+        with mock.patch.dict(os.environ, {registry.ENV_VAR: str(copy)}):
+            settings = config.load()
+            self.assertEqual(registry.location(settings), copy)
+            key = registry.keys(settings, "stocksim2026")[0]
+            view0 = registry.view(settings, key)
+            originals = {s: tree(registry.record_dir(settings, key, s)) for s in STOCKSIM_RECOMPOSED}
+            rows = {r["sha256"]: r for r in registry.requalify_loader(settings, key, dry_run=True)}
+            for old, (new, form, source) in STOCKSIM_RECOMPOSED.items():
+                self.assertEqual((rows[old]["outcome"], rows[old]["new_sha256"], rows[old]["source"]),
+                                 ("would record", new, source), rows[old]["why"])
+            rows = {r["sha256"]: r for r in registry.requalify_loader(settings, key, actor="test")}
+            for old, (new, form, source) in STOCKSIM_RECOMPOSED.items():
+                self.assertEqual(rows[old]["outcome"], "recorded", rows[old]["why"])
+                data = registry.solver_bytes(settings, key, old)
+                found = wrappers.recognize(data, sha256=old)
+                self.assertEqual(found["format"], form)
+                self.assertEqual(wrappers.compose(form, found["body"]).encode(), data)  # the original, byte for byte
+                stored = registry.solver_bytes(settings, key, new)
+                self.assertEqual(hashlib.sha256(stored).hexdigest(), new)
+                footer = wrappers.BY_NAME[form].footer
+                kept = data.decode()[:-len(footer)]
+                head = "" if form.startswith("fora-") else engine.DEFAULT_HOOKS
+                self.assertEqual(stored.decode(), head + kept + ("" if head == "" else "\n") + engine.LOADER)
+                check = registry.verify_recomposition(settings, key, new)
+                self.assertTrue(check["ok"], check["why"])
+                self.assertEqual(check["source"], source)
+                self.assertIn(new, registry.view(settings, key)["awaiting"])
+                after = tree(registry.record_dir(settings, key, old))
+                self.assertEqual({k: v for k, v in after.items() if not k.startswith("attachments")},
+                                 {k: v for k, v in originals[old].items() if not k.startswith("attachments")})
+            view = registry.view(settings, key)
+            self.assertEqual(view["suspended"], view0["suspended"])  # never un-suspended
+            self.assertEqual((view["generation"], view["token"], view["eligible"], view["incumbent"]),
+                             (view0["generation"], view0["token"], view0["eligible"], view0["incumbent"]))
 
 
 class Registry:

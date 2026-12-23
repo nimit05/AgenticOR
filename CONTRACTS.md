@@ -92,12 +92,23 @@ helpers and optional keyword arguments.
   own detail, else a run attached to its record, else the class the case was recorded with) and whose editable
   source reproduces its exact bytes (its recorded candidate, else the mechanically recovered body) is recomposed
   with the current loader into NEW bytes, recorded as a candidate AWAITING QUALIFICATION with its provenance
-  (`recomposed_from`, `loader`, `loader_from`, why; evidence `recomposition.json`; the bytes before the loader
-  identical; authorship inherited from the original). Never eligible, qualified or the incumbent there; the
+  (`recomposed_from`, `loader`, `loader_from`, why; evidence `recomposition.json` with `format`, `prefix_sha256`,
+  `identical_before_loader`, `prepended`; authorship inherited from the original). Only fixed framework text
+  changes: a fora format keeps every byte before its loader; a foreign one (plan task 9: `legacy-generate-cuts-1`,
+  `fora.wrappers.recompose`) keeps its own hook and body verbatim after fora's `DEFAULT_HOOKS`; and no name the
+  changed text binds may be one the solver reads (`wrappers.rebound`: e.g. the earlier loaders' module globals),
+  else "not recoverable". Never eligible, qualified or the incumbent there; the
   original keeps its record, failures and suspension; the token does not move. Only a comparison qualifies it
   (every hard gate, authorship established) and only a win with C5's independent review publishes it. Idempotent;
   a recomposition already recorded keeps its own standing (a suspended one is never offered again); `dry_run` reads
-  only.
+  only. StockSim (live registry, on a copy): `14e906614129...` (fora-legacy-1) -> `9ac89cd0acfb1725b428c1ba7e48ca57
+  be0df6d82795ea4519209198c8d78611`; `f3246e824cc7...` (legacy-generate-cuts-1) -> `6fba55fb0641ca2ca8215b5c0386376c
+  c62edd241c4d8159bfb68d48c5e18e84`.
+- `fora.registry.verify_recomposition(settings, key, sha)` (plan task 9): the exact-byte check of a recorded
+  recomposition: its bytes derived again from the ORIGINAL's stored bytes (hash-checked) by the same route and the
+  loader it recorded, compared byte for byte with its stored bytes; its recorded candidate must compose to them.
+  `coordinator.archived_versions` excludes a recomposition that fails it (no comparison measures it) and records
+  `recomposed_from` and `exact` on the entry it offers.
 - `fora.engine`: `compose(solver, strengthening=None)` → exact `solve.py` text;
   `evaluate(source, cases, slug=, python=, checker=, workers=, keep=)` → `Report` (kept solutions under
   `keep/<case>.json` when `keep` is given); `run_helper(python, script, args, timeout=)` for scripts run in

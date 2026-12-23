@@ -1575,6 +1575,11 @@ def qualify(settings, key: dict, sha: str, *, recheck: dict, why: str, actor: st
 # those authors) or suspends it with its own failures; only a comparison win and C5 with that independent review
 # publish it. Run by every paired run at pin time ([paired] requalify_loader, default true: requalify_at_pin) and by
 # `python -m fora.registry requalify-loader [SLUG ...] [--dry-run]`.
+# Plan task 9: the earlier pipeline's compositions (fora.wrappers legacy-generate-cuts-1: its generate_cuts hook, the
+# body and the starter toolkit's spaced loader; StockSim f3246e824cc7) recompose too: their own hook and body kept
+# verbatim after fora's fixed hooks, then the compact loader (fora.wrappers.recompose; refused when the changed fixed
+# text binds a name the solver reads). verify_recomposition re-derives a recorded recomposition from the original's
+# stored bytes: the exact-byte check without which no comparison measures it (coordinator.archived_versions).
 
 TOO_LARGE_CLASS = "too_large"  # = fora.types.TOO_LARGE: an answer file over engine.MAX_SOLUTION_BYTES (never checked)
 RECOMPOSED = "recomposition.json"  # the new record's evidence: what was recomposed, from what, with what, and why
@@ -1635,22 +1640,29 @@ def failure_evidence(settings, key: dict, sha: str) -> list[dict]:
     return out
 
 
-def _recomposition(settings, key: dict, sha: str) -> dict:
-    """How the stored bytes of `sha` were assembled, and the same assembly with the current loader. Read only.
+def _recomposition(settings, key: dict, sha: str, *, loader: str = "current") -> dict:
+    """How the stored bytes of `sha` were assembled, and the same assembly with `loader` (an engine.LOADERS name,
+    default the current one). Read only.
     {"outcome": "recomposable" | "current loader" | "not recoverable", "loader": the engine.LOADERS entry the bytes end
-    with, "source": "recorded candidate" (the record's parent/candidate.json, with its A4 module, reproduces the exact
-    bytes with that loader) | "recovered body" (no such candidate: the fixed hooks and loader removed mechanically by
-    coordinator.recovered_body, accepted only when composing the body again reproduces the exact bytes) | None,
-    "candidate", "text" (engine.compose with the current loader), "prefix_sha256", "why"}. Everything before the
-    loader must be byte-identical in the old and new bytes: only the fixed harness text changes, never the solver."""
-    from fora import engine
+    with (None for a foreign format), "format": the wrapper table's format (fora.wrappers), "source": "recorded
+    candidate" (the record's parent/candidate.json, with its A4 module, reproduces the exact bytes with that loader) |
+    "recovered body" (no such candidate: fora.wrappers.recompose, the fixed text removed mechanically by the wrapper
+    table, accepted only when composing the body again reproduces the exact bytes) | None, "candidate", "text"
+    (engine.compose with `loader`), "prefix_sha256" (the original's bytes before its loader), "identical_before_loader",
+    "prepended", "why"}. Only fixed framework text changes, never the solver: a fora format keeps every byte before its
+    loader; a foreign one (plan task 9: the earlier pipeline's legacy-generate-cuts-1) keeps its own hook and body
+    verbatim after fora's fixed hooks; and no name the changed text binds may be one the solver reads
+    (wrappers.rebound)."""
+    from fora import engine, wrappers
     from fora.types import Candidate
 
-    out = {"outcome": "not recoverable", "loader": None, "source": None, "candidate": None, "text": None, "why": ""}
+    out = {"outcome": "not recoverable", "loader": None, "format": None, "source": None, "candidate": None,
+           "text": None, "identical_before_loader": None, "prepended": None, "why": ""}
     try:
         text = solver_bytes(settings, key, sha).decode()
     except (OSError, UnicodeDecodeError, Refused) as error:
         return out | {"why": f"its stored bytes cannot be read: {type(error).__name__}: {error}"}
+    target = engine.loader_version(loader)
     cand, why = None, []
     path = record_dir(settings, key, sha) / "parent" / "candidate.json"
     if path.is_file():
@@ -1666,43 +1678,82 @@ def _recomposition(settings, key: dict, sha: str) -> dict:
                          if engine.compose(recorded.solver, recorded.strengthening, loader=n) == text), None)
             if name:
                 cand, out["loader"], out["source"] = recorded, name, "recorded candidate"
+                out["format"] = f"fora-{engine.loader_version(name)}"
             else:
                 why.append("its recorded candidate reproduces the stored bytes with none of the known loaders")
-    if cand is None:
-        from fora import wrappers
-        from fora.coordinator import recovered_body
+    if cand is not None:
+        out["candidate"] = cand
+        if engine.loader_version(out["loader"]) == target:
+            return out | {"outcome": "current loader", "why": f"its {out['source']} already ends with the {target} "
+                          "loader: the answer's serialization cannot be the cause"}
+        fresh = engine.compose(cand.solver, cand.strengthening, loader=loader)
+        old_tail = engine.LOADERS[out["loader"]]
+        prefix = text[:len(text) - len(old_tail)]
+        if not (engine.loader_of(fresh) == loader and fresh[:len(fresh) - len(engine.LOADERS[loader])] == prefix):
+            return out | {"why": "the recomposition would change more than the fixed loader: refused"}
+        names = wrappers.rebound(prefix, prepended="", old_footer=old_tail, new_footer=engine.LOADERS[loader])
+        if names:
+            return out | {"why": f"the loaders bind name(s) {names} that the solver reads: refused"}
+        return out | {"outcome": "recomposable", "text": fresh, "prefix_sha256": sha256(prefix),
+                      "identical_before_loader": True,
+                      "why": f"its {out['source']} reproduces the stored bytes with the {out['loader']} loader"}
+    plan = wrappers.recompose(text, sha256=sha, loader=loader)
+    out["format"] = plan["format"]
+    if plan["outcome"] not in (wrappers.RECOMPOSABLE, wrappers.CURRENT):
+        why.append(f"wrapper table v{plan['table']}: {plan['outcome']}: {plan['why']}"
+                   + ("" if plan["format"] else ": no editable source to recompose"))
+        return out | {"source": "recovered body" if plan["format"] else None, "why": "; ".join(why)}
+    info = (record(settings, key, sha) or {}).get("info") or {}
+    cand = Candidate(solver=plan["source"], origin=str(info.get("origin") or "archive"),
+                     method=str(info.get("method") or "historical version"), parent=sha[:12],
+                     notes=f"solver body recovered mechanically from {sha} by the wrapper table ({plan['format']}: "
+                           "the fixed loader removed" + ("" if plan["loader"] else ", the original's own hook kept")
+                           + ")")
+    out |= {"candidate": cand, "loader": plan["loader"], "source": "recovered body"}
+    if plan["outcome"] == wrappers.CURRENT:
+        return out | {"outcome": "current loader", "why": f"its recovered body already ends with the {target} loader: "
+                      "the answer's serialization cannot be the cause"}
+    return out | {"outcome": "recomposable", "text": plan["text"], "prefix_sha256": plan["kept_sha256"],
+                  "identical_before_loader": plan["identical_before_loader"], "prepended": plan["prepended"],
+                  "why": f"its recovered body ({plan['why']})"}
 
-        found = wrappers.recognize(text, sha256=sha)
-        if found["outcome"] == wrappers.RECOGNIZED and found["loader"] is None:
-            # a foreign wrapper (fora.wrappers, e.g. the earlier pipeline's generate_cuts hook and the toolkit's
-            # loader): its body is recoverable, but fora's compose would replace its fixed header as well, which is
-            # more than the loader-only recomposition below may change
-            why.append(f"its bytes are a recognized {found['format']} composition (wrapper table "
-                       f"v{found['table']}): recomposing it with the current loader would also replace its fixed "
-                       "header, which a loader-only recomposition never does")
-            return out | {"source": "recovered body", "why": "; ".join(why)}
-        body = recovered_body(text)
-        if body is not None:
-            info = (record(settings, key, sha) or {}).get("info") or {}
-            cand = Candidate(solver=body, origin=str(info.get("origin") or "archive"),
-                             method=str(info.get("method") or "historical version"), parent=sha[:12],
-                             notes=f"solver body recovered mechanically from {sha} (the fixed hooks and loader removed)")
-            out["loader"], out["source"] = engine.loader_of(text), "recovered body"
-    if cand is None:
-        why.append("its bytes are not a known composition (they end with none of engine.LOADERS, or the text between "
-                   "the fixed hooks and the loader does not reproduce them): no editable source to recompose")
-        return out | {"why": "; ".join(why)}
-    out["candidate"] = cand
-    if out["loader"] == "current":
-        return out | {"outcome": "current loader", "why": f"its {out['source']} already ends with the current "
-                      f"{engine.LOADER_VERSION} loader: the answer's serialization cannot be the cause"}
-    fresh = engine.compose(cand.solver, cand.strengthening)
-    old_tail = engine.LOADERS[out["loader"]]
-    prefix = text[:len(text) - len(old_tail)]
-    if not (engine.loader_of(fresh) == "current" and fresh[:len(fresh) - len(engine.LOADER)] == prefix):
-        return out | {"why": "the recomposition would change more than the fixed loader: refused"}
-    return out | {"outcome": "recomposable", "text": fresh, "prefix_sha256": sha256(prefix),
-                  "why": f"its {out['source']} reproduces the stored bytes with the {out['loader']} loader"}
+
+def verify_recomposition(settings, key: dict, sha: str) -> dict:
+    """The exact-byte check of a recorded recomposition (plan task 9): its bytes are derived AGAIN from the ORIGINAL's
+    stored bytes (hash-checked) by the same mechanical route (_recomposition with the loader it recorded) and compared
+    byte for byte with the stored bytes of `sha` (hash-checked); its recorded editable candidate must compose to them
+    too. A comparison never measures a recomposition that fails it (coordinator.archived_versions). Read only.
+    {"ok", "sha256", "original", "loader", "format", "source", "why"}"""
+    from fora import engine
+    from fora.types import Candidate
+
+    info = (record(settings, key, sha) or {}).get("info") or {}
+    original = info.get("recomposed_from")
+    out = {"ok": False, "sha256": sha, "original": original, "loader": info.get("loader"), "format": None,
+           "source": None, "why": ""}
+    if not original:
+        return out | {"why": f"{sha[:12]} is not a recorded recomposition (no recomposed_from)"}
+    name = next((n for n in engine.LOADERS if engine.loader_version(n) == info.get("loader")), None)
+    if name is None:
+        return out | {"why": f"it names the loader {info.get('loader')!r}, which engine.LOADERS no longer holds"}
+    try:
+        stored = solver_bytes(settings, key, sha).decode()
+    except (OSError, UnicodeDecodeError, Refused) as error:
+        return out | {"why": f"its stored bytes cannot be read: {type(error).__name__}: {error}"}
+    plan = _recomposition(settings, key, original, loader=name)
+    out |= {"format": plan.get("format"), "source": plan.get("source")}
+    if plan["outcome"] != "recomposable":
+        return out | {"why": f"the original {original[:12]} does not recompose again: {plan['why']}"[:600]}
+    if plan["text"] != stored:
+        return out | {"why": f"the bytes derived again from {original[:12]} differ from the stored bytes"}
+    try:
+        cand = Candidate.from_dict(json.loads((record_dir(settings, key, sha) / "parent" / "candidate.json").read_text()))
+    except (OSError, ValueError, TypeError) as error:
+        return out | {"why": f"its recorded candidate is unreadable ({type(error).__name__})"}
+    if engine.compose(cand.solver, cand.strengthening, loader=name) != stored:
+        return out | {"why": "its recorded candidate does not compose to the stored bytes"}
+    return out | {"ok": True, "why": f"derived again from {original[:12]} ({plan['source']}, {plan.get('format')}) "
+                                     f"with the {info.get('loader')} loader: byte for byte the stored bytes"}
 
 
 def _inherited_authorship(settings, key: dict, sha: str) -> dict:
@@ -1748,8 +1799,8 @@ def requalify_loader(settings, key: dict, *, dry_run: bool = False, actor: str =
             continue
         plan = _recomposition(settings, key, sha)
         row = {"problem": key["problem"], "key_id": key_id(key), "sha256": sha, "status": _status_of(folder, sha),
-               "evidence": sized, "loader_from": engine.loader_version(plan["loader"]), "source": plan["source"],
-               "authorship": None, "new_sha256": None}
+               "evidence": sized, "loader_from": engine.loader_version(plan["loader"]) or plan.get("format"),
+               "format": plan.get("format"), "source": plan["source"], "authorship": None, "new_sha256": None}
         if plan["outcome"] != "recomposable":
             rows.append(row | {"outcome": plan["outcome"], "why": plan["why"]})
             continue
@@ -1768,7 +1819,9 @@ def requalify_loader(settings, key: dict, *, dry_run: bool = False, actor: str =
         why = (f"recorded failure(s) with an answer over the {engine.MAX_SOLUTION_BYTES:,}-byte limit on {cases} "
                f"(evidence: {sorted({str(e['source']) for e in sized})}) under the {row['loader_from']} loader, which "
                f"wrote JSON with the default separators; {plan['why']}; recomposed with the {engine.LOADER_VERSION} "
-               "loader (compact JSON), the bytes before the loader identical")
+               "loader (compact JSON), " + ("the bytes before the loader identical" if plan["identical_before_loader"]
+                                           else "the original's bytes before its loader kept verbatim after fora's "
+                                                "fixed hooks"))
         if dry_run:
             rows.append(row | {"outcome": "would record", "why": why})
             continue
@@ -1792,7 +1845,9 @@ def requalify_loader(settings, key: dict, *, dry_run: bool = False, actor: str =
             parent["formulation.json"] = parent_dir / "formulation.json"
         evidence = {RECOMPOSED: {"recomposed_from": sha, "status_of_original": row["status"], "source": plan["source"],
                                  "loader_from": row["loader_from"], "loader": engine.LOADER_VERSION,
-                                 "prefix_sha256": plan["prefix_sha256"], "identical_before_loader": True,
+                                 "format": plan.get("format"), "prefix_sha256": plan["prefix_sha256"],
+                                 "identical_before_loader": bool(plan["identical_before_loader"]),
+                                 "prepended": plan.get("prepended"),
                                  "failures": sized, "why": why, "actor": actor, "time": _now(),
                                  "rule": "never eligible through recomposition: a comparison qualifies or suspends it "
                                          "under every hard gate; only a win and C5 with an independent review "

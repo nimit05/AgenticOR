@@ -27,6 +27,13 @@ the source with fora's engine then runs the same solver text under fora's hooks 
 what is measured, recorded and released (callers keep them as exact bytes); recognition never changes eligibility, a
 suspension or a verdict. A change of any entry's fixed text is a new entry with a new name and a new TABLE_VERSION
 (old bytes must keep reproducing).
+
+recompose(text, sha256=, loader=) (plan task 9) derives the NEW bytes of a recognized composition with fora's
+engine.compose and a given loader (registry.requalify_loader's route when no recorded candidate exists): a fora format
+keeps every byte before its loader; a foreign format keeps its own hook and body verbatim after fora's DEFAULT_HOOKS;
+and no name the changed fixed text binds may be one the solver reads (rebound: the earlier loaders bind module
+globals, fora's hooks bind `separate`), else "unsafe". registry.verify_recomposition repeats it from the original's
+stored bytes as the exact-byte check of a recorded recomposition.
 """
 
 from __future__ import annotations
@@ -194,3 +201,100 @@ def source_of(data: bytes | str, *, sha256: str | None = None) -> str | None:
     """The editable solver text of composed bytes (recognize's "source"), None unless they are recognized."""
     found = recognize(data, sha256=sha256)
     return found["source"] if found["outcome"] == RECOGNIZED else None
+
+
+# ---------------------------------------------------------------------------------------------- recomposition
+#
+# Plan task 9 (registry.requalify_loader): composed bytes whose answer was over the size limit under a spaced loader
+# are recomposed with fora's engine.compose and the current (compact) loader into NEW bytes. What changes is fixed
+# framework text only, and that is checked, never assumed:
+#   a fora format     the bytes before the loader stay byte-identical; only the loader is replaced
+#   a foreign format  (legacy-generate-cuts-1) the original's bytes before its loader (its own hook and the body) stay
+#                     verbatim, fora's DEFAULT_HOOKS come first, then "\n" and fora's loader (a trailing run of
+#                     whitespace before the old loader, if any, becomes that one newline: engine.compose's rule)
+# and no name that the fixed text puts in front or replaces after the solver is one the solver READS (rebound()): the
+# earlier loaders bind module globals (`args`, `parser`, `_name`, ...) that a function of the solver could read when
+# solve() runs, and fora's hooks bind `separate`. Such bytes are refused ("unsafe"), never guessed.
+
+UNSAFE, CURRENT, RECOMPOSABLE = "unsafe", "current loader", "recomposable"
+
+
+def _symbols(text: str):
+    import symtable  # standard library; only recomposition needs it
+
+    return symtable.symtable(text, "<composed>", "exec")
+
+
+def bound_names(text: str) -> set[str]:
+    """The names a module's top level binds (def, class, import, assignment), e.g. a loader's globals."""
+    return {s.get_name() for s in _symbols(text).get_symbols() if s.is_assigned() or s.is_imported() or s.is_namespace()}
+
+
+def read_names(text: str) -> tuple[set[str], set[str]]:
+    """(the names a module's top level reads, the names its functions and classes read as globals)."""
+    table = _symbols(text)
+    top = {s.get_name() for s in table.get_symbols() if s.is_referenced()}
+    inner: set[str] = set()
+    stack = list(table.get_children())
+    while stack:
+        child = stack.pop()
+        inner |= {s.get_name() for s in child.get_symbols() if s.is_referenced() and s.is_global()}
+        stack += child.get_children()
+    return top, inner
+
+
+def rebound(kept: str, *, prepended: str, old_footer: str, new_footer: str) -> list[str]:
+    """The names a recomposition would change for the solver text `kept` (the original's bytes before its loader):
+    those the `prepended` text binds and `kept` reads without binding them itself, and those either loader binds at the
+    top level that a function of `kept` reads as a global (a loader runs before solve() is called). Empty: only fixed
+    text the solver never reads changes. A text that does not parse is reported, never passed."""
+    try:
+        top, inner = read_names(kept)
+        own = bound_names(kept)
+        added = bound_names(prepended) if prepended else set()
+        loaders = bound_names(old_footer) | bound_names(new_footer)
+    except (SyntaxError, ValueError) as error:
+        return [f"<the text cannot be analysed: {type(error).__name__}: {error}>"]
+    return sorted(((top | inner) & added - own) | (inner & loaders))
+
+
+def recompose(data: bytes | str, *, sha256: str | None = None, loader: str = "current") -> dict:
+    """The NEW bytes recognized composed bytes become with fora's engine.compose and `loader` (an engine.LOADERS name,
+    default the current one), by the rule of the section comment above. Read only. {"table", "outcome", "format",
+    "loader" (the original's engine.LOADERS name; None for a foreign format), "source" (the editable solver text the
+    new bytes are composed from), "text" (the new bytes), "kept_sha256" (SHA-256 of the original before its loader),
+    "identical_before_loader", "prepended" ({"what", "sha256"} or None), "rebound", "why"}; outcome "recomposable",
+    "current loader" (it already ends with `loader`), "unsafe" (rebound names) or recognize's refusal."""
+    found = recognize(data, sha256=sha256)
+    out = {"table": TABLE_VERSION, "outcome": found["outcome"], "format": found["format"], "loader": found["loader"],
+           "source": None, "text": None, "kept_sha256": None, "identical_before_loader": None, "prepended": None,
+           "rebound": [], "why": found["why"]}
+    if found["outcome"] != RECOGNIZED:
+        return out
+    w = BY_NAME[found["format"]]
+    text = bytes(data).decode() if isinstance(data, (bytes, bytearray)) else str(data)
+    out["source"] = found["source"]
+    if w.loader is not None and engine.loader_version(w.loader) == engine.loader_version(loader):
+        return out | {"outcome": CURRENT, "why": f"{w.name}: it already ends with the {engine.loader_version(loader)} "
+                                                 "loader: nothing to recompose"}
+    kept = text[:len(text) - len(w.footer)]
+    prepended = "" if w.loader is not None else engine.DEFAULT_HOOKS
+    footer = engine.LOADERS[loader]
+    fresh = engine.compose(found["source"], None, loader=loader)
+    rule = (kept if w.loader is not None else kept.rstrip() + "\n")
+    if fresh != prepended + rule + footer:  # engine.compose's own rule; a difference means a changed composition
+        return out | {"outcome": MISMATCH, "why": f"{w.name}: the recomposition is not the original before its loader "
+                                                   "between fixed framework text: refused"}
+    names = rebound(kept, prepended=prepended, old_footer=w.footer, new_footer=footer)
+    out |= {"kept_sha256": digest_of(kept), "identical_before_loader": not prepended,
+            "prepended": {"what": "fora engine.DEFAULT_HOOKS", "sha256": digest_of(prepended)} if prepended else None,
+            "rebound": names}
+    if names:
+        return out | {"outcome": UNSAFE, "why": f"{w.name}: the fixed text the recomposition changes binds name(s) "
+                                                f"{names} that the solver reads: its behaviour could change beyond "
+                                                "the answer's serialization; refused"}
+    where = ("the bytes before the loader identical" if not prepended else
+             "the original's bytes before its loader kept verbatim after fora's fixed hooks")
+    return out | {"outcome": RECOMPOSABLE, "text": fresh,
+                  "why": f"{w.name}: recomposed with the {engine.loader_version(loader)} loader, {where}; no name the "
+                         "solver reads changes"}
