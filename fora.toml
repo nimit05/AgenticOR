@@ -53,6 +53,8 @@ certify_seconds = 60         # A4 exact certification, per instance
 #   A challenger replaces an eligible incumbent only when the ordinary gain exceeds max(min_gain, ordinary noise)
 #   AND the combined gain exceeds max(min_gain, combined noise), with no scored case dropping more than
 #   worst_drop. Noise per group: half the largest repeat range of either solver; combined with the same weights.
+#   A group without a repeated case has UNKNOWN noise: the decision holds (insufficient evidence), never zero.
+#   An ordinary gain is always required for a replacement (plan task 8).
 weights = { ordinary = 0.70, adversarial = 0.30 }
 min_gain = 2e-4        # the smallest gain that counts (ordinary and combined); also the ranking tie band
 worst_drop = 0.05      # largest allowed score drop on any scored case
@@ -340,6 +342,11 @@ checker = ["claude-opus-5-5"]
 # candidate per starting point; the unchanged incumbent joins once as the control. Both tracks close before the
 # common validation opens: one fora.selection comparison on suites frozen before search, C5 on the one winner,
 # publication through the registry. With no eligible incumbent both starting points are fresh development.
+# FROZEN PROTOCOL (issue 14, plan task 8): at launch the whole effective configuration (every section of this file with
+# the launch's --set items: budgets, selection rules and any opt-in switches), the model pair, the problem's registry
+# key, the seeds, the reference rule and the code are frozen in runs/<slug>/<run id>/protocol.json under one digest
+# (launch.json, pin.json and budget.json name it). The tracks, a resume, the budget-hold rescue and finalize all run
+# under that frozen configuration, never this file as edited since; a protocol that cannot be authenticated holds.
 opus = "claude-opus-5-5"   # authors track opus-author (A1-A4, A6, audit), A5 of gpt-author
 gpt = "gpt-6.3-astra"      # THE GPT model of the pair (gpt-6.3-sol has no route on the proxy): authors gpt-author,
                            # A5 of opus-author. No fallback list: an unavailable model leaves its reviews missing

@@ -1131,6 +1131,9 @@ class Store:
             for case, digest, target in kept:
                 extra = dict(info.get(case.name) or {})
                 expected = dict(case.expected or {}) | {"suite_id": suite_id, "witness_objective": target}
+                size = (extra.get("levels") or {}).get("size") if isinstance(extra.get("levels"), dict) else None
+                if isinstance(size, (int, float)) and not isinstance(size, bool):  # plan task 8: results by scale
+                    expected.setdefault("size_level", float(size))
                 for key in ("checker_seconds", "checker_mb"):
                     if key not in extra and isinstance(expected.get(key), (int, float)):
                         extra[key] = expected[key]

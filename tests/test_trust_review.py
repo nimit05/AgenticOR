@@ -419,5 +419,183 @@ class SingleTrackReleaseTests(unittest.TestCase):
         self.assertEqual(registry.view(settings, key)["incumbent"], sha)
 
 
+# ------------------------------------------------------------------------------- plan task 8
+
+
+class ApprovalBindingTests(unittest.TestCase):
+    """Plan task 8: independent release approval binds the exact parent or explicit root, the solver hash, the actual
+    author and reviewer identities and the protocol; a silent provider fallback, a missing expected parent or an
+    unauthenticated protocol never earn "independent"."""
+
+    BASE = {"reviewer_models_used": [ASTRA], "author_models_used": [OPUS], "artifact_sha256": "a" * 64,
+            "parent": "p-1", "expected_parent": "p-1", "protocol_digest": "d" * 64}
+
+    def test_a_complete_binding_is_independent(self):
+        self.assertEqual(coordinator.review_status(dict(self.BASE)), ("independent", None))
+        root = dict(self.BASE, parent=None, expected_parent=None)  # an explicit root
+        self.assertEqual(coordinator.review_status(root)[0], "independent")
+
+    def test_each_missing_binding_is_unverified(self):
+        cases = {"missing expected parent": dict(self.BASE, parent=None),
+                 "another parent": dict(self.BASE, parent="p-2"),
+                 "silent provider fallback": dict(self.BASE, reviewer_fallback=[{"requested": ASTRA,
+                                                                                "answered": "gpt-6.2-sol"}]),
+                 "no protocol": dict(self.BASE, protocol_digest=None),
+                 "other bytes": dict(self.BASE, artifact_sha256="a" * 12)}
+        for label, binding in cases.items():
+            with self.subTest(label):
+                status, why = coordinator.review_status(binding)
+                self.assertEqual(status, "unverified", label)
+                self.assertTrue(why)
+        self.assertEqual(coordinator.review_status(dict(self.BASE, reviewer_models_used=[CLAUDE_ALIAS]))[0],
+                         "same-family")
+
+    def test_a_binding_recorded_before_these_fields_keeps_its_old_reading(self):
+        """Bindings written before plan task 8 carry no expected parent, fallback or protocol fields: legacy reading."""
+        legacy = {k: v for k, v in self.BASE.items() if k not in ("expected_parent", "protocol_digest")}
+        self.assertEqual(coordinator.review_status(legacy)[0], "independent")
+
+
+class SilentFallbackTests(unittest.TestCase):
+    """A reviewer endpoint answering with another model than the one requested is a silent provider fallback: even of
+    the opposite family, it never earns independent approval (single-track development), and a paired run holds it."""
+
+    setUp = SingleTrackBindingTests.setUp
+
+    def approval(self, respond=None, **kw):
+        """SingleTrackBindingTests.approval with the fake transport `respond` (its context installs the responder)."""
+        if respond is None:
+            return SingleTrackBindingTests.approval(self, **kw)
+        real = make_ctx
+        with mock.patch(f"{__name__}.make_ctx", side_effect=lambda fn, **k: real(respond, **k)):
+            return SingleTrackBindingTests.approval(self, **kw)
+
+    def test_a_silent_provider_fallback_is_unverified_in_a_single_track(self):
+        review, binding = self.approval(lambda role, messages, model: ("reply", {"answered_model": "gpt-6.2-sol"})
+                                        if role == a5.APPROVAL_ROLE else "reply", author_model=OPUS)
+        self.assertEqual(binding["reviewer_models_used"], ["gpt-6.2-sol"])
+        self.assertEqual(binding["reviewer_fallback"], [{"requested": "gpt-6.3-astra", "answered": "gpt-6.2-sol"}])
+        self.assertEqual((binding["review_status"], binding["independent"]), ("unverified", False))
+        self.assertIn("fallback", binding["not_independent"])
+
+    def test_an_alias_of_the_requested_model_is_no_fallback(self):
+        review, binding = self.approval(lambda role, messages, model: ("reply", {"answered_model": ASTRA_ALIAS})
+                                        if role == a5.APPROVAL_ROLE else "reply", author_model=OPUS)
+        self.assertEqual(binding.get("reviewer_fallback"), [])
+        self.assertEqual(binding["review_status"], "independent")
+
+    def test_the_approval_binds_the_protocol_and_the_expected_parent(self):
+        review, binding = self.approval(author_model=OPUS)
+        self.assertRegex(binding["protocol_digest"], r"^[0-9a-f]{64}$")
+        self.assertIn("expected_parent", binding)
+        self.assertIsNone(binding["expected_parent"])  # a root candidate, recorded as such
+
+
+class PairedBindingTests(unittest.TestCase):
+    WINS = PairedDirectionTests.WINS
+    run_paired = PairedDirectionTests.run_paired
+    held = PairedDirectionTests.held
+
+    def test_a_silent_provider_fallback_holds_in_both_directions(self):
+        for track, other in (("opus-author", "gpt-6.2-sol"), ("gpt-author", "claude-sonnet-5")):
+            with self.subTest(track=track):
+                h, record, incumbent = self.run_paired(track, reply(answered=other))
+                approved = self.held(h, record, incumbent)
+                self.assertEqual(approved["reviewer_models_used"], [other])
+                self.assertNotEqual(approved["review_status"], "independent")
+
+    def test_a_winner_whose_parent_was_stripped_after_nomination_never_reaches_approval(self):
+        """The nominee record in the track's state names the parent; a candidate file that lost it (the bytes are the
+        same: the parent is not part of them) is held at the shortlist, never approved as a root."""
+        h = Paired(self)
+        incumbent = h.seed_incumbent("inc")
+        h.values = self.WINS["opus-author"][1]
+        original = paired.finalize
+
+        def strip_then_finalize(problem, run_dir, **kw):
+            state = coordinator.load_state(Path(run_dir) / "opus-author")
+            for nominee in (state.get("paired") or {}).get("nominees") or []:
+                path = Path(run_dir) / "opus-author" / nominee["path"]
+                data = json.loads(path.read_text())
+                if data.get("parent"):
+                    path.write_text(json.dumps(data | {"parent": None}))
+            return original(problem, run_dir, **kw)
+
+        with mock.patch.object(paired, "finalize", side_effect=strip_then_finalize):
+            record = h.run()
+        held = [x for x in record["held"] if x["track"] == "opus-author" and x["line"] == "fresh"]
+        self.assertTrue(held, record["held"])
+        self.assertTrue(any("parent" in why for why in held[0]["why"]), held[0]["why"])
+        self.assertNotEqual(record["decision"].get("released"), "O/fresh")
+        approvals = bindings(h.run_dir / "final", a5.APPROVAL)
+        self.assertFalse([b for b in approvals if b.get("review_status") == "independent"
+                          and b.get("parent") is None and b.get("expected_parent")])
+        self.assertEqual(registry.view(h.base, registry.key_of(h.problem, h.base))["incumbent"] != incumbent,
+                         record["decision"].get("released") is not None)
+
+    def test_the_winner_approval_binds_the_frozen_protocol_and_the_nominated_parent(self):
+        h, record, _ = self.run_paired("opus-author")
+        approved = bindings(h.run_dir / "final", a5.APPROVAL)[0]
+        protocol = json.loads((h.run_dir / "protocol.json").read_text())
+        self.assertEqual(approved["protocol_digest"], protocol["digest"])
+        self.assertEqual(approved["expected_parent"], approved["parent"])
+        self.assertTrue(approved["parent"])
+
+
+class WeakerApprovalTests(unittest.TestCase):
+    """Plan task 8: a weaker (same-family) approval of the SAME bytes never silently downgrades their independent
+    release: it holds, and the independent publication stays the authorizing one."""
+
+    harness = SingleTrackReleaseTests.harness
+
+    def test_a_same_family_reapproval_of_identical_bytes_holds(self):
+        h = self.harness()
+        solver = harness_tagged("same-bytes")
+        build = h.mock_build.side_effect
+
+        def fixed(problem, f, m, ctx, gate=()):
+            built = build(problem, f, m, ctx, gate)
+            return Candidate(solver=solver, origin=built.origin, method=built.method,
+                             formulation_version=built.formulation_version, uses_mip=built.uses_mip)
+
+        h.mock_build.side_effect = fixed
+        settings, key = h.ctx.settings, registry.key_of(h.problem, h.ctx.settings)
+        text = engine.compose(solver, None)
+        sha = registry.save_record(settings, key, text.encode(), info={
+            "origin": "A2", "run": "paired/run", "provenance": {"review_status": "independent"}})["sha256"]
+        registry.publish(settings, key, sha, expected=registry.view(settings, key)["token"], why="a paired release")
+        before = registry.publication(settings, key, sha)
+        state = coordinator.baseline_phase(h.problem, h.ctx)
+        releases_ = state.get("releases") or []
+        self.assertTrue(releases_, state)
+        self.assertEqual((releases_[0]["passed"], releases_[0]["outcome"]), (False, "hold"))
+        self.assertTrue(any("same bytes" in w for w in releases_[0]["hold"]), releases_[0]["hold"])
+        self.assertEqual(registry.view(settings, key)["incumbent"], sha)
+        self.assertEqual(coordinator.release_review_status(settings, key, sha), "independent")
+        self.assertEqual((registry.publication(settings, key, sha) or {}).get("id"), (before or {}).get("id"))
+
+
+class DeferredC5Tests(unittest.TestCase):
+    def test_a_track_records_its_deferred_c5_truthfully(self):
+        """Plan task 8: inside a paired track C5 is deferred to the one winner: the record says deferred, never passed
+        or released, and the track's incumbent is not released."""
+        h = Paired(self)
+        h.seed_incumbent("inc")
+        h.values = {"inc-h": 11.0}
+        h.pin, h.budget = paired.prepare(h.base, h.problem, h.run_dir, python=algo_python(), log=lambda m: None)
+        ctx = h.ctx("opus-author")
+        run = coordinator._Run(h.problem, ctx)
+        run.st["incumbent"] = run.entry(Candidate(solver=harness_tagged("x"), origin="A2", method="m1"), verified=True)
+        result = run.release(grace=True)
+        self.assertEqual((result["passed"], result["deferred"], result["outcome"]), (False, True, "deferred"))
+        self.assertTrue(run.st["incumbent"]["deferred"])
+        self.assertFalse(run.st["incumbent"].get("released"))
+        self.assertFalse(state_events(run.st, "C5", "passed"))
+
+
+def state_events(state: dict, stage: str, word: str) -> list:
+    return [e for e in state.get("history") or [] if e.get("stage") == stage and word in str(e.get("event"))]
+
+
 if __name__ == "__main__":
     unittest.main()

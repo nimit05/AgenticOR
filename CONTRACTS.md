@@ -615,9 +615,21 @@ Only `validation` (70%) and `adversarial_validation` (30%) cases are scored, aga
 runs/<slug>/<run id>/        state.json, calls.jsonl, literature/ (dossier), a1/, a2/, a5_private/, reviews/C<k>-<n>.json,
                              cases/, solutions/<candidate id>/, evolution/, research/, comparison.json,
                              release/ (solve.py, docker.json, release.json), failure-history.json (P1-c: this
-                             run's entries and the earlier runs' copied at its first phase)
-runs/<slug>/<run id>/        a paired run (fora.paired): protocol.json (version 2, its digest in budget.json; issue 14),
-                             pin.json, budget.json (read-only), pinned/ (the incumbent's
+                             run's entries and the earlier runs' copied at its first phase). A release approval's
+                             reviews/C5A-<n>.binding.json also carries (plan task 8) "expected_parent" (the parent a
+                             record other than the candidate file names, or null for a root), "protocol_digest" (the
+                             authenticated protocol, null when it cannot be) and "reviewer_fallback" ([{"requested",
+                             "answered"}]: another model answered the approval call); any of them failing makes its
+                             review_status "unverified" (bindings without these fields keep their earlier reading).
+                             A paired track's C5 result is {"passed": false, "deferred": true, "outcome": "deferred"}
+runs/<slug>/<run id>/        a paired run (fora.paired): protocol.json (version 3, plan task 8: the whole effective
+                             configuration, the seed blocks, the reference rule, the registry key and direction, the
+                             model pair, the code; one canonical digest over all of it, config.protocol_digest; version 2
+                             still authenticated), launch.json (read-only, written with protocol.json: {"version": 1,
+                             "time", "problem", "protocol_digest", "protocol_version"}), pin.json and budget.json
+                             (read-only; both repeat the digest beside "launch_version": 1; budget.json "protocol":
+                             {"authenticated", "integrity"}, a protocol that fails authentication holds the budget,
+                             "hold": {"why", "protocol": [...]}), pinned/ (the incumbent's
                              exact bytes, candidate and formulation), <track>/ (one coordinator run per track; reviews/AUDIT-<n>
                              is the audit of A5's tests), final/ (paired.json, the common comparison, C5 of the one winner;
                              under a budget hold, issue 13: the hold record, state.json budget_hold and the guaranteed chain;
@@ -640,7 +652,21 @@ runs/<slug>/<run id>/        a paired run (fora.paired): protocol.json (version 
                              budget.json "tracks_deadline" is each track's authoritative limit ([run] deadline_at) in
                              every phase and on resume (a track's state.json clock "mode" "paired"; [budget]
                              compute_minutes never clips it); `fora.run --paired --run-id` resumes with the run's own
-                             budget.json and pin.json, never re-declared
+                             budget.json and pin.json, never re-declared.
+                             Plan task 8, the frozen protocol carried through every step: the launch freezes
+                             protocol.json and launch.json once (fora.paired.freeze_protocol; a resume never freezes
+                             again); declare_budget (a queued problem), a resume (run_all), each track phase
+                             (_Run.protocol_gate: track_sets passes run.protocol_digest; fora.coordinator.build_context
+                             gives the worker the frozen configuration, config.FROZEN, with only its own keys
+                             paired.WORKER_KEYS from its --set items), the budget-hold rescue and finalize all
+                             authenticate it (fora.paired.authenticate: every launch reference agrees, the recomputed
+                             digest matches; unknown keys are never rejected) before using it, or hold. A track's state
+                             "protocol" {phase: {digest, held, why, integrity, differences}} (paired.json
+                             tracks.<track>.protocol); finalize holds the nominees of a track whose phase held or ran
+                             under another digest (paired.track_protocol). Legacy: only a run DEMONSTRABLY older than
+                             freezing (no protocol.json, no launch.json, no digest, none of paired.MODERN_MARKERS in
+                             budget.json, pin and budget made before paired.FREEZING_SINCE) finalizes under the current
+                             settings ("legacy": true); a modern run with deleted files or stripped digests holds
 <registry>/<slug>/<key id>/deferred.json   issue 13: the historical rotation (written under the key's lock, never an
                              eligibility change): {"version": 1, "problem", "key_id", "serial", "updated", "deferred":
                              [{"sha256", "reason", "run": "<slug>/<run id>", "time", "since", "serial", "first_serial"}],

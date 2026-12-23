@@ -563,17 +563,22 @@ class ProtocolTest(unittest.TestCase):
         self.assertNotEqual(config.protocol_digest(a), config.protocol_digest(b))
         paths = {d["path"] for d in config.protocol_differences(a, b)}
         self.assertIn("strategy.settings.alns", paths)
-        self.assertTrue(all(p.startswith("strategy.") for p in paths), paths)
+        # plan task 8 (protocol version 3) also binds the whole configuration, so [strategy] differs there too
+        self.assertTrue(all(p.startswith(("strategy.", "configuration.strategy.")) for p in paths), paths)
 
-    def test_a_strategy_edit_after_launch_holds_finalize_and_an_unchanged_one_does_not(self):
+    def test_a_strategy_edit_after_launch_cannot_change_finalize(self):
+        """Plan task 8 (protocol version 3): finalize runs under the configuration frozen at launch (config.FROZEN),
+        so a [strategy] edit after launch is reported as a difference and the frozen settings are restored: the edit
+        never takes effect and nothing is left unrestorable."""
         problem, launch = toy_problem(), make_ctx(overrides=ALNS).settings
         saved = paired.resolved_protocol(launch, problem)
         saved["digest"] = config.protocol_digest(saved)
         _, same = paired.apply_protocol(saved, {"strategy": {"plan": True, "alns": True}}, problem, None)
         self.assertFalse(same["held"], same)
-        _, edited = paired.apply_protocol(saved, {}, problem, None)  # every switch back off at finalize
-        self.assertTrue(edited["held"])
-        self.assertIn("strategy.settings.alns", {d["path"] for d in edited["unrestorable"]})
+        merged, edited = paired.apply_protocol(saved, {}, problem, None)  # every switch back off at finalize
+        self.assertIn("strategy.settings.alns", {d["path"] for d in edited["differences"]})
+        self.assertEqual((edited["applied"], edited["unrestorable"], edited["held"]), ("saved protocol", [], False))
+        self.assertTrue(merged[config.FROZEN]["strategy"]["alns"])  # the launch's switches, not the edited ones
 
 
 class PairedStrategyTest(unittest.TestCase):

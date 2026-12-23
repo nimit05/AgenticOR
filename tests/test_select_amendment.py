@@ -5,12 +5,14 @@
 
 import json
 import unittest
+from dataclasses import replace
 from unittest import mock
 
-from fora import coordinator, registry, selection, suites
-from fora.types import (ADV_VALIDATION, CHECKER_ERROR, CRASH, HOST_SLEPT, NO_OUTPUT, OK, PUBLIC, REGRESSION, TINY, TRAIN, VALIDATION,
+from fora import config, coordinator, registry, selection, suites
+from fora.types import (ADV_VALIDATION, CHECKER_ERROR, CRASH, HOST_SLEPT, NO_OUTPUT, OK, PUBLIC, REGRESSION, STRESS, TINY, TRAIN, VALIDATION,
                         Candidate, Case, Report, RunResult)
 from tests.test_coord_flow import Harness, tagged
+from tests.test_select_evidence import Scripted
 from tests.test_select_flow import SelectFlowBase
 
 REF = 100.0  # every scored case's checker-verified witness objective (maximization)
@@ -201,6 +203,168 @@ class AcceptanceTests(unittest.TestCase):
         self.assertEqual((decision["outcome"], decision["ranking"]), (selection.FIRST, ["y", "x"]))
 
 
+class Timed(Scripted):
+    """Scripted (tests.test_select_evidence: a list of values is consumed one per attempt, so [first, repeat]) with
+    per-contender seconds overrides."""
+
+    def __init__(self, table: dict, seconds: dict | None = None):
+        super().__init__(table)
+        self.seconds = seconds or {}
+
+    def __call__(self, name, cases, label, seed):
+        report = super().__call__(name, cases, label, seed)
+        mine = self.seconds.get(name) or {}
+        return Report([replace(r, seconds=mine.get(r.case, r.seconds)) for r in report.results])
+
+
+def decide_on(table: dict, cases: list[Case], *, policy: selection.Policy | None = None,
+              incumbent: str | None = "incumbent", seconds: dict | None = None) -> dict:
+    return selection.head_to_head(list(table), cases, Timed(table, seconds), incumbent=incumbent, direction="maximize",
+                                  policy=policy or selection.Policy())
+
+
+def scored(name: str, kind: str = VALIDATION, **expected) -> Case:
+    return Case(name, "", 10, kind, expected={"feasible": True, "witness_objective": REF} | expected)
+
+
+# Plan task 8: five ordinary and three adversarial cases in construction families (template k<i>); the preselected
+# difficult repeat of each group is declared (val-k0-2, hard-k0-6), so the only ordinary repeat is in family k0.
+FAMILIES = [Case("public-1", "", 10, PUBLIC), scored("val-k0-1"), scored("val-k0-2", difficulty=9),
+            scored("val-k1-3"), scored("val-k2-4"), scored("val-k3-5"), scored("hard-k0-6", ADV_VALIDATION, difficulty=9),
+            scored("hard-k1-7", ADV_VALIDATION), scored("hard-k2-8", ADV_VALIDATION)]
+
+
+class PromotionScoreTests(unittest.TestCase):
+    """Plan task 8: only A5's ordinary and adversarial validation carry quality weight (Q = 0.70 V + 0.30 A); noise is
+    half the largest within-case repeat range of either solver per group, never zero by default; replacement needs
+    both gains above max(0.0002, noise), no scored drop above 0.05 and a 5% runtime margin on each timed run."""
+
+    def test_no_weight_zero_kind_can_buy_a_promotion(self):
+        kinds = {PUBLIC: "public-1", TINY: "tiny-1", TRAIN: "train-1", REGRESSION: "regression-1"}
+        for kind, name in kinds.items():
+            with self.subTest(kind=kind):
+                decision = decide({"incumbent": {}, "challenger": {name: 150.0}})
+                self.assertEqual(decision["outcome"], selection.KEEP, decision["why"])
+                self.assertEqual(decision["profiles"]["challenger"]["Q"], decision["profiles"]["incumbent"]["Q"])
+        policy = selection.Policy()
+        for kind in (PUBLIC, TINY, TRAIN, REGRESSION, STRESS, "probe", "final"):
+            self.assertEqual(policy.weight(Case("x", "", 10, kind)), 0.0, kind)
+        self.assertEqual((policy.weight(scored("v")), policy.weight(scored("a", ADV_VALIDATION))), (0.7, 0.3))
+
+    def test_the_defaults_are_the_amendment_pilot_settings(self):
+        policy = selection.Policy.from_settings(config.load())
+        self.assertEqual((policy.min_ordinary, policy.min_adversarial, policy.min_gain, policy.worst_drop,
+                          policy.min_margin, policy.weights), (3, 2, 2e-4, 0.05, 0.05, {"ordinary": 0.7,
+                                                                                       "adversarial": 0.3}))
+        self.assertGreaterEqual(policy.repeats, 1)
+        self.assertGreaterEqual(policy.retries, 1)
+
+    def test_scores_average_repeats_within_cases_then_cases_within_groups(self):
+        table = {"incumbent": {}, "challenger": {"val-k0-2": [104.0, 100.0], "hard-k0-6": [100.0, 110.0]}}
+        decision = decide_on(table, FAMILIES)
+        mine = decision["profiles"]["challenger"]
+        self.assertAlmostEqual(mine["V"], (1.0 + 1.02 + 1.0 + 1.0 + 1.0) / 5, places=6)
+        self.assertAlmostEqual(mine["A"], (1.05 + 1.0 + 1.0) / 3, places=6)
+        self.assertAlmostEqual(mine["Q"], 0.7 * mine["V"] + 0.3 * mine["A"], places=6)
+        self.assertEqual(mine["noise"], {"ordinary": 0.02, "adversarial": 0.05})
+        self.assertEqual(mine["repeated"], {"ordinary": 1, "adversarial": 1})
+        verdict = decision["rows"]["challenger"]
+        self.assertEqual(verdict["noise"], {"V": 0.02, "Q": round(0.7 * 0.02 + 0.3 * 0.05, 6)})
+        self.assertEqual(verdict["required"], {"V": 0.02, "Q": round(0.7 * 0.02 + 0.3 * 0.05, 6)})
+
+    def test_without_a_measured_repeat_the_noise_is_unknown_and_the_decision_holds(self):
+        """Never zero uncertainty: a comparison whose repeats did not run has no noise estimate (insufficient
+        evidence), whatever the gain."""
+        table = {"incumbent": {}, "challenger": {name: 110.0 for name in ("v1", "v2", "v3", "a1", "a2")}}
+        decision = selection.head_to_head(list(table), CASES, Fake(table), incumbent="incumbent", direction="maximize",
+                                          policy=selection.Policy(), rounds=0)
+        self.assertEqual(decision["outcome"], selection.HOLD, decision["why"])
+        self.assertIn("insufficient evidence", decision["why"])
+        self.assertIn("no repeated ordinary or adversarial validation case", decision["why"])
+        self.assertEqual(decision["report"]["decision"]["evidence"], "insufficient")
+        self.assertFalse(decision["report"]["challengers"]["challenger"]["accepted"])
+        first = selection.head_to_head(["challenger"], CASES, Fake(table), incumbent=None, direction="maximize",
+                                       policy=selection.Policy(), rounds=0)
+        self.assertEqual(first["outcome"], selection.HOLD, first["why"])  # a first release too
+
+    def test_removing_the_only_repeat_reports_insufficient_evidence(self):
+        """The largest contributing family holds the only ordinary repeat: the reduced suite keeps its minimum counts
+        and references but has no repeat to measure noise, so it reports insufficient evidence, never a gain."""
+        table = {"incumbent": {}, "challenger": {"val-k0-1": 103.0, "val-k0-2": [103.0, 103.0], "val-k1-3": 102.0,
+                                                 "val-k2-4": 102.0, "val-k3-5": 102.0, "hard-k0-6": [102.0, 102.0],
+                                                 "hard-k1-7": 102.0, "hard-k2-8": 102.0}}
+        decision = decide_on(table, FAMILIES)
+        self.assertEqual(decision["outcome"], selection.PROMOTE, decision["why"])
+        mine = decision["report"]["challengers"]["challenger"]
+        self.assertEqual(mine["largest_family"]["family"], "ordinary/template k0")
+        without = mine["without_largest_family"]
+        self.assertEqual(without["cases"], {"ordinary": 3, "adversarial": 3})  # the minimum counts still hold
+        self.assertFalse(without["accept"], without)
+        self.assertEqual((without["evidence"], without["outcome"]), ("insufficient", selection.HOLD))
+        self.assertIn("no repeated ordinary validation case", without["why"])
+        self.assertTrue(mine["depends_on_largest_family"])
+
+    def test_an_ordinary_gain_is_required_for_a_replacement(self):
+        """Without ordinary validation evidence on either side (a protocol allowing zero ordinary cases), a combined
+        gain alone never replaces an eligible incumbent."""
+        cases = [Case("public-1", "", 10, PUBLIC), scored("a1", ADV_VALIDATION), scored("a2", ADV_VALIDATION)]
+        table = {"incumbent": {}, "challenger": {"a1": 110.0, "a2": 110.0}}
+        decision = decide_on(table, cases, policy=selection.Policy(min_ordinary=0))
+        self.assertEqual(decision["outcome"], selection.KEEP, decision["why"])
+        self.assertIn("no ordinary validation evidence", decision["rows"]["challenger"]["why"])
+        first = decide_on(table, cases, policy=selection.Policy(min_ordinary=0), incumbent=None)
+        self.assertEqual(first["outcome"], selection.FIRST, first["why"])  # a first release reports absolute results
+
+    def test_each_replacement_threshold_is_enforced(self):
+        base = {"val-k0-1": 101.0, "val-k0-2": [101.0, 101.0], "val-k1-3": 101.0, "val-k2-4": 101.0,
+                "val-k3-5": 101.0, "hard-k0-6": [101.0, 101.0], "hard-k1-7": 101.0, "hard-k2-8": 101.0}
+        self.assertEqual(decide_on({"incumbent": {}, "challenger": base}, FAMILIES)["outcome"], selection.PROMOTE)
+        # a drop above 0.05 on one scored case
+        dropped = decide_on({"incumbent": {}, "challenger": base | {"hard-k2-8": 94.0}}, FAMILIES)
+        self.assertEqual(dropped["outcome"], selection.KEEP)
+        self.assertIn("worst-case regression", dropped["rows"]["challenger"]["why"])
+        # an ordinary gain within the ordinary noise (repeat range 0.04 -> noise 0.02)
+        noisy = decide_on({"incumbent": {}, "challenger": base | {"val-k0-2": [99.0, 103.0]}}, FAMILIES)
+        self.assertEqual(noisy["outcome"], selection.KEEP)
+        self.assertIn("ordinary gain", noisy["rows"]["challenger"]["why"])
+        # a gain no larger than 0.0002
+        tiny = {k: ([100.01, 100.01] if isinstance(v, list) else 100.01) for k, v in base.items()}
+        self.assertEqual(decide_on({"incumbent": {}, "challenger": tiny}, FAMILIES)["outcome"], selection.KEEP)
+        # less than 5% of a time limit left on one timed run
+        slow = decide_on({"incumbent": {}, "challenger": base}, FAMILIES, seconds={"challenger": {"val-k3-5": 9.6}})
+        self.assertEqual(slow["outcome"], selection.KEEP)
+        self.assertIn("runtime margin", slow["rows"]["challenger"]["why"])
+
+    def test_a_measured_failure_is_kept_when_infrastructure_holds_the_decision(self):
+        table = {"incumbent": {}, "challenger": {"val-k1-3": CRASH, "val-k2-4": HOST_SLEPT}}
+        decision = decide_on(table, FAMILIES)
+        self.assertEqual(decision["outcome"], selection.HOLD, decision["why"])
+        self.assertIn("incomplete measurement", decision["why"])
+        self.assertTrue(any("val-k1-3" in b for b in decision["blockers"]["challenger"]), decision["blockers"])
+        self.assertIn("solver", {a["cause"] for a in decision["measurement"]["attempts"]
+                                 if a["contender"] == "challenger" and a["case"] == "val-k1-3"})
+        self.assertFalse(decision["report"]["challengers"]["challenger"]["accepted"])
+
+    def test_results_are_shown_by_scale_and_construction_family(self):
+        cases = [Case("public-1", "", 10, PUBLIC), scored("val-k0-1", size_level=0.0), scored("val-k0-2", size_level=0.45),
+                 scored("val-k1-3", size_level=1.0, difficulty=9), scored("val-k2-4", scale="near-failure"),
+                 scored("hard-k0-6", ADV_VALIDATION, size_level=1.5, difficulty=9), scored("hard-k1-7", ADV_VALIDATION)]
+        table = {"incumbent": {}, "challenger": {"val-k0-1": 102.0, "val-k1-3": [104.0, 104.0],
+                                                 "hard-k0-6": [101.0, 101.0]}}
+        report = decide_on(table, cases)["report"]
+        self.assertEqual(report["scales"], {"ordinary/small": 1, "ordinary/medium": 1, "ordinary/large": 1,
+                                            "ordinary/near-failure": 1, "adversarial/extreme": 1,
+                                            "adversarial/unlabelled": 1})
+        mine = report["by_scale"]["challenger"]
+        self.assertEqual(mine["ordinary/small"], {"cases": 1, "mean": 1.02})
+        self.assertEqual(mine["ordinary/large"], {"cases": 1, "mean": 1.04})
+        self.assertEqual(mine["adversarial/extreme"], {"cases": 1, "mean": 1.01})
+        self.assertEqual(report["by_scale"]["incumbent"]["ordinary/large"], {"cases": 1, "mean": 1.0})
+        families = report["by_family"]["challenger"]
+        self.assertEqual(families["ordinary/template k0"], {"cases": 2, "mean": 1.01})
+        self.assertEqual(families["adversarial/template k1"], {"cases": 1, "mean": 1.0})
+
+
 class OneEvaluatorFlowTests(SelectFlowBase):
     """The improve phase's comparison and the release contest both go through selection.head_to_head, and every
     decision is recorded in state.json "decisions" with its pilot settings."""
@@ -241,6 +405,26 @@ class OneEvaluatorFlowTests(SelectFlowBase):
         state = coordinator.improve_phase(h.problem, h.ctx)
         later = [d for d in state["decisions"] if d["kind"] == "promotion"][-1]
         self.assertFalse(set(later["suite_ids"]) & set(decision["suite_ids"]))
+
+    def test_scored_cases_never_reach_the_authors_and_retire_with_the_decision(self):
+        """Plan task 8: A3's search gets development cases only, the failure history fed to A2's prompts names no
+        scored case, and every scored suite the decision opened is retired by it."""
+        h = self.h
+        h.evolved = [self.cand("H1")]
+        h.outcome = lambda tag, c: (OK, 12.0) if tag == "H1" else (OK, 10.0)
+        state = coordinator.improve_phase(h.problem, h.ctx)
+        decision = [d for d in state["decisions"] if d["kind"] == "promotion"][-1]
+        scored = {c["name"] for c in decision["cases"] if c["group"]}
+        self.assertEqual(len(scored), 5)
+        given = {name for step in h.order if step[0] == "evolve" for name in step[3]}
+        self.assertTrue(given)
+        self.assertFalse(given & scored, given & scored)
+        history = h.ctx.run_dir / "failure-history.json"
+        if history.is_file():
+            text = history.read_text()
+            self.assertFalse([n for n in scored if n in text])
+        store = suites.Store.of(h.ctx.settings, "toyknap")
+        self.assertEqual({store.suite(sid)["status"] for sid in decision["suite_ids"]}, {"retired"})
 
     def test_no_decision_passes_with_fewer_than_three_ordinary_and_two_adversarial_cases(self):
         h = Harness(self)

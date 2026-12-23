@@ -30,8 +30,11 @@ Order of a decision (head_to_head):
      against the fixed references; repeats averaged per case, cases averaged per group:
          V = mean ordinary score, A = mean adversarial score, Q = 0.70 V + 0.30 A
      Public, tiny, train, regression, A6 probes and stress cases weigh 0 (gates only). Noise per group: half the
-     largest repeat range of either solver in that group; combined noise with the same weights.
-  5. Acceptance against an eligible incumbent: ordinary gain > max(min_gain, ordinary noise) AND combined gain >
+     largest repeat range of either solver in that group; combined noise with the same weights. A group whose
+     measured cases include no repeated one has UNKNOWN noise (plan task 8): the decision holds with insufficient
+     evidence, never with zero uncertainty (unrepeated).
+  5. Acceptance against an eligible incumbent (an ordinary gain is always required: without ordinary validation
+     evidence on both sides nothing replaces it): ordinary gain > max(min_gain, ordinary noise) AND combined gain >
      max(min_gain, combined noise) AND no scored case drops more than `worst_drop`. Qualifying challengers rank
      by Q, then the worst case, then the runtime margin (differences within min_gain are ties). An inconclusive
      result or a tie keeps the incumbent.
@@ -436,6 +439,43 @@ def combine(values: dict[str, float | None], weights: dict) -> tuple[float, dict
     return sum(applied[g] * values[g] for g in applied), applied
 
 
+def _group_stats(per_case: dict) -> tuple[dict, dict, dict]:
+    """(means, noise, repeated) per validation group of a profile's per-case entries: the mean score over the group's
+    measured cases, the noise (half the largest within-case repeat range) and how many of its cases were measured more
+    than once (plan task 8: without one, the noise is UNKNOWN, never zero)."""
+    means, noise, repeated = {}, {}, {}
+    for g in (ORDINARY, ADVERSARIAL):
+        members = [e for e in per_case.values() if e["group"] == g and "score" in e]
+        means[g] = sum(e["score"] for e in members) / len(members) if members else None
+        twice = [e for e in members if int(e.get("runs") or 0) >= 2]
+        noise[g] = 0.5 * max((e["range"] for e in twice), default=0.0)
+        repeated[g] = len(twice)
+    return means, noise, repeated
+
+
+def unrepeated(profiles: dict[str, dict]) -> dict[str, list[str]]:
+    """Plan task 8: the validation groups whose run-to-run noise is unknown, per contender: a group with measured
+    scored cases none of which was measured twice (its preselected repeat missing or removed). Profiles without a
+    "repeated" count (built before plan task 8) are not judged."""
+    out: dict[str, list[str]] = {}
+    for name, prof in profiles.items():
+        counts = prof.get("repeated")
+        if not isinstance(counts, dict):
+            continue
+        cases = {g: sum(1 for e in (prof.get("per_case") or {}).values() if e.get("group") == g and "score" in e)
+                 for g in (ORDINARY, ADVERSARIAL)}
+        missing = [g for g in (ORDINARY, ADVERSARIAL) if cases[g] and not counts.get(g)]
+        if missing:
+            out[name] = missing
+    return out
+
+
+def _unrepeated_why(missing: dict[str, list[str]]) -> str:
+    groups = [g for g in (ORDINARY, ADVERSARIAL) if any(g in gs for gs in missing.values())]
+    return ("insufficient evidence: no repeated " + " or ".join(groups) + " validation case"
+            + f" measured ({', '.join(sorted(missing))}): the run-to-run noise is unknown and is never taken as zero")
+
+
 def profile(runs: list[Report], cases: list[Case], plan_: dict, direction: str, policy: Policy,
             observed: list[Report] | None = None) -> dict:
     """One contender's evidence: per scored case the mean score over its measured runs (failures 0) and the
@@ -458,11 +498,7 @@ def profile(runs: list[Report], cases: list[Case], plan_: dict, direction: str, 
                          range=max(values) - min(values), ok=all(r.ok for r in taken),
                          objectives=[r.objective for r in taken])
         per_case[name] = entry
-    means, noise = {}, {}
-    for g in (ORDINARY, ADVERSARIAL):
-        members = [e for e in per_case.values() if e["group"] == g and "score" in e]
-        means[g] = sum(e["score"] for e in members) / len(members) if members else None
-        noise[g] = 0.5 * max((e["range"] for e in members), default=0.0)
+    means, noise, repeated = _group_stats(per_case)
     combined, applied = combine(means, policy.weights)
     shares = [min(r.seconds / r.limit, 1.0) for rows in seen.values() for r in rows if measured(r) and r.ok and r.limit]
     peaks = [r.peak_mb for rows in seen.values() for r in rows if r.peak_mb is not None]
@@ -471,7 +507,7 @@ def profile(runs: list[Report], cases: list[Case], plan_: dict, direction: str, 
         "Q": round(combined, 6), "mean": round(combined, 6),
         "V": None if means[ORDINARY] is None else round(means[ORDINARY], 6),
         "A": None if means[ADVERSARIAL] is None else round(means[ADVERSARIAL], 6),
-        "noise": {g: round(v, 6) for g, v in noise.items()}, "weights_applied": applied,
+        "noise": {g: round(v, 6) for g, v in noise.items()}, "weights_applied": applied, "repeated": repeated,
         "worst": round(min(scored_values), 6) if scored_values else 0.0,
         "margin": round(1.0 - max(shares), 4) if shares else 0.0,
         "time_share": round(sum(shares) / len(shares), 4) if shares else 1.0,
@@ -610,6 +646,12 @@ def judge(challenger: dict, incumbent: dict, policy: Policy, sealed: set[str] = 
     out = {"gain": gain, "required": required, "noise": noise, "accept": False, "worst_case": None}
     if challenger.get("blockers"):
         return out | {"why": "blocked: " + "; ".join(challenger["blockers"])}
+    if not has_v:  # plan task 8: a replacement needs the ordinary gain, never the combined gain alone
+        return out | {"why": "no ordinary validation evidence on both sides: the ordinary gain a replacement requires "
+                             "cannot be established"}
+    missing = unrepeated({"challenger": challenger, "incumbent": incumbent})
+    if missing:  # plan task 8: never zero uncertainty
+        return out | {"why": _unrepeated_why(missing), "evidence": INSUFFICIENT}
     worst = None
     for name, mine in challenger["per_case"].items():
         theirs = incumbent["per_case"].get(name) or {}
@@ -623,7 +665,7 @@ def judge(challenger: dict, incumbent: dict, policy: Policy, sealed: set[str] = 
         return out | {"why": f"worst-case regression on {out['worst_case']}: score {worst[2]:.4f} vs incumbent "
                              f"{worst[3]:.4f} (drop {worst[1]:.4f} > {policy.worst_drop})"}
     short = []
-    if has_v and gain["V"] <= required["V"]:
+    if gain["V"] <= required["V"]:
         short.append(f"ordinary gain {gain['V']:.6f} <= required {required['V']:.6f}"
                      + (f" (noise {noise['V']:.6f})" if noise["V"] > policy.min_gain else ""))
     if gain["Q"] <= required["Q"]:
@@ -682,9 +724,11 @@ def matched_sets(mine: dict, theirs: dict) -> dict:
                "reference": sorted(set(scored_gaps(theirs)) | (set(a) - set(b)))}
     schedule = sorted(n for n in set(a) & set(b) if n not in missing["contender"] and n not in missing["reference"]
                       and a[n].get("runs") != b[n].get("runs"))
+    noise = unrepeated({"contender": mine, "reference": theirs})
     why = "; ".join([*(f"no complete measurement of {len(v)} scored case(s) by the {k}"
                        for k, v in missing.items() if v),
-                     *([f"different repeat schedules on {len(schedule)} case(s)"] if schedule else [])])
+                     *([f"different repeat schedules on {len(schedule)} case(s)"] if schedule else []),
+                     *([_unrepeated_why(noise)] if noise else [])])
     return {"complete": not why, "missing": missing, "why": why}
 
 
@@ -755,6 +799,9 @@ def decide(profiles: dict[str, dict], blockers: dict[str, list[str]], *, incumbe
         return out | {"why": prefix + f"hold: incomplete measurement after {policy.retries} retry(ies) under identical "
                              f"limits (host sleep, an unavailable runner or a defective test the checker cannot judge): "
                              f"{alias(shown, set(sealed))}"}
+    missing = unrepeated(profiles)
+    if missing:  # plan task 8: the preselected repeats are part of the protocol; without them the noise is unknown
+        return out | {"why": prefix + "hold: " + _unrepeated_why(missing), "evidence": "insufficient"}
     anchor = incumbent if incumbent in profiles and not failed else None
     rows = {}
     for name, prof in profiles.items():
@@ -806,17 +853,48 @@ def case_family(case: Case) -> str:
     return prefix
 
 
+SCALE_BANDS = ((0.25, "small"), (0.75, "medium"), (1.0, "large"))  # size level (fora.instances: 1 = SIZE_MAX)
+
+
+def case_scale(case: Case) -> str:
+    """The scale of a scored case for the report (plan task 8), prefixed by its validation group: an explicit
+    expected["scale"] or ["tier"] (e.g. medium, large, near-failure, extreme); else its generator's size level
+    (expected["size_level"], or the "size" of expected["levels"] or ["knobs"]; fora.suites.freeze records it):
+    below 0.25 small, below 0.75 medium, up to 1 (the statement's largest realistic instance) large, above extreme;
+    else "unlabelled". Never a case name."""
+    expected = case.expected or {}
+    prefix = group(case) or case.kind
+    for key in ("scale", "tier"):
+        if isinstance(expected.get(key), str) and expected[key].strip():
+            return f"{prefix}/{expected[key].strip()}"
+    level = expected.get("size_level")
+    for key in ("levels", "knobs"):
+        if level is None and isinstance(expected.get(key), dict):
+            level = expected[key].get("size")
+    if isinstance(level, (int, float)) and not isinstance(level, bool) and math.isfinite(float(level)):
+        label = next((name for top, name in SCALE_BANDS if float(level) < top or (top == 1.0 and float(level) <= top)),
+                     "extreme")
+        return f"{prefix}/{label}"
+    return f"{prefix}/unlabelled"
+
+
+def _breakdown(prof: dict, label: dict[str, str]) -> dict:
+    """{label: {"cases", "mean"}} of a profile's measured scored cases grouped by `label` (case name -> label)."""
+    out: dict[str, list[float]] = {}
+    for n, e in (prof.get("per_case") or {}).items():
+        if "score" in e and n in label:
+            out.setdefault(label[n], []).append(float(e["score"]))
+    return {k: {"cases": len(v), "mean": round(sum(v) / len(v), 6)} for k, v in sorted(out.items())}
+
+
 def _reduced(prof: dict, keep: set[str], policy: Policy) -> dict:
     """A profile restricted to the scored cases in `keep`: group means, noise, Q and worst case recomputed."""
     per_case = {n: e for n, e in prof["per_case"].items() if n in keep}
-    means, noise = {}, {}
-    for g in (ORDINARY, ADVERSARIAL):
-        members = [e for e in per_case.values() if e["group"] == g and "score" in e]
-        means[g] = sum(e["score"] for e in members) / len(members) if members else None
-        noise[g] = 0.5 * max((e["range"] for e in members), default=0.0)
+    means, noise, repeated = _group_stats(per_case)
     combined, applied = combine(means, policy.weights)
     values = [e["score"] for e in per_case.values() if "score" in e]
     return prof | {"per_case": per_case, "Q": round(combined, 6), "weights_applied": applied,
+                   **({"repeated": repeated} if isinstance(prof.get("repeated"), dict) else {}),
                    "V": None if means[ORDINARY] is None else round(means[ORDINARY], 6),
                    "A": None if means[ADVERSARIAL] is None else round(means[ADVERSARIAL], 6),
                    "noise": {g: round(v, 6) for g, v in noise.items()},
@@ -846,10 +924,13 @@ def _reduced_plan(plan_: dict, keep: set[str], policy: Policy) -> dict:
                     "references": {n: refs[n] for n in scored}, "groups": {n: groups.get(n) for n in scored}}
 
 
-def _evidence(plan_: dict, incomplete) -> str:
+def _evidence(plan_: dict, incomplete, decision: dict | None = None) -> str:
     """How complete a decision's evidence is: "insufficient" (below a minimum count or without references: the plan
-    holds), "incomplete" (a measurement still missing after the retries) or "complete"."""
-    return "insufficient" if plan_.get("hold") else "incomplete" if incomplete else "complete"
+    holds; or, plan task 8, a group without a repeated case: unknown noise), "incomplete" (a measurement still missing
+    after the retries) or "complete"."""
+    if plan_.get("hold") or (decision or {}).get("evidence") == "insufficient":
+        return "insufficient"
+    return "incomplete" if incomplete else "complete"
 
 
 def _verdict(decision: dict, name: str) -> tuple[bool, str, str]:
@@ -892,13 +973,19 @@ def generalization(profiles: dict[str, dict], cases: list[Case], plan_: dict, po
     if decision is None:
         decision = decide(profiles, blockers, incumbent=holder, plan_=plan_, policy=policy, incomplete=incomplete,
                           incumbent_failures=failed, sealed=set(sealed))
-    decision = decision | {"evidence": _evidence(plan_, incomplete)}
+    decision = decision | {"evidence": _evidence(plan_, incomplete, decision)}
     meta = {c.name: c for c in cases}
     family = {n: case_family(meta[n]) for n in plan_.get("scored") or [] if n in meta}
+    scale = {n: case_scale(meta[n]) for n in plan_.get("scored") or [] if n in meta}
     counts: dict[str, int] = {}
     for f in family.values():
         counts[f] = counts.get(f, 0) + 1
-    out: dict = {"families": counts, "groups": {}, "repeat_variability": {}, "challengers": {},
+    scales: dict[str, int] = {}
+    for f in scale.values():
+        scales[f] = scales.get(f, 0) + 1
+    out: dict = {"families": counts, "scales": scales, "groups": {}, "repeat_variability": {}, "challengers": {},
+                 "by_scale": {n: _breakdown(prof, scale) for n, prof in profiles.items()},
+                 "by_family": {n: _breakdown(prof, family) for n, prof in profiles.items()},
                  "baseline": "incumbent" if incumbent in profiles else "fixed references (score 1)",
                  "portal": "not an input (retrospective reporting only)",
                  "decision": {"outcome": decision.get("outcome"), "evidence": decision["evidence"],
@@ -916,7 +1003,7 @@ def generalization(profiles: dict[str, dict], cases: list[Case], plan_: dict, po
                                "cases": {g: sum(1 for e in prof["per_case"].values() if e["group"] == g and "score" in e)
                                          for g in (ORDINARY, ADVERSARIAL)}}
         out["repeat_variability"][name] = {
-            "noise": prof.get("noise"), "spread": prof.get("spread"),
+            "noise": prof.get("noise"), "spread": prof.get("spread"), "repeated": prof.get("repeated"),
             "cases": {labels.get(n, n): {"runs": e.get("runs"), "range": round(e.get("range", 0.0), 6),
                                          "scores": e.get("scores")}
                       for n, e in prof["per_case"].items() if n in repeated and "score" in e}}
@@ -966,7 +1053,8 @@ def generalization(profiles: dict[str, dict], cases: list[Case], plan_: dict, po
             pair = {name: mine} | ({holder: _reduced(profiles[holder], keep, policy)} if holder in profiles else {})
             again = decide(pair, {name: list(blockers.get(name) or [])}, incumbent=holder, plan_=reduced_plan,
                            policy=policy, incomplete=incomplete, incumbent_failures=failed if holder != incumbent
-                           else None, sealed=set(sealed)) | {"evidence": _evidence(reduced_plan, incomplete)}
+                           else None, sealed=set(sealed))
+            again = again | {"evidence": _evidence(reduced_plan, incomplete, again)}
             kept_accept, _, kept_why = _verdict(again, name)
             if anchor is not None:  # descriptive only: the score difference on the remaining cases
                 theirs = _reduced(anchor, keep, policy)
