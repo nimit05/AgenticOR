@@ -358,6 +358,9 @@ class _Run:
         self.required_base: tuple | None = None  # a list resolved earlier (the paired comparison's): ids kept (issue 07)
         self.author_models: list[str] | None = None
         self.qualification: dict | None = None
+        # plan task 8: the parent the approval must bind when another record names it (a paired nominee's state entry):
+        # (True, parent) set by fora.paired.release_one; None: this run's own record of the candidate, else its file
+        self.parent_expected: tuple | None = None
         self.origin: dict | None = None
         # Failure history (P1-c): how each candidate of this process was made ("build", "rebuild", "repair",
         # "revision", "construction", "feasibility repair"), and the inputs' SHA-256 prefixes and sizes by path.
@@ -1483,6 +1486,10 @@ class _Run:
                         "same_family": bool({tracks.family(m) for m in a_side} & {tracks.family(m) for m in r_side})}
         if artifact is not None:
             binding |= {"artifact_sha256": self.exact_sha(artifact), "parent": artifact.parent, "origin": artifact.origin}
+        if approval:  # plan task 8: the exact expected parent (or explicit root), the protocol, a silent fallback
+            binding |= {"expected_parent": self.expected_parent(artifact) if artifact is not None else None,
+                        "protocol_digest": self.approval_protocol(),
+                        "reviewer_fallback": role_fallbacks(self.ctx.run_dir, a5.APPROVAL_ROLE, since=started)}
         binding |= dict(bind or {})
         if checkpoint == "C5":  # the deterministic checks only: never an approval, so no reviewer is expected here
             binding["deterministic"] = True
@@ -1536,6 +1543,33 @@ class _Run:
                     "witness": finding.witness, "retest": finding.retest, "severity": finding.severity,
                 }, private=self._private(finding))
         return review
+
+    def expected_parent(self, cand: Candidate) -> str | None:
+        """Plan task 8: the parent a release approval of `cand` must bind, from a record other than the candidate file:
+        the paired nominee's entry (parent_expected, set by fora.paired.release_one), else the first entry of this
+        run's state that recorded the candidate (its parent as recorded then), else the candidate's own parent."""
+        if self.parent_expected is not None:
+            return self.parent_expected[1]
+        for entry in [*(self.st.get("candidates") or []), *(self.st.get("verified") or []), self.st.get("baseline"),
+                      self.st.get("incumbent")]:
+            if isinstance(entry, dict) and entry.get("id") == cand.id and "parent" in entry:
+                return entry.get("parent")
+        return cand.parent
+
+    def approval_protocol(self) -> str | None:
+        """Plan task 8: the protocol a release approval is bound to: in a paired run the protocol frozen at launch,
+        authenticated against its launch record (None when it cannot be: the approval is then never independent);
+        elsewhere the comparison protocol of the resolved settings (protocol_digest)."""
+        pin = (self.ctx.settings.run or {}).get("paired")
+        if not pin:
+            return protocol_digest(self.ctx.settings)
+        from fora import paired
+
+        try:
+            saved, problems = paired.authenticate(Path(str(pin)).parent)
+        except Exception:  # noqa: BLE001
+            return None
+        return (saved or {}).get("digest") if saved and not problems else None
 
     def keep_witnesses(self, review: Review) -> None:
         """A counterexample A5 reproduced becomes a permanent regression case (design section 4, step 6)."""
@@ -2170,7 +2204,7 @@ class _Run:
                     self.freeze(cand, review, why=f"C2 PASS after failure-driven repair ({repair})" if repair else None)
                     frozen = True
                     record = self.release(grace=not repair)
-                    if record["passed"]:
+                    if record["passed"] or record.get("deferred"):  # a paired track: C5 waits for the one winner
                         return True
                     if record.get("outcome") == "hold":  # incomplete verification is nobody's defect: no repair
                         self.event("C5", "held", why=f"baseline {cand.id} stays the unreleased incumbent: {record['why'][:300]}")
@@ -5051,7 +5085,7 @@ class _Run:
             record = self.release(grace=False)
         finally:
             self.pinned_token = pinned
-        if not record["passed"]:
+        if not record["passed"] and not record.get("deferred"):
             self.revert(previous, f"C5 failed: {record['why']}")
 
     def revert(self, previous: dict, why: str) -> None:
@@ -5078,8 +5112,8 @@ class _Run:
                 self.event("C5", "deferred", why=f"{inc['id']}: a paired run's C5 verifies only the one winner of the "
                            "common comparison, after both tracks close")
                 self.save()
-            return {"passed": True, "deferred": True, "outcome": "deferred", "candidate": inc["id"],
-                    "why": "C5 deferred to the paired run's single winner"}
+            return {"passed": False, "deferred": True, "outcome": "deferred", "candidate": inc["id"],  # never "passed":
+                    "why": "C5 deferred to the paired run's single winner"}  # nothing was verified (plan task 8)
         self.release_deadline(grace=grace)
         try:
             return self._release(inc)
@@ -5198,9 +5232,12 @@ class _Run:
                 # release, never in place of an independently verified incumbent (issue 23)
                 current = registry.view(ctx.settings, self.key)["incumbent"] if self.shared else None
                 status, why_not = labelled["review_status"], labelled.get("not_independent")
-                if current and current != sha and release_review_status(ctx.settings, self.key, current) == INDEPENDENT:
+                if current and release_review_status(ctx.settings, self.key, current) == INDEPENDENT:
                     hold.append(f"the release approval is {status}, not independent ({why_not}): it never replaces "
-                                f"the independently verified incumbent {current[:12]}; a paired run (--paired) is needed")
+                                + (f"the independently verified incumbent {current[:12]}" if current != sha else
+                                   "the independent approval of these same bytes (plan task 8: a weaker approval never "
+                                   "silently downgrades an independent release)")
+                                + "; a paired run (--paired) is needed")
                 else:
                     self.event("C5", "not independently verified", why=f"{cand.id}: the release approval is {status} "
                                f"({why_not}); labelled so in state.json, the registry record and every manifest "
@@ -6204,6 +6241,35 @@ def role_models(run_dir: Path, role: str, *, since: float) -> list[str]:
     return found
 
 
+def _alias(answered: str, requested: str) -> bool:
+    """The answering model id names the requested model (itself or a dated alias of it, e.g. gpt-6.3-astra-20261201)."""
+    return answered == requested or answered.startswith(requested + "-")
+
+
+def role_fallbacks(run_dir: Path, role: str, *, since: float) -> list[dict]:
+    """Plan task 8: the calls of exactly `role` since `since` that another model answered than the one requested
+    (a silent provider fallback; a dated alias of the requested id is no fallback): [{"requested", "answered"}]."""
+    found: list[dict] = []
+    try:
+        lines = (Path(run_dir) / "calls.jsonl").read_text(errors="replace").splitlines()
+    except OSError:
+        return found
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(row, dict) or "error" in row or row.get("role") != role or not row.get("model"):
+            continue
+        if float(row.get("time") or 0.0) < since:
+            continue
+        requested, answered = str(row["model"]), str(row.get("answered") or row["model"])
+        pair = {"requested": requested, "answered": answered}
+        if not _alias(answered, requested) and pair not in found:
+            found.append(pair)
+    return found
+
+
 # Issue 23: the review status of a release approval (binding, state.json release record, registry provenance and every
 # manifest). Only "independent" is an independently verified release; the others are labelled, never presented as one.
 INDEPENDENT, SAME_FAMILY, UNVERIFIED = "independent", "same-family", "unverified"
@@ -6214,7 +6280,10 @@ def review_status(binding: dict) -> tuple[str, str | None]:
     from what actually happened, never from the configuration: "unverified" when no reviewer model answered the
     approval call, the models that wrote the bytes are not recorded, or the approval is not bound to the full SHA-256
     and the parent of these bytes; "same-family" when the reviewer shares a model family with the authors (a
-    self-review, also through an alias or a fallback); else "independent"."""
+    self-review, also through an alias or a fallback); else "independent". Plan task 8 (bindings that record these
+    fields): also "unverified" when another model than the one requested answered the approval call (a silent
+    provider fallback, "reviewer_fallback"), when the bound parent is not the expected parent or explicit root
+    ("expected_parent"), or when no authenticated protocol is bound ("protocol_digest" None)."""
     reviewer = [str(m) for m in binding.get("reviewer_models_used") or [] if m]
     authors = [str(m) for m in binding.get("author_models_used") or [] if m]
     if not reviewer:
@@ -6226,8 +6295,16 @@ def review_status(binding: dict) -> tuple[str, str | None]:
     if shared:
         return SAME_FAMILY, (f"self-review: the reviewer ({reviewer}) shares the model family {sorted(shared)} of the "
                              f"authors ({authors})")
+    if binding.get("reviewer_fallback"):
+        shown = ", ".join(f"{f.get('answered')} for {f.get('requested')}" for f in binding["reviewer_fallback"][:3])
+        return UNVERIFIED, f"a silent provider fallback answered the approval call ({shown}): not the requested reviewer"
     if binding.get("unbound") or not re.fullmatch(r"[0-9a-f]{64}", str(binding.get("artifact_sha256") or "")):
         return UNVERIFIED, "the approval is not bound to the full SHA-256 and the parent of these bytes"
+    if "expected_parent" in binding and binding.get("expected_parent") != binding.get("parent"):
+        return UNVERIFIED, (f"the approval binds parent {binding.get('parent')!r}, not the expected "
+                            f"{binding.get('expected_parent')!r} (a missing or changed parent never stands for a root)")
+    if "protocol_digest" in binding and not binding.get("protocol_digest"):
+        return UNVERIFIED, "the approval is not bound to an authenticated protocol"
     return INDEPENDENT, None
 
 

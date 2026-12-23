@@ -28,7 +28,7 @@ from unittest import mock
 from fora import config, coordinator, docker_gate, llm, registry, submission, suites
 from fora import release as releases
 from fora.agents import a5_checker as a5
-from fora.types import (ADV_VALIDATION, HOLD, OK, PASS, REGRESSION, VALIDATION, Case, Kit, Report, Review,
+from fora.types import (ADV_VALIDATION, HOLD, HOST_SLEPT, OK, PASS, REGRESSION, VALIDATION, Case, Kit, Report, Review,
                         RunResult)
 from tests.support import toy_problem
 from tests.test_coord_flow import Harness
@@ -579,6 +579,53 @@ class SubmissionLineageTests(unittest.TestCase):
             problems = submission.verify(settings, out)["problems"]
             self.assertTrue(any(expected in p for p in problems), (expected, problems))
         path.write_text(original)
+
+
+# ------------------------------------------------------------------------------------------------- plan task 8
+
+
+class HeldEverywhereTests(unittest.TestCase):
+    """Plan task 8: every acceptance flag is derived from the final decision. A common comparison held for an
+    incomplete measurement (one challenger's validation rows slept through every retry) reports a hold in paired.json,
+    its generalization report, the final step's decision record and the registry; nothing reaches C5 or approval."""
+
+    def test_a_held_comparison_stays_held_in_every_report(self):
+        from tests.test_paired_protocol import during_finalize
+
+        h = Paired(self)
+        incumbent = h.seed_incumbent("inc")
+        h.values = {"inc-h": 11.0}  # gains everywhere: without the hold a challenger would be promoted
+
+        def rewrite(where, row):
+            if "/final/runs/O-fresh/" in where and row.kind == VALIDATION:
+                return replace(row, status=HOST_SLEPT, message="The host slept", objective=None)
+            return row
+
+        with during_finalize(h, rewrite):
+            record = h.run()
+        self.assertEqual(record["outcome"]["outcome"], "hold", record["outcome"]["why"])
+        self.assertIn("incomplete measurement", record["outcome"]["why"])
+        self.assertIsNone(record["decision"]["released"])
+        self.assertEqual(record["decision"]["outcome"], "hold")
+        report = record["report"]
+        self.assertEqual((report["decision"]["outcome"], report["decision"]["evidence"]), ("hold", "incomplete"))
+        for name, entry in report["challengers"].items():
+            self.assertFalse(entry["accepted"], name)
+            self.assertTrue(entry["verdict"].startswith("hold"), entry["verdict"])
+            self.assertFalse((entry.get("without_largest_family") or {}).get("accept"), name)
+        decisions = [d for d in coordinator.load_state(h.run_dir / "final").get("decisions") or []
+                     if d.get("kind") == "paired"]
+        self.assertTrue(decisions)
+        self.assertEqual(decisions[-1]["outcome"], "hold")
+        self.assertFalse([n for n, e in (decisions[-1]["report"] or {}).get("challengers", {}).items()
+                          if e.get("accepted")])
+        self.assertFalse(bindings_of(h.run_dir / "final"))  # no C5 approval was asked for
+        key = registry.key_of(h.problem, h.base)
+        self.assertEqual(registry.view(h.base, key)["incumbent"], incumbent)
+
+
+def bindings_of(folder: Path) -> list[dict]:
+    return [json.loads(p.read_text()) for p in sorted(Path(folder).rglob(f"{a5.APPROVAL}-*.binding.json"))]
 
 
 if __name__ == "__main__":

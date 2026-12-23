@@ -495,7 +495,13 @@ Only `validation` (70%) and `adversarial_validation` (30%) cases are scored, aga
 runs/<slug>/<run id>/        state.json, calls.jsonl, literature/ (dossier), a1/, a2/, a5_private/, reviews/C<k>-<n>.json,
                              cases/, solutions/<candidate id>/, evolution/, research/, comparison.json,
                              release/ (solve.py, docker.json, release.json), failure-history.json (P1-c: this
-                             run's entries and the earlier runs' copied at its first phase)
+                             run's entries and the earlier runs' copied at its first phase). A release approval's
+                             reviews/C5A-<n>.binding.json also carries (plan task 8) "expected_parent" (the parent a
+                             record other than the candidate file names, or null for a root), "protocol_digest" (the
+                             authenticated protocol, null when it cannot be) and "reviewer_fallback" ([{"requested",
+                             "answered"}]: another model answered the approval call); any of them failing makes its
+                             review_status "unverified" (bindings without these fields keep their earlier reading).
+                             A paired track's C5 result is {"passed": false, "deferred": true, "outcome": "deferred"}
 runs/<slug>/<run id>/        a paired run (fora.paired): protocol.json (version 3, plan task 8: the whole effective
                              configuration, the seed blocks, the reference rule, the registry key and direction, the
                              model pair, the code; one canonical digest over all of it, config.protocol_digest; version 2

@@ -1543,6 +1543,9 @@ def check_nominee(track_dir: Path, nominee: dict, *, pin: dict, settings, track_
     sha = releases.sha256(engine.compose(cand.solver, cand.strengthening))
     if sha != nominee.get("sha256") or cand.id != nominee.get("id"):
         reasons.append("its bytes changed since the nomination")
+    if "parent" in nominee and nominee.get("parent") != cand.parent:  # plan task 8: never approved as another lineage
+        reasons.append(f"its parent changed since the nomination ({nominee.get('parent')!r} -> {cand.parent!r}): an "
+                       "approval could not bind the expected parent")
     if (nominee.get("experiment") or track_rec.get("experiment")) != pin["experiment"]["id"]:
         reasons.append(f"nominated under experiment {nominee.get('experiment')}, not {pin['experiment']['id']}")
     record = Path(track_dir) / str(nominee.get("review_record") or "")
@@ -1942,6 +1945,7 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
             audit = rec.get("audit") or {}
             entry = {"name": label, "track": n, "line": nominee.get("line"), "variant": nominee.get("variant"),
                      "candidate": nominee.get("id"), "sha256": nominee.get("sha256"), "origin": nominee.get("origin"),
+                     **({"parent": nominee.get("parent")} if "parent" in nominee else {}),
                      "review_record": nominee.get("review_record"), "development": nominee.get("development"),
                      "tests_audit": {"decision": audit.get("decision"), "confirmed": audit.get("confirmed"),
                                      "record": audit.get("record")}}
@@ -2687,6 +2691,8 @@ def _c5(problem, run_dir: Path, folder: Path, entry: dict, decision: dict, pin: 
     rrun.regression_kits = [(m, kits[m]) for m in kits if m != n and kits[m] is not None]
     rrun.required_base = required  # the comparison's required list, ids resolved once (issue 07)
     rrun.author_models = nominee_authors(run_dir / n, entry) or None
+    if "parent" in entry:  # plan task 8: the approval must bind the parent the nomination recorded
+        rrun.parent_expected = (True, entry["parent"])
     rrun.qualification = decision_record
     result = rrun.release(grace=True)
     return {k: v for k, v in result.items() if not k.endswith("_obj")}
