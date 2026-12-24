@@ -288,7 +288,7 @@ to the development deadline. A search is not handed over; it ends with what it f
 tiny and gate cases and the present required list; its parent is accepted; the opposite family passes its complete net
 change; the ledger accepts it. If the required list moved meanwhile, the checks run again. This happens at a PASS of C2, C3
 or C4. A draft that becomes part of another program (H in HC or HR) passes its own C3 first (`hand_off`); while
-that review's provider is out, HC waits with it. A REVISE at C3 or
+that review waits, HC waits with it. A REVISE at C3 or
 C4 stays with those bytes: they are not asked about again and nothing is built from them. `freeze` refuses a baseline that
 is not accepted.
 
@@ -321,6 +321,7 @@ win its ablation, as in a paired run.
 - A recorded seed that is known to fail can be refused by its review, and the team then builds afresh.
 - One side writes the literature dossier; both read it, or both go on without one when that stage fails. Each proposal
   has its own files (`a1/<side>/`).
+- When H is nominated while HC still waits for a review, HC is withdrawn without one: a line has one nominee.
 - Two methods of one family under different names count as different: the plans' texts are not compared.
 - A handoff's checks leave out the private stress cases; C2 and the final step run them.
 - The team runs no fallback chain. The final step does, on its own suites and reserve.

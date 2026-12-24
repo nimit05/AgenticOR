@@ -430,9 +430,9 @@ class ApprovalTests(Base):
         return h, asked
 
     def test_a_hold_on_a1s_open_points_asks_a1_for_a_revision(self):
-        def hold(owner="A1", critique="ok"):
+        def hold(owner="A1", said=HOLD):
             return Review("C0", HOLD, "x", findings=[Finding("R2 is not argued", owner)],
-                          evidence={"critique": critique})
+                          evidence={"critique": "ok", "critique_decision": said} if said else {})
 
         h, asked = self.c0(hold())
         self.assertEqual(([v - asked[0] for v in asked], h.st["formulation"]["c0"]), ([0, 1], PASS))
@@ -440,7 +440,7 @@ class ApprovalTests(Base):
         limit = int(config.load().budget.get("formulation_revisions", 2))
         h, asked = self.c0(*[hold()] * 30)
         self.assertEqual((len(asked), h.wrote), (limit + 1, []))
-        for other in (hold(owner="A5"), hold(critique="unavailable: x")):  # nothing A1 can act on
+        for other in (hold(owner="A5"), hold(said=None), hold(said=PASS)):  # PASS: held by the independence guard
             h, asked = self.c0(*[other] * 30)
             self.assertEqual((len(asked), h.st["formulation"]["c0"], h.wrote), (1, HOLD, []))
 
@@ -619,7 +619,8 @@ class ApprovalTests(Base):
 class ComponentTests(Base):
     """What a solver is built from passed its own checkpoint, and beats its parts (review finding 02)."""
 
-    def cuts(self, scores: dict, c3=(), h_blocked=()):
+    def cuts(self, scores: dict, c3=(), h_blocked=(), c0=()):
+        """`c0`: a C0 that waited is asked at H's hand-off, and answers this."""
         h = self.team(cuts=True, sets=["combined.search_phases=1"])
         evaluate, review = h.evaluate, h.reviewer("review_candidate")
         self.asked = []
@@ -638,12 +639,26 @@ class ComponentTests(Base):
             self.asked.append((kw["checkpoint"], what))
             return replace(review(*args, **kw), decision=REVISE if what in c3 else PASS)
 
+        left, hand_off = list(c0), team.Team.hand_off
+
+        def handed(run, cand):
+            if left:
+                run.set_pending(f"formulation v{run.reviewed.version}", "C0", run.st["formulator"])
+                run.st["formulation"]["c0"], h.reviews["review_formulation"] = HOLD, [left.pop(0)]
+            return hand_off(run, cand)
+
         with mock.patch.object(engine, "evaluate", side_effect=scored), \
+                mock.patch.object(team.Team, "hand_off", autospec=True, side_effect=handed), \
                 mock.patch.object(a5, "review_candidate", side_effect=judge):
             h.launch()
             h.phases()
         self.assertEqual(h.errors(), [])
         return h
+
+    def test_cuts_wait_for_a_part_whose_formulation_c0_corrected(self):
+        h = self.cuts({"HC": 13.0}, c0=[REVISE])
+        self.assertEqual(self.asked, [("C3", "H"), ("C3", "H"), ("C4", "HC")])  # H again, on the corrected version
+        self.assertIn("HC", [n["variant"] for n in h.st["paired"]["nominees"]])
 
     def test_a_vetoed_improvement_is_nobodys_parent(self):
         for scores in ({"H": 14.0, "C": 11.0, "HC": 13.0}, {"H": 13.0, "C": 11.0, "HC": 14.0}):
@@ -1493,12 +1508,12 @@ class RuleTests(Base):
         named = [p.name for p in (h.run_dir / combined.TEAM).rglob("*") if p.is_file() and "waiting" in str(p)]
         self.assertEqual(named, [])  # the comparison holds sealed cases: evaluator's material
 
-    def late_cuts(self, at: str = "C4", side: str = "opus"):
+    def late_cuts(self, at: str = "C4", side: str = "opus", part: float = 10.0):
         """(run, HC's id) in a new process: a finished phase left GPT's cuts on Opus's draft H waiting for C4, because
         `side` went out at the review `at`, and it is back. By default H passed its own C3 first and is accepted, HC
-        is not; with GPT out at C3 neither is."""
+        is not; with GPT out at C3 neither is. `part`: H's value (10: it gains nothing and is not nominated)."""
         h = self.team(cuts=True, sets=["combined.search_phases=1"])
-        h.values = {"gpt-m1": 10.0, "gpt-m1-h(opus)": 10.0}  # H alone gains nothing: not nominated
+        h.values = {"gpt-m1": 10.0, "gpt-m1-h(opus)": part}
         evaluate = h.evaluate
 
         def with_cuts(source, cases, **kw):
@@ -1571,6 +1586,17 @@ class RuleTests(Base):
                 self.assertEqual((h.errors(), h.st["pending"]), ([], {}))
                 nominated = [n["id"] for n in h.st["paired"]["nominees"]]
                 (self.assertIn if decision == PASS else self.assertNotIn)(subject, nominated)
+
+    def test_a_part_that_passed_for_its_combination_is_not_asked_about_again(self):
+        h, subject = self.late_cuts("C3", "gpt", part=11.0)  # H gains too: both wait
+        part, = (s for s, r in h.st["pending"].items() if r["checkpoint"] == "C3")
+        h.reviews["review_candidate"] = [PASS, REVISE, REVISE]  # H's C3, HC's C4, and one nobody asks for
+        h.coordinator().improve_phase()
+        self.assertEqual((h.errors(), h.st["pending"], len(h.st["vetoes"])), ([], {}, 1))
+        self.assertEqual(h.reviews["review_candidate"], [REVISE])
+        nominated = [n["id"] for n in h.st["paired"]["nominees"]]
+        self.assertIn(part, nominated)
+        self.assertNotIn(subject, nominated)
 
     def test_a_nominee_is_not_reviewed_a_second_time(self):
         h, run = self.ready()

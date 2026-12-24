@@ -252,7 +252,7 @@ class Team(coordinator._Run):
     def hand_off(self, cand: Candidate) -> Review | None:
         """Before a draft becomes part of another program it passes its own C3, against its parent on the development
         cases, and is accepted: None, or the review that says why not."""
-        draft = self.draft_of(cand)
+        draft, self.part_waits = self.draft_of(cand), False
         if draft is None:
             return self.settle(cand, "C3")  # accepted already, or an edit nobody is recorded for
         parent, dev = self.solution(draft["start"]) if draft["start"] else self.candidate(self.st["baseline"]), \
@@ -269,9 +269,12 @@ class Team(coordinator._Run):
              "outcome": "development comparison (no validation case)", "judgement": f"development scores {scores}"},
             self.ctx, checkpoint="C3", formulation=self.reviewed, cases=dev, subject=cand.id, author=cand.origin,
             artifact=cand)
-        if not waited:  # only what contains it waits: by itself it was not proposed
-            with self.lock:
+        self.part_waits = review.decision != PASS and cand.id in self.pending
+        with self.lock:
+            if not waited:  # only what contains it waits: by itself it was not proposed
                 self.pending.pop(cand.id, None)
+            elif review.decision == PASS and cand.id in self.pending:
+                self.pending[cand.id]["passed"] = self.last_record  # its own question is answered (reviewers_back)
         return None if review.decision == PASS else review
 
     def parent_held(self, cand: Candidate) -> str | None:
@@ -284,9 +287,8 @@ class Team(coordinator._Run):
             f.observation for f in found.findings)[:300]
 
     def parent_waits(self, cand: Candidate) -> str | None:
-        """The writer of the draft `cand` starts from while that writer's reviewer is out."""
-        writer = self.drafts.get(self.drafts[cand.id]["start"], {}).get("writer")
-        return writer if writer and not self.cast.available(combined.opposite(writer)) else None
+        """The writer of the draft `cand` starts from when its hand-off left that draft to be asked about again."""
+        return self.drafts[self.drafts[cand.id]["start"]]["writer"] if self.part_waits else None
 
     def component_blockers(self, rows: list[dict]) -> None:
         """HC, A4's cuts on A3's improvement, must beat both parts, not only their common parent."""
@@ -579,8 +581,8 @@ class Team(coordinator._Run):
             self.close_review(started, review, subject, checkpoint)
         else:
             self.set_pending(subject, checkpoint, writer)
-        if checkpoint == "C0" and review.decision == HOLD and review.evidence.get("critique") == "ok" and any(
-                f.owner in ("A1", author) for f in review.findings):  # an answer A1 can act on, not an outage
+        if checkpoint == "C0" and review.decision == HOLD and review.evidence.get("critique_decision") == HOLD and any(
+                f.owner in ("A1", author) for f in review.findings):  # the reviewer's own HOLD, no outage or guard
             self.event("C0", "hold", why=f"{subject}: its open points are A1's: a revision is asked for")
             return replace(review, decision=REVISE)
         if artifact is None or checkpoint not in ("C3", "C4"):
@@ -665,6 +667,10 @@ class Team(coordinator._Run):
                 line = self.lines.get(self.line_of(subject)) or {}
                 if (line.get("nominee") or {}).get("variant") not in (None, "B"):  # add_nominee() takes no second one
                     self.withdraw(subject, "its line has its nominee")
+                elif line and row.get("passed"):  # its C3 passed when it became part of another program
+                    self.add_nominee(self.solution(subject), row["passed"], "its review was obtained later")
+                    with self.lock:
+                        self.pending.pop(subject, None)
                 elif line and self.question(subject).is_file():
                     self.ask_again(subject, row["checkpoint"])
                 else:  # no nominee, or one of a phase that was killed: it starts again

@@ -449,6 +449,8 @@ class Shortlist:
     calls: dict = field(default_factory=dict)  # role -> calls charged for the whole problem before its final step
     chain_calls: int = 0  # A2 calls [fallback] grants on top, once per guaranteed chain that ran in a track
     c5_grant_s: float = 0.0  # what C5 gets from its start, even past the deadline (coordinator.release_deadline)
+    chain_grant_s: float = 0.0  # what the final step's constructing chain gets from its start (coordinator.rescue)
+    chain_started: float | None = None
     evidence: list[str] = field(default_factory=list)  # what is missing or unreadable: no decision without it
     reviews: list[str] = field(default_factory=list)  # required reviews that do not hold
 
@@ -477,6 +479,11 @@ def read_run(place: Place, run_dir: Path, problem) -> Shortlist:
         view = registry.view(settings, key)
         out.fallback = bool(view["fallback"])
         out.c5_grant_s = 60.0 * float(settings.budget.get("final_testing_minutes", 0))
+        started = [e["time"] for e in (_read(run_dir / paired.FINAL / coordinator.STATE) or {}).get("history") or []
+                   if (e.get("stage"), e.get("event")) == ("fallback", "start")]
+        if started:
+            out.chain_started = started[-1]
+            out.chain_grant_s = 60.0 * float(selection.section(settings, "fallback").get("reserve_minutes", 10))
         _read_registry(out, settings, key, view["suspended"])
         _read_kits(out, settings)
         _read_nominees(out, settings, key, view["suspended"], problem, place.root)
@@ -614,8 +621,8 @@ def budget_check(found: Shortlist, control: Shortlist) -> dict:
     """Whether an arm kept the matched budget of the problem: the same wall clock and the same total calls per role as
     declared by the control (both tracks together), no role above its total, development and the final step ended by
     their deadlines. What the coordinator grants is no overspending, in either arm: A3 may use the calls A4 left
-    (searches: A4 does not apply), and a guaranteed chain has A2 calls of its own (rescue). So is the time C5 gets from
-    its start, when that was before the deadline. A combined team's calls include its verifier sessions'.
+    (searches: A4 does not apply), and a guaranteed chain has A2 calls of its own (rescue). So is the time C5, and
+    the final step's guaranteed chain, get from their start, when that was before the deadline. A combined team's calls include its verifier sessions'.
     {"respected": True, False or None (unknown), "why"}."""
     mine, theirs = found.budget, control.budget
     totals = theirs.get("calls_total")
@@ -630,6 +637,10 @@ def budget_check(found: Shortlist, control: Shortlist) -> dict:
     late = {"tracks_unused_s": 0.0, "unused_s": 0.0}  # how long after its deadline each may end
     if isinstance(c5_s, (int, float)) and isinstance(account.get("unused_s"), (int, float)):
         late["unused_s"] = max(0.0, found.c5_grant_s - max(0.0, account["unused_s"] + c5_s))
+    deadline = (account.get("clock") or account.get("declared") or {}).get("deadline")
+    if found.chain_started is not None and isinstance(deadline, (int, float)):
+        left = deadline + late["unused_s"] - found.chain_started
+        late["unused_s"] += max(0.0, found.chain_grant_s - max(0.0, left))
     unknown = []
     for what, key in (("development", "tracks_unused_s"), ("the final step", "unused_s")):
         unused = account.get(key)

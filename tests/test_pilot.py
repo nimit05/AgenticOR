@@ -619,11 +619,11 @@ class UsageTests(unittest.TestCase):
 
 
 class BudgetTests(unittest.TestCase):
-    def check(self, calls=None, *, chain=0, c5_s=None, **final) -> dict:
+    def check(self, calls=None, *, chain=0, c5_s=None, chain_started=None, **final) -> dict:
         budget = {"compute_minutes": 540, "calls_total": {"a2": 32, "a3": 80, "a4": 60}}
         found = pilot.Shortlist(Path("/r"), budget=budget, calls=calls or {"a3": 80}, chain_calls=chain,
-                                c5_grant_s=900.0, record={
-            "budget": {"tracks_unused_s": 100.0, "unused_s": 50.0} | final, paired.TIMING: {"c5_s": c5_s}})
+                                c5_grant_s=900.0, chain_grant_s=600.0, chain_started=chain_started, record={
+            "budget": {"tracks_unused_s": 100.0, "unused_s": 50.0, "clock": {"deadline": 10000.0}} | final, paired.TIMING: {"c5_s": c5_s}})
         return pilot.budget_check(found, found)
 
     def test_the_final_step_counts_and_a_missing_time_is_unknown(self):
@@ -641,6 +641,24 @@ class BudgetTests(unittest.TestCase):
                                         (None, -800.0, False)):  # no C5 ran
             with self.subTest(c5_s=c5_s, unused=unused):
                 self.assertIs(self.check(c5_s=c5_s, unused_s=unused)["respected"], respected)
+
+    def test_the_final_steps_chain_may_use_its_reserve_from_its_start(self):
+        for started, c5_s, unused, respected in (
+                (9950.0, None, -540.0, True),  # started 50 s before the deadline
+                (9000.0, None, -540.0, False),  # started with more than its reserve left
+                (9950.0, None, -900.0, False), (None, None, -540.0, False),  # no chain constructed
+                (10850.0, 1500.0, -1450.0, True)):  # after a C5 that began 50 s before the deadline and held
+            with self.subTest(started=started, unused=unused):
+                self.assertIs(self.check(c5_s=c5_s, chain_started=started, unused_s=unused)["respected"], respected)
+
+    def test_the_final_chains_start_and_reserve_are_read_from_its_run(self):
+        w = World(self, incumbent=None)
+        w.manifest = w.prepare_pilot()
+        w.blocked = {f"{side}-": {w.problem.public[0].name} for side in ("gpt", "opus")}  # nothing passes: it constructs
+        w.run_arm(pilot.EXPERIMENT)
+        found = w.read(pilot.EXPERIMENT)
+        self.assertEqual(found.chain_grant_s, 60.0 * w.base.extra["sections"]["fallback"]["reserve_minutes"])
+        self.assertLessEqual(found.chain_started, found.record["time"] + found.record["seconds"])
 
     def test_a_granted_call_is_no_overspending(self):
         for calls, chain, respected in (
