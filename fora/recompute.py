@@ -64,7 +64,9 @@ class Verifier:
 
     @property
     def digest(self) -> str:
-        known = [(c.name, (c.expected or {}).get("objective")) for c in examples(self.kit)]
+        """Of the code and of what it is examined on: each example's name, optimum, input and solution."""
+        known = [(c.name, c.expected["objective"], engine._file_digest(Path(c.path)),
+                  engine._file_digest(Path(c.expected["solution"]))) for c in examples(self.kit)]
         return hashlib.sha256(json.dumps([VERSION, self.kit.verifier, known]).encode()).hexdigest()
 
 
@@ -261,20 +263,36 @@ def _judge(ctx: Context) -> Judge:
 
 def latest(settings, problem: Problem, python: str) -> str | Judge:
     """checker_for outside a run (a rollback's or a pinned incumbent's recheck, a replay of recorded bytes): the
-    published checker, or the kits of the problem's newest run that has any (a run's own, or its tracks')."""
+    published checker, or the kits of the problem's newest run that has any (a run's own, or its tracks'). Once the
+    problem has a combined run two verifiers are always required, and the newest run with a complete pair gives them (a
+    combined run's only when both are sound: fora.team_evidence.defects), so a later, partial run lowers nothing."""
+    from fora import combined, team_evidence  # imported late: the evolve workers import this module
+
     if problem.checker:
         return problem.checker
     root = Path(settings.runs_dir) / problem.slug
     kits = [*root.glob("*/a5_private/kit.json"), *root.glob("*/*/a5_private/kit.json")]
     if not kits:
         return Judge(python, [])
-    newest = max(kits, key=lambda p: p.stat().st_mtime).relative_to(root).parts[0]
-    runs = {}
-    for path in sorted(p for p in kits if p.relative_to(root).parts[0] == newest):
-        kit = _a5().load_kit(path.parent.parent)
-        if kit is not None:  # the final step holds a copy of its winner's kit
-            runs.setdefault(kit.verifier, path.parent.parent)
-    return Judge(python, runs.values())
+    names = list(dict.fromkeys(p.relative_to(root).parts[0] for p in
+                               sorted(kits, key=lambda p: p.stat().st_mtime, reverse=True)))
+    teams = {n for n in names if any((root / n / folder).is_dir() for folder in combined.VERIFIERS.values())}
+
+    def judge(name: str) -> Judge:
+        if name in teams:
+            return Judge(python, combined.kit_folders(root / name), PAIR)
+        runs = {}
+        for path in sorted(p for p in kits if p.relative_to(root).parts[0] == name):
+            kit = _a5().load_kit(path.parent.parent)
+            if kit is not None:  # the final step holds a copy of its winner's kit
+                runs.setdefault(kit.verifier, path.parent.parent)
+        return Judge(python, runs.values(), PAIR if teams else None)
+
+    def qualified(name: str) -> bool:
+        return len(judge(name).verifiers()) >= PAIR and not (
+            name in teams and any(team_evidence.defects(root / name).values()))
+
+    return judge(next(filter(qualified, names), names[0]) if teams else names[0])
 
 
 def witness_verifier(ctx: Context):

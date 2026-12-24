@@ -204,7 +204,8 @@ Limits:
 files, no research memory, "a5" on that side's pinned model and "audit" on the opposite one. It gets the specification
 only. A session may use a third of the team's A5 calls; every call is also charged to the shared pool. `test_audit`
 (with its one correction) audits each kit. The verifier is then tested on both kits' enumerated tiny cases
-(`a5_private/self-test.json`, bound to the code tested).
+(`a5_private/self-test.json`, bound to the code and the cases tested). Without a published checker, a verifier with no
+settled case of its own is examined on the other kit's; one that no case tested is defective.
 
 **A verifier defect holds, and is never a solver's failure.** `defects` names a missing verifier, an audit that is
 missing or still reproduces a finding, a failed or outdated self-test, an unexpected model. `holds` is not empty when
@@ -221,10 +222,11 @@ record. The four validation suites (two per session) are frozen after that. Just
 and `_Run.labelled` (`suites.honest`) check them against the record again.
 
 **The required list** (`team/required.json`; sealed, locked, replaced atomically) has one entry per canonical input. A
-case enters only with a witness the judge accepted under the active specification. A new input or stricter limit advances
-the version; `recheck` runs each candidate and the control on what it has not passed. A confirmed feasibility failure
-of the same bytes stays. A checker error, host sleep or missing row is run again once, then waits as `unmeasured`. A
-damaged or lost list, input or witness raises `Damaged`. A quality gap is training evidence.
+case enters only with a witness the judge accepted under the active specification. A new input or stricter limit
+advances the version; an answer the published checker, or without one both verifiers, accepted is a pass; `recheck` runs
+each candidate and the control on what it has not passed. A confirmed feasibility failure of the same bytes stays. A
+checker error, host sleep or missing row is run again once, then waits as `unmeasured`. A damaged or lost list, input or
+witness raises `Damaged`. A quality gap is training evidence.
 
 **One coverage plan** (`team/cases/coverage-plan.json`): both ends of size, density and tightness, optional fields and
 constraint families, symmetry, misleading choices. The first side's generator writes to `cases/`, the second's to
@@ -304,7 +306,8 @@ deadlines from them. An interrupt during a phase stops no clock. A damaged recor
 
 - Kits and sealed suites come from both verifier folders. A defective verifier (`team_evidence.defects`) loses its kit;
   when `team_evidence.holds` is not empty, every nominee is held.
-- Without a published checker, both verifiers must agree (`paired.kit_runs`).
+- Without a published checker, both verifiers must agree (`paired.kit_runs`). A replay outside the run
+  (`recompute.latest`) takes the newest run with a complete, sound pair; a later partial run never lowers the count.
 - The team's required list joins the kits' and the registry's (`team_evidence.required_kit`): the comparison and C5 run all
   of it. When it is damaged, every nominee is held.
 - A candidate that `changes.displaces` refuses against an eligible incumbent leaves the shortlist. It is measured with the

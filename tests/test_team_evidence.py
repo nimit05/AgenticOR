@@ -21,7 +21,7 @@ from fora.agents import a5_checker as a5
 from fora.types import (CHECKER_ERROR, CRASH, INFEASIBLE, OK, PASS, REGRESSION, STRESS, TRAIN, Candidate, Case, Kit,
                         Report, RunResult)
 from tests.support import as_json, fenced, make_ctx, toy_problem
-from tests.test_a5_checker import GOOD_TINY, GOOD_VERIFIER, STRICT_VERIFIER, kit_reply
+from tests.test_a5_checker import CRASHING_TINY, GOOD_TINY, GOOD_VERIFIER, STRICT_VERIFIER, kit_reply
 from tests.test_a6_adversary import ANALYSIS, FRAGILE, KNOB_GEN, QUICK, TRAIN_KNOBS
 
 PAIR = config.paired_pair({})
@@ -78,9 +78,9 @@ class Base(unittest.TestCase):
             return as_json({"probes": [{"size": 1.0, "density": 1.0, "tightness": 1.0}], "why": "large"})
         return fenced(generator(role if role in SHIFTS else role.split(":")[0], side))
 
-    def team(self, **data) -> coordinator._Run:
+    def team(self, run_id: str = "R1", **data) -> coordinator._Run:
         settings = {"train": TRAIN_KNOBS, "adversary": QUICK} | data
-        ctx = make_ctx(self.respond, tmp=self.tmp / "runs" / "toyknap" / "R1" / combined.TEAM,
+        ctx = make_ctx(self.respond, tmp=self.tmp / "runs" / "toyknap" / run_id / combined.TEAM,
                        overrides={"data": settings})
         ctx.run_dir.mkdir(parents=True, exist_ok=True)
         ctx.settings.root = self.tmp
@@ -248,6 +248,56 @@ class NoCheckerTests(Base):
         self.assertIn("no verdict", out["held"][0]["why"])
         found = te.recheck(run, required, {"candidate": Candidate(solver=GREEDY, origin="A2")})["candidate"]
         self.assertEqual((found["complete"], found["failed"], found["unmeasured"]), (False, {}, ["good"]))
+
+    def test_a_case_both_verifiers_accept_counts_as_a_pass(self):
+        run = self.team()
+        te.prepare(run)
+        required = te.Required(run.ctx.run_dir)
+        other = replace(self.row(self.witnessed("elsewhere", 12)), checked=False)
+        self.assertTrue(required.passed("any", Report([other])))  # nothing is required yet
+        te.block(run, required, [self.witnessed("good")], "test")
+        solvers = {"sound": Candidate(solver=GREEDY, origin="A2"), "overfull": Candidate(solver=OVERFILL, origin="A2")}
+        found = te.recheck(run, required, solvers)
+        self.assertEqual((found["sound"]["complete"], found["sound"]["unmeasured"]), (True, []))
+        self.assertEqual((found["overfull"]["complete"], list(found["overfull"]["failed"])), (False, ["good"]))
+
+    def test_a_verifier_no_settled_case_tested_is_a_defect(self):
+        echoes = GOOD_VERIFIER.replace('"objective": value,', '"objective": solution["objective_value"],')
+        self.assertNotEqual(echoes, GOOD_VERIFIER)
+        self.verifier = {side: f"{echoes}\n# {side}\n" for side in SIDE.values()}
+        self.tiny = dict.fromkeys(SIDE.values(), CRASHING_TINY)
+        run = self.team()
+        te.prepare(run)
+        root = run.ctx.run_dir.parent
+        for why in te.defects(root).values():
+            self.assertIn("no settled tiny case of either kit", why)
+        self.assertEqual(len(te.holds(root, self.problem)), 2)
+
+    def test_a_verifier_without_cases_of_its_own_is_tested_on_the_other_kits(self):
+        self.tiny["gpt"] = CRASHING_TINY
+        run = self.team()
+        te.prepare(run)
+        self.assertEqual(te.holds(run.ctx.run_dir.parent, self.problem), [])
+        self.verifier["gpt"] = STRICT_VERIFIER
+        run = self.team("R2")
+        te.prepare(run)
+        self.assertIn("enumerated optimum", te.defects(run.ctx.run_dir.parent)["gpt"])
+
+    def test_a_replay_outside_the_run_needs_a_sound_pair(self):
+        first = self.team()
+        te.prepare(first)
+        root, settings = first.ctx.run_dir.parent, first.ctx.settings
+
+        def judges():
+            judge = recompute.latest(settings, self.problem, first.ctx.python)
+            return {r.parent.name for r in judge.runs}, judge.required
+
+        self.assertEqual(judges(), ({"R1"}, 2))
+        shutil.copytree(root / "verify-opus", root.parent / "R2" / "verify-opus")  # a newer run that stopped early
+        os.utime(root.parent / "R2" / "verify-opus" / "a5_private" / "kit.json", (2e9, 2e9))
+        self.assertEqual(judges(), ({"R1"}, 2))
+        (root / "verify-gpt" / te.SELF_TEST).unlink()  # no run has a sound pair: the newest one's, which must be two
+        self.assertEqual(judges(), ({"R2"}, 2))
 
     def test_the_self_test_names_the_defective_verifier(self):
         self.verifier["gpt"] = STRICT_VERIFIER

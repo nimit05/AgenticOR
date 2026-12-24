@@ -176,14 +176,20 @@ def holds(run_dir: Path, problem: Problem) -> list[str]:
 
 def _self_test(session, other: Path) -> None:
     """Test the session's verifier: on its own enumerated tiny cases (recompute.examine: the known optimum, a wrong
-    reported objective, malformed decisions) and on the other kit's (recompute.diagnose). Only the pinned model may have
-    written it. Written to SELF_TEST, bound to the code and cases tested."""
+    reported objective, malformed decisions) and on the other kit's (recompute.diagnose). Where the verifiers alone
+    judge, one without a settled case of its own is examined on the other kit's, and one no case tested is a defect.
+    Only the pinned model may have written it. Written to SELF_TEST, bound to the code and cases tested."""
     folder = session.ctx.run_dir
     verifier, against = (recompute.Verifier(run, a5.load_kit(run)) for run in (folder, other))
     python, failed = session.ctx.python, []
     if verifier.kit.verifier.strip():
-        failed = [why for why in (recompute.examine(python, verifier),
-                                  recompute.diagnose(python, verifier, [against])) if why]
+        tested = verifier
+        if not session.p.checker and not recompute.examples(verifier.kit):
+            tested = replace(verifier, kit=replace(verifier.kit, tiny=against.kit.tiny))
+            if not recompute.examples(tested.kit):
+                failed.append("no settled tiny case of either kit tested it")
+        failed += [why for why in (recompute.examine(python, tested),
+                                   recompute.diagnose(python, verifier, [against])) if why]
     answered = tracks.models_used(folder, ["a5"])
     foreign = [m for m in answered if config.family(m) != config.family(session._models("a5")[0])]
     if foreign:
@@ -587,7 +593,7 @@ class Required:
     def passed(self, sha: str, report: Report, cases: list[Case] = ()) -> bool:
         """Record what `report` shows of solver `sha` and return complete(sha). `cases`: the cases that ran, matching
         rows to inputs by content (else by the names an input is known under, when only one input has the name). A row
-        no judge measured (a checker error, a host sleep, an answer nobody checked) is neither a pass nor a failure; a
+        no judge measured (a checker error, a host sleep, verifiers that disagree) is neither a pass nor a failure; a
         pass under a longer limit and a failure under a shorter one show nothing."""
         ran = {c.name: _content(c) for c in cases}
         with self._open(write=True) as data:
@@ -595,7 +601,9 @@ class Required:
             for row in report.results:
                 hits = [e for e in data["entries"] if (e["content"] == ran[row.case] if row.case in ran
                                                        else row.case in {*e["names"], e["case"]["name"]})]
-                if len(hits) != 1 or not row.measured or (row.ok and not row.checked):
+                if len(hits) != 1 or not row.measured:
+                    continue
+                if row.ok and not row.checked and data["key"]["checker"] != "none":  # else both verifiers did
                     continue
                 entry, limit = hits[0], hits[0]["case"]["time_limit"]
                 klass = feasibility.classify(row, self._case(entry), direction=data["key"]["direction"])["class"]
@@ -879,7 +887,8 @@ def probe(run, solvers: dict[str, Candidate], *, required: Required | None = Non
 
 
 def _challenge(run, cand: Candidate, side: str, seconds: float) -> dict:
-    """One bounded adversarial loop; raises when it measured nothing. Every input it ran goes on the exposure record."""
+    """One bounded adversarial loop; raises when it measured nothing. Every input is on the exposure record before
+    the solver runs on it, so an interrupted loop leaves none unrecorded."""
     folder = _a6_folder(run, side)
     code = folder / "train" / "generator.py"
     if not code.is_file():
