@@ -194,11 +194,13 @@ def c5_cases(public: Sequence[Case], final: Sequence[Case], regression: Sequence
     return out
 
 
-def recheck(report: Report, cases: Sequence[Case], *, python: str, checker: str | None) -> Report:
+def recheck(report: Report, cases: Sequence[Case], *, python: str, checker) -> Report:
     """Rows whose CHECKER failed in its container (a non-zero checker exit or a checker error) while the solver
-    wrote a solution: the published checker judges that solution natively instead."""
-    if not checker:
-        return report
+    wrote a solution: the published checker judges that solution natively instead. Without a published
+    checker every answer the image accepted is judged the same way (engine.judge): the starter then reports the
+    objective the solver claims, which counts for nothing."""
+    if not isinstance(checker, (str, Path)):
+        return _judged(report, cases, python=python, checker=checker)
     paths = {c.name: c.path for c in cases}
     rows = []
     for row in report.results:
@@ -208,6 +210,22 @@ def recheck(report: Report, cases: Sequence[Case], *, python: str, checker: str 
             note = f" (the checker container failed: {row.message[:120]}; the published checker judged the image's solution natively)"
             row = dataclasses.replace(row, status=status, objective=objective if status == OK else None,
                                       message=(message + note)[:600], checked=True)
+        rows.append(row)
+    return Report(rows)
+
+
+def _judged(report: Report, cases: Sequence[Case], *, python: str, checker) -> Report:
+    """recheck() without a published checker: the independent verdict of every unchecked "ok" row."""
+    paths = {c.name: c.path for c in cases}
+    rows = []
+    for row in report.results:
+        if row.ok and not row.checked:
+            if row.solution and Path(row.solution).is_file() and row.case in paths:
+                found = engine.judge(python, checker, paths[row.case], Path(row.solution), row.claimed)
+            else:
+                found = {"status": CHECKER_ERROR, "objective": None,
+                         "message": "The image's answer was not kept: its reported objective is unchecked."}
+            row = dataclasses.replace(row, **{k: found[k] for k in ("status", "message", "objective")})
         rows.append(row)
     return Report(rows)
 

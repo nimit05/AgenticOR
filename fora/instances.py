@@ -69,7 +69,7 @@ import tempfile
 from pathlib import Path
 from typing import Callable
 
-from fora import engine, llm, safety
+from fora import engine, llm, recompute, safety
 from fora.problem import instance_stats
 from fora.types import CHECKER_ERROR, INFEASIBLE, OK, BudgetExceeded, Case, Context, Problem
 
@@ -928,7 +928,7 @@ def _check_witness(problem: Problem, ctx: Context, instance: Path, witness: Path
             return None, None, cost
         status, message, objective = measured["status"], measured["message"], measured["objective"]
         ok, by = status == OK, "the published checker"
-    elif verifier is not None:
+    elif (verifier := verifier or recompute.witness_verifier(ctx)) is not None:
         try:
             verdict = verifier(str(instance), str(kept))
         except Exception as error:  # a broken verifier is not the generator's fault

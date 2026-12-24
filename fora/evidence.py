@@ -12,7 +12,8 @@ key (EVIDENCE_VERSION 2) is the SHA-256 of the canonical `material`, every field
   - "input": the case input's raw bytes, read at use (never memoized: a rewritten file is seen at once; the case's
     name does not matter),
   - "time_limit": the case's limit,
-  - "checker": the published checker's bytes ("none" without a checker, "unreadable"; fora.registry.checker_digest),
+  - "checker": the published checker's bytes ("unreadable"; fora.registry.checker_digest), or without one the version
+    of the independent judge (fora.recompute.Judge.version; "none" without either),
   - "environment": the algorithm interpreter and its environment (environment(): the interpreter's path, the binary
     it resolves to with its size and modification time, its pyvenv.cfg, the nearest requirements.lock, the installed
     distributions, the operating system and machine),
@@ -176,7 +177,7 @@ def judged_output(row: dict) -> str | None:
 class Store:
     """The evidence store of one problem: one interpreter, one published checker, one set of run settings."""
 
-    def __init__(self, folder: Path | str, *, python: str, checker: str | None, slug: str | None = None,
+    def __init__(self, folder: Path | str, *, python: str, checker, slug: str | None = None,
                  workers: int | None = None, settings: dict | None = None):
         self.folder = Path(folder)
         self.python = str(python)
@@ -190,7 +191,10 @@ class Store:
         and the run settings ("detail" keeps the latter two themselves for the record)."""
         env = environment(self.python)
         settings = self._settings if self._settings is not None else run_settings(slug=self.slug, workers=self.workers)
-        checker = (_file_sha(self.checker_path) or "unreadable") if self.checker_path else "none"
+        if callable(self.checker_path):
+            checker = "judge:" + self.checker_path.version()
+        else:
+            checker = (_file_sha(self.checker_path) or "unreadable") if self.checker_path else "none"
         return {"checker": checker, "environment": _digest(env), "settings": _digest(settings),
                 "detail": {"environment": env, "settings": settings}}
 

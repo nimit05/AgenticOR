@@ -38,7 +38,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from fora import coverage, engine, feasibility, instances, llm, safety
+from fora import coverage, engine, feasibility, instances, llm, recompute, safety
 from fora import strategy as strategies
 from fora.problem import instance_stats
 from fora.types import (ADV_VALIDATION, CHECKER_ERROR, CRASH, HOLD, INFEASIBLE, INVALID_JSON, MEMORY, NO_OUTPUT, OK,
@@ -501,8 +501,9 @@ def _no_verdict(reason: str) -> dict:
     return {"feasible": None, "objective": None, "violations": [], "error": reason}
 
 
-def _verify_many(ctx: Context, source: str, jobs: list[tuple[str, str, str]]) -> dict[str, dict]:
-    """A5's verifier on (key, instance path, solution path) jobs, in one helper process."""
+def _verify_many(ctx: Context, source: str, jobs: list[tuple[str, str, str]], *,
+                 seconds: float = VERIFY_SECONDS) -> dict[str, dict]:
+    """A5's verifier on (key, instance path, solution path) jobs, in one helper process, `seconds` per job."""
     if not jobs:
         return {}
     if not (source or "").strip():
@@ -512,7 +513,7 @@ def _verify_many(ctx: Context, source: str, jobs: list[tuple[str, str, str]]) ->
         jobs_file, out = Path(scratch) / "jobs.json", Path(scratch) / "out.json"
         jobs_file.write_text(json.dumps([{"key": k, "instance": str(Path(i).resolve()), "solution": str(Path(s).resolve())}
                                          for k, i, s in jobs]))
-        run = _run(ctx, ["verify", module, jobs_file, out, VERIFY_SECONDS], timeout=VERIFY_SECONDS * len(jobs) + 30)
+        run = _run(ctx, ["verify", module, jobs_file, out, seconds], timeout=seconds * len(jobs) + 30)
         data = _read_json(out) or {}
     reason = "the verifier timed out" if run["timed_out"] else "no verdict: " + run["output"][-600:]
     return {key: data[key] if isinstance(data.get(key), dict) else _no_verdict(reason) for key, _, _ in jobs}
@@ -854,7 +855,8 @@ def _stress_expectations(problem: Problem, ctx: Context, cases: list[Case], veri
                 accepted, how = status == OK, "the published checker"
             else:
                 verdict = _verify_many(ctx, verifier, [("w", case.path, str(witness))])["w"]
-                accepted, value, how = verdict.get("feasible") is True, verdict.get("objective"), "A5's verifier"
+                value, how = verdict.get("objective"), "A5's verifier"
+                accepted = verdict.get("feasible") is True and value is not None
             if accepted:
                 expected |= {"feasible": True, "witness": str(witness), "witness_objective": value,
                              "why": f"generator witness accepted by {how}"}
@@ -865,12 +867,19 @@ def _stress_expectations(problem: Problem, ctx: Context, cases: list[Case], veri
 def _witness_verifier(ctx: Context, source):
     """A callable(instance_path, solution_path) -> verdict for instances.generate/make, backed by A5's
     verifier (`source` is the code or a zero-argument function returning it, e.g. a pending future).
-    Raises when A5 has no verdict, so that a witness stays unverified rather than rejected."""
+    Raises when A5 has no verdict, so that a witness stays unverified rather than rejected. A context that names the
+    kits that judge (Context.kit_runs) has its witnesses judged by all of them (fora.recompute)."""
+    both = recompute.witness_verifier(ctx) if ctx.kit_runs else None
+    if both is not None:
+        return both
+
     def check(instance: str, solution: str) -> dict:
         code = source() if callable(source) else source
         verdict = _verify_many(ctx, code, [("witness", instance, solution)])["witness"]
         if verdict.get("error"):
             raise RuntimeError(f"A5's verifier gave no verdict: {verdict['error'][-300:]}")
+        if verdict.get("feasible") is True and verdict.get("objective") is None:
+            raise RuntimeError("A5's verifier recomputed no objective")  # else the witness's own claim would stand
         return verdict
     return check
 
@@ -1236,6 +1245,8 @@ def _classify(r: RunResult, case: Case | None, verdict: dict | None, direction: 
             add("defect", f"{where}: {r.status}: {r.message[:220]} (limit {r.limit} s, ran {r.seconds:.1f} s, peak "
                           f"{r.peak_mb} MB).", severity="critical" if kind == PUBLIC else "major", locked=True)
     elif r.status == INFEASIBLE:
+        independent = recompute.rejected(r)  # no published checker: A5's verifiers judged this row
+        rejects = "A5's verifier rejects" if independent else "the published checker rejects"
         if known_infeasible:
             outcome = "rejected as expected (instance infeasible by enumeration)"
         elif must and emptied:
@@ -1243,7 +1254,7 @@ def _classify(r: RunResult, case: Case | None, verdict: dict | None, direction: 
             add("defect", f"{where}: EMPTY decisions: the solver returned empty or near-empty decisions "
                           f"({shape.get('atoms')} decision entries"
                           + (f" vs {shape['reference']} in the known feasible solution" if shape.get("reference") else "")
-                          + f") and the published checker rejects them: {r.message[:200].rstrip('. ')}."
+                          + f") and {rejects} them: {r.message[:200].rstrip('. ')}."
                           + (" The instance is known to be feasible." if known_feasible else ""),
                 severity="critical" if kind == PUBLIC else "major", locked=True,
                 hypothesis="the construction does not reach feasibility on this instance (e.g. it ignores a "
@@ -1251,27 +1262,27 @@ def _classify(r: RunResult, case: Case | None, verdict: dict | None, direction: 
                            "repairing or solving a feasibility model")
         elif must:
             outcome = "defect"
-            add("defect", f"{where}: the published checker rejects the solution: {r.message[:260].rstrip('. ')}."
+            add("defect", f"{where}: {rejects} the solution: {r.message[:260].rstrip('. ')}."
                           + (" The instance is known to be feasible." if known_feasible else ""),
                 severity="critical" if kind == PUBLIC else "major", locked=True)
         else:
             outcome = "rejected (feasibility of the instance not established)"
-            add("unverified", f"{where}: the published checker rejects the solution ({r.message[:200]}), but no verified "
+            add("unverified", f"{where}: {rejects} the solution ({r.message[:200]}), but no verified "
                               "feasible solution of this instance is known.", who="A5", confirmed=False,
                 severity="minor", hypothesis="the generated instance may itself be infeasible", blocking=False)
-        if verdict_ok and verdict["feasible"] is True:
+        if verdict_ok and verdict["feasible"] is True and not independent:
             add("dispute", f"{where}: the published checker rejects the solution but A5's verifier accepts it "
                            f"(objective {verdict.get('objective')}): the independent checks disagree.", who="A5",
                 hypothesis="A5's verifier misses a requirement the checker enforces, or the checker over-constrains")
     elif r.status == CHECKER_ERROR:
         outcome = "checker error"
-        if verdict_ok and verdict["feasible"] is False:
+        if verdict_ok and verdict["feasible"] is False and not r.message.startswith(recompute.UNSETTLED):
             add("defect", f"{where}: the checker failed ({r.message[:160]}) and A5's verifier rejects the solution: "
                           f"{_vtext(verdict)}")
         else:
             add("unverified", f"{where}: the published checker failed: {r.message[:200]}", who="engine")
     elif r.status == OK:
-        value = r.objective if r.checked else r.claimed
+        value = r.objective
         if not r.checked and verdict_ok and verdict["feasible"] is True and verdict.get("objective") is not None:
             value = verdict["objective"]  # no published checker: A5's recomputation is the reference
         optimum = expected.get("objective") if known_feasible else None
@@ -1684,7 +1695,8 @@ def _minimize(problem: Problem, kit: Kit, candidate: Candidate, issues: list[_Is
     if not cases:
         return {"tried": len(rows), "skipped": skipped, "witness": None}
     report = engine.evaluate(engine.compose(candidate.solver, candidate.strengthening), cases, slug=problem.slug,
-                             python=ctx.python, checker=problem.checker, workers=ctx.workers, keep=folder / "keep")
+                             python=ctx.python, checker=recompute.checker_for(problem, ctx), workers=ctx.workers,
+                             keep=folder / "keep")
     verdicts = _verify_many(ctx, kit.verifier, [(r.case, c.path, r.solution) for c, r in zip(cases, report.results)
                                                 if r.solution]) if kit.verifier else {}
     failing = [c for c, r in zip(cases, report.results) if _still_fails(r, c, verdicts.get(c.name), problem.direction)]
@@ -1889,7 +1901,7 @@ def _reproduce(problem: Problem, kit: Kit, candidate: Candidate, critique: dict 
         return records
     cases = [case for _, _, case in jobs]
     report = engine.evaluate(engine.compose(candidate.solver, candidate.strengthening), cases, slug=problem.slug,
-                             python=ctx.python, checker=problem.checker, workers=ctx.workers,
+                             python=ctx.python, checker=recompute.checker_for(problem, ctx), workers=ctx.workers,
                              keep=ctx.run_dir / "reviews" / "witnesses" / label)
     verdicts = _verify_many(ctx, kit.verifier, [(r.case, c.path, r.solution) for c, r in zip(cases, report.results)
                                                 if r.solution]) if kit.verifier else {}
