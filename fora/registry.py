@@ -616,6 +616,39 @@ def publication(settings, key: dict, sha: str) -> dict | None:
     return entry
 
 
+INDEPENDENT, CROSS_REVIEWED = "independent", "cross-reviewed"  # release review statuses (fora.changes)
+
+
+def kept_status(settings, key: dict, sha: str, status: str | None) -> str | None:
+    """Identical bytes keep their stronger authorization: a cross-review of bytes that already carry an independent
+    release approval (their record's, or an earlier publication's) changes nothing. Any other status stays as it is."""
+    if status != CROSS_REVIEWED:
+        return status
+    held = [(record(settings, key, sha) or {}).get("info")]
+    held += [p.get("info") for p in publications(settings, key, sha) if p.get("status") == PUBLISHED]
+    return INDEPENDENT if any(((i or {}).get("provenance") or {}).get("review_status") == INDEPENDENT for i in held) \
+        else status
+
+
+def review_status(settings, key: dict, sha: str | None) -> str | None:
+    """The review status of the release that authorized these bytes (coordinator.release_review_status)."""
+    if not sha:
+        return None
+    released = ((publication(settings, key, sha) or {}).get("info") or {}).get("provenance") or {}
+    if "review_status" not in released:
+        released = ((record(settings, key, sha) or {}).get("info") or {}).get("provenance") or {}
+    return kept_status(settings, key, sha, released.get("review_status"))
+
+
+def displaced(settings, key: dict, status: str | None, incumbent: str | None) -> str | None:
+    """Why a solver of review status `status` may not take the place of `incumbent` (None: it may, or there is none): a
+    cross-reviewed one never displaces an independently approved one (fora.changes)."""
+    if status == CROSS_REVIEWED and incumbent and review_status(settings, key, incumbent) == INDEPENDENT:
+        return (f"it is {CROSS_REVIEWED}, not independently approved: it never displaces the independently approved "
+                f"incumbent {incumbent[:12]}")
+    return None
+
+
 AUTHORIZATIONS = "authorizations"  # <record>/authorizations/<id>.json: task 6, one per successful authorization
 APPLICABLE = {"incumbent": ("publication", "rollback"), "fallback": ("designation",)}  # what authorizes a package row
 
@@ -667,7 +700,7 @@ def _authorize(settings, key: dict, sha: str, *, kind: str, generation: int, tok
                         "required_regressions": (c5.get("required_regressions") or {}).get("digest")} if c5 else None,
              "docker": (c5.get("docker") or {}).get("status") if c5 else None,
              "c5a": (c5.get("approval") or {}).get("decision") if c5 else None,
-             "review_status": prov.get("review_status"),
+             "review_status": kept_status(settings, key, sha, prov.get("review_status")),
              "evidence": {str(name): _evidence_digest(item) for name, item in given.items()}} | dict(extra or {})
     target = folder / AUTHORIZATIONS / f"{aid}.json"
     _write(target, json.dumps(entry, indent=2, default=str).encode())
@@ -756,6 +789,11 @@ def publish(settings, key: dict, sha: str, *, expected: str, why: str, actor: st
                           "never published through import; qualify it and let a comparison and C5 decide")
         previous = data["incumbent"]
         given = dict(publication or {})
+        claimed = ((given.get("info") or {}).get("provenance") or {}).get("review_status")
+        status = kept_status(settings, key, sha, claimed) if claimed else review_status(settings, key, sha)
+        refused = displaced(settings, key, status, previous) if previous != sha else None
+        if refused:
+            raise Refused(f"{key['problem']}: {sha[:12]} cannot be published: {refused}")
         pub = _publication(settings, key, sha, status=PUBLISHED, kind=str(given.get("kind") or "publish"),
                            info=given.get("info"), evidence=given.get("evidence"), reviews=given.get("reviews"),
                            parent=given.get("parent"), defects=given.get("defects"),
@@ -1452,6 +1490,9 @@ def rollback(settings, key: dict, sha: str, *, expected: str, recheck: dict, why
             raise Refused(f"{key['problem']}: {sha[:12]} is not an eligible version")
         _check_recheck(key, folder, sha, recheck, "a rollback to", settings)
         previous = data["incumbent"]
+        refused = displaced(settings, key, review_status(settings, key, sha), previous) if previous != sha else None
+        if refused:
+            raise Refused(f"{key['problem']}: no rollback to {sha[:12]}: {refused}")
         data["incumbent"] = sha
         _save_eligibility(folder, data, key)
         _supersede_fallback(folder, f"rolled back to {sha[:12]}")
@@ -1499,6 +1540,8 @@ def authorship_from_bindings(paths, sha: str, candidate: str | None) -> dict:
         if not isinstance(binding, dict):
             continue
         bound = binding.get("artifact_sha256")
+        if binding.get("scope") == "change":  # a combined run's change review names one change's writer (fora.changes)
+            continue
         if (bound and bound != sha) or (not bound and candidate and binding.get("subject") != candidate):
             continue
         used = [str(m) for m in binding.get("author_models_used") or [] if m]

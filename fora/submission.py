@@ -208,7 +208,11 @@ def provenance_of(settings, key: dict, sha: str) -> tuple[dict, list[str]]:
            "qualification": {k: qual.get(k) for k in ("qualified", "source", "counts", "scores")} if qual else None,
            "reviews": reviews, "publication": (pub or {}).get("id")}
     if "review_status" in prov:  # issue 23: only "independent" is an independently verified release
-        out["review_status"] = prov["review_status"]
+        out["review_status"] = registry.kept_status(settings, key, sha, prov["review_status"])
+    if out.get("review_status") == registry.CROSS_REVIEWED:  # its changes, verified again (fora.changes)
+        from fora import changes
+
+        out["changes"] = changes.recorded(settings, key, sha).summary()
     flags = []
     if not prov:
         flags.append(f"provenance unknown for {sha[:12]}: its record carries no generating commit, run mode, protocol "
@@ -223,9 +227,11 @@ def provenance_of(settings, key: dict, sha: str) -> tuple[dict, list[str]]:
             flags.append(f"qualification status of {sha[:12]} not recorded")
         elif qual.get("qualified") is False:
             flags.append(f"{sha[:12]} is NOT qualified: {str(qual.get('why') or qual.get('source'))[:200]}")
-        if prov.get("review_status") != "independent":  # issue 23: never presented as independently verified
+        if (out.get("changes") or {}).get("problems"):
+            flags.append(f"the accepted changes of {sha[:12]} cannot be verified: {out['changes']['problems'][:3]}")
+        if out.get("review_status") != "independent":  # issue 23: never presented as independently verified
             flags.append(f"{sha[:12]} is NOT independently verified: its release approval is "
-                         f"{prov.get('review_status') or 'of unrecorded independence (released before issue 23)'}")
+                         f"{out.get('review_status') or 'of unrecorded independence (released before issue 23)'}")
     return out, flags
 
 

@@ -618,10 +618,11 @@ def designate(settings, key: dict, row: dict, *, why: str, actor: str = "coordin
     ranked row ("rank": RANK_FIELDS) and its per-case evidence (`evidence`, else designation_record(row)).
     `expected`, `serial`: the registry token and designation serial the ranking saw (registry.set_fallback; task 6:
     Conflict when either moved)."""
-    from fora import registry
+    from fora import changes, registry
 
     return registry.set_fallback(settings, key, row["sha256"], tier=row.get("tier") or tier_of(row), why=why,
-                                 unresolved=list(row.get("unresolved") or unresolved(row)),
+                                 unresolved=[*(row.get("unresolved") or unresolved(row)),
+                                             *changes.fallback_label(settings, key, row["sha256"])],
                                  rank={k: row.get(k) for k in RANK_FIELDS},
                                  evidence=evidence if evidence is not None
                                  else designation_record(row, checker=key.get("checker")),
