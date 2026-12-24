@@ -37,6 +37,9 @@ rows is recorded (so it ranks) but not reused from the cache (it is measured aga
 published checker could not judge (CHECKER_ERROR) is not a measurement for release decisions (it holds there, never
 suspends: fora.types.RunResult.measured), but in the SEARCH it still scores 0: a program whose output the checker
 cannot judge in time must never rank above one it can (no fitness gain from making the checker time out).
+
+No published checker: the job names A5's kits (fora.recompute.job_entry) and every fitness uses the objective their
+verifiers recompute; a false claim is a failure and an answer they cannot settle scores 0, like a checker error.
 """
 
 from __future__ import annotations
@@ -47,7 +50,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from fora import alns, engine, evolve_store, safety
+from fora import alns, engine, evolve_store, recompute, safety
 from fora.types import CHECKER_ERROR, HOST_SLEPT, INFEASIBLE, Case, Report, cut_run_inconclusive, score
 
 SCREEN = {"enabled": True, "cases": 3, "share": 0.25, "min_s": 5, "tolerance": 0.02}
@@ -97,7 +100,7 @@ def run_cases(job: dict, source: str) -> tuple[Report, int]:
     """Run the composed program on the job's cases; stop after the first (smallest) case if it fails.
     Returns the report and the number of cases (the denominator: unrun cases count as failures)."""
     cases = _cases(job)
-    common = dict(slug=job["slug"], python=job["python"], checker=job.get("checker"))
+    common = dict(slug=job["slug"], python=job["python"], checker=recompute.of_job(job))
     first = engine.evaluate(source, cases[:1], workers=1, **common)
     if len(cases) > 1 and all(r.ok or _slept(r) for r in first.results):
         rest = engine.evaluate(source, cases[1:], workers=int(job.get("workers", 2)), **common)
@@ -197,7 +200,7 @@ def screen_cases(job: dict) -> list[Case]:
 
 
 def _screen_run(job: dict, source: str, cases: list[Case]) -> Report:
-    common = dict(slug=job["slug"], python=job["python"], checker=job.get("checker"))
+    common = dict(slug=job["slug"], python=job["python"], checker=recompute.of_job(job))
     return engine.evaluate(source, cases, workers=int(job.get("workers", 2)), **common)
 
 

@@ -26,7 +26,7 @@ import dataclasses
 import json
 from pathlib import Path
 
-from fora import alns, dossier, engine, feasibility, hybrid, lessons, safety
+from fora import alns, dossier, engine, feasibility, hybrid, lessons, recompute, safety
 from fora import strategy as strategies
 from fora.agents import a2_prompts as prompts
 from fora.agents import a2_static as static
@@ -113,14 +113,16 @@ def late_gaps(report: Report) -> list[str]:
 
 def _run_first(problem: Problem, source: str, candidate_id: str, ctx: Context) -> Report:
     return engine.evaluate(source, [problem.public[0]], slug=problem.slug, python=ctx.python,
-                           checker=problem.checker, workers=1, keep=ctx.run_dir / "solutions" / candidate_id)
+                           checker=recompute.checker_for(problem, ctx), workers=1,
+                           keep=ctx.run_dir / "solutions" / candidate_id)
 
 
 def _run_gate(problem: Problem, source: str, candidate_id: str, ctx: Context, gate: list[Case]) -> tuple[Report, list]:
     """The feasibility gate: run on the feature-rich witnessed TRAIN cases; returns (report, failures) where
     failures are (case, result, classification) of a feasibility class (fora.feasibility.FEASIBILITY)."""
-    report = engine.evaluate(source, list(gate), slug=problem.slug, python=ctx.python, checker=problem.checker,
-                             workers=max(1, ctx.workers), keep=ctx.run_dir / "solutions" / candidate_id / "gate")
+    report = engine.evaluate(source, list(gate), slug=problem.slug, python=ctx.python,
+                             checker=recompute.checker_for(problem, ctx), workers=max(1, ctx.workers),
+                             keep=ctx.run_dir / "solutions" / candidate_id / "gate")
     failures = []
     for case, result in zip(gate, report.results):
         info = feasibility.classify(result, case, direction=problem.direction)

@@ -437,15 +437,15 @@ def post_check(settings, slug: str, problem, python: str, *, mode: str = "public
     it solves every public case with the published checker. Rows that are not measurements (the host slept through
     them, or the published checker could not judge the answer: fora.types.RunResult.measured) make the check
     inconclusive, never failed. Recorded on the version's ledger entry."""
-    from fora import engine  # local import: the CLI's list/show need no engine
+    from fora import engine, recompute  # local import: the CLI's list/show need no engine
 
     check = verify(settings, slug)
     result = {"time": _now(), "mode": mode, "version": check.get("version"), "bytes": check["ok"],
               "problems": list(check["problems"]), "ok": check["ok"], "inconclusive": False}
     if check["ok"] and mode == "public":
         text = pointer(settings, slug).read_bytes().decode()
-        report = engine.evaluate(text, list(problem.public), slug=slug, python=python, checker=problem.checker,
-                                 workers=workers)
+        report = engine.evaluate(text, list(problem.public), slug=slug, python=python,
+                                 checker=recompute.latest(settings, problem, python), workers=workers)
         failed = [r for r in report.results if r.measured and not r.ok]
         result["public"] = {r.case: (r.objective if r.ok else r.status) for r in report.results}
         result["inconclusive"] = any(not r.measured for r in report.results) and not failed
@@ -520,7 +520,7 @@ def recheck(settings, slug: str, problem, python: str, text: str, *, extra=(), w
     appended; the cases are rehashed again right before and right after the replay (required.verify: an input,
     witness, expectation, checker version or limit changed, a case gone, or a required case with no result HOLDS:
     "held", nothing suspended on it)."""
-    from fora import engine, failures, selection
+    from fora import engine, failures, recompute, selection
     from fora import required as required_list
     from fora.types import Kit
 
@@ -541,8 +541,8 @@ def recheck(settings, slug: str, problem, python: str, text: str, *, extra=(), w
         return out | {"ok": False, "held": before, "failed": [], "unmeasured": [], "cases": 0,
                       "time": _now(), "details": {}}
     cases = [*problem.public, *suite]
-    report = engine.evaluate(text, cases, slug=slug, python=python, checker=problem.checker, workers=workers,
-                             keep=keep)
+    report = engine.evaluate(text, cases, slug=slug, python=python,
+                             checker=recompute.latest(settings, problem, python), workers=workers, keep=keep)
     after = required_list.verify(suite, record, ran=report)  # rehashed at execution: the executed set is the frozen one
     if after:
         return out | {"ok": False, "held": after, "failed": [], "unmeasured": [], "cases": len(cases),
@@ -569,11 +569,11 @@ def replay(settings, slug: str, problem, python: str, text: str, cases, *, worke
     with a checker-accepted feasible solution; fora.selection.feasibility_failures); a row the host slept through, or
     whose answer the published checker could not judge (CHECKER_ERROR), is unmeasured, never a failure. Returns
     {"sha256", "ok", "failed", "unmeasured", "rows", "cases", "time"}."""
-    from fora import engine, failures, selection
+    from fora import engine, failures, recompute, selection
 
     cases = list(cases)
-    report = engine.evaluate(text, cases, slug=slug, python=python, checker=problem.checker, workers=workers,
-                             keep=keep)
+    report = engine.evaluate(text, cases, slug=slug, python=python,
+                             checker=recompute.latest(settings, problem, python), workers=workers, keep=keep)
     required = selection.required_feasible(cases, strict=True)
     unmeasured = sorted(r.case for r in report.results if not r.measured)
     failed = sorted(set(selection.feasibility_failures([report], cases, known_feasible=required,
