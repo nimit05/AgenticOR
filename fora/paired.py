@@ -1776,16 +1776,12 @@ def author_family(settings) -> str | None:
     return next((config.family(m) for m in tracks._configured(settings, "a1")), None)
 
 
-def merged_audit(audits: dict[str, dict | None]) -> dict:
-    """One audit record for a portfolio checked with several A5 kits (a combined run: each verifier's tests, audited by
-    the opposite family): missing when any is missing, REVISE when any is, with the confirmed defects summed."""
-    decisions = {n: (a or {}).get("decision") for n, a in audits.items()}
-    missing = [n for n, d in decisions.items() if d not in (PASS, "REVISE")]
-    decision = f"missing for {missing}" if missing else "REVISE" if "REVISE" in decisions.values() else PASS
-    why = "; ".join(str(c["why"]) for a in audits.values() if (c := (a or {}).get("correction") or {}).get("why"))
-    return {"decision": decision, "confirmed": sum(int((a or {}).get("confirmed") or 0) for a in audits.values()),
-            "record": {n: (a or {}).get("record") for n, a in audits.items()},
-            **({"correction": {"why": why}} if why else {})}
+def portfolio_audit(run_dir: Path, problem) -> dict:
+    """The audit a combined run's nominees answer to, in the shape of a track's: PASS unless a verifier defect leaves
+    too few sound verifiers for a decision (fora.team_evidence.holds: the one rule)."""
+    from fora import team_evidence
+
+    return {"decision": "; ".join(team_evidence.holds(run_dir, problem)) or PASS, "confirmed": 0, "record": None}
 
 
 def track_protocol(state: dict, digest: str | None) -> str | None:
@@ -2388,6 +2384,12 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
             "answered": answered_models(track_dir), "unresolved": state.get("unresolved") or [],
             "protocol": {phase: {k: (r or {}).get(k) for k in ("digest", "held", "why")}
                          for phase, r in (phases.items() if isinstance(phases, dict) else []) if isinstance(r, dict)}}
+    if combined.enabled(base):
+        from fora import team_evidence
+
+        defects = {combined.VERIFIERS[side]: why for side, why in team_evidence.defects(run_dir).items()}
+    else:
+        defects = {}
     for n, source in sources.items():
         kit_file = source / coordinator.KIT
         kits[n] = Kit.from_dict(json.loads(kit_file.read_text())) if kit_file.is_file() else \
@@ -2396,7 +2398,9 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
             states[n] = found if isinstance(found := _read(source / coordinator.STATE), dict) else {}
             record.setdefault("verifiers", {})[n] = {
                 "a5": settings[n].models("a5"), "kit": kits[n] is not None, "answered": answered_models(source),
-                "audit": (states[n].get("paired") or {}).get("audit")}
+                "audit": (states[n].get("paired") or {}).get("audit"), "defect": defects[n]}
+            if defects[n]:  # its tests are no gate; the witnesses of its frozen suites were judged by the run's judge
+                kits[n] = None
     if incomplete:
         why = "hold before opening common validation: " + "; ".join(incomplete)
         record["outcome"] = {"outcome": selection.HOLD, "winner": None, "ranking": [], "why": why, "suspend": None}
@@ -2420,7 +2424,7 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
     for n in names:
         rec = states[n].get("paired") or {}
         if n not in sources:  # a combined run's team: its nominees answer to both verifiers' tests
-            rec = rec | {"audit": merged_audit({v: (states[v].get("paired") or {}).get("audit") for v in sources})}
+            rec = rec | {"audit": portfolio_audit(run_dir, problem)}
         for nominee in rec.get("nominees") or []:
             label = f"{short(n)}/{nominee.get('line')}"
             if label in candidates:  # one line of a combined portfolio may nominate several variants
@@ -3205,15 +3209,17 @@ def nominee_authors(track_dir: Path, entry: dict) -> list[str]:
     return list(dict.fromkeys(found))
 
 
-def opposite_tester(kits: dict, authors: list[str], pair: dict) -> str:
-    """The verifier folder of a combined run whose kit and model lead the winner's C5: one with a kit, of a family that
-    did not write the winner when there is one (a solver both wrote has none: fora.changes.approve_mixed)."""
+def final_reviewer(kits: dict, authors: list[str], pair: dict) -> tuple[str, str]:
+    """(approver, tester) of a combined run's winner: the verifier folder whose model leads its C5, of a family that did
+    not write it when there is one (a solver both wrote has none: fora.changes.approve_mixed), and the folder whose kit
+    is used, the approver's own unless that verifier is missing or defective."""
     from fora import tracks
 
     families = {tracks.family(m) for m in authors}
-    order = sorted(kits, key=lambda n: (kits[n] is None, tracks.family(combined.models({"pair": pair}, n)["a5"][0])
-                                        in families))
-    return order[0]
+    approver = min(kits, key=lambda n: tracks.family(combined.models(pair, n)["a5"][0]) in families)
+    if kits[approver] is not None:
+        return approver, approver
+    return approver, next((n for n in kits if kits[n] is not None), approver)
 
 
 def _c5(problem, run_dir: Path, folder: Path, entry: dict, decision: dict, pin: dict, kits: dict, *, overrides: dict,
@@ -3230,7 +3236,7 @@ def _c5(problem, run_dir: Path, folder: Path, entry: dict, decision: dict, pin: 
     n = entry["track"]
     cand: Candidate = entry["_cand"]
     authors = nominee_authors(run_dir / n, entry)
-    tester = n if n in kits else opposite_tester(kits, authors, pin["experiment"]["pair"])  # whose A5 kit and model
+    approver, tester = (n, n) if n in kits else final_reviewer(kits, authors, pin["experiment"]["pair"])
     kit = kits.get(tester)
     if kit is not None:
         (folder / "a5_private").mkdir(parents=True, exist_ok=True)
@@ -3263,7 +3269,7 @@ def _c5(problem, run_dir: Path, folder: Path, entry: dict, decision: dict, pin: 
             (folder / "reviews" / f"{stem}.binding.json").write_text(binding.read_text())
         shown.append(f"reviews/{stem}.json")
     final_overrides = {**overrides, "run": {**overrides.get("run", {}), "paired_final": True}}
-    rsettings = tracks._load(final_overrides, tester, root)
+    rsettings = tracks._load(final_overrides, approver, root)
     rsettings.extra = dict(rsettings.extra, track=None)  # the coordinator's final step: the shared registry
     calls = int(rsettings.tracks.get("cross_calls", 6)) * (2 if combined.enabled(rsettings) else 1)  # one per approver
     rctx = Context(run_dir=folder, settings=rsettings, python=python, workers=int(rsettings.run.get("workers", 2)),

@@ -201,11 +201,12 @@ deadlines from them. An interrupt during a phase stops no clock. A damaged recor
 
 **Final step** (`paired.finalize`).
 
-- Kits and sealed suites come from both verifier folders. Every nominee answers to both audits.
+- Kits and sealed suites come from both verifier folders. A defective verifier (`team_evidence.defects`) loses its kit;
+  when `team_evidence.holds` is not empty, every nominee is held.
 - Without a published checker, both verifiers must agree (`paired.kit_runs`).
 - A candidate that `changes.displaces` refuses against an eligible incumbent leaves the shortlist. It is measured with the
   time C5 does not need and recorded under `apart`; it never wins.
-- C5 uses the kit and model of the verifier opposite the winner's authors, if there is one.
+- C5 uses the model opposite the winner's authors, if there is one, with that verifier's kit unless it is defective.
 
 **A round cut short.** If the team never closed, nothing is released. An eligible incumbent stays. Otherwise the guaranteed
 chain ranks the team's own solvers with the registry's, or constructs one when there are none. The team's solvers count

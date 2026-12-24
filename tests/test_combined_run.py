@@ -56,6 +56,7 @@ class Combined(Paired):
         for kind in (VALIDATION, ADV_VALIDATION):
             cases, info = self.draw_suite(self.problem, self.kit, ctx, kind, draw=0)
             run.freeze_suite(kind, cases, info, purpose="frozen before search")
+        ctx.save("a5_private/self-test.json", {"verifier": recompute.Verifier(ctx.run_dir, self.kit).digest})
         run.st["paired"] = {"audit": audit}
         run.save()
 
@@ -266,17 +267,19 @@ class FinalStepTests(unittest.TestCase):
         self.assertEqual(len(record["duplicates"]), 2)
         self.assertTrue(any("nominee limit" in why for x in record["held"] for why in x["why"]))
 
-    def test_every_nominee_answers_to_both_verifiers_audits(self):
-        revise = {"decision": "REVISE", "confirmed": 2, "correction": {"why": "a wrong bound"}}
-        for audits, text in (({VG: revise}, "confirmed 2 defect"), ({VO: None}, "is missing")):
-            with self.subTest(text):
+    def test_a_verifier_defect_costs_its_kit_and_two_hold_every_nominee(self):
+        revise = {"decision": "REVISE", "confirmed": 2}
+        for audits, released in (({VG: revise}, "T/fresh"), ({VO: None, VG: revise}, None)):
+            with self.subTest(audits):
                 h = Combined(self)
                 h.seed_incumbent("inc")
                 h.values = {"inc-h": 11.0, "team-m1-h": 12.0}
                 record = h.run(audits=audits)
-                self.assertEqual(record["shortlist"], [])
-                self.assertEqual(len(record["held"]), 2)
-                self.assertTrue(all(any(text in why for why in x["why"]) for x in record["held"]))
+                self.assertEqual(record["decision"]["released"], released)
+                self.assertIn("confirmed 2 defect", record["verifiers"][VG]["defect"])
+                if released is None:
+                    self.assertEqual(record["shortlist"], [])
+                    self.assertTrue(all(any("verifier defect" in w for w in x["why"]) for x in record["held"]))
 
     def test_the_accounting_names_the_verifiers_and_the_clock(self):
         h = Combined(self)
