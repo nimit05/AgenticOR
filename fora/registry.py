@@ -640,9 +640,19 @@ def review_status(settings, key: dict, sha: str | None) -> str | None:
     return kept_status(settings, key, sha, released.get("review_status"))
 
 
+def independence_required(settings) -> bool:
+    """Whether [release] independent_review is "require": a cross-reviewed solver then never becomes the incumbent."""
+    from fora import selection
+
+    return str(selection.section(settings, "release").get("independent_review", "label")).lower() == "require"
+
+
 def displaced(settings, key: dict, status: str | None, incumbent: str | None) -> str | None:
-    """Why a solver of review status `status` may not take the place of `incumbent` (None: it may, or there is none): a
-    cross-reviewed one never displaces an independently approved one (fora.changes)."""
+    """Why a solver of review status `status` may not take the place of `incumbent` (None: there is none); None: it may.
+    A cross-reviewed one never displaces an independently approved one (fora.changes), nor becomes the incumbent at all
+    where an independent review is required."""
+    if status == CROSS_REVIEWED and independence_required(settings):
+        return '[release] independent_review = "require": a cross-reviewed solver is not independently approved'
     if status == CROSS_REVIEWED and incumbent and review_status(settings, key, incumbent) == INDEPENDENT:
         return (f"it is {CROSS_REVIEWED}, not independently approved: it never displaces the independently approved "
                 f"incumbent {incumbent[:12]}")
@@ -1493,6 +1503,11 @@ def rollback(settings, key: dict, sha: str, *, expected: str, recheck: dict, why
         refused = displaced(settings, key, review_status(settings, key, sha), previous) if previous != sha else None
         if refused:
             raise Refused(f"{key['problem']}: no rollback to {sha[:12]}: {refused}")
+        from fora import changes
+
+        broken = changes.unverified(settings, key, sha)
+        if broken:
+            raise Refused(f"{key['problem']}: no rollback to {sha[:12]}: {broken}")
         data["incumbent"] = sha
         _save_eligibility(folder, data, key)
         _supersede_fallback(folder, f"rolled back to {sha[:12]}")

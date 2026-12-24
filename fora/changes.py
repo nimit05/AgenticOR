@@ -33,7 +33,7 @@ from dataclasses import asdict, dataclass, field, fields, replace
 from difflib import SequenceMatcher
 from pathlib import Path
 
-from fora import combined, config, engine, llm, registry, selection, tasks
+from fora import combined, config, engine, llm, registry, tasks
 from fora.agents import a5_checker as a5
 from fora.types import HOLD, PASS, REVISE, BudgetExceeded, Candidate, Context, Finding, Kit, Report, Review
 
@@ -565,8 +565,12 @@ class Coverage:
                 "models": list(self.models), "changes": len(self.chain), "problems": list(self.problems)}
 
 
-def _text_of(program: dict) -> str:
-    return program["text"] if "text" in program else engine.compose(program["solver"], program["strengthening"])
+def _texts_of(program: dict) -> list[str]:
+    """Every exact text a stored program can stand for: its bytes, else its editable parts with each version of the
+    fixed loader, so a program outlives a loader change. engine.DEFAULT_HOOKS and FAMILY_GUARD have no earlier versions:
+    changing either would leave stored programs unverifiable."""
+    return [program["text"]] if "text" in program else [
+        engine.compose(program["solver"], program["strengthening"], loader=name) for name in engine.LOADERS]
 
 
 class _Store:
@@ -586,10 +590,10 @@ class _Store:
     def text(self, sha: str) -> str:
         """A stored program's exact text (Damaged when its bytes are not `sha`)."""
         try:
-            text = _text_of(self.program(sha))
+            text = next((t for t in _texts_of(self.program(sha)) if sha256(t) == sha), None)
         except (KeyError, TypeError, AttributeError) as error:
             raise Damaged(f"the stored program {sha[:12]} is malformed") from error
-        if sha256(text) != sha:
+        if text is None:
             raise Damaged(f"the stored program {sha[:12]} does not have that hash")
         return text
 
@@ -613,8 +617,7 @@ class _Store:
             return ["it is bound to no authenticated protocol"]
         if change.kind == RECOMPOSED:
             program = self.program(change.result)
-            same = len(parents) == 1 and "text" not in program and self.text(parents[0]) in [
-                engine.compose(program["solver"], program["strengthening"], loader=name) for name in engine.LOADERS]
+            same = len(parents) == 1 and "text" not in program and self.text(parents[0]) in _texts_of(program)
             return [] if same else ["more than the fixed loader differs from its parent"]
         if change.kind == ROOT and change.writer is None:
             return self._seed_problems(change, after)
@@ -985,18 +988,31 @@ def recorded(settings, key: dict, sha: str) -> Coverage:
     return from_bundle(data, sha)
 
 
+def unverified(settings, key: dict, sha: str) -> str | None:
+    """Why the approval of a combined run's released solver no longer stands: the accepted changes it rests on cannot be
+    verified, or are not the ones it was given for. None when they are, and for a release that names no changes (a
+    paired or an older one)."""
+    info = (registry.publication(settings, key, sha) or registry.record(settings, key, sha) or {}).get("info") or {}
+    approved = (info.get("provenance") or {}).get("changes")
+    if not approved and registry.review_status(settings, key, sha) != STATUS_CROSS:
+        return None
+    found = recorded(settings, key, sha)
+    problems = list(found.problems[:3])
+    if not problems and approved and found.summary()["digest"] != approved.get("digest"):
+        problems = ["they are not the changes its approval names"]
+    return f"the accepted changes of {sha[:12]} cannot be verified: {'; '.join(problems)}" if problems else None
+
+
 def displaces(settings, key: dict, candidate: str | None, incumbent: str | None) -> str | None:
     """Why `candidate` (a review status such as Coverage.status, or the SHA-256 of a recorded solver) may not replace
     `incumbent` (a SHA-256, or None); None: it may. A status that is missing or unknown displaces nothing. The final
-    step asks before shortlisting and measures such a candidate separately; the registry enforces the rule for
+    step asks before shortlisting and measures such a candidate separately; the registry applies the rules for
     cross-reviewed solvers again at publication and rollback (registry.displaced)."""
     status = candidate
     if re.fullmatch(r"[0-9a-f]{64}", str(candidate or "")):
         if candidate == incumbent:
             return None
         status = registry.review_status(settings, key, candidate)
-    if status == STATUS_CROSS and _independence_required(settings):
-        return '[release] independent_review = "require": a cross-reviewed solver is not independently approved'
     if incumbent and status not in (registry.INDEPENDENT, STATUS_CROSS):
         return f"its review status ({status or 'none on record'}) cannot be judged: it displaces no incumbent"
     return registry.displaced(settings, key, status, incumbent)
@@ -1006,10 +1022,6 @@ def attainable(settings, found: Coverage) -> str | None:
     """The review status a final approval can give under these settings (what displaces() should be asked about): a
     configured third reviewer, outside both author families, can approve independently what both wrote."""
     return registry.INDEPENDENT if found.ok and combined.policy(settings).third_reviewer else found.status
-
-
-def _independence_required(settings) -> bool:
-    return str(selection.section(settings, "release").get("independent_review", "label")).lower() == "require"
 
 
 def fallback_label(settings, key: dict, sha: str) -> list[str]:
@@ -1081,7 +1093,7 @@ def approve_mixed(run, cand: Candidate, source: str, sha: str, checks: Review, *
         problems.append(f"it names parent {cand.parent!r}, its accepted change {named}")
     if len(source) > FINAL_CHARS:
         problems.append(f"the program ({len(source)} characters) is too large to be shown whole to a reviewer")
-    if found.mixed and not policy.third_reviewer and _independence_required(run.ctx.settings):
+    if found.mixed and not policy.third_reviewer and registry.independence_required(run.ctx.settings):
         problems.append('[release] independent_review = "require" and no third reviewer is configured')
     if problems:
         return _settle(run, cand, sha, problems, [], facts)

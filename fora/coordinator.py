@@ -6129,7 +6129,8 @@ class _Run:
         full SHA-256, the parent, the authors (recovered when they worked elsewhere: self.author_models), the
         environment and the replay evidence (digests of the native and Docker reports, the final suite, the required
         regression list, the checks' record). A missing or unbound approval is HOLD; a non-independent one is HOLD in a
-        paired run or with [release] independent_review = "require", else labelled by its review_status (issue 23)."""
+        paired run or with [release] independent_review = "require", else labelled by its review_status (issue 23). A
+        combined run's approval is of the whole program: one too large to be shown whole is HOLD."""
         run = self.ctx.run_dir
         kit = self.kit or Kit(invariants=[], verifier="", tiny=[], stress=[])
         environment = {"key_id": registry.key_id(self.key), **{k: self.key.get(k) for k in ("spec", "checker", "env")}}
@@ -6139,12 +6140,17 @@ class _Run:
         if self.accepted is not None:  # a combined run's finalist, perhaps written by both models
             return changes.approve_mixed(self, cand, source, sha, checks, environment=environment, replay=replay,
                                          checks_record=checks_record)
+        whole = {"code_chars": changes.FINAL_CHARS} if combined.enabled(self.ctx.settings) else {}
+        if whole and len(source) > changes.FINAL_CHARS:
+            return Review(a5.APPROVAL, HOLD, cand.id, findings=[Finding(
+                f"The program ({len(source)} characters) is too large to be shown whole to a reviewer", "A5")]), None
         try:
             review = self.review(a5.APPROVAL, a5.approve_release, self.p, kit, cand, checks, self.ctx, sha256=sha,
                                  source=source, parent=cand.parent, author_role=cand.origin,
                                  author_models=self.author_models, environment=environment, replay=replay,
                                  subject=cand.id, author=cand.origin, artifact=cand, authors=self.author_models,
-                                 bind={"environment": environment, "replay": replay, "checks_record": checks_record})
+                                 bind={"environment": environment, "replay": replay, "checks_record": checks_record},
+                                 **whole)
         except BudgetExceeded as error:
             review = Review(a5.APPROVAL, HOLD, cand.id, findings=[Finding(
                 f"No independent release approval within budget: {error}", "A5", confirmed=False)])

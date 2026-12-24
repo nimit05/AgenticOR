@@ -75,6 +75,7 @@ are of the composed solver (`_Run.sha_of`).
 - `STATUS_CROSS = "cross-reviewed"`; `approve_mixed(...)`: C5A, called by `_Run.approve` when `_Run.accepted` is set.
 - `displaces(settings, key, status_or_sha, incumbent) -> str | None`: why a candidate may not replace the incumbent; ask
   it about `attainable(settings, coverage)` before shortlisting.
+- `unverified(settings, key, sha) -> str | None`: why a released solver's approval no longer stands on its changes.
 
 ### `fora/team_evidence.py`: verifiers, cases, required list
 
@@ -174,17 +175,24 @@ every row that gives the same bytes, so code of both models never becomes one mo
 written by both gets a separate critique of the whole program by each model: both must PASS, about these bytes and their
 parent, each answered by the model asked. The approval is then "cross-reviewed". It is "independent" only when
 `[combined] third_reviewer` also approves the whole program; that reviewer cannot overrule a veto. With `[release]
-independent_review = "require"` and no third reviewer, a mixed solver holds.
+independent_review = "require"` and no third reviewer, a mixed solver holds. A recorded solver without verified changes
+of both families gets the outside review alone. Every approval shows the whole program; one over 240,000 characters
+holds.
 
 **Protection.** A cross-reviewed solver never displaces an independently approved incumbent: `displaces()` says so before
 shortlisting (a missing or unknown status displaces no incumbent either), and `registry.publish` and `registry.rollback`
-refuse it (`registry.displaced`). Identical bytes keep their stronger approval (`registry.kept_status`);
-only a new independent approval raises a status.
+refuse it (`registry.displaced`), without any incumbent too under `independent_review = "require"`. A solver released
+before statuses were recorded can still return by a rechecked rollback. Identical bytes keep their stronger approval
+(`registry.kept_status`); only a new independent approval raises a status.
 
 **Recorded.** `<team>/changes/`: `ledger.jsonl` (hash-chained, fsynced), `head.json`, `programs/`, `objects/` (diffs and
 review packages). `reviews/CR-<n>.json` with a binding of `"scope": "change"`: it names one change's writer and is never
 read as the authorship of the whole program. The chain travels with released bytes as `evidence/changes.json` and is
-verified again at a historical recheck, for a submission manifest (`changes`, and a flag when it fails) and as a root.
+verified again at a historical recheck, a rollback, a submission's build and verification, and as a root. An incumbent
+released with changes that no longer verify (`changes.unverified`) is refused by the package builder: suspend it,
+and the fallback chain fills the entry, flagged. It never returns by rollback. Releases that name no changes (older,
+paired) are not affected. A stored program is matched against every version of the fixed loader (`engine.LOADERS`);
+`DEFAULT_HOOKS` and `FAMILY_GUARD` have no earlier versions, so changing either would break this check.
 A fallback designation names missing independence among its unresolved points; a designation is no approval.
 
 Limits:

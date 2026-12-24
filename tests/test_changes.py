@@ -18,7 +18,7 @@ from fora.changes import Damaged, Ledger, Refused
 from fora.tasks import Cast
 from fora.types import (HOLD, OK, PASS, PUBLIC, STRESS, VALIDATION, Budget, Candidate, Context, Report, Review,
                         RunResult)
-from tests.support import algo_python, as_json
+from tests.support import FIXTURES, algo_python, as_json
 from tests.test_paired import Paired, approval, tagged
 
 PAIR = {side: config.PAIRED[side] for side in config.SIDES}
@@ -606,6 +606,103 @@ class ReleaseTests(unittest.TestCase):
             roles = {m for r, m, _ in self.t.model.asked[asked:] if r == a5.APPROVAL_ROLE}
             self.assertEqual(roles, {OPUS, GPT})
 
+    def test_an_older_solver_is_approved_whole_or_not_at_all(self):
+        """A recorded solver without a bundle gets the outside review: of the whole program, never of a clipped one."""
+        settings = replace(self.t.base, models_by_role=dict(self.t.base.models_by_role) | {"a5": [GPT]})
+        half = "# filler\n" * (a5.CODE_CHARS // 9)
+        for name, padding, whole in (("large", half, True), ("huge", "# filler\n" * (changes.FINAL_CHARS // 9), False)):
+            text = tagged(name) + half + "# THE MIDDLE\n" + padding
+            info = {"origin": "A2", "candidate": name, "run": "old/run",
+                    "authorship": {"models": [OPUS], "families": ["claude"], "status": "known", "sources": ["test"]}}
+            sha = registry.save_record(settings, self.t.key, text.encode(), info=info)["sha256"]
+            registry.add_eligible(settings, self.t.key, sha, why="test")
+            asked = len(self.t.model.asked)
+            result = coordinator.historical_release(
+                self.t.problem, settings, self.t.run_dir / "final" / name, {"sha256": sha, "text": text, "name": name},
+                kit=self.t.kit, formulation=None, python=algo_python(), log=lambda m: None, workers=1, deadline=None,
+                token=self.t.view()["token"], anchor=None, why="recheck", decision={"qualified": True})
+            prompts = [text for role, _, text in self.t.model.asked[asked:] if role == a5.APPROVAL_ROLE]
+            self.assertEqual([("# THE MIDDLE" in p, "characters omitted" in p) for p in prompts],
+                             [(True, False)] if whole else [])
+            self.assertEqual(result["approval"]["decision"], PASS if whole else HOLD, result["why"])
+
+    def build(self, name: str) -> tuple[Path, dict]:
+        out = self.t.tmp / name
+        return out, submission.build(self.t.base, ["toyknap"], out, data_dir=FIXTURES, log=lambda m: None)
+
+    def damage(self, sha: str) -> None:
+        for path in registry.record_dir(self.t.base, self.t.key, sha).rglob(changes.BUNDLE):
+            path.chmod(0o644)
+            path.write_text("{}")
+
+    def test_an_incumbent_whose_changes_cannot_be_verified_is_not_packaged(self):
+        for third in (False, True):  # cross-reviewed, and made independent by a third reviewer
+            with self.subTest(third=third):
+                self.t = Team(self, sets=[f'combined.third_reviewer="{THIRD}"'] if third else [])
+                sha, result = self.release()
+                self.assertTrue(result["passed"], result.get("why"))
+                self.assertEqual(registry.review_status(self.t.base, self.t.key, sha),
+                                 registry.INDEPENDENT if third else registry.CROSS_REVIEWED)
+                out, manifest = self.build("clean")
+                self.assertEqual(manifest["counts"]["incumbent"], 1)
+                self.assertEqual(submission.verify(self.t.base, out), {"ok": True, "problems": []})
+                self.damage(sha)
+                self.assertRegex(" ".join(submission.verify(self.t.base, out)["problems"]), "cannot be verified")
+                with self.assertRaisesRegex(submission.Refused, "cannot be verified.*suspend it"):
+                    self.build("damaged")
+                registry.suspend(self.t.base, self.t.key, sha, why="its changes cannot be verified")  # as advised
+                out, manifest = self.build("suspended")
+                self.assertEqual((manifest["counts"]["incumbent"], manifest["fallback_entries"]), (0, ["toyknap"]))
+                self.assertEqual(submission.verify(self.t.base, out), {"ok": True, "problems": []})
+
+    def test_a_release_outlives_a_change_of_the_fixed_loader(self):
+        sha, _ = self.release()
+        settings, key = self.t.base, self.t.key
+        loaders = {"current": engine.LOADER + "# the next loader\n", "compact-1": engine.LOADER,
+                   **engine.LEGACY_LOADERS}
+        with mock.patch.object(engine, "LOADERS", loaders):
+            self.assertIsNone(changes.unverified(settings, key, sha))
+            out, manifest = self.build("later")
+            self.assertEqual(manifest["counts"]["incumbent"], 1)
+            self.assertEqual(submission.verify(settings, out), {"ok": True, "problems": []})
+            newer = self.t.publish("newer = 1\n", registry.INDEPENDENT)
+            registry.suspend(settings, key, newer, why="a confirmed failure")
+            with mock.patch.object(registry, "_check_recheck"):
+                registry.rollback(settings, key, sha, expected=self.t.view()["token"], recheck={}, why="back")
+            self.assertEqual(self.t.view()["incumbent"], sha)
+            for path in registry.record_dir(settings, key, sha).rglob(changes.BUNDLE):  # one edited program
+                bundle = json.loads(path.read_text())
+                bundle["programs"][sha]["solver"] += "# edited\n"
+                path.chmod(0o644)
+                path.write_text(json.dumps(bundle))
+            with self.assertRaisesRegex(submission.Refused, "does not have that hash"):
+                self.build("damaged")
+
+    def test_the_kept_changes_are_the_ones_the_approval_was_given_for(self):
+        sha, _ = self.release()
+        self.assertIsNone(changes.unverified(self.t.base, self.t.key, sha))
+        pub = registry.publication(self.t.base, self.t.key, sha)
+        pub["info"]["provenance"]["changes"]["digest"] = "0" * 64
+        with mock.patch.object(registry, "publication", return_value=pub):
+            self.assertIn("not the changes its approval names", changes.unverified(self.t.base, self.t.key, sha))
+
+    def test_a_solver_whose_changes_cannot_be_verified_never_returns_but_may_be_the_flagged_fallback(self):
+        sha, _ = self.release()
+        settings, key = self.t.base, self.t.key
+        self.damage(sha)
+        newer = self.t.publish("newer = 1\n", registry.INDEPENDENT)
+        registry.suspend(settings, key, newer, why="a confirmed failure")
+        before = self.t.view()
+        with mock.patch.object(registry, "_check_recheck"), \
+                self.assertRaisesRegex(registry.Refused, "cannot be verified"):
+            registry.rollback(settings, key, sha, expected=before["token"], recheck={}, why="back")
+        self.assertEqual(self.t.view(), before)
+        registry.set_fallback(settings, key, sha, tier="fallback", why="test")
+        out, manifest = self.build("fallback")
+        self.assertEqual((manifest["counts"]["incumbent"], manifest["fallback_entries"]), (0, ["toyknap"]))
+        self.assertTrue(any("cannot be verified" in f for f in manifest["problems"][0]["flags"]))
+        self.assertTrue(submission.verify(settings, out)["ok"])
+
 
 class ProtectionTests(unittest.TestCase):
     """A cross-reviewed solver never takes the place of an independently approved one; identical bytes keep the
@@ -630,6 +727,24 @@ class ProtectionTests(unittest.TestCase):
         with mock.patch.object(registry, "_check_recheck"), self.assertRaisesRegex(registry.Refused, "never displaces"):
             registry.rollback(*self.args, mixed, expected=self.t.view()["token"], recheck={}, why="back")
         self.assertEqual(self.t.view()["incumbent"], strong)
+
+    def test_a_required_independent_review_also_holds_in_the_registry(self):
+        mixed = self.t.publish("mixed = 1\n", registry.CROSS_REVIEWED, incumbent=False)
+        older = self.t.publish("older = 1\n", None, incumbent=False)
+        strict = replace(self.t.base, extra=self.t.base.extra | {"sections": self.t.base.extra["sections"] | {
+            "release": {"independent_review": "require"}}})
+        before = self.t.view()
+        with mock.patch.object(registry, "_check_recheck"):
+            for write in (lambda: registry.rollback(strict, self.t.key, mixed, expected=before["token"], recheck={},
+                                                    why="back"),
+                          lambda: registry.publish(strict, self.t.key, mixed, expected=before["token"], why="again")):
+                with self.assertRaisesRegex(registry.Refused, "independent_review"):
+                    write()
+                self.assertEqual(self.t.view(), before)
+            self.assertEqual(registry.authorizations(*self.args, mixed), [])
+            # a solver released before review statuses were recorded can still return after a confirmed failure
+            registry.rollback(strict, self.t.key, older, expected=before["token"], recheck={}, why="back")
+        self.assertEqual(self.t.view()["incumbent"], older)
 
     def test_it_may_replace_another_cross_reviewed_or_an_unrecorded_incumbent(self):
         for status in (registry.CROSS_REVIEWED, None):
