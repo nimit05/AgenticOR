@@ -90,8 +90,8 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
 from pathlib import Path
 
-from fora import (config, coverage, docker_gate, engine, evidence, evolve_store, fallback as fallbacks, feasibility,
-                  instances, lessons, lineage, plateau, registry, selection, suites, tracks)
+from fora import (combined, config, coverage, docker_gate, engine, evidence, evolve_store, fallback as fallbacks,
+                  feasibility, instances, lessons, lineage, plateau, registry, selection, suites, tracks)
 from fora import evidence as evidence_reuse  # the P2 evidence store, by a name no local `evidence` ranking dict shadows
 from fora import problem as problem_loader
 from fora import recompute
@@ -7428,14 +7428,23 @@ def historical_release(problem: Problem, settings, folder: Path, entry: dict, *,
 # ---------------------------------------------------------------------------------------- public API
 
 
+def runner_of(problem: Problem, ctx: Context) -> _Run:
+    """The coordinator of a phase: fora.team.Team in a combined run's team folder (docs/COMBINED.md), else _Run."""
+    if ctx.settings.track == combined.TEAM and combined.enabled(ctx.settings):
+        from fora.team import Team
+
+        return Team(problem, ctx)
+    return _Run(problem, ctx)
+
+
 def baseline_phase(problem: Problem, ctx: Context) -> dict:
     """Steps 1-6. Returns the state dict (also saved)."""
-    return _Run(problem, ctx).baseline_phase()
+    return runner_of(problem, ctx).baseline_phase()
 
 
 def improve_phase(problem: Problem, ctx: Context) -> dict:
     """Steps 7-11, from the saved state of the baseline phase. Returns the state dict."""
-    return _Run(problem, ctx).improve_phase()
+    return runner_of(problem, ctx).improve_phase()
 
 
 def rescue_phase(problem: Problem, ctx: Context) -> dict:

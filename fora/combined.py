@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from dataclasses import asdict, dataclass, field, fields
 
 from fora import config
@@ -42,6 +43,7 @@ class Policy:
     stall_repeats: int = 2
     pending_reviews: int = 2
     coverage_first: bool = True
+    round_ends_at: float = 0.0
     third_reviewer: str = ""
 
     def __post_init__(self):
@@ -52,6 +54,9 @@ class Policy:
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value < 1:
                 raise ValueError(f"[combined] {name} must be an integer of at least 1")
+        ends = self.round_ends_at
+        if isinstance(ends, bool) or not isinstance(ends, (int, float)) or not math.isfinite(ends) or ends < 0:
+            raise ValueError("[combined] round_ends_at must be a Unix time, or 0 for a round without a deadline")
         pools = self.a2_pools
         if not isinstance(pools, dict) or set(pools) != set(A2_POOLS) or any(
                 isinstance(n, bool) or not isinstance(n, int) or n < 0 for n in pools.values()) or not pools["build"]:
@@ -81,13 +86,30 @@ def enabled(settings) -> bool:
     return policy(settings).enabled
 
 
+def models(paired: dict, name: str) -> dict[str, list[str]]:
+    """Role -> model list of one folder of a combined run (fora.config.load). In the team folder every role is
+    unassigned: a job's context names its models (fora.tasks.Cast), and a call made outside a job fails
+    (config.Unassigned) instead of falling to one side. In a verifier folder A5 is that side's pinned model, the audit
+    of its tests the opposite one's, and nothing else has a model."""
+    none = {role: [] for role in (*config.AUTHOR_ROLES, "a5", "audit")}
+    if name == TEAM:
+        return none
+    side = next((s for s, folder in VERIFIERS.items() if folder == name), None)
+    if side is None:
+        raise ValueError(f"{name!r} is no folder of a combined run ({[TEAM, *VERIFIERS.values()]})")
+    pair = config.paired_pair(paired)
+    return none | {"a5": [pair[side]], "audit": [pair[opposite(side)]]}
+
+
 def experiment(settings) -> dict:
     """The experiment a run belongs to: the paired one, or with the mode on the same pinned pair under an id of its own
-    that binds the policy, so a combined result is never taken for a paired one."""
+    that binds the policy, so a combined result is never taken for a paired one. When its round ends is no rule of the
+    experiment (each run's frozen protocol binds it)."""
     paired = config.paired_experiment(settings.paired)
     found = policy(settings)
     if not found.enabled:
         return paired
-    body = json.dumps({"pair": paired["pair"], "version": VERSION, "policy": asdict(found)}, sort_keys=True)
+    rules = {k: v for k, v in asdict(found).items() if k != "round_ends_at"}
+    body = json.dumps({"pair": paired["pair"], "version": VERSION, "policy": rules}, sort_keys=True)
     return {"pair": paired["pair"], "tracks": {}, "mode": "combined",
             "id": "team-" + hashlib.sha256(body.encode()).hexdigest()[:12]}

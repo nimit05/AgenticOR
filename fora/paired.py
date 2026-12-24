@@ -107,6 +107,7 @@ from pathlib import Path
 from fora import combined, config, engine, failures, registry, selection, suites, track_lines
 from fora import release as releases
 from fora import required as required_list
+from fora import round as rounds
 from fora.types import (ADV_VALIDATION, PASS, REGRESSION, VALIDATION, Budget, BudgetExceeded,
                         Candidate, Case, Context, Kit)
 
@@ -120,7 +121,8 @@ PINNED = "pinned"
 CONTROL = "control"
 REFERENCE = "reference"  # the pinned incumbent suspended during the run: measured, never a contender (finalize 5b)
 LINES = ("incumbent", "fresh")
-SHORT = {"opus-author": "O", "gpt-author": "G"}
+SHORT = {"opus-author": "O", "gpt-author": "G", combined.TEAM: "T"} | {
+    folder: f"V{side[:1].upper()}" for side, folder in combined.VERIFIERS.items()}
 AUDIT_DEFAULT = "hold"  # [paired] audit (decision 1): a confirmed defect in A5's tests holds the nominees until corrected
 
 
@@ -148,13 +150,24 @@ def _write_once(path: Path, data: bytes) -> None:
 
 
 def track_names(settings) -> list[str]:
-    """The paired run's two tracks, in [tracks] order: one per side of [paired] tracks."""
+    """The paired run's two tracks, in [tracks] order: one per side of [paired] tracks. A combined run has one: the
+    team."""
+    if combined.enabled(settings):
+        return [combined.TEAM]
     sides = config.paired_sides(settings.paired)
     order = [str(n) for n in (settings.tracks.get("order") or [])] or list(sides)
     names = [n for n in order if n in sides] + [n for n in sides if n not in order]
     if len(names) != 2:
         raise ValueError(f"a paired run needs exactly two tracks, one per side; [paired] tracks gives {sides}")
     return names
+
+
+def kit_sources(run_dir: Path, settings) -> dict[str, Path]:
+    """The folders whose A5 kits, tests' audits and sealed suites finalize uses: the tracks themselves, or a combined
+    run's two verifier folders. In each: coordinator.KIT, a5_private/suites/ (the generators), state.json, and suites
+    frozen in the store under the run key "<slug>/<run id>/<folder>" and the track name <folder>."""
+    names = combined.VERIFIERS.values() if combined.enabled(settings) else track_names(settings)
+    return {n: Path(run_dir) / n for n in names}
 
 
 def short(name: str) -> str:
@@ -390,7 +403,7 @@ def _dispatch_problems(run_dir: Path, *, budget: dict | None = None, pin: dict |
             problems.append(f"{name} missing or malformed after dispatch")
         elif record.get(name) != _record_digest(data) or (given is not None and _record_digest(given) != record[name]):
             problems.append(f"{name} changed after dispatch")
-    return problems
+    return problems + rounds.problems(run_dir, _read(run_dir / BUDGET, None))
 
 
 def _launch_settings(settings, saved: dict | None):
@@ -642,7 +655,7 @@ def worker_check(run_dir: Path, settings, problem) -> dict:
         track = (grant.get("tracks") or {}).get(settings.track)
         if not expected or not track or grant.get("hold"):
             problems.append("no authenticated grant for this worker")
-        elif (settings.run.get("deadline_at") != grant.get("tracks_deadline")
+        elif (settings.run.get("deadline_at") != rounds.clock(run_dir, grant)["tracks_deadline"]
               or settings.budget.get("calls") != track.get("calls")):
             problems.append("worker deadline or call limits differ from the dispatched budget")
     out = {"time": _now(), "digest": (saved or {}).get("digest"), "integrity": list(problems), "differences": [],
@@ -681,7 +694,7 @@ def _limits(problem) -> list[int]:
 
 
 RETRY_SHARE = 0.25  # rows assumed re-measured per allowed retry ([selection] retries: host sleep, an unavailable runner)
-REVIEW_S = 300.0  # the model reviews of the final step (the winner's C5 review and its re-asks)
+REVIEW_S = 300.0  # the model reviews of the final step (the winner's C5 review and its re-asks), per reviewing model
 DOCKER_START_S = 30.0  # container start-up per case replayed in Docker
 KIT_REGRESSIONS = 4  # estimate at launch of the tracks' own required regressions (unknown until their kits exist)
 REDUCTION_RULE = (
@@ -706,6 +719,11 @@ def _cap(value, count: int) -> int:
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         return max(0, min(count, int(value)))
     return count
+
+
+def review_seconds(settings) -> float:
+    """The final step's model reviews: one approving model, or both in a combined run (fora.changes.approve_mixed)."""
+    return REVIEW_S * (len(config.SIDES) if combined.enabled(settings) else 1)
 
 
 def c5_seconds(settings, *, limit: float, public: int, final: int, regressions: int, workers: int) -> dict:
@@ -756,11 +774,12 @@ def final_estimate(settings, problem, *, contenders: int = 5, measured: float | 
     final = int((data.get("suites") or {}).get("final_min", 2)) + int((data.get("suites") or {}).get("final_typical", 1))
     c5 = c5_seconds(settings, limit=limit, public=len(problem.public), final=final,
                     regressions=int(regressions) + KIT_REGRESSIONS, workers=workers)
-    total = sum(parts.values()) + c5["native_s"] + c5["docker_s"] + REVIEW_S
+    reviews = review_seconds(settings)
+    total = sum(parts.values()) + c5["native_s"] + c5["docker_s"] + reviews
     return {"seconds": round(total, 1), "contenders": contenders, "historical": historical,
             "scored_cases": n_val + n_adv, "gate_cases": gates, "registry_regressions": int(regressions),
             "per_case_s": round(per, 1), **parts, "c5_s": round(c5["native_s"] + c5["docker_s"], 1),
-            "c5_docker_s": c5["docker_s"], "reviews_s": REVIEW_S, "retries": policy.retries,
+            "c5_docker_s": c5["docker_s"], "reviews_s": reviews, "retries": policy.retries,
             "docker": bool(settings.run.get("docker", True))}
 
 
@@ -793,11 +812,12 @@ def final_need(labels: list[str], *, seconds: dict, settings, problem, cases: in
     final = int((data.get("suites") or {}).get("final_min", 2)) + int((data.get("suites") or {}).get("final_typical", 1))
     c5 = c5_seconds(settings, limit=limit, public=len(problem.public), final=final, regressions=regressions,
                     workers=workers)
-    model = sum(parts.values()) + c5["native_s"] + c5["docker_s"] + REVIEW_S
+    reviews = review_seconds(settings)
+    model = sum(parts.values()) + c5["native_s"] + c5["docker_s"] + reviews
     if not (calibration or {}).get("used"):
         return model + reference
     found = calibrated_seconds(calibration, contenders=len(labels), case_runs=cases + policy.repeats * repeat_cases,
-                               c5_model_s=c5["native_s"] + c5["docker_s"] + REVIEW_S, setup=False)
+                               c5_model_s=c5["native_s"] + c5["docker_s"] + reviews, setup=False)
     return min(model, found["seconds"]) + reference
 
 
@@ -1387,7 +1407,8 @@ def track_work(settings, problem, pin: dict, start: dict, *, measured: float | N
         build_s=build if build is not None else 60.0 * float(cfg.get("build_minutes", track_lines.BUILD_MINUTES)),
         probe_s=60.0 * float(adversary.get("minutes", 10)), migration_s=migration, level=level,
         **({"decomposition": relax} if relax else {}), **({"hybrid": combine} if combine else {}),
-        **({"ablation": study} if study else {}))
+        **({"ablation": study} if study else {}),
+        **({"audit_s": len(config.SIDES) * track_lines.AUDIT_ALLOWANCE_S} if combined.enabled(settings) else {}))
     plan["sources"] = {"prepare": "observed" if prepare is not None else "[paired] prepare_minutes",
                        "build": "observed" if build is not None else "[paired] build_minutes",
                        "cases": {"dev": len(dev), "train": train, "sealed": len(sealed), "checks": len(checks)},
@@ -1397,7 +1418,8 @@ def track_work(settings, problem, pin: dict, start: dict, *, measured: float | N
 
 
 def plan_budget(total: float, *, tracks: list[str], lines: list[str], control: int, historical: list[str],
-                estimate, final_s: float, dev_min_s: float, fallback_s: float, cap: int | None = None) -> dict:
+                estimate, final_s: float, dev_min_s: float, fallback_s: float, cap: int | None = None,
+                slots: tuple[int, int] | None = None) -> dict:
     """The plan fixed before dispatch (issue 13): the largest comparison whose reserve leaves both tracks at least
     `dev_min_s` (and a positive window), with `fallback_s` (the guaranteed chain's [fallback] reserve, when there is no
     eligible control) kept apart. The historical batch never exceeds `cap` ([paired] plan_historical; None: no cap):
@@ -1406,11 +1428,12 @@ def plan_budget(total: float, *, tracks: list[str], lines: list[str], control: i
     (ADMISSION_RULE) and the time the tracks did not need. Reduced in this order: the historical batch (in
     `historical`'s rotation order, the first ones kept), then the reserved nominee slots down to one per author
     track; the control is never dropped. `estimate(contenders, historical)` -> final_estimate's dict, calibrated when
-    the problem has measured finalize steps (calibrated_estimate). Returns {"chosen": step or None, "steps": [...],
+    the problem has measured finalize steps (calibrated_estimate). `slots`: (the most, the fewest) nominee slots,
+    by default one per track and line, and one per track. Returns {"chosen": step or None, "steps": [...],
     "minimum": the smallest step}."""
     steps: list[dict] = []
-    full = len(tracks) * len(lines)
-    floor = len(tracks)  # one nominee per author track: both tracks keep a place in the comparison
+    # the floor, one nominee per author track: both tracks keep a place in the comparison
+    full, floor = slots or (len(tracks) * len(lines), len(tracks))
 
     def step(nominees: int, batch: int) -> dict:
         found = estimate(nominees + control + batch, batch)
@@ -1450,7 +1473,8 @@ def declare_budget(settings, problem, pin: dict, run_dir: Path, *, started: floa
             protocol_problems.append("pin.json missing or changed while queued")
     cfg = settings.paired
     started = time.time() if started is None else started
-    total = 60.0 * float(cfg.get("compute_minutes", 200))
+    total = rounds.grant_s(settings, cfg.get("compute_minutes", 200), started)
+    team = combined.policy(settings) if combined.enabled(settings) else None  # one portfolio, both tracks' calls
     measured = None
     record = registry.record(settings, registry.key_of(problem, settings), pin["sha256"]) if pin.get("sha256") else None
     seconds = (((record or {}).get("info") or {}).get("scores") or {}).get("public_seconds") or {}
@@ -1492,11 +1516,12 @@ def declare_budget(settings, problem, pin: dict, run_dir: Path, *, started: floa
                                                   regressions=regressions, historical=batch), calibration)
 
     cap = max(0, int(cfg.get("plan_historical", PLAN_HISTORICAL)))
+    slots = (team.nominees, 1) if team else (len(names) * len(start["lines"]), len(names))
 
     def planned(minimum: float) -> dict:
         return plan_budget(total, tracks=names, lines=start["lines"], control=start["control"], historical=reservable,
                            estimate=estimate, final_s=60.0 * float(cfg.get("final_minutes", 20)), dev_min_s=minimum,
-                           fallback_s=fallback_s, cap=cap + len(priority))
+                           fallback_s=fallback_s, cap=cap + len(priority), slots=slots)
 
     # Implementation plan task 1: the tracks' window must hold their actual work (fora.track_lines.WORK_RULE); the work
     # levels are tried in order, each with the comparison reduced first (plan_budget), then "short" (the development
@@ -1584,6 +1609,8 @@ def declare_budget(settings, problem, pin: dict, run_dir: Path, *, started: floa
                 for sha in historical if sha not in batch}
     share = float(cfg.get("calls_per_track", 1.0))
     calls = {role: int(round(share * int(n))) for role, n in (settings.budget.get("calls") or {}).items()}
+    if team:
+        calls = {role: len(config.SIDES) * n for role, n in calls.items()} | {"a2": team.a2_calls}
     contenders = used["nominees"] + used["control"] + len(batch)
     budget = {"declared": _now(), "problem": problem.slug, "experiment": pin["experiment"]["id"],
               "compute_minutes": total / 60.0, "deadline": round(started + total, 3),
@@ -1609,7 +1636,7 @@ def declare_budget(settings, problem, pin: dict, run_dir: Path, *, started: floa
               "plan": {"dev_min_s": dev_min_s, "work_level": work["level"], "fallback_reserve_s": fallback_s,
                        "final_min_s": 60.0 * float(cfg.get("final_minutes", 20)),
                        "control": {"count": start["control"], "why": start["why"]}, "lines": start["lines"],
-                       "nominee_lines": len(names) * len(start["lines"]), "historical": batch,
+                       "nominee_lines": slots[0], "historical": batch,
                        "historical_available": len(historical), "historical_cap": cap, "rotation": ROTATION,
                        "routes": {sha: r["route"] for sha, r in found_routes["routes"].items()},
                        "repaired": {"hashes": priority, "slots": len(priority),
@@ -1621,7 +1648,7 @@ def declare_budget(settings, problem, pin: dict, run_dir: Path, *, started: floa
                        "steps": [{k: v for k, v in row.items() if k != "estimate"} for row in plan["steps"]],
                        "order": "at most plan_historical historical versions (rotation); reduced: historical versions "
                                 "first, then nominee slots down to one per author track; never the control"},
-              "hold": hold,
+              "hold": hold, **({"round": rounds.declared(settings)} if team else {}),
               # plan task 8: the digest the launch recorded, authenticated before the tracks start (a queued run's
               # protocol may have changed while it waited); a protocol that fails holds the budget (protocol_hold)
               "launch_version": LAUNCH_VERSION, "protocol_digest": protocol_digest,
@@ -1716,7 +1743,7 @@ def track_sets(name: str, run_dir: Path, budget: dict) -> list[str]:
     """--set items of a paired track's coordinator processes. run.deadline_at is the track's authoritative limit
     (fora.coordinator.phase_clock, CLOCK_RULE): every phase and every resume ends by it."""
     items = [f"run.track={name}", f"run.paired={Path(run_dir).resolve() / PIN}",
-             f"run.deadline_at={budget['tracks_deadline']}", "tracks.cross_reviewer=opposite"]
+             f"run.deadline_at={rounds.clock(run_dir, budget)['tracks_deadline']}", "tracks.cross_reviewer=opposite"]
     if budget.get("protocol_digest"):  # plan task 8: the worker authenticates the protocol against the launch digest
         items.append(f"run.protocol_digest={json.dumps(str(budget['protocol_digest']))}")
     calls = (budget.get("tracks") or {}).get(name, {}).get("calls") or {}
@@ -1741,6 +1768,25 @@ def _independence(binding: dict, pair: dict, author_family: str | None) -> str |
     if r_fam & a_fam:
         return f"self-review: reviewer {reviewer} shares the authors' model family"
     return None
+
+
+def author_family(settings) -> str | None:
+    """The model family that authors a track (None: a combined run's team, whose changes each name their writer)."""
+    from fora import tracks
+
+    return next((config.family(m) for m in tracks._configured(settings, "a1")), None)
+
+
+def merged_audit(audits: dict[str, dict | None]) -> dict:
+    """One audit record for a portfolio checked with several A5 kits (a combined run: each verifier's tests, audited by
+    the opposite family): missing when any is missing, REVISE when any is, with the confirmed defects summed."""
+    decisions = {n: (a or {}).get("decision") for n, a in audits.items()}
+    missing = [n for n, d in decisions.items() if d not in (PASS, "REVISE")]
+    decision = f"missing for {missing}" if missing else "REVISE" if "REVISE" in decisions.values() else PASS
+    why = "; ".join(str(c["why"]) for a in audits.values() if (c := (a or {}).get("correction") or {}).get("why"))
+    return {"decision": decision, "confirmed": sum(int((a or {}).get("confirmed") or 0) for a in audits.values()),
+            "record": {n: (a or {}).get("record") for n, a in audits.items()},
+            **({"correction": {"why": why}} if why else {})}
 
 
 def track_protocol(state: dict, digest: str | None) -> str | None:
@@ -1792,8 +1838,7 @@ def check_nominee(track_dir: Path, nominee: dict, *, pin: dict, settings, track_
             reasons.append(f"its review is bound to {binding.get('subject')}, not {cand.id}")
         if binding.get("artifact_sha256") and binding["artifact_sha256"] != sha:
             reasons.append("its review is bound to other bytes")
-        authors = settings.models("a1")
-        why = _independence(binding, pin["experiment"]["pair"], config.family(authors[0]) if authors else None)
+        why = _independence(binding, pin["experiment"]["pair"], author_family(settings))
         if why:
             reasons.append(why)
     mode = str(settings.paired.get("audit", AUDIT_DEFAULT)).lower()
@@ -1821,9 +1866,7 @@ def check_nominee(track_dir: Path, nominee: dict, *, pin: dict, settings, track_
     if proposal or nominee.get("decomposition") or nominee.get("variant") == "R" or is_hybrid:
         if (binding or {}).get("proposal_sha256") != proposal.get("sha256"):
             reasons.append("its solver review does not bind the admitted decomposition")
-        authors = settings.models("a1")
-        reasons += decomposition_reasons(Path(track_dir), nominee, cand, pin=pin,
-                                         author_family=config.family(authors[0]) if authors else None)
+        reasons += decomposition_reasons(Path(track_dir), nominee, cand, pin=pin, author_family=author_family(settings))
     if is_hybrid or nominee.get("ablation"):
         from fora import ablation
 
@@ -1982,6 +2025,63 @@ def _calls_by_role(folder: Path) -> dict[str, int]:
     return out
 
 
+def development_rank(entry: dict) -> tuple[float, float]:
+    """A nominee's development evidence as the declared reduction reads it: its gain, then its time margin."""
+    dev = entry.get("development") or {}
+    return (dev.get("gain") if isinstance(dev.get("gain"), (int, float)) else -1.0, dev.get("margin") or 0.0)
+
+
+def set_apart(settings, key: dict, candidates: dict[str, dict], incumbent: str | None) -> dict[str, dict]:
+    """The combined run's nominees whose review status may not displace the eligible incumbent
+    (fora.changes.displaces), each with the reason "apart": taken off the shortlist before anything is measured. A
+    status that cannot be judged sets its candidate apart too."""
+    from fora import changes
+
+    out = {}
+    for label, entry in candidates.items() if incumbent else ():
+        try:
+            why = changes.displaces(settings, key, entry.get("review_status") or entry["sha256"], incumbent)
+        except Exception as error:  # noqa: BLE001 - never approved by a failed check
+            why = f"its review status could not be judged ({type(error).__name__}: {error})"
+        if why:
+            out[label] = entry | {"apart": str(why)}
+    return out
+
+
+def unclosed_fallback(problem, settings, run_dir: Path, kits: dict, by_name: dict, states: dict, why: str, *,
+                      python: str, deadline: float, digest: str | None, log=print) -> dict | None:
+    """A combined run whose team never closed its shortlist (a round cut short after the baseline wave, a killed
+    phase): nothing is compared or released, but the problem still gets a solver. None: the eligible incumbent stays.
+    Else the guaranteed chain ranks the team's own solvers (its baseline first of all) with the registry's records; with
+    none at all the rescue phase constructs one. The team's folder counts only when its baseline phase ran under the
+    protocol frozen at launch."""
+    from fora import coordinator
+
+    if registry.view(settings, registry.key_of(problem, settings))["incumbent"]:
+        return None
+    folder = run_dir / FINAL
+    ctx = Context(run_dir=folder, settings=settings, python=python, log=log,
+                  workers=max(1, int(settings.run.get("workers", 2))),
+                  budget=Budget(dict(settings.budget.get("calls") or {}), None))
+    run = coordinator._Run(problem, ctx, state=coordinator.load_state(folder) or coordinator.new_state(problem.slug, FINAL))
+    run.regression_kits = [(n, kit) for n, kit in kits.items() if kit is not None]
+    team = states[combined.TEAM]
+    baseline = (team.get("protocol") or {}).get("baseline") if isinstance(team.get("protocol"), dict) else None
+    trusted = isinstance(baseline, dict) and baseline.get("held") is False and baseline.get("digest") == digest
+    ledger: dict = {}
+    pool = run.external_pool([run_dir / combined.TEAM] if trusted else [], ledger=ledger)
+    if pool:
+        ctx.budget.deadline = max(deadline, time.time() + run.rescue_reserve)
+        chosen = run.chain(pool, why[:600], ledger=ledger, validation=lambda: fallback_suites(
+            problem, run, kits, list(kits), run_dir, by_name, states, python=python, deadline=ctx.budget.deadline,
+            workers=ctx.workers, log=log))
+        run.save()
+    else:
+        chosen = (coordinator.rescue_phase(problem, ctx) or {}).get("fallback") or {}
+    return {k: chosen.get(k) for k in ("tier", "sha256", "name", "source", "candidate", "unresolved", "ranking", "why",
+                                       "pool_ledger", "designated", "not_designated")} | {"team_pool": trusted}
+
+
 def held_budget(problem, run_dir: Path, pin: dict, budget: dict, *, overrides: dict, python: str, log=print,
                 root: Path | None = None) -> dict:
     """Finalize of a run whose budget HELD at dispatch (issue 13, budget.json "hold"): no track started and nothing is
@@ -2122,7 +2222,7 @@ def reference_cost(settings, problem, *, measured: float | None, scored: int, re
     c5 = c5_seconds(settings, limit=limit, public=len(problem.public), final=final, regressions=regressions,
                     workers=workers)
     model_ref = sum(parts.values()) if scored > 0 else 0.0
-    model_c5 = c5["native_s"] + c5["docker_s"] + REVIEW_S
+    model_c5 = c5["native_s"] + c5["docker_s"] + review_seconds(settings)
     out = {"reference_s": round(model_ref, 1), "c5_s": round(model_c5, 1), "model_reference_s": round(model_ref, 1),
            "calibrated": False}
     if (calibration or {}).get("used"):
@@ -2208,10 +2308,11 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
             n += 1
         (folder / RECORD).rename(folder / f"{RECORD[:-5]}-{n}.json")
     started = time.time()
-    deadline = float(budget["deadline"])
-    pair = pin["experiment"]["pair"]
+    rounds.resume(run_dir, budget)  # a combined run's problem that still waited for its improve phase works again
+    deadline = rounds.clock(run_dir, budget)["deadline"]
     paired_overrides = {**overrides, "run": {**overrides.get("run", {}), "paired": str((run_dir / PIN).resolve())}}
-    settings = {n: tracks._load(paired_overrides, n, root) for n in names}
+    sources = kit_sources(run_dir, base)  # the folders with A5's kits and sealed suites: the tracks, in a paired run
+    settings = {n: tracks._load(paired_overrides, n, root) for n in dict.fromkeys([*names, *sources])}
     record: dict = {"problem": problem.slug, "run": run_dir.name, "time": round(started, 3),
                     "experiment": pin["experiment"], "cross_reviewer": "opposite", "historical": [],
                     "pin": {k: pin.get(k) for k in ("sha256", "version", "editable", "loader", "qualified", "token",
@@ -2252,7 +2353,8 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
             incomplete.append(f"{n}: the track did not close its shortlist")
         record["tracks"][n] = {
             "status": state.get("status") or "missing", "closed": rec.get("closed"), "experiment": rec.get("experiment"),
-            "authors": settings[n].models("a1"), "a5": settings[n].models("a5"), "audit": rec.get("audit"),
+            "authors": tracks._configured(settings[n], "a1"), "a5": tracks._configured(settings[n], "a5"),
+            "audit": rec.get("audit"),
             "lines": {tag: {"why": (line or {}).get("why"), "nominee": ((line or {}).get("nominee") or {}).get("id"),
                             "variants": [{k: v.get(k) for k in ("variant", "candidate", "score", "skipped", "decision")}
                                          for v in (line or {}).get("variants") or []],
@@ -2263,17 +2365,25 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
             "answered": answered_models(track_dir), "unresolved": state.get("unresolved") or [],
             "protocol": {phase: {k: (r or {}).get(k) for k in ("digest", "held", "why")}
                          for phase, r in (phases.items() if isinstance(phases, dict) else []) if isinstance(r, dict)}}
+    for n, source in sources.items():
+        kit_file = source / coordinator.KIT
+        kits[n] = Kit.from_dict(json.loads(kit_file.read_text())) if kit_file.is_file() else None
+        if n not in names:  # a combined run's verifier folder
+            states[n] = found if isinstance(found := _read(source / coordinator.STATE), dict) else {}
+            record.setdefault("verifiers", {})[n] = {
+                "a5": settings[n].models("a5"), "kit": kits[n] is not None, "answered": answered_models(source),
+                "audit": (states[n].get("paired") or {}).get("audit")}
     if incomplete:
         why = "hold before opening common validation: " + "; ".join(incomplete)
         record["outcome"] = {"outcome": selection.HOLD, "winner": None, "ranking": [], "why": why, "suspend": None}
         record["decision"] = {"released": None, "outcome": selection.HOLD, "kept": None, "why": why}
+        if combined.enabled(base):
+            record["fallback"] = unclosed_fallback(problem, base, run_dir, kits, settings, states, why, python=python,
+                                                   deadline=deadline, digest=(saved or {}).get("digest"), log=log)
         record["seconds"] = round(time.time() - started, 1)
         save()
         log(f"paired: {why}")
         return record
-    for n in names:
-        kit_file = run_dir / n / coordinator.KIT
-        kits[n] = Kit.from_dict(json.loads(kit_file.read_text())) if kit_file.is_file() else None
     save()
 
     # 2. Shortlist: checks, exact-hash deduplication, the unchanged incumbent once as the control.
@@ -2285,13 +2395,18 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
     view = registry.view(base, key)
     for n in names:
         rec = states[n].get("paired") or {}
+        if n not in sources:  # a combined run's team: its nominees answer to both verifiers' tests
+            rec = rec | {"audit": merged_audit({v: (states[v].get("paired") or {}).get("audit") for v in sources})}
         for nominee in rec.get("nominees") or []:
             label = f"{short(n)}/{nominee.get('line')}"
+            if label in candidates:  # one line of a combined portfolio may nominate several variants
+                label = f"{label}-{nominee.get('variant')}-{str(nominee.get('sha256'))[:6]}"
             reasons = check_nominee(run_dir / n, nominee, pin=pin, settings=settings[n], track_rec=rec)
             audit = rec.get("audit") or {}
             entry = {"name": label, "track": n, "line": nominee.get("line"), "variant": nominee.get("variant"),
                      "candidate": nominee.get("id"), "sha256": nominee.get("sha256"), "origin": nominee.get("origin"),
                      **({"parent": nominee.get("parent")} if "parent" in nominee else {}),
+                     **({"review_status": nominee["review_status"]} if "review_status" in nominee else {}),
                      "review_record": nominee.get("review_record"), "development": nominee.get("development"),
                      "tests_audit": {"decision": audit.get("decision"), "confirmed": audit.get("confirmed"),
                                      "record": audit.get("record")}}
@@ -2319,6 +2434,14 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
             record["control"] = {k: v for k, v in control.items() if k != "text"}
     elif pin.get("sha256"):
         record["control_why"] = "the pinned copy is missing or changed"
+    apart: dict[str, dict] = {}
+    if combined.enabled(base):
+        apart = set_apart(base, key, candidates, pin["sha256"] if control else None)
+        extra = sorted(candidates, key=lambda label: development_rank(candidates[label]), reverse=True)[
+            combined.policy(base).nominees:]
+        record["held"] += [candidates.pop(label) | {"why": ["beyond the portfolio's nominee limit ([combined] nominees), "
+                                                            "by development evidence"]} for label in extra]
+        record["apart"] = list(apart.values())
     record["shortlist"] = list(candidates.values())
     # Amendment section 1 and issue 03: every ELIGIBLE historical version of the problem and every QUALIFIED archived
     # candidate (registry.contenders: never the incumbent, a suspended hash or one with a recorded failure; each once)
@@ -2404,12 +2527,14 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
     #    cases are never dropped).
     workers = max(1, int(base.run.get("workers", 2)))
     texts: dict[str, str] = {}
-    for label, entry in candidates.items():
+    for label, entry in (candidates | apart).items():
         cand = Candidate.from_dict(json.loads((run_dir / entry["track"] / "solutions" / entry["candidate"] /
                                                "candidate.json").read_text()))
         texts[label] = engine.compose(cand.solver, cand.strengthening)
         entry["_cand"] = cand
         entry["dev_seconds"] = _dev_seconds(run_dir / entry["track"], entry["candidate"])
+    for label in apart:  # never a contender: measured after the comparison, with the time left (5c)
+        candidates.pop(label)
     if control is not None:
         texts[CONTROL] = control["text"]
     for name, entry in historical.items():
@@ -2423,7 +2548,7 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
     scored: list[Case] = []
     names_taken: set[str] = set()
     record["evidence"]["suites"] = []
-    for n in names:
+    for n in sources:
         run_key = f"{problem.slug}/{run_dir.name}/{n}"
         for kind in suites.SCORED_KINDS:
             found = store.available(kind, run=run_key, track=n)
@@ -2445,7 +2570,7 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
             record["evidence"]["suites"].append({"track": n, "kind": kind, "suite": suite["id"], "cases": len(kept),
                                                  "source": source, "generator": (suite.get("generator") or {}).get("version")})
     gates: list[Case] = list(problem.public)
-    for n in names:
+    for n in sources:
         kit = kits.get(n)
         if kit is None:
             continue
@@ -2453,7 +2578,7 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
             gates.append(Case(f"{short(n).lower()}-{c.name}", c.path, c.time_limit, c.kind, c.reference, c.expected))
     # Issue 07: the ONE required regression list (both kits and the registry's suite, by canonical content, unique
     # ids), resolved once here and passed as the same object to C5 (natively and in Docker) and to a rollback's recheck
-    kit_list = [(n, kits[n]) for n in names if kits.get(n) is not None]
+    kit_list = [(n, kits[n]) for n in sources if kits.get(n) is not None]
     reserved = {c.name for c in gates}  # kept: a refresh before C5 resolves the same ids (experiment_coverage)
     required = coordinator.required_regressions(problem, base, kit_list, reserved=reserved)
     run.regression_kits, run.required_base = kit_list, required
@@ -2502,8 +2627,7 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
         return deadline - time.time() - fallback_s
 
     def development(label: str) -> tuple:
-        dev = candidates[label].get("development") or {}
-        return (dev.get("gain") if isinstance(dev.get("gain"), (int, float)) else -1.0, dev.get("margin") or 0.0)
+        return development_rank(candidates[label])
 
     nominees = sorted(candidates, key=development, reverse=True)  # best development evidence first
     older = list(historical)  # registry.contenders order: eligible (most recent first), then qualified
@@ -2928,7 +3052,7 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
         why = f"paired run {run_dir.name}: no eligible solver after the common comparison ({record['decision'].get('why')})"
         ranked = decision.get("fallback") if decision.get("outcome") == selection.FALLBACK else None
         chosen = run.chain(pool, why[:600], ranked=ranked, notes=notes, ledger=ledger,
-                           validation=lambda: fallback_suites(problem, run, kits, names, run_dir, settings, states,
+                           validation=lambda: fallback_suites(problem, run, kits, list(sources), run_dir, settings, states,
                                                               python=python, deadline=deadline, workers=workers,
                                                               log=log))
         record["fallback"] = {k: chosen.get(k) for k in ("tier", "sha256", "name", "source", "candidate", "unresolved",

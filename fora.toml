@@ -473,4 +473,6 @@ search_phases = 2          # bounded A3/A4 phases per admitted parent; either mo
 stall_repeats = 2          # the same confirmed failure this often without progress: switch the writer or the strategy
 pending_reviews = 2        # drafts that may wait for a review while the reviewer's provider is unavailable
 coverage_first = true      # missing feasible baselines are scheduled before any problem's optional optimization
+round_ends_at = 0          # Unix time by which the round must be over (fora.run --round-minutes sets it at launch): no
+                           # problem's clock runs past it (fora.round); 0: no deadline
 third_reviewer = ""        # a model of neither author family that approves mixed-author solvers as "independent"
