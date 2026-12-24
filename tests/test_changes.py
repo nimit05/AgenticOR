@@ -631,6 +631,24 @@ class ProtectionTests(unittest.TestCase):
             registry.rollback(*self.args, mixed, expected=self.t.view()["token"], recheck={}, why="back")
         self.assertEqual(self.t.view()["incumbent"], strong)
 
+    def test_a_required_independent_review_also_holds_in_the_registry(self):
+        mixed = self.t.publish("mixed = 1\n", registry.CROSS_REVIEWED, incumbent=False)
+        older = self.t.publish("older = 1\n", None, incumbent=False)
+        strict = replace(self.t.base, extra=self.t.base.extra | {"sections": self.t.base.extra["sections"] | {
+            "release": {"independent_review": "require"}}})
+        before = self.t.view()
+        with mock.patch.object(registry, "_check_recheck"):
+            for write in (lambda: registry.rollback(strict, self.t.key, mixed, expected=before["token"], recheck={},
+                                                    why="back"),
+                          lambda: registry.publish(strict, self.t.key, mixed, expected=before["token"], why="again")):
+                with self.assertRaisesRegex(registry.Refused, "independent_review"):
+                    write()
+                self.assertEqual(self.t.view(), before)
+            self.assertEqual(registry.authorizations(*self.args, mixed), [])
+            # a solver released before review statuses were recorded can still return after a confirmed failure
+            registry.rollback(strict, self.t.key, older, expected=before["token"], recheck={}, why="back")
+        self.assertEqual(self.t.view()["incumbent"], older)
+
     def test_it_may_replace_another_cross_reviewed_or_an_unrecorded_incumbent(self):
         for status in (registry.CROSS_REVIEWED, None):
             self.t.publish(f"old = {status!r}\n", status)

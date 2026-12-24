@@ -33,7 +33,7 @@ from dataclasses import asdict, dataclass, field, fields, replace
 from difflib import SequenceMatcher
 from pathlib import Path
 
-from fora import combined, config, engine, llm, registry, selection, tasks
+from fora import combined, config, engine, llm, registry, tasks
 from fora.agents import a5_checker as a5
 from fora.types import HOLD, PASS, REVISE, BudgetExceeded, Candidate, Context, Finding, Kit, Report, Review
 
@@ -988,15 +988,13 @@ def recorded(settings, key: dict, sha: str) -> Coverage:
 def displaces(settings, key: dict, candidate: str | None, incumbent: str | None) -> str | None:
     """Why `candidate` (a review status such as Coverage.status, or the SHA-256 of a recorded solver) may not replace
     `incumbent` (a SHA-256, or None); None: it may. A status that is missing or unknown displaces nothing. The final
-    step asks before shortlisting and measures such a candidate separately; the registry enforces the rule for
+    step asks before shortlisting and measures such a candidate separately; the registry applies the rules for
     cross-reviewed solvers again at publication and rollback (registry.displaced)."""
     status = candidate
     if re.fullmatch(r"[0-9a-f]{64}", str(candidate or "")):
         if candidate == incumbent:
             return None
         status = registry.review_status(settings, key, candidate)
-    if status == STATUS_CROSS and _independence_required(settings):
-        return '[release] independent_review = "require": a cross-reviewed solver is not independently approved'
     if incumbent and status not in (registry.INDEPENDENT, STATUS_CROSS):
         return f"its review status ({status or 'none on record'}) cannot be judged: it displaces no incumbent"
     return registry.displaced(settings, key, status, incumbent)
@@ -1006,10 +1004,6 @@ def attainable(settings, found: Coverage) -> str | None:
     """The review status a final approval can give under these settings (what displaces() should be asked about): a
     configured third reviewer, outside both author families, can approve independently what both wrote."""
     return registry.INDEPENDENT if found.ok and combined.policy(settings).third_reviewer else found.status
-
-
-def _independence_required(settings) -> bool:
-    return str(selection.section(settings, "release").get("independent_review", "label")).lower() == "require"
 
 
 def fallback_label(settings, key: dict, sha: str) -> list[str]:
@@ -1081,7 +1075,7 @@ def approve_mixed(run, cand: Candidate, source: str, sha: str, checks: Review, *
         problems.append(f"it names parent {cand.parent!r}, its accepted change {named}")
     if len(source) > FINAL_CHARS:
         problems.append(f"the program ({len(source)} characters) is too large to be shown whole to a reviewer")
-    if found.mixed and not policy.third_reviewer and _independence_required(run.ctx.settings):
+    if found.mixed and not policy.third_reviewer and registry.independence_required(run.ctx.settings):
         problems.append('[release] independent_review = "require" and no third reviewer is configured')
     if problems:
         return _settle(run, cand, sha, problems, [], facts)
