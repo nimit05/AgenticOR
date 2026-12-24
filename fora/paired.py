@@ -2144,11 +2144,11 @@ def settled(settings, problem, run_dir: Path) -> bool:
             or (record.get("outcome") or {}).get("outcome") == selection.HOLD or unjudged(run_dir, record):
         return False
     try:
-        view = registry.view(settings, registry.key_of(problem, settings))
+        key = registry.key_of(problem, settings)
+        return bool(registry.view(settings, key)["incumbent"]) \
+            or (registry.fallback(settings, key) or {}).get("tier") == fallbacks.FALLBACK  # whichever run designated it
     except Exception:  # noqa: BLE001 - nobody can say that a solver is in place
         return False
-    chosen = record.get("fallback") or {}
-    return bool(view["incumbent"]) or chosen.get("tier") == fallbacks.FALLBACK and chosen["sha256"] == view["fallback"]
 
 
 def unjudged(run_dir: Path, record: dict) -> bool:

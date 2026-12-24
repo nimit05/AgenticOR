@@ -325,10 +325,10 @@ compares again.
 
 **A round cut short.** If the team never closed, nothing is released. An eligible incumbent stays. Otherwise the guaranteed
 chain ranks the team's own solvers with the registry's, and constructs one while none passes every public case. The same
-holds after a finished comparison without an eligible solver. The best solver known is designated before any
-construction and replaced by a better one, so a final step that is killed leaves a solver in place. The team's solvers
-count only if its baseline phase ran under the protocol frozen at launch. A run whose protocol fails authentication gets
-nothing new.
+holds after a finished comparison without an eligible solver. Without an active designation, the best solver known
+is designated before any construction and replaced by a better one, so a final step that is killed leaves a solver in
+place. The team's solvers count only if its baseline phase ran under the protocol frozen at launch. A run whose protocol
+fails authentication gets nothing new.
 
 **Host.** Per problem at most 12 solver runs at once (8 of search, 4 of the verifiers) against 16 for two tracks, each under
 the engine's memory cap. `--concurrency` counts problems here and tracks in a paired run, so 2 matches a paired 4.

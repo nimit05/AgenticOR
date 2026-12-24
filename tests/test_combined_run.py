@@ -13,8 +13,9 @@ from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
-from fora import (changes, combined, config, coordinator, llm, paired, preflight, recompute, registry, submission,
-                  tasks, team_evidence, tracks)
+from fora import (changes, combined, config, coordinator, engine, llm, paired, preflight, recompute, registry,
+                  submission, tasks, team_evidence, tracks)
+from fora import release as releases
 from fora import round as rounds
 from fora.agents import a2_programmer as a2
 from fora.types import ADV_VALIDATION, PASS, VALIDATION, Budget, Candidate, Context
@@ -89,6 +90,15 @@ class Combined(Paired):
 
     def view(self) -> dict:
         return registry.view(self.base, registry.key_of(self.problem, self.base))
+
+    def seed_record(self, tag: str, *, tier: str | None = None) -> str:
+        """A solver another run recorded, and designated when `tier` is given."""
+        key, text = registry.key_of(self.problem, self.base), engine.compose(tagged(tag), None)
+        sha = releases.sha256(text)
+        registry.save_record(self.base, key, text.encode(), info={"origin": "A2", "candidate": tag, "run": "old/run"})
+        if tier:
+            registry.set_fallback(self.base, key, sha, tier=tier, why="another run")
+        return sha
 
 
 def on(**values):
@@ -510,6 +520,35 @@ class EarlyDesignationTests(unittest.TestCase):
         self.assertEqual((record["fallback"]["candidate"], record["fallback"]["designated"]), (built.id, True))
         self.assertEqual(h.view()["fallback"], record["fallback"]["sha256"])
 
+    def test_an_active_designation_stays_until_the_chain_ends(self):
+        h = Combined(self, sets=["fallback.contenders=1"])
+
+        def edit(state):  # the newer record takes the registry's one place in the pool
+            h.good = h.seed_record("good", tier="fallback")
+            time.sleep(0.01)
+            h.seed_record("newer")
+            h.blocked = {tag: {h.problem.public[0].name} for tag in ("team", "newer")}
+        with mock.patch.object(a2, "construct", side_effect=ProcessDies), self.assertRaises(ProcessDies):
+            h.run(edit=edit)
+        self.assertEqual(h.view()["fallback"], h.good)
+
+    def test_a_paired_run_measures_its_pool_at_once_after_the_deadline(self):
+        h = Paired(self)
+        ctx = Context(run_dir=h.tmp / "final", settings=h.base, python=algo_python(), budget=Budget({}),
+                      log=lambda m: None)
+        ctx.run_dir.mkdir()
+        run, sizes, inner = coordinator._Run(h.problem, ctx), [], coordinator._Run.fallback_measure
+        for tag in ("one", "two"):
+            run.note_candidate(Candidate(solver=tagged(tag), origin="A2", method="m1"), "test")
+
+        def measure(run, evidence, entries):
+            sizes.append(len(entries))
+            return inner(run, evidence, entries)
+        with mock.patch.object(coordinator._Run, "fallback_measure", autospec=True, side_effect=measure), \
+                mock.patch.object(Budget, "remaining_s", return_value=0.0):
+            run.rescue("test")
+        self.assertEqual(sizes, [2])
+
     def test_a_paired_run_writes_one_designation(self):
         h = Paired(self)
         ctx = Context(run_dir=h.tmp / "final", settings=h.base, python=algo_python(), budget=Budget({}),
@@ -656,6 +695,17 @@ class ResumeTests(unittest.TestCase):
                 self.assertIsNone(record["decision"]["released"])
                 self.assertEqual(record["fallback"]["tier"], tier)
                 self.assertEqual(self.settled(h), tier == "fallback")
+
+    def test_a_passing_designation_of_another_run_keeps_a_veto_settled(self):
+        h = Combined(self)
+        llm.set_responder(responder(release=lambda role, messages, model: approval(messages, decision="REVISE")))
+        record = h.run()
+        self.assertEqual((record["release"]["outcome"], record["fallback"]["tier"]), ("hold", "fallback"))
+        self.assertTrue(self.settled(h))
+        self.assertNotEqual(h.seed_record("other", tier="fallback"), record["fallback"]["sha256"])
+        self.assertTrue(self.settled(h))
+        h.seed_record("worse", tier="last-resort")
+        self.assertFalse(self.settled(h))
 
     def test_only_a_measured_and_finished_decision_is_settled(self):
         h = Combined(self)
