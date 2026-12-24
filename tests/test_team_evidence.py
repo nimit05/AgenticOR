@@ -18,10 +18,11 @@ from unittest import mock
 from fora import combined, config, coordinator, llm, recompute, suites, tasks
 from fora import team_evidence as te
 from fora.agents import a5_checker as a5
-from fora.types import (CHECKER_ERROR, CRASH, INFEASIBLE, OK, PASS, REGRESSION, STRESS, TRAIN, Candidate, Case, Kit,
-                        Report, RunResult)
+from fora.agents import a6_adversary as a6
+from fora.types import (CHECKER_ERROR, CRASH, INFEASIBLE, OK, PASS, REGRESSION, STRESS, TRAIN, BudgetExceeded,
+                        Candidate, Case, Kit, Report, RunResult)
 from tests.support import as_json, fenced, make_ctx, toy_problem
-from tests.test_a5_checker import GOOD_TINY, GOOD_VERIFIER, STRICT_VERIFIER, kit_reply
+from tests.test_a5_checker import CRASHING_TINY, GOOD_TINY, GOOD_VERIFIER, STRICT_VERIFIER, kit_reply
 from tests.test_a6_adversary import ANALYSIS, FRAGILE, KNOB_GEN, QUICK, TRAIN_KNOBS
 
 PAIR = config.paired_pair({})
@@ -78,9 +79,9 @@ class Base(unittest.TestCase):
             return as_json({"probes": [{"size": 1.0, "density": 1.0, "tightness": 1.0}], "why": "large"})
         return fenced(generator(role if role in SHIFTS else role.split(":")[0], side))
 
-    def team(self, **data) -> coordinator._Run:
+    def team(self, run_id: str = "R1", **data) -> coordinator._Run:
         settings = {"train": TRAIN_KNOBS, "adversary": QUICK} | data
-        ctx = make_ctx(self.respond, tmp=self.tmp / "runs" / "toyknap" / "R1" / combined.TEAM,
+        ctx = make_ctx(self.respond, tmp=self.tmp / "runs" / "toyknap" / run_id / combined.TEAM,
                        overrides={"data": settings})
         ctx.run_dir.mkdir(parents=True, exist_ok=True)
         ctx.settings.root = self.tmp
@@ -265,6 +266,84 @@ class NoCheckerTests(Base):
         found = te.recheck(run, required, {"candidate": Candidate(solver=GREEDY, origin="A2")})["candidate"]
         self.assertEqual((found["complete"], found["failed"], found["unmeasured"]), (False, {}, ["good"]))
 
+    def test_a_case_both_verifiers_accept_counts_as_a_pass(self):
+        run = self.team()
+        te.prepare(run)
+        required = te.Required(run.ctx.run_dir)
+        other = replace(self.row(self.witnessed("elsewhere", 12)), checked=False)
+        self.assertTrue(required.passed("any", Report([other])))  # nothing is required yet
+        te.block(run, required, [self.witnessed("good")], "test")
+        solvers = {"sound": Candidate(solver=GREEDY, origin="A2"), "overfull": Candidate(solver=OVERFILL, origin="A2")}
+        found = te.recheck(run, required, solvers)
+        self.assertEqual((found["sound"]["complete"], found["sound"]["unmeasured"]), (True, []))
+        self.assertEqual((found["overfull"]["complete"], list(found["overfull"]["failed"])), (False, ["good"]))
+
+    def test_a_verifier_no_settled_case_tested_is_a_defect(self):
+        echoes = GOOD_VERIFIER.replace('"objective": value,', '"objective": solution["objective_value"],')
+        self.assertNotEqual(echoes, GOOD_VERIFIER)
+        self.verifier = {side: f"{echoes}\n# {side}\n" for side in SIDE.values()}
+        self.tiny = dict.fromkeys(SIDE.values(), CRASHING_TINY)
+        run = self.team()
+        te.prepare(run)
+        root = run.ctx.run_dir.parent
+        for why in te.defects(root).values():
+            self.assertIn("no settled tiny case of either kit", why)
+        self.assertEqual(len(te.holds(root, self.problem)), 2)
+
+    def test_a_resume_draws_missing_tiny_cases_again_and_nothing_else(self):
+        good, self.tiny = self.tiny, dict.fromkeys(SIDE.values(), CRASHING_TINY)
+        run = self.team()
+        te.prepare(run)
+        root = run.ctx.run_dir.parent
+        for tiny, held in ((self.tiny, 2), (good, 0)):
+            self.tiny, self.requests = tiny, []
+            te.prepare(self.team())
+            self.assertEqual({role for role, _side, _text in self.requests}, {"a5:tiny"})
+            self.assertEqual(len(te.holds(root, self.problem)), held)
+        self.requests = []
+        te.prepare(self.team())
+        self.assertEqual(self.requests, [])
+
+    def test_a_redraw_without_calls_left_leaves_the_hold(self):
+        self.tiny = dict.fromkeys(SIDE.values(), CRASHING_TINY)
+        with mock.patch.object(a5, "redraw_tiny", side_effect=BudgetExceeded("a5")):
+            run = self.team()
+            te.prepare(run)
+        self.assertEqual(len(te.holds(run.ctx.run_dir.parent, self.problem)), 2)
+
+    def test_a_verifier_without_cases_of_its_own_is_tested_on_the_other_kits(self):
+        self.tiny["gpt"] = CRASHING_TINY
+        run = self.team()
+        te.prepare(run)
+        self.assertEqual(te.holds(run.ctx.run_dir.parent, self.problem), [])
+        self.verifier["gpt"] = STRICT_VERIFIER
+        run = self.team("R2")
+        te.prepare(run)
+        self.assertIn("enumerated optimum", te.defects(run.ctx.run_dir.parent)["gpt"])
+
+    def test_a_replay_outside_the_run_needs_a_sound_pair(self):
+        first = self.team()
+        te.prepare(first)
+        root, settings = first.ctx.run_dir.parent, first.ctx.settings
+
+        def judges():
+            judge = recompute.latest(settings, self.problem, first.ctx.python)
+            return {r.parent.name for r in judge.runs}, judge.required
+
+        self.assertEqual(judges(), ({"R1"}, 2))
+        shutil.copytree(root / "verify-opus", root.parent / "R2" / "verify-opus")  # a newer run that stopped early
+        os.utime(root.parent / "R2" / "verify-opus" / "a5_private" / "kit.json", (2e9, 2e9))
+        self.assertEqual(judges(), ({"R1"}, 2))
+        shutil.rmtree(root.parent / "R2")
+        (root / "verify-gpt" / te.SELF_TEST).unlink()  # two verifiers, one defective: no run has a sound pair
+        self.assertEqual(judges(), (set(), 2))
+        case = self.witnessed("any")
+        judge = recompute.latest(settings, self.problem, first.ctx.python)
+        found = judge(case.path, Path(case.expected["witness"]), 7.0)
+        self.assertEqual(found["status"], CHECKER_ERROR)
+        published = toy_problem()
+        self.assertEqual(recompute.latest(settings, published, first.ctx.python), published.checker)
+
     def test_the_self_test_names_the_defective_verifier(self):
         self.verifier["gpt"] = STRICT_VERIFIER
         run = self.team()
@@ -439,6 +518,44 @@ class ProbeTests(Base):
         asked = len(self.requests)
         again = te.probe(run, {"baseline": baseline}, required=self.required)
         self.assertEqual((again["blocked"], len(self.requests)), ([], asked))
+
+    def sampled(self) -> tuple[coordinator._Run, Candidate]:
+        """A team whose loop keeps one defeat of its ladder's six, and a solver that crashes on every input."""
+        run = self.team(adversary=QUICK | {"rounds": 0, "keep": 1})
+        run.set_kit(Kit(invariants=[], verifier="", tiny=[], stress=[]))
+        te.training_cases(run)
+        return run, Candidate(solver=FRAGILE.replace("150", "0"), origin="A2")
+
+    def test_every_feasibility_failure_blocks_although_training_keeps_a_sample(self):
+        run, cand = self.sampled()
+        result = te._challenge(run, cand, "opus", 600.0)
+        self.assertEqual((len(result["rows"]), len(result["train"])), (6, 1))
+        out = te._absorb(run, self.required, cand, "opus", result)
+        self.assertEqual((len(out["blocked"]), out["held"]), (6, []))
+        self.assertEqual(len(self.required.cases), 6)
+        self.assertEqual(len([c for c in te._train(run) if (c.expected or {}).get("defeat")]), 1)
+
+    def test_a_lost_measurement_outside_the_sample_is_taken_again(self):
+        run, cand = self.sampled()
+        with mock.patch.object(a6, "_slept", return_value=900.0):  # these outcomes say nothing about the solver
+            result = te._challenge(run, cand, "opus", 600.0)
+        self.assertEqual((result["train"], {c.expected["class"] for c in result["unsampled"]}), ([], {None}))
+        out = te._absorb(run, self.required, cand, "opus", result)
+        self.assertEqual((len(out["blocked"]), out["held"]), (6, []))
+
+    def test_an_adversarial_input_is_on_the_exposure_record_before_a_solver_runs_on_it(self):
+        run, solver = self.team_run, Candidate(solver=GREEDY, origin="A2")
+        te.training_cases(run)
+        seen = []
+
+        def killed(source, cases, **kw):
+            seen.extend(cases)
+            raise KeyboardInterrupt  # the process ends while the batch runs
+
+        with mock.patch.object(a6.engine, "evaluate", side_effect=killed), self.assertRaises(KeyboardInterrupt):
+            te._challenge(run, solver, "opus", 600.0)
+        self.assertTrue(seen)
+        self.assertEqual(set(run.suite_store.overlaps(seen)), {c.name for c in seen})
 
     def test_a_checker_crash_in_a_probe_is_held_and_never_blocks(self):
         case = self.witnessed("adv-train-1", kind=TRAIN)

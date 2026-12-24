@@ -179,14 +179,20 @@ def holds(run_dir: Path, problem: Problem) -> list[str]:
 
 def _self_test(session, other: Path) -> None:
     """Test the session's verifier: on its own enumerated tiny cases (recompute.examine: the known optimum, a wrong
-    reported objective, malformed decisions) and on the other kit's (recompute.diagnose). Only the pinned model may have
-    written it. Written to SELF_TEST, bound to the code and cases tested."""
+    reported objective, malformed decisions) and on the other kit's (recompute.diagnose). Where the verifiers alone
+    judge, one without a settled case of its own is examined on the other kit's, and one no case tested is a defect.
+    Only the pinned model may have written it. Written to SELF_TEST, bound to its code and its own cases."""
     folder = session.ctx.run_dir
     verifier, against = (recompute.Verifier(run, a5.load_kit(run)) for run in (folder, other))
     python, failed = session.ctx.python, []
     if verifier.kit.verifier.strip():
-        failed = [why for why in (recompute.examine(python, verifier),
-                                  recompute.diagnose(python, verifier, [against])) if why]
+        tested = verifier
+        if not session.p.checker and not recompute.examples(verifier.kit):
+            tested = replace(verifier, kit=replace(verifier.kit, tiny=against.kit.tiny))
+            if not recompute.examples(tested.kit):
+                failed.append("no settled tiny case of either kit tested it")
+        failed += [why for why in (recompute.examine(python, tested),
+                                   recompute.diagnose(python, verifier, [against])) if why]
     answered = tracks.models_used(folder, ["a5"])
     foreign = [m for m in answered if config.family(m) != config.family(session._models("a5")[0])]
     if foreign:
@@ -254,6 +260,11 @@ def _hold_session(session) -> dict[str, tuple[list[Case], dict]]:
         drawn = {kind: job.result() for kind, job in draws.items()}
         if kit is not None:
             session.set_kit(kit.result())
+    if not session.p.checker and session.kit.verifier.strip() and not recompute.examples(session.kit):
+        try:  # once per preparation, within the session's share of calls: no settled case could test the verifier
+            _set_kit(session, a5.redraw_tiny(session.p, session.kit, session.ctx))
+        except Exception as error:  # noqa: BLE001 - BudgetExceeded too: the kit stands, holds() reports what it lacks
+            session.event("A5", "no new tiny cases", why=f"{type(error).__name__}: {str(error)[:300]}")
     record = session.st.setdefault("paired", {})
     for _ in range(TRIES):
         if (record.get("audit") or {}).get("decision") == a5_audit.UNAVAILABLE:
@@ -590,7 +601,7 @@ class Required:
     def passed(self, sha: str, report: Report, cases: list[Case] = ()) -> bool:
         """Record what `report` shows of solver `sha` and return complete(sha). `cases`: the cases that ran, matching
         rows to inputs by content (else by the names an input is known under, when only one input has the name). A row
-        no judge measured (a checker error, a host sleep, an answer nobody checked) is neither a pass nor a failure; a
+        no judge measured (a checker error, a host sleep, verifiers that disagree) is neither a pass nor a failure; a
         pass under a longer limit and a failure under a shorter one show nothing."""
         ran = {c.name: _content(c) for c in cases}
         with self._open(write=True) as data:
@@ -598,7 +609,9 @@ class Required:
             for row in report.results:
                 hits = [e for e in data["entries"] if (e["content"] == ran[row.case] if row.case in ran
                                                        else row.case in {*e["names"], e["case"]["name"]})]
-                if len(hits) != 1 or not row.measured or (row.ok and not row.checked):
+                if len(hits) != 1 or not row.measured:
+                    continue
+                if row.ok and not row.checked and data["key"]["checker"] != "none":  # else both verifiers did
                     continue
                 entry, limit = hits[0], hits[0]["case"]["time_limit"]
                 klass = feasibility.classify(row, self._case(entry), direction=data["key"]["direction"])["class"]
@@ -883,7 +896,8 @@ def probe(run, solvers: dict[str, Candidate], *, required: Required | None = Non
 
 
 def _challenge(run, cand: Candidate, side: str, seconds: float) -> dict:
-    """One bounded adversarial loop; raises when it measured nothing. Every input it ran goes on the exposure record."""
+    """One bounded adversarial loop; raises when it measured nothing. Every input is on the exposure record before
+    the solver runs on it, so an interrupted loop leaves none unrecorded."""
     folder = _a6_folder(run, side)
     code = folder / "train" / "generator.py"
     if not code.is_file():
@@ -895,25 +909,28 @@ def _challenge(run, cand: Candidate, side: str, seconds: float) -> dict:
     source = run.exact.get(cand.id) or engine.compose(cand.solver, cand.strengthening)
     out = folder / "adversarial" / run.exact_sha(cand)[:12]
     spec = a6.load_spec(folder / "a6") or a6.Spec(features=[])
+
+    def expose(cases: list[Case], generator: str) -> None:
+        register(run, [replace(c, kind=TRAIN) for c in cases], generator=digest(generator))
+
     result = a6.challenge(run.p, _a6_context(run, side, adversary=adversary), spec, code.read_text(), source,
-                          out_dir=out, seed=run._a6_seed() + A6_SEED[side])
-    limit = instances._public_limit(run.p)
-    ran = [Case(name, str(rounds / f"{name}.json"), limit, TRAIN) for rounds in sorted(out.glob("round*"))
-           for name in instances.records(rounds) if (rounds / f"{name}.json").is_file()]
-    register(run, [*ran, *result["train"], *result["twins"]], generator=digest(result["generator"]))
+                          out_dir=out, seed=run._a6_seed() + A6_SEED[side], expose=expose)
+    expose([*result["train"], *result["twins"]], result["generator"])
     if not result["rows"]:
         raise RuntimeError("no probe was measured: " + "; ".join(result["notes"])[:200])
     return result
 
 
 def _absorb(run, required: Required, cand: Candidate, side: str, result: dict) -> dict:
-    """File a loop's kept defeats: a confirmed feasibility failure blocks, a quality gap is training evidence, a row the
-    checker or the host lost is measured again and held when still lost. All of them train the searches; only the
-    first kind keeps the "defeat" mark that makes a case a blocker (_Run.block_defeats)."""
+    """File a loop's defeats: EVERY confirmed feasibility failure blocks, a quality gap is training evidence, a row the
+    checker or the host lost is measured again and held when still lost. Only the loop's sample of them ("train") trains
+    the searches, and there only the first kind keeps the "defeat" mark that makes a case a blocker
+    (_Run.block_defeats)."""
     train = result["train"]
-    failed = [c for c in train if c.expected.get("class") in feasibility.FEASIBILITY]
-    gaps = [c for c in train if c.expected.get("class") == feasibility.GAP]
-    lost = [c for c in train if c not in failed and c not in gaps]
+    every = [*train, *result.get("unsampled", [])]
+    failed = [c for c in every if c.expected.get("class") in feasibility.FEASIBILITY]
+    gaps = [c for c in every if c.expected.get("class") == feasibility.GAP]
+    lost = [c for c in every if c not in failed and c not in gaps]
     held = []
     if lost:
         again = triage(run, lost, measured(run, cand, lost, f"probe-{side}"))
@@ -921,7 +938,7 @@ def _absorb(run, required: Required, cand: Candidate, side: str, result: dict) -
         held = [{"case": c.name, "why": "no measurement (checker or host failure)"} for c in again["unmeasured"]]
     unmarked = [replace(c, expected={k: v for k, v in c.expected.items() if k not in ("defeat", "class")})
                 for c in train if c not in failed]
-    _join_train(run, [*failed, *unmarked, *result["twins"]], result)
+    _join_train(run, [*(c for c in failed if c in train), *unmarked, *result["twins"]], result)
     found = block(run, required, failed, f"A6 ({side}) defeated solver {run.exact_sha(cand)[:12]}") if failed else \
         {"added": [], "held": []}
-    return {"blocked": found["added"], "training": [c.name for c in gaps], "held": held + found["held"]}
+    return {"blocked": found["added"], "training": [c.name for c in gaps if c in train], "held": held + found["held"]}

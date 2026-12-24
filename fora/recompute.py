@@ -64,7 +64,9 @@ class Verifier:
 
     @property
     def digest(self) -> str:
-        known = [(c.name, (c.expected or {}).get("objective")) for c in examples(self.kit)]
+        """Of the code and of what it is examined on: each example's name, optimum, input and solution."""
+        known = [(c.name, c.expected["objective"], engine._file_digest(Path(c.path)),
+                  engine._file_digest(Path(c.expected["solution"]))) for c in examples(self.kit)]
         return hashlib.sha256(json.dumps([VERSION, self.kit.verifier, known]).encode()).hexdigest()
 
 
@@ -99,7 +101,7 @@ def _solves(verdict: dict, case: Case) -> bool:
 
 
 def examine(python: str, verifier: Verifier) -> str:
-    """Why the verifier is defective on its own enumerated cases, "" when it is not (or has none to be examined on).
+    """Why the verifier is defective on its kit's enumerated cases, "" when it is not (or has none to be examined on).
     Per case: the optimal solution; the same decisions with a wrong objective_value (the reported value must not
     become the recomputed one); every decision field replaced by a value of the wrong type (never feasible)."""
     with _examining:
@@ -125,7 +127,7 @@ def _examine(python: str, verifier: Verifier) -> str:
         verdicts = _run(python, verifier, jobs, EXAMPLE_SECONDS)
     for k, case in enumerate(cases):
         if not _solves(verdicts[f"{k}-known"], case):
-            return f"it does not recompute the enumerated optimum of its own tiny case {case.name}"
+            return f"it does not recompute the enumerated optimum of the tiny case {case.name}"
         claim = verdicts[f"{k}-claim"]
         if claim["feasible"] is True and not _solves(claim, case):
             return f"it takes the reported objective for the recomputed one on {case.name}"
@@ -261,20 +263,39 @@ def _judge(ctx: Context) -> Judge:
 
 def latest(settings, problem: Problem, python: str) -> str | Judge:
     """checker_for outside a run (a rollback's or a pinned incumbent's recheck, a replay of recorded bytes): the
-    published checker, or the kits of the problem's newest run that has any (a run's own, or its tracks')."""
+    published checker, or the kits of the problem's newest run that has any (a run's own, or its tracks'). Once the
+    problem has a combined run two verifiers are always required, and the newest run with a complete pair gives them (a
+    combined run's only when both are sound: fora.team_evidence.defects), so a later, partial run lowers nothing. While
+    no run has such a pair, nobody judges: every answer is unmeasured."""
+    from fora import combined, team_evidence  # imported late: the evolve workers import this module
+
     if problem.checker:
         return problem.checker
     root = Path(settings.runs_dir) / problem.slug
     kits = [*root.glob("*/a5_private/kit.json"), *root.glob("*/*/a5_private/kit.json")]
     if not kits:
         return Judge(python, [])
-    newest = max(kits, key=lambda p: p.stat().st_mtime).relative_to(root).parts[0]
-    runs = {}
-    for path in sorted(p for p in kits if p.relative_to(root).parts[0] == newest):
-        kit = _a5().load_kit(path.parent.parent)
-        if kit is not None:  # the final step holds a copy of its winner's kit
-            runs.setdefault(kit.verifier, path.parent.parent)
-    return Judge(python, runs.values())
+    names = list(dict.fromkeys(p.relative_to(root).parts[0] for p in
+                               sorted(kits, key=lambda p: p.stat().st_mtime, reverse=True)))
+    teams = {n for n in names if any((root / n / folder).is_dir() for folder in combined.VERIFIERS.values())}
+
+    def judge(name: str) -> Judge:
+        if name in teams:
+            return Judge(python, combined.kit_folders(root / name), PAIR)
+        runs = {}
+        for path in sorted(p for p in kits if p.relative_to(root).parts[0] == name):
+            kit = _a5().load_kit(path.parent.parent)
+            if kit is not None:  # the final step holds a copy of its winner's kit
+                runs.setdefault(kit.verifier, path.parent.parent)
+        return Judge(python, runs.values(), PAIR if teams else None)
+
+    def qualified(name: str) -> bool:
+        return len(judge(name).verifiers()) >= PAIR and not (
+            name in teams and any(team_evidence.defects(root / name).values()))
+
+    if not teams:
+        return judge(names[0])
+    return next((judge(n) for n in names if qualified(n)), Judge(python, [], PAIR))
 
 
 def witness_verifier(ctx: Context):
