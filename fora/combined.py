@@ -20,7 +20,7 @@ from pathlib import Path
 
 from fora import config
 
-VERSION = 1  # part of the experiment id: raise it when the mode's rules change
+VERSION = 2  # part of the experiment id: raise it when the mode's rules change
 TEAM = "team"  # <run>/team/: the one development folder (the place of a paired run's track folder)
 VERIFIERS = {side: f"verify-{side}" for side in config.SIDES}  # <run>/verify-opus/, <run>/verify-gpt/
 A2_POOLS = {"build": 12, "alternative": 8, "integrate": 8, "flexible": 4}  # A2's development calls by purpose
