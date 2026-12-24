@@ -158,7 +158,8 @@ def check_entry(settings, slug: str, key: dict, sha: str | None) -> tuple[dict, 
         return row, [f"{slug}: {sha[:12]} is not the eligible incumbent (now {(view['incumbent'] or '-')[:12]})"]
     broken = changes.unverified(settings, key, sha)
     if broken:
-        return row, [f"{slug}: {broken}: its release approval does not stand; release it again or suspend it"]
+        return row, [f"{slug}: {broken}: its release approval does not stand; suspend it (fora.registry "
+                     "suspend), and the fallback chain fills the entry, flagged"]
     row["status"] = "incumbent"
     row["quality_regression"] = quality_regression((row.get("publication") or {}).get("why"))
     row["authorization"] = authorization_of(settings, key, sha, "incumbent")

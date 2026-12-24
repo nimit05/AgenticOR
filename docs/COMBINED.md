@@ -189,9 +189,10 @@ before statuses were recorded can still return by a rechecked rollback. Identica
 review packages). `reviews/CR-<n>.json` with a binding of `"scope": "change"`: it names one change's writer and is never
 read as the authorship of the whole program. The chain travels with released bytes as `evidence/changes.json` and is
 verified again at a historical recheck, a rollback, a submission's build and verification, and as a root. An incumbent
-released with changes that no longer verify (`changes.unverified`) is refused by the package builder until it is
-released again or suspended, and never returns by rollback; as a designated fallback it is flagged. Releases that name no
-changes (older, paired) are not affected.
+released with changes that no longer verify (`changes.unverified`) is refused by the package builder: suspend it,
+and the fallback chain fills the entry, flagged. It never returns by rollback. Releases that name no changes (older,
+paired) are not affected. A stored program is matched against every version of the fixed loader (`engine.LOADERS`);
+`DEFAULT_HOOKS` and `FAMILY_GUARD` have no earlier versions, so changing either would break this check.
 A fallback designation names missing independence among its unresolved points; a designation is no approval.
 
 Limits:

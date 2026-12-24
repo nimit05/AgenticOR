@@ -648,8 +648,35 @@ class ReleaseTests(unittest.TestCase):
                 self.assertEqual(submission.verify(self.t.base, out), {"ok": True, "problems": []})
                 self.damage(sha)
                 self.assertRegex(" ".join(submission.verify(self.t.base, out)["problems"]), "cannot be verified")
-                with self.assertRaisesRegex(submission.Refused, "cannot be verified"):
+                with self.assertRaisesRegex(submission.Refused, "cannot be verified.*suspend it"):
                     self.build("damaged")
+                registry.suspend(self.t.base, self.t.key, sha, why="its changes cannot be verified")  # as advised
+                out, manifest = self.build("suspended")
+                self.assertEqual((manifest["counts"]["incumbent"], manifest["fallback_entries"]), (0, ["toyknap"]))
+                self.assertEqual(submission.verify(self.t.base, out), {"ok": True, "problems": []})
+
+    def test_a_release_outlives_a_change_of_the_fixed_loader(self):
+        sha, _ = self.release()
+        settings, key = self.t.base, self.t.key
+        loaders = {"current": engine.LOADER + "# the next loader\n", "compact-1": engine.LOADER,
+                   **engine.LEGACY_LOADERS}
+        with mock.patch.object(engine, "LOADERS", loaders):
+            self.assertIsNone(changes.unverified(settings, key, sha))
+            out, manifest = self.build("later")
+            self.assertEqual(manifest["counts"]["incumbent"], 1)
+            self.assertEqual(submission.verify(settings, out), {"ok": True, "problems": []})
+            newer = self.t.publish("newer = 1\n", registry.INDEPENDENT)
+            registry.suspend(settings, key, newer, why="a confirmed failure")
+            with mock.patch.object(registry, "_check_recheck"):
+                registry.rollback(settings, key, sha, expected=self.t.view()["token"], recheck={}, why="back")
+            self.assertEqual(self.t.view()["incumbent"], sha)
+            for path in registry.record_dir(settings, key, sha).rglob(changes.BUNDLE):  # one edited program
+                bundle = json.loads(path.read_text())
+                bundle["programs"][sha]["solver"] += "# edited\n"
+                path.chmod(0o644)
+                path.write_text(json.dumps(bundle))
+            with self.assertRaisesRegex(submission.Refused, "does not have that hash"):
+                self.build("damaged")
 
     def test_the_kept_changes_are_the_ones_the_approval_was_given_for(self):
         sha, _ = self.release()

@@ -565,8 +565,12 @@ class Coverage:
                 "models": list(self.models), "changes": len(self.chain), "problems": list(self.problems)}
 
 
-def _text_of(program: dict) -> str:
-    return program["text"] if "text" in program else engine.compose(program["solver"], program["strengthening"])
+def _texts_of(program: dict) -> list[str]:
+    """Every exact text a stored program can stand for: its bytes, else its editable parts with each version of the
+    fixed loader, so a program outlives a loader change. engine.DEFAULT_HOOKS and FAMILY_GUARD have no earlier versions:
+    changing either would leave stored programs unverifiable."""
+    return [program["text"]] if "text" in program else [
+        engine.compose(program["solver"], program["strengthening"], loader=name) for name in engine.LOADERS]
 
 
 class _Store:
@@ -586,10 +590,10 @@ class _Store:
     def text(self, sha: str) -> str:
         """A stored program's exact text (Damaged when its bytes are not `sha`)."""
         try:
-            text = _text_of(self.program(sha))
+            text = next((t for t in _texts_of(self.program(sha)) if sha256(t) == sha), None)
         except (KeyError, TypeError, AttributeError) as error:
             raise Damaged(f"the stored program {sha[:12]} is malformed") from error
-        if sha256(text) != sha:
+        if text is None:
             raise Damaged(f"the stored program {sha[:12]} does not have that hash")
         return text
 
@@ -613,8 +617,7 @@ class _Store:
             return ["it is bound to no authenticated protocol"]
         if change.kind == RECOMPOSED:
             program = self.program(change.result)
-            same = len(parents) == 1 and "text" not in program and self.text(parents[0]) in [
-                engine.compose(program["solver"], program["strengthening"], loader=name) for name in engine.LOADERS]
+            same = len(parents) == 1 and "text" not in program and self.text(parents[0]) in _texts_of(program)
             return [] if same else ["more than the fixed loader differs from its parent"]
         if change.kind == ROOT and change.writer is None:
             return self._seed_problems(change, after)
