@@ -424,7 +424,7 @@ def _opt(value) -> str | None:
 
 
 def _private(ctx: Context) -> Path:
-    return ctx.run_dir / "a5_private"
+    return getattr(ctx, "private_root", ctx.run_dir) / "a5_private"  # fora.recompute passes a bare run_dir
 
 
 def _module_file(ctx: Context, source: str, stem: str) -> Path:
