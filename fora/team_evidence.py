@@ -143,6 +143,10 @@ def _read(path: Path):
         return None
 
 
+def _mapping(value) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
 def defects(run_dir: Path) -> dict[str, str]:
     """{side: why its verifier may not be relied on, "" when it may}. A missing kit, audit or self-test, or a
     self-test of other code, is a defect: nothing is approved by absence."""
@@ -154,15 +158,24 @@ def defects(run_dir: Path) -> dict[str, str]:
             out[side] = "its A5 session gave no verifier"
             continue
         found = []
-        audit = ((_read(folder / coordinator.STATE) or {}).get("paired") or {}).get("audit") or {}
+        copy_path = folder / coordinator.KIT
+        if copy_path.exists() and _read(copy_path) != kit.to_dict():
+            found.append("the coordinator's kit differs from A5's kit")
+        state = _mapping(_read(folder / coordinator.STATE))
+        audit = _mapping(_mapping(state.get("paired")).get("audit"))
         if audit.get("decision") != PASS:
             found.append("the opposite family's audit " + (
                 f"confirmed {audit.get('confirmed')} defect(s) that still reproduce" if audit.get("confirmed")
                 else f"is missing ({audit.get('decision') or 'not run'})"))
-        tests = _read(folder / SELF_TEST) or {}
+        tests = _mapping(_read(folder / SELF_TEST))
         if tests.get("verifier") != recompute.Verifier(folder, kit).digest:
             found.append("its present code was not self-tested")
-        out[side] = "; ".join(found + (tests.get("failed") or []))
+        failed = tests.get("failed")
+        if isinstance(failed, list) and all(isinstance(reason, str) and reason.strip() for reason in failed):
+            found.extend(failed)
+        else:
+            found.append("its self-test result is missing or damaged")
+        out[side] = "; ".join(found)
     return out
 
 
@@ -175,6 +188,15 @@ def holds(run_dir: Path, problem: Problem) -> list[str]:
     if not found or (problem.checker and len(found) < len(config.SIDES)):
         return lost
     return lost + [f"verifier defect ({combined.VERIFIERS[side]}): {why}" for side, why in found.items()]
+
+
+def shortlist_holds(run_dir: Path, problem: Problem, track: dict) -> list[str]:
+    """The pilot and final comparison require the evidence on which the team closed its shortlist."""
+    missing = holds(run_dir, problem)
+    if not missing and track.get("closed"):
+        if track.get("required_digest") != Required(Path(run_dir) / combined.TEAM).digest:
+            missing.append(f"the shared required list of {combined.TEAM} is not the one its shortlist closed on")
+    return missing
 
 
 def _self_test(session, other: Path) -> None:
@@ -194,9 +216,14 @@ def _self_test(session, other: Path) -> None:
         failed += [why for why in (recompute.examine(python, tested),
                                    recompute.diagnose(python, verifier, [against])) if why]
     answered = tracks.models_used(folder, ["a5"])
-    foreign = [m for m in answered if config.family(m) != config.family(session._models("a5")[0])]
-    if foreign:
-        failed.append(f"unexpected model(s) {foreign} answered its A5 session")
+    audit = (session.st.get("paired") or {}).get("audit") or {}
+    for role, models in (("a5", answered), ("audit", audit.get("auditor") or [])):
+        pinned = session._models(role)[0]
+        foreign = [m for m in models if not coordinator._alias(m, pinned)]
+        if foreign:
+            failed.append(f"unexpected model(s) {foreign} answered its {role} calls for {pinned}")
+        elif not models and (role == "a5" or audit.get("decision") == PASS):
+            failed.append(f"no recorded {role} answer by {pinned}")
     session.ctx.save(SELF_TEST, {"verifier": verifier.digest, "failed": failed, "models": answered,
                                  "cases": {run.run.name: [c.name for c in recompute.examples(run.kit)]
                                            for run in (verifier, against)}, "time": round(time.time(), 3)})
@@ -603,23 +630,29 @@ class Required:
         rows to inputs by content (else by the names an input is known under, when only one input has the name). A row
         no judge measured (a checker error, a host sleep, verifiers that disagree) is neither a pass nor a failure; a
         pass under a longer limit and a failure under a shorter one show nothing."""
-        ran = {c.name: _content(c) for c in cases}
+        ran = {}
+        for case in cases:
+            ran.setdefault(case.name, set()).add(_content(case))
         with self._open(write=True) as data:
             passes, failures = data["passed"].setdefault(sha, {}), data["failed"].setdefault(sha, {})
             for row in report.results:
-                hits = [e for e in data["entries"] if (e["content"] == ran[row.case] if row.case in ran
+                hits = [e for e in data["entries"] if ({e["content"]} == ran.get(row.case) if cases
                                                        else row.case in {*e["names"], e["case"]["name"]})]
                 if len(hits) != 1 or not row.measured:
                     continue
-                if row.ok and not row.checked and data["key"]["checker"] != "none":  # else both verifiers did
-                    continue
+                if row.status in (OK, INFEASIBLE):
+                    if data["key"]["checker"] == "none":
+                        if row.verifier_count < recompute.PAIR:
+                            continue
+                    elif not row.checked:
+                        continue
                 entry, limit = hits[0], hits[0]["case"]["time_limit"]
                 klass = feasibility.classify(row, self._case(entry), direction=data["key"]["direction"])["class"]
                 if klass in feasibility.FEASIBILITY:
                     if row.limit >= limit:
                         failures[entry["content"]] = klass
                         passes.pop(entry["content"], None)
-                elif row.limit <= limit and entry["content"] not in failures:
+                elif row.ok and row.limit <= limit and entry["content"] not in failures:
                     passes[entry["content"]] = data["version"]
         return self.complete(sha)
 

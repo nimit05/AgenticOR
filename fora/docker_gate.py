@@ -113,6 +113,8 @@ def replay(problem: Problem, source: str, cases: Sequence[Case] | None = None, *
         except (ConfigError, EnvironmentBuildError) as error:
             raise GateError(str(error)) from error
         by_name = {r.instance: r for r in outcome.results}
+        if len(outcome.results) != len(names) or set(by_name) != set(names):
+            raise GateError("Docker returned missing, duplicate or unexpected case results")
         return Report([convert(by_name[c.name], c, keep) for c in cases])
     finally:
         _remove(scratch)
@@ -225,7 +227,8 @@ def _judged(report: Report, cases: Sequence[Case], *, python: str, checker) -> R
             else:
                 found = {"status": CHECKER_ERROR, "objective": None,
                          "message": "The image's answer was not kept: its reported objective is unchecked."}
-            row = dataclasses.replace(row, **{k: found[k] for k in ("status", "message", "objective")})
+            row = dataclasses.replace(row, verifier_count=found.get("verifier_count", 0),
+                                      **{k: found[k] for k in ("status", "message", "objective")})
         rows.append(row)
     return Report(rows)
 

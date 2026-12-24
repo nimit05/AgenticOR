@@ -112,6 +112,7 @@ class RunResult:
     # not run, or no reading: unknown, never 0). A checker stopped at its memory limit gives CHECKER_ERROR.
     checker_seconds: float | None = None
     checker_mb: float | None = None
+    verifier_count: int = 0  # distinct A5 verifiers that agreed when no checker was published
 
     @property
     def ok(self) -> bool:

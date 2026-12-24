@@ -467,6 +467,15 @@ class EvaluateTests(unittest.TestCase):
 class UncheckedTests(unittest.TestCase):
     """A problem without a published checker, both arms real offline runs."""
 
+    def test_a_lost_self_test_stops_the_pilot_before_opening_validation(self):
+        w = World(self, incumbent=None, checker=False)
+        w.values |= TEAM_VALUES
+        w.both()
+        (w.folder("combined") / "verify-gpt" / pilot.team_evidence.SELF_TEST).unlink()
+        row = w.evaluate_pilot(approve=True)
+        self.assertFalse(row["opened"])
+        self.assertIn("verifier defect (verify-gpt)", " ".join(row["evidence"]))
+
     def test_every_answer_is_judged_by_the_verifiers_of_both_arms(self):
         w = World(self, incumbent=None, checker=False)
         w.values |= TEAM_VALUES

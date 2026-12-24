@@ -219,9 +219,11 @@ only. A session may use a third of the team's A5 calls; every call is also charg
 with no settled tiny case draws new ones once per preparation (a resume tries again, within the session's calls); a
 verifier still without one is examined on the other kit's, and one that no case tested is defective.
 
-**A verifier defect holds, and is never a solver's failure.** `defects` names a missing verifier, an audit that is
-missing or still reproduces a finding, a failed or outdated self-test, an unexpected model. `holds` is not empty when
-too few sound verifiers are left: both are needed without a published checker, one beside it.
+**Verifier defects.** The author and auditor must match their pinned models or accepted aliases. The
+[independent objective checks](INDEPENDENT-OBJECTIVE.md) require explicit verdicts even on bad inputs. The pilot
+and final comparison use A5's self-tested `kit.json`. A conflicting coordinator copy, missing audit, unresolved
+finding or incomplete self-test disqualifies that verifier. Both verifiers must qualify without a published checker.
+One is sufficient alongside a published checker. A verifier defect never counts against a solver.
 
 **The shared kit.** Tiny cases, private stress, regressions and invariants of both, one per canonical content
 (`suites.hashes`). Both sessions enumerate every tiny case. On a conflict the best solution the judge accepts decides;
@@ -235,8 +237,9 @@ and `_Run.labelled` (`suites.honest`) check them against the record again.
 
 **The required list** (`team/required.json`; sealed, locked, replaced atomically) has one entry per canonical input. A
 case enters only with a witness the judge accepted under the active specification. A new input or stricter limit
-advances the version; an answer the published checker, or without one both verifiers, accepted is a pass; `recheck` runs
-each candidate and the control on what it has not passed. A confirmed feasibility failure of the same bytes stays. A
+advances the version. A result needs the published checker's verdict or, without one, agreement from at least
+two verifiers. Each row in an explicit batch must identify one input in that batch. `recheck` runs each candidate
+and the control on what it has yet to pass. A confirmed feasibility failure of the same bytes stays. A
 checker error, host sleep or missing row is run again once, then waits as `unmeasured`. A damaged or lost list, input or
 witness raises `Damaged`. A quality gap is training evidence.
 
@@ -356,9 +359,10 @@ compares again.
 
 **Final step** (`paired.finalize`).
 
-- Kits and sealed suites come from both verifier folders. A defective verifier (`team_evidence.defects`) loses its kit;
-  when `team_evidence.holds` is not empty, or the required list is not the one the shortlist closed on, the whole
-  decision is held before any suite opens: an eligible incumbent stays, else the guaranteed chain runs.
+- Kits and sealed suites come from both verifier folders. The pilot and final comparison both call
+  `team_evidence.shortlist_holds` before opening validation. A missing or changed required-list digest or too few
+  sound verifiers holds the entire comparison. The final step keeps an eligible incumbent or runs the guaranteed
+  chain when there is none.
 - Without a published checker, both verifiers must agree (`paired.kit_runs`). A replay outside the run
   (`recompute.latest`) takes the newest run with a complete, sound pair; a later partial run never lowers the count.
   While no run has one, nothing is measured, so no rollback passes.
@@ -369,6 +373,9 @@ compares again.
   recorded solver whose release would hold for the same reason is skipped and gets no reserved slot
   (`paired.recorded_bar`).
 - C5 uses the model opposite the winner's authors, if there is one, with that verifier's kit unless it is defective.
+- C5 checks each native report and each requested Docker replay against the expected case names, kinds and time
+  limits. Missing, duplicate or unexpected results hold approval. The Docker settings still determine which cases
+  run in the image. The default profile requests all public, final and known-feasible regression cases.
 
 **A round cut short.** If the team never closed, nothing is released. An eligible incumbent stays. Otherwise the guaranteed
 chain ranks the team's own solvers with the registry's, and constructs one while none passes every public case. The same

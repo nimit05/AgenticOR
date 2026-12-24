@@ -108,6 +108,35 @@ class Base(unittest.TestCase):
 
 
 class PrepareTests(Base):
+    def test_same_family_substitutions_cannot_write_or_audit_a_verifier(self):
+        run = self.team()
+        te.prepare(run)
+        session = te._session(run, "gpt")
+        other = run.ctx.run_dir.parent / combined.VERIFIERS["opus"]
+        session.st["paired"]["audit"]["auditor"] = ["claude-other"]
+        with mock.patch.object(te.tracks, "models_used", return_value=["gpt-other"]):
+            te._self_test(session, other)
+        reason = te.defects(other.parent)["gpt"]
+        self.assertIn("gpt-other", reason)
+        self.assertIn("claude-other", reason)
+
+    def test_conflicting_kit_copies_and_incomplete_self_tests_are_defects(self):
+        run = self.team()
+        te.prepare(run)
+        root = run.ctx.run_dir.parent
+        folder = root / "verify-gpt"
+        copy = folder / coordinator.KIT
+        original = copy.read_bytes()
+        for changed in ("{", json.dumps(replace(a5.load_kit(folder), tiny=[]).to_dict())):
+            copy.write_text(changed)
+            self.assertIn("differs", te.defects(root)["gpt"])
+        copy.write_bytes(original)
+        test = folder / te.SELF_TEST
+        record = json.loads(test.read_text())
+        del record["failed"]
+        test.write_text(json.dumps(record))
+        self.assertIn("self-test result", te.defects(root)["gpt"])
+
     def test_two_isolated_audited_sessions_one_kit_and_nothing_private_in_the_team_folder(self):
         run = self.team()
         kit = te.prepare(run)
@@ -273,6 +302,12 @@ class NoCheckerTests(Base):
         other = replace(self.row(self.witnessed("elsewhere", 12)), checked=False)
         self.assertTrue(required.passed("any", Report([other])))  # nothing is required yet
         te.block(run, required, [self.witnessed("good")], "test")
+        case, = required.cases
+        for count in (0, 1):
+            for status in (OK, INFEASIBLE):
+                row = replace(self.row(case, status), checked=False, verifier_count=count)
+                self.assertFalse(required.passed("unconfirmed", Report([row])))
+                self.assertEqual(required.failed("unconfirmed"), {})
         solvers = {"sound": Candidate(solver=GREEDY, origin="A2"), "overfull": Candidate(solver=OVERFILL, origin="A2")}
         found = te.recheck(run, required, solvers)
         self.assertEqual((found["sound"]["complete"], found["sound"]["unmeasured"]), (True, []))
@@ -426,6 +461,13 @@ class RequiredTests(Base):
         self.assertTrue(self.required.passed("s", Report([self.row(b)])))
         renamed = replace(a, name="x")
         self.assertTrue(self.required.passed("t", Report([self.row(renamed)]), [renamed]))
+
+    def test_an_explicit_batch_must_identify_the_input_unambiguously(self):
+        first, other = self.proven("first"), self.proven("other", 11)
+        self.required.add([first], "seed")
+        report = Report([self.row(first)])
+        self.assertFalse(self.required.passed("s", report, [other]))
+        self.assertFalse(self.required.passed("s", report, [replace(other, name=first.name), first]))
 
     def test_unverified_private_scored_and_foreign_cases_are_refused(self):
         proven = self.proven("a")

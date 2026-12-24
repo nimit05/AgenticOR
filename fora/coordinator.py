@@ -5984,9 +5984,12 @@ class _Run:
         final = self.final_stress(kit, attempt, candidate=sha)  # fresh and sealed, bound to this candidate
         if self.final_problem:
             hold.append(self.final_problem)
-        native = engine.evaluate(source, [*p.public, *final, *required], slug=p.slug, python=ctx.python,
+        requested = [*p.public, *final, *required]
+        native = engine.evaluate(source, requested, slug=p.slug, python=ctx.python,
                                  checker=self.checker, workers=ctx.workers, keep=ctx.run_dir / folder / "native")
         ctx.save(str(folder / "native.json"), native.to_dict())
+        if not _replay_matches(requested, native):
+            hold.append("native replay incomplete: results do not match the requested cases and limits")
         self.exposed(final, native, label=f"C5-{attempt}-native", candidate=cand.id)
         public_failed = [r for r in native.of(PUBLIC) if not r.ok and r.measured and r.status != CHECKER_ERROR]
         if public_failed:
@@ -6017,6 +6020,8 @@ class _Run:
                     docker = docker_gate.replay(p, source, replayed, root=ctx.settings.root,
                                                 keep=ctx.run_dir / folder / "docker", log=ctx.log)
                     docker = docker_gate.recheck(docker, replayed, python=ctx.python, checker=self.checker)
+                    if not _replay_matches(replayed, docker):
+                        raise docker_gate.GateError("results do not match the requested Docker cases and limits")
                     self.exposed(final, docker, label=f"C5-{attempt}-docker", candidate=cand.id)
                     status, problems, stress = docker_gate.verdict(docker)
                     docker_info = {"status": status, "summary": self.visible(docker).summary()[:2000], "stress": stress,
@@ -7327,6 +7332,13 @@ def own_update_token(settings, key: dict, token: str, *, actor: str, sha: str,
               "foreign": [_event_text(e) for e in foreign], "experiment": [_event_text(e) for e in shared],
               "experiment_regressions": rows}
     return (None, record) if foreign else (view["token"], record)
+
+
+def _replay_matches(cases, report: Report) -> bool:
+    """C5 needs one result per requested case at its own limit. Keep sealed case names out of hold messages."""
+    expected = Counter((c.name, c.kind, c.time_limit) for c in cases)
+    actual = Counter((r.case, r.kind, r.limit) for r in report.results)
+    return expected == actual and len({c.name for c in cases}) == len(cases)
 
 
 def required_regressions(problem, settings, kits, *, reserved=(), base=None) -> tuple[tuple[Case, ...], dict]:

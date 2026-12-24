@@ -518,7 +518,7 @@ def _read_kits(out: Shortlist, settings) -> None:
     defects = team_evidence.defects(out.run_dir) if combined.enabled(settings) else {}
     defective = {combined.VERIFIERS[side] for side, why in defects.items() if why}
     for name, folder in paired.kit_sources(out.run_dir, settings).items():
-        kit = _read(folder / coordinator.KIT)  # a track's; a verifier folder has A5's own record
+        kit = None if combined.enabled(settings) else _read(folder / coordinator.KIT)
         out.kits[name] = None if name in defective else Kit.from_dict(kit) if kit else a5.load_kit(folder)
     if combined.enabled(settings):
         try:
@@ -543,6 +543,7 @@ def _read_nominees(out: Shortlist, settings, key: dict, suspended, problem, root
         chains = sum((e.get("stage"), e.get("event")) == ("fallback", "start") for e in state.get("history") or [])
         out.chain_calls += chains * int(selection.section(settings, "fallback").get("calls", 6) or 0)
         if team:
+            out.evidence.extend(team_evidence.shortlist_holds(out.run_dir, problem, track))
             track = track | {"audit": paired.portfolio_audit(out.run_dir, problem)}
         nominees = {(n.get("id"), n.get("line")): n for n in track.get("nominees") or []}
         for row in [*out.record["shortlist"], *(out.record.get("apart") or [])]:

@@ -2458,18 +2458,15 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
 
         defects = {combined.VERIFIERS[side]: why for side, why in team_evidence.defects(run_dir).items()}
         # missing evidence holds the whole decision, a historical solver's included: nothing is opened
-        missing = team_evidence.holds(run_dir, problem)
-        closed_on = (states[combined.TEAM].get("paired") or {}).get("required_digest")
-        if not missing and closed_on and team_evidence.Required(run_dir / combined.TEAM).digest != closed_on:
-            missing = [f"the shared required list of {combined.TEAM} is not the one its shortlist closed on"]
-        incomplete += missing
+        incomplete += team_evidence.shortlist_holds(run_dir, problem, states[combined.TEAM].get("paired") or {})
     else:
         defects = {}
     for n, source in sources.items():
         kit_file = source / coordinator.KIT
-        kits[n] = Kit.from_dict(json.loads(kit_file.read_text())) if kit_file.is_file() else \
-            None if n in names else a5.load_kit(source)  # a verifier folder has no coordinator: A5's own record
-        if n not in names:  # a combined run's verifier folder
+        if n in names:
+            kits[n] = Kit.from_dict(json.loads(kit_file.read_text())) if kit_file.is_file() else None
+        else:  # the same A5 record that was self-tested and is used by recompute.Judge
+            kits[n] = a5.load_kit(source)
             states[n] = found if isinstance(found := _read(source / coordinator.STATE), dict) else {}
             record.setdefault("verifiers", {})[n] = {
                 "a5": settings[n].models("a5"), "kit": kits[n] is not None, "answered": answered_models(source),

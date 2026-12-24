@@ -634,6 +634,7 @@ def _attempt(program: Path, case: Case, *, slug: str, python: str, checker,
         judged = judge(python, checker, case.path, output, claimed, deadline=deadline)
         return result(judged["status"], judged["message"], judged["objective"], claimed,
                       checked=isinstance(checker, (str, Path)),
+                      verifier_count=judged.get("verifier_count", 0),
                       checker_seconds=judged["seconds"], checker_mb=judged["peak_mb"])
 
 

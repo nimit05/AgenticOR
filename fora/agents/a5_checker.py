@@ -459,9 +459,18 @@ def _save_kit(ctx: Context, kit: Kit, *, tiny_source: str | None = None) -> None
 
 
 def load_kit(run_dir: Path) -> Kit | None:
-    """The saved kit of a run (<run>/a5_private/kit.json), or None."""
+    """The saved kit of a run (<run>/a5_private/kit.json), or None if missing or malformed."""
     data = _read_json(Path(run_dir) / "a5_private" / "kit.json")
-    return Kit.from_dict(data) if data else None
+    if not isinstance(data, dict) or not isinstance(data.get("verifier"), str):
+        return None
+    try:
+        kit = Kit.from_dict(data)
+    except (TypeError, ValueError):
+        return None
+    if any(not isinstance(c.path, str) or (c.expected is not None and not isinstance(c.expected, dict))
+           for c in kit.tiny):
+        return None
+    return kit
 
 
 def _remember(ctx: Context, problem: Problem, kind: str, record: dict) -> None:

@@ -316,6 +316,27 @@ class RequiredRegressionTests(unittest.TestCase):
         key = registry.key_of(h.problem, h.base)
         self.assertEqual(registry.view(h.base, key)["incumbent"], h.pin["sha256"])
 
+    def test_a_partial_docker_report_cannot_approve_a_winner(self):
+        replay = Recording.replay
+
+        def partial(*args, **kwargs):
+            report = replay(*args, **kwargs)
+            return Report([r for r in report.results if r.kind != REGRESSION])
+
+        with mock.patch.object(Recording, "replay", partial):
+            h, record = self.paired(historical=False)
+        self.assertIsNone(record["decision"]["released"])
+        self.assertFalse(record["release"]["approval"]["requested"])
+        self.assertIn("requested Docker cases and limits", " ".join(record["release"]["hold"]))
+        key = registry.key_of(h.problem, h.base)
+        self.assertEqual(registry.view(h.base, key)["incumbent"], h.pin["sha256"])
+
+    def test_replay_coverage_includes_limits_kind_and_multiplicity(self):
+        case = Case("one", "", 5, REGRESSION)
+        row = RunResult("one", REGRESSION, OK, "", 1, 1, 0.1, 5)
+        for rows in ([], [row, row], [replace(row, limit=50)], [replace(row, kind=VALIDATION)]):
+            self.assertFalse(coordinator._replay_matches([case], Report(rows)))
+
     def test_a_rollback_rechecks_the_same_list(self):
         h = Harness(self)
         settings = h.ctx.settings

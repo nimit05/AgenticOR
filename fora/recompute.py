@@ -41,7 +41,7 @@ from types import SimpleNamespace
 from fora import engine
 from fora.types import CHECKER_ERROR, INFEASIBLE, OK, BudgetExceeded, Case, Context, Kit, Problem, RunResult
 
-VERSION = 1  # of the rule above: part of the evidence store's key
+VERSION = 2  # negative probes require verdicts, and every distinct verifier must be counted
 PAIR = 2  # verifiers that must agree where two kits exist
 EXAMPLE_SECONDS = 10  # per verifier run on a tiny case (enumerable in 5 s by contract)
 UNSETTLED = "No independent verdict"  # how the message of every row the verifiers could not settle starts
@@ -115,7 +115,12 @@ def _examine(python: str, verifier: Verifier) -> str:
     with tempfile.TemporaryDirectory(prefix="fora-examine-") as scratch:
         jobs = []
         for k, case in enumerate(cases):
-            answer = json.loads(Path(case.expected["solution"]).read_text())
+            try:
+                answer = json.loads(Path(case.expected["solution"]).read_text())
+            except (OSError, ValueError):
+                answer = None
+            if not isinstance(answer, dict):
+                return f"the enumerated solution of the tiny case {case.name} is unreadable"
             known = case.expected["objective"]
             wrong = answer | {"objective_value": known + max(1.0, abs(known))}
             malformed = {f: v if f == "objective_value" else (-1 if isinstance(v, str) else "malformed")
@@ -129,9 +134,14 @@ def _examine(python: str, verifier: Verifier) -> str:
         if not _solves(verdicts[f"{k}-known"], case):
             return f"it does not recompute the enumerated optimum of the tiny case {case.name}"
         claim = verdicts[f"{k}-claim"]
+        if claim.get("error") or not isinstance(claim.get("feasible"), bool):
+            return f"it gives no verdict on a wrong reported objective on {case.name}"
         if claim["feasible"] is True and not _solves(claim, case):
             return f"it takes the reported objective for the recomputed one on {case.name}"
-        if verdicts[f"{k}-malformed"]["feasible"] is True:
+        malformed = verdicts[f"{k}-malformed"]
+        if malformed.get("error") or not isinstance(malformed.get("feasible"), bool):
+            return f"it gives no verdict on malformed decisions on {case.name}"
+        if malformed["feasible"] is True:
             return f"it accepts malformed decisions on {case.name}"
     return ""
 
@@ -169,7 +179,7 @@ class Judge:
         self.python = python
         self.runs = [Path(r).resolve() for r in runs]
         self.required = max(1, min(PAIR, len(self.runs)) if required is None else int(required))
-        self._found: dict[str, str] = {}  # diagnose()'s findings, by the digests involved
+        self._found: dict[tuple, dict[Path, str]] = {}  # diagnose()'s findings by run and digest
         self._diagnosing = threading.Lock()
 
     def verifiers(self) -> list[Verifier]:
@@ -196,6 +206,7 @@ class Judge:
             with engine.heavy_check(instance):
                 status, message, value = self._settle(verifiers, str(instance), str(solution), claimed, deadline)
         return {"status": status, "message": message, "objective": value,
+                "verifier_count": len(verifiers) if status in (OK, INFEASIBLE) else 0,
                 "seconds": round(time.monotonic() - start, 3), "peak_mb": None}
 
     def _verdict(self, verifier: Verifier, instance: str, solution: str, deadline: float | None) -> dict:
@@ -211,15 +222,16 @@ class Judge:
 
     def _settle(self, verifiers: list[Verifier], instance: str, solution: str, claimed: float | None,
                 deadline: float | None) -> tuple[str, str, float | None]:
-        defects = {v.name: why for v in verifiers if (why := examine(self.python, v))}
-        verdicts = {v.name: self._verdict(v, instance, solution, deadline) for v in verifiers if v.name not in defects}
+        # Different runs can use the same folder name. Only the resolved paths identify the voters.
+        defects = {v.run: why for v in verifiers if (why := examine(self.python, v))}
+        verdicts = {v.run: self._verdict(v, instance, solution, deadline) for v in verifiers if v.run not in defects}
         silent = sorted(n for n, verdict in verdicts.items() if verdict.get("error"))
         given = [verdict for n, verdict in verdicts.items() if n not in silent]
         if defects or silent or not _agree(given):
             if not defects and not silent:
                 defects = self._disagreement(verifiers)
-            why = [f"{n}'s verifier is defective: {text}" for n, text in sorted(defects.items())] + \
-                  [f"{n}'s verifier gave no verdict" for n in silent]
+            why = [f"{n.name}'s verifier is defective: {text}" for n, text in sorted(defects.items())] + \
+                  [f"{n.name}'s verifier gave no verdict" for n in silent]
             return CHECKER_ERROR, f"{UNSETTLED}: " + ("; ".join(why) or "the independent verifiers disagree, and their "
                                                       "tiny cases do not show which one is wrong") + ".", None
         by = "one independent verifier" if len(given) == 1 else f"{len(given)} independent verifiers"
@@ -232,11 +244,11 @@ class Judge:
                                 f"{claimed} differs from the value recomputed from the decisions={value}"), None
         return OK, f"feasible; objective recomputed by {by}", float(value)
 
-    def _disagreement(self, verifiers: list[Verifier]) -> dict[str, str]:
+    def _disagreement(self, verifiers: list[Verifier]) -> dict[Path, str]:
         with self._diagnosing:
-            key = "|".join(v.digest for v in verifiers)
+            key = tuple((v.run, v.digest) for v in verifiers)
             if key not in self._found:
-                self._found[key] = {v.name: why for v in verifiers
+                self._found[key] = {v.run: why for v in verifiers
                                     if (why := diagnose(self.python, v, [o for o in verifiers if o is not v]))}
             return self._found[key]
 
@@ -267,17 +279,18 @@ def latest(settings, problem: Problem, python: str) -> str | Judge:
     problem has a combined run two verifiers are always required, and the newest run with a complete pair gives them (a
     combined run's only when both are sound: fora.team_evidence.defects), so a later, partial run lowers nothing. While
     no run has such a pair, nobody judges: every answer is unmeasured."""
-    from fora import combined, team_evidence  # imported late: the evolve workers import this module
+    from fora import combined, config, team_evidence  # imported late: the evolve workers import this module
 
     if problem.checker:
         return problem.checker
     root = Path(settings.runs_dir) / problem.slug
     kits = [*root.glob("*/a5_private/kit.json"), *root.glob("*/*/a5_private/kit.json")]
-    if not kits:
-        return Judge(python, [])
     names = list(dict.fromkeys(p.relative_to(root).parts[0] for p in
                                sorted(kits, key=lambda p: p.stat().st_mtime, reverse=True)))
-    teams = {n for n in names if any((root / n / folder).is_dir() for folder in combined.VERIFIERS.values())}
+    # A combined run can stop before writing its first kit. It still establishes the two-verifier rule.
+    teams = {p.parent.name for folder in (combined.TEAM, *combined.VERIFIERS.values())
+             for p in root.glob(f"*/{folder}") if p.is_dir()}
+    need_pair = bool(teams) or (isinstance(settings, config.Settings) and combined.enabled(settings))
 
     def judge(name: str) -> Judge:
         if name in teams:
@@ -287,15 +300,24 @@ def latest(settings, problem: Problem, python: str) -> str | Judge:
             kit = _a5().load_kit(path.parent.parent)
             if kit is not None:  # the final step holds a copy of its winner's kit
                 runs.setdefault(kit.verifier, path.parent.parent)
-        return Judge(python, runs.values(), PAIR if teams else None)
+        return Judge(python, runs.values(), PAIR if need_pair else None)
 
-    def qualified(name: str) -> bool:
-        return len(judge(name).verifiers()) >= PAIR and not (
-            name in teams and any(team_evidence.defects(root / name).values()))
-
-    if not teams:
-        return judge(names[0])
-    return next((judge(n) for n in names if qualified(n)), Judge(python, [], PAIR))
+    if not need_pair:
+        return judge(names[0]) if names else Judge(python, [])
+    for name in names:
+        candidate = judge(name)
+        voters = candidate.verifiers()
+        if len(voters) < PAIR:
+            continue
+        if name in teams:
+            # A combined verifier can borrow its partner's examples during the recorded self-test.
+            if any(team_evidence.defects(root / name).values()) or not any(examples(v.kit) for v in voters):
+                continue
+        elif not all(examples(v.kit) and not examine(python, v) for v in voters):
+            # Earlier paired tracks have no combined self-test record. Each must prove itself.
+            continue
+        return candidate
+    return Judge(python, [], PAIR)
 
 
 def witness_verifier(ctx: Context):

@@ -141,6 +141,7 @@ class JudgeTests(Judged):
         judge = self.pair()
         row = self.one(HONEST, judge)
         self.assertEqual((row.status, row.objective, row.checked), (OK, 7.0, False))
+        self.assertEqual(row.verifier_count, 2)
         self.assertIn("2 independent verifiers", row.message)
         self.assertEqual(self.one(claims("total + 1e-7"), judge).objective, 7.0)  # within tolerance: never the claim
         for lie in (LIAR, claims("total - 1.0")):
@@ -155,8 +156,25 @@ class JudgeTests(Judged):
 
     def test_a_single_kit_run_says_that_it_rests_on_one_verifier(self):
         judge = recompute.Judge(self.python, [self.kit("solo", VERIFIER)])
-        self.assertIn("by one independent verifier", self.one(HONEST, judge).message)
+        row = self.one(HONEST, judge)
+        self.assertIn("by one independent verifier", row.message)
+        self.assertEqual(row.verifier_count, 1)
         self.assertEqual(self.one(LIAR, judge).status, INFEASIBLE)
+
+    def test_matching_folder_names_do_not_hide_a_disagreement(self):
+        runs = [self.kit("A/verify-gpt", SUBTLE), self.kit("B/verify-gpt", VERIFIER)]
+        for order in (runs, runs[::-1]):
+            row = self.one(HONEST, recompute.Judge(self.python, order))
+            self.assertEqual((row.status, row.verifier_count), (CHECKER_ERROR, 0))
+
+    def test_a_crash_on_either_negative_probe_is_a_failed_self_test(self):
+        for condition, why in (('solution["objective_value"] != 3', "wrong reported objective"),
+                               ('not isinstance(solution["chosen"], list)', "malformed decisions")):
+            bad = VERIFIER.replace("    items =", f"    if {condition}: raise ValueError('SECRET')\n    items =")
+            row = self.one(HONEST, self.pair(second=bad))
+            self.assertEqual(row.status, CHECKER_ERROR)
+            self.assertIn(why, row.message)
+            self.assertNotIn("SECRET", row.message)
 
     def test_a_missing_or_copied_second_verifier_is_not_an_agreement(self):
         first = self.kit("opus", VERIFIER)
@@ -164,6 +182,13 @@ class JudgeTests(Judged):
             row = self.one(HONEST, recompute.Judge(self.python, [first, second]))
             self.assertEqual((row.status, row.objective, row.measured), (CHECKER_ERROR, None, False))
             self.assertIn("1 of 2", row.message)
+
+    def test_damaged_kit_or_example_gives_no_verdict(self):
+        judge = self.pair()
+        self.write("gpt/tiny/0.solution.json", [])
+        self.assertEqual(self.one(HONEST, judge).status, CHECKER_ERROR)
+        self.write("gpt/a5_private/kit.json", {"verifier": SECOND, "tiny": [None]})
+        self.assertEqual(self.one(HONEST, judge).status, CHECKER_ERROR)
 
     def test_a_crash_is_never_a_verdict_and_never_shows_the_verifiers_source(self):
         for judge in (self.pair(second=CRASHES, tiny=()), recompute.Judge(self.python, [self.kit("s", CRASHES, ())])):
@@ -272,6 +297,8 @@ class CallerTests(Judged):
             return docker_gate.verdict(found)[0], found.results[0].objective
 
         judge = self.pair()
+        self.assertEqual(docker_gate.recheck(replayed(7.0), [case], python=self.python,
+                                             checker=judge).results[0].verifier_count, 2)
         self.assertEqual(gate(replayed(7.0), judge), ("pass", 7.0))
         self.assertEqual(gate(replayed(8.0), judge), ("fail", None))
         self.assertEqual(gate(replayed(7.0), None), ("incomplete", None))
@@ -317,6 +344,24 @@ class CallerTests(Judged):
         judge = recompute.latest(settings, self.problem, self.python)
         self.assertEqual({r.parent.name for r in judge.runs}, {"R2"})
         self.assertEqual((len(judge.runs), judge.required), (2, 2))
+
+    def test_a_combined_run_before_its_first_kit_prevents_single_verifier_replay(self):
+        settings = SimpleNamespace(runs_dir=self.tmp / "runs")
+        self.kit(f"runs/{self.problem.slug}/old", VERIFIER)
+        (settings.runs_dir / self.problem.slug / "new" / "team").mkdir(parents=True)
+        judge = recompute.latest(settings, self.problem, self.python)
+        self.assertEqual((judge.required, judge.runs), (2, []))
+
+    def test_combined_replay_cannot_fall_back_to_two_untested_claim_echoes(self):
+        settings = SimpleNamespace(runs_dir=self.tmp / "runs")
+        prefix = f"runs/{self.problem.slug}/old"
+        (settings.runs_dir / self.problem.slug / "new" / "team").mkdir(parents=True)
+        self.kit(f"{prefix}/opus", ECHOES, ())
+        self.kit(f"{prefix}/gpt", ECHOES + "\n# second", ())
+        self.assertEqual(self.one(LIAR, recompute.latest(settings, self.problem, self.python)).status, CHECKER_ERROR)
+        self.kit(f"{prefix}/opus", VERIFIER)
+        self.kit(f"{prefix}/gpt", SECOND)
+        self.assertEqual(self.one(LIAR, recompute.latest(settings, self.problem, self.python)).status, INFEASIBLE)
 
     def test_a_witness_reference_is_the_recomputed_value_or_none(self):
         ctx = make_ctx(tmp=self.kit("run", VERIFIER))

@@ -63,7 +63,8 @@ class Combined(Paired):
         for kind in (VALIDATION, ADV_VALIDATION):
             cases, info = self.draw_suite(self.problem, self.kit, ctx, kind, draw=0)
             run.freeze_suite(kind, cases, info, purpose="frozen before search")
-        ctx.save("a5_private/self-test.json", {"verifier": recompute.Verifier(ctx.run_dir, self.kit).digest})
+        ctx.save("a5_private/self-test.json", {"verifier": recompute.Verifier(ctx.run_dir, self.kit).digest,
+                                              "failed": []})
         run.st["paired"] = {"audit": audit}
         run.save()
 
@@ -78,6 +79,10 @@ class Combined(Paired):
         coordinator._Run(self.problem, self.team_ctx()).baseline_phase()
         if improve:
             coordinator._Run(self.problem, self.team_ctx()).improve_phase()
+        if improve:  # this harness uses the ordinary coordinator in place of the team's close_track
+            state = self.state(TEAM)
+            state["paired"]["required_digest"] = team_evidence.Required(self.run_dir / TEAM).digest
+            coordinator.save_state(self.run_dir / TEAM, state)
         if edit:
             state = self.state(TEAM)
             edit(state)
@@ -354,6 +359,12 @@ class HeldEvidenceTests(unittest.TestCase):
         record = h.run(edit=edit)
         self.check_nothing_opened(h, record)
         self.assertEqual(h.view()["incumbent"], self.shas[1])
+
+    def test_a_missing_digest_does_not_bypass_the_required_list_check(self):
+        h = self.launch("old", "inc")
+        record = h.run(edit=lambda state: state["paired"].pop("required_digest"))
+        self.check_nothing_opened(h, record)
+        self.assertIn("required list", record["decision"]["why"])
 
 
 class AttainableTests(unittest.TestCase):
