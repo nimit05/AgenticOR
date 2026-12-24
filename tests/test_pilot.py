@@ -197,16 +197,16 @@ class PrepareTests(unittest.TestCase):
 
     def test_a_repeat_starts_from_the_same_problems_settings_and_records(self):
         w, seen = World(self), []
-        for k, change in enumerate((None, None, "settings", "history", "registry")):
+        for k, change in enumerate((None, None, "settings", "concurrency", "history", "registry")):
             w.out = w.live / f"pilot-{k}"
             if change == "history":
                 (w.history / "runs" / SLUG / "old" / NAMES[0] / "failure-history.json").write_text('{"entries": [1]}')
             elif change == "registry":
                 w.seed_incumbent("another")
             sets = [*SETS, "selection.min_gain=0.02"] if change == "settings" else SETS
-            seen.append(w.prepare_pilot(sets=sets)["matched"]["conditions"])
+            seen.append(w.prepare_pilot(sets=sets, concurrency=1 + (change == "concurrency"))["matched"]["conditions"])
         self.assertEqual(seen[0], seen[1])
-        self.assertEqual(len(set(seen)), 4)
+        self.assertEqual(len(set(seen)), 5)
 
     def test_only_the_mode_may_differ(self):
         def protocol(**sections) -> dict:
@@ -305,8 +305,8 @@ class EvaluateTests(unittest.TestCase):
             self.assertEqual(w.evaluate_pilot()["cases"], row["cases"])
         evaluation = json.loads((w.out / pilot.EVALUATION).read_text())
         text = pilot.report([evaluation], pilot.decide([evaluation]))
-        for part in ("1 eligible, 0 fallback", "the control is this revision", "dry C5 pass, C5A pass (cross-reviewed)", "tokens unknown",
-                     "ordinary +0.2"):
+        for part in ("1 eligible, 0 fallback", "the control is this revision", "dry C5 pass, C5A pass (cross-reviewed)",
+                     "tokens unknown", "ordinary +0.2"):
             self.assertIn(part, text)
 
     def test_the_reading_is_what_each_run_wrote(self):
@@ -591,7 +591,7 @@ class UsageTests(unittest.TestCase):
         w = Paired(self)
         (w.tmp / "sub").mkdir()
         (w.tmp / "sub" / "calls.jsonl").write_text("\n".join(json.dumps(r) if isinstance(r, dict) else r for r in rows))
-        return pilot.usage(w.tmp, ["/evaluator"], ["sub"])
+        return pilot.usage(w.tmp, ["/evaluator"], {})
 
     def test_requests_replies_tokens_wait_and_leaks(self):
         ok = {"model": "m", "reply": "x", "usage": TOKENS, "seconds": 2}
@@ -603,19 +603,27 @@ class UsageTests(unittest.TestCase):
         self.assertIsNone(self.rows(ok, "{broken")["tokens"])
         self.assertEqual(self.rows(ok | {"messages": "see /evaluator/x"})["leaks"], 1)
 
-    def test_a_missing_call_record_is_an_unknown_cost(self):
+    def test_a_missing_empty_or_cut_call_record_is_an_unknown_cost(self):
         w = Paired(self)
-        (w.tmp / "team").mkdir()
-        (w.tmp / "team" / "calls.jsonl").write_text(json.dumps({"model": "m", "reply": "x", "usage": TOKENS}))
-        self.assertEqual(pilot.usage(w.tmp, [], ["team"])["tokens"], {"m": [100, 10]})
-        self.assertIsNone(pilot.usage(w.tmp, [], ["team", "verify-opus"])["tokens"])
+        for folder, roles in (("team", ("a2:build", "a3")), ("verify-opus", ("a5:verifier",)),
+                              ("final", ("a5:release",))):
+            (w.tmp / folder).mkdir()
+            (w.tmp / folder / "calls.jsonl").write_text("\n".join(json.dumps(
+                {"role": role, "model": "m", "reply": "x", "usage": TOKENS}) for role in roles))
+        for calls, known in (({"a2": 1, "a3": 1, "a5": 1}, True), ({"a3": 3}, True),  # requests a search left in flight
+                             ({"a2": 2}, False), ({"a4": 1}, False), ({"a5": 2}, False)):  # the final step's is apart
+            with self.subTest(calls):
+                self.assertEqual(pilot.usage(w.tmp, [], calls)["tokens"] is not None, known)
+        (w.tmp / "verify-opus" / "calls.jsonl").write_text("")
+        self.assertIsNone(pilot.usage(w.tmp, [], {"a5": 1})["tokens"])
 
 
 class BudgetTests(unittest.TestCase):
-    def check(self, calls=None, *, chain=0, **final) -> dict:
+    def check(self, calls=None, *, chain=0, c5_s=None, **final) -> dict:
         budget = {"compute_minutes": 540, "calls_total": {"a2": 32, "a3": 80, "a4": 60}}
-        found = pilot.Shortlist(Path("/r"), budget=budget, calls=calls or {"a3": 80}, chain_calls=chain, record={
-            "budget": {"tracks_unused_s": 100.0, "unused_s": 50.0} | final})
+        found = pilot.Shortlist(Path("/r"), budget=budget, calls=calls or {"a3": 80}, chain_calls=chain,
+                                c5_grant_s=900.0, record={
+            "budget": {"tracks_unused_s": 100.0, "unused_s": 50.0} | final, paired.TIMING: {"c5_s": c5_s}})
         return pilot.budget_check(found, found)
 
     def test_the_final_step_counts_and_a_missing_time_is_unknown(self):
@@ -625,6 +633,14 @@ class BudgetTests(unittest.TestCase):
         self.assertEqual((late["respected"], late["why"]), (False, ["the final step ended 900 s after its deadline"]))
         for key in ("tracks_unused_s", "unused_s"):
             self.assertIsNone(self.check(**{key: None})["respected"])
+
+    def test_c5_may_use_what_it_is_granted_from_its_start(self):
+        for c5_s, unused, respected in ((850.0, -800.0, True),  # started 50 s before the deadline
+                                        (3000.0, -800.0, False),  # started with more than its grant left
+                                        (850.0, -1300.0, False),  # the comparison before it ended too late
+                                        (None, -800.0, False)):  # no C5 ran
+            with self.subTest(c5_s=c5_s, unused=unused):
+                self.assertIs(self.check(c5_s=c5_s, unused_s=unused)["respected"], respected)
 
     def test_a_granted_call_is_no_overspending(self):
         for calls, chain, respected in (

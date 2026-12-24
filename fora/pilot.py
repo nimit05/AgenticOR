@@ -202,11 +202,13 @@ def total_calls(settings) -> dict[str, int]:
             for role, n in settings.budget["calls"].items()}
 
 
-def conditions(protocols: dict, start: dict) -> str:
-    """What two pilots must share for one to repeat the other: each arm's whole protocol per problem, and what the
-    problem starts from (`start`: its registry records and failure histories, digested as copied)."""
-    digests = {arm: {slug: config.protocol_digest(p) for slug, p in found.items()} for arm, found in protocols.items()}
-    return _sha(json.dumps([digests, start], sort_keys=True))
+def conditions(matched: dict, start: dict, concurrency: int) -> str:
+    """What two pilots must share for one to repeat the other: each arm's whole protocol per problem, what the problem
+    starts from (`start`: its registry records and failure histories, digested as copied), and the load and kind of the
+    host, on which every time depends."""
+    digests = {arm: {slug: config.protocol_digest(p) for slug, p in found.items()}
+               for arm, found in matched["protocols"].items()}
+    return _sha(json.dumps([digests, start, int(concurrency), matched["host"]], sort_keys=True))
 
 
 def match_arms(arms: dict[str, Place], problems: dict, sets: list[str]) -> dict:
@@ -382,7 +384,7 @@ def prepare(slugs: list[str], out: Path, *, sets=(), source: Path = config.ROOT,
             shutil.copytree(evaluator.root, place.root, symlinks=True)
             preflight.isolated_registry(evaluator.registry, place.folder)
         matched = match_arms(arms, problems, sets)
-        matched["conditions"] = conditions(matched["protocols"], start)
+        matched["conditions"] = conditions(matched, start, concurrency)
         frozen = {}
         for slug, problem in problems.items():
             with evaluator.active():
@@ -446,6 +448,7 @@ class Shortlist:
     fallback: bool = False
     calls: dict = field(default_factory=dict)  # role -> calls charged for the whole problem before its final step
     chain_calls: int = 0  # A2 calls [fallback] grants on top, once per guaranteed chain that ran in a track
+    c5_grant_s: float = 0.0  # what C5 gets from its start, even past the deadline (coordinator.release_deadline)
     evidence: list[str] = field(default_factory=list)  # what is missing or unreadable: no decision without it
     reviews: list[str] = field(default_factory=list)  # required reviews that do not hold
 
@@ -473,6 +476,7 @@ def read_run(place: Place, run_dir: Path, problem) -> Shortlist:
         key = registry.key_of(problem, settings)
         view = registry.view(settings, key)
         out.fallback = bool(view["fallback"])
+        out.c5_grant_s = 60.0 * float(settings.budget.get("final_testing_minutes", 0))
         _read_registry(out, settings, key, view["suspended"])
         _read_kits(out, settings)
         _read_nominees(out, settings, key, view["suspended"], problem, place.root)
@@ -568,13 +572,14 @@ def _read_nominees(out: Shortlist, settings, key: dict, suspended, problem, root
 # ------------------------------------------------------------------------------------------- cost, budget, isolation
 
 
-def usage(run_dir: Path, forbidden: list[str], folders: list[str]) -> dict:
+def usage(run_dir: Path, forbidden: list[str], calls: dict[str, int]) -> dict:
     """An arm's model use on one problem from its call records (calls*.jsonl anywhere below the run): attempted
     requests, replies, time spent waiting for them, and tokens per model. A reply without a token count makes "tokens"
-    None, and so does one of the run's `folders` (the tracks, or the team and its verifiers) without its record: an
-    unknown cost is never a low one. "leaks": how many records mention a path of `forbidden`."""
+    None, and so do fewer records than `calls` (role -> calls charged before the final step): an unknown cost is never a
+    low one. A search worker is stopped with requests in flight, which are charged and leave no record, so of A3 and A4
+    only a record of some call is asked. "leaks": how many records mention a path of `forbidden`."""
     out: dict = {"attempted": 0, "replies": 0, "wait_s": 0.0, "tokens": {}, "leaks": 0, "unreadable": 0}
-    complete = all((Path(run_dir) / name / "calls.jsonl").is_file() for name in folders)
+    complete, recorded = True, dict.fromkeys(calls, 0)
     for path in sorted(Path(run_dir).rglob("calls*.jsonl")):
         with path.open(errors="replace") as handle:
             for line in filter(str.strip, handle):
@@ -586,6 +591,9 @@ def usage(run_dir: Path, forbidden: list[str], folders: list[str]) -> dict:
                     out["unreadable"] += 1
                     continue
                 out["attempted"] += 1
+                role = str(row.get("role")).split(":")[0]
+                if role in recorded and path.relative_to(run_dir).parts[0] != paired.FINAL:
+                    recorded[role] += 1
                 out["replies"] += "error" not in row
                 out["wait_s"] += float(row.get("seconds") or 0.0)
                 spent = row.get("usage") or {}
@@ -596,6 +604,7 @@ def usage(run_dir: Path, forbidden: list[str], folders: list[str]) -> dict:
                 elif "error" not in row or "rejected" in row:
                     complete = False
     out["wait_s"] = round(out["wait_s"], 1)
+    complete &= all(recorded[role] >= (min(n, 1) if role in ("a3", "a4") else n) for role, n in calls.items())
     if not complete or out["unreadable"] or not out["attempted"]:
         out["tokens"] = None
     return out
@@ -604,9 +613,10 @@ def usage(run_dir: Path, forbidden: list[str], folders: list[str]) -> dict:
 def budget_check(found: Shortlist, control: Shortlist) -> dict:
     """Whether an arm kept the matched budget of the problem: the same wall clock and the same total calls per role as
     declared by the control (both tracks together), no role above its total, development and the final step ended by
-    their deadlines. Two grants of the coordinator are no overspending, in either arm: A3 may use the calls A4 left
-    (searches: A4 does not apply), and a guaranteed chain has A2 calls of its own (rescue). A combined team's calls
-    include its verifier sessions'. {"respected": True, False or None (unknown), "why"}."""
+    their deadlines. What the coordinator grants is no overspending, in either arm: A3 may use the calls A4 left
+    (searches: A4 does not apply), and a guaranteed chain has A2 calls of its own (rescue). So is the time C5 gets from
+    its start, when that was before the deadline. A combined team's calls include its verifier sessions'.
+    {"respected": True, False or None (unknown), "why"}."""
     mine, theirs = found.budget, control.budget
     totals = theirs.get("calls_total")
     if not totals or not found.calls or not isinstance(mine.get("calls_total"), dict):
@@ -616,12 +626,16 @@ def budget_check(found: Shortlist, control: Shortlist) -> dict:
     granted = {"a2": found.chain_calls, "a3": max(0, int(totals.get("a4", 0)) - found.calls.get("a4", 0))}
     why += [f"{n} {role} calls charged, {totals.get(role, 0)} declared" for role, n in sorted(found.calls.items())
             if n > int(totals.get(role, 0)) + granted.get(role, 0)]
+    account, c5_s = found.record.get("budget") or {}, (found.record.get(paired.TIMING) or {}).get("c5_s")
+    late = {"tracks_unused_s": 0.0, "unused_s": 0.0}  # how long after its deadline each may end
+    if isinstance(c5_s, (int, float)) and isinstance(account.get("unused_s"), (int, float)):
+        late["unused_s"] = max(0.0, found.c5_grant_s - max(0.0, account["unused_s"] + c5_s))
     unknown = []
     for what, key in (("development", "tracks_unused_s"), ("the final step", "unused_s")):
-        unused = (found.record.get("budget") or {}).get(key)
+        unused = account.get(key)
         if not isinstance(unused, (int, float)):
             unknown.append(f"when {what} ended is not recorded")
-        elif unused < -DEADLINE_SLACK_S:
+        elif unused < -DEADLINE_SLACK_S - late[key]:
             why.append(f"{what} ended {-unused:.0f} s after its deadline")
     return {"respected": False if why else None if unknown else True, "why": why or unknown}
 
@@ -804,7 +818,7 @@ def evaluate_problem(out: Path, manifest: dict, problem, *, python: str, approve
     for arm in ARMS:
         place, found = arms[arm.name]
         others = [str(place_of(out, name).folder) for name in ("evaluator", *arms) if name != arm.name]
-        used = usage(found.run_dir, others, [*found.kits, *([combined.TEAM] if arm.name == EXPERIMENT else [])])
+        used = usage(found.run_dir, others, found.calls)
         crossed = isolation(place, found.run_dir, used)
         prepared = manifest["matched"]["protocols"][arm.name][slug]
         changed = [d["path"] for d in config.protocol_differences(prepared, found.protocol)]

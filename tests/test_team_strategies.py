@@ -129,6 +129,9 @@ class StrategyTests(unittest.TestCase):
         self.assertEqual(best["ablation"]["sha256"], study["sha256"])
         chain = h.ledger().coverage(best["sha256"])
         self.assertEqual(([c.writer for c in chain.chain], chain.problems), (["gpt", "opus", "gpt"], ()))
+        rows = map(json.loads, (h.run_dir / combined.TEAM / "calls.jsonl").read_text().splitlines())
+        proposal, = (row["call"] for row in rows if row["role"] == "a4:decomposition")
+        self.assertIn(proposal, chain.chain[-1].call_ids)  # HR contains A4's work
         # one comparison, then C5 and both models' C5A on exactly these bytes
         self.assertEqual(record["held"], [])
         self.assertEqual(record["decision"]["sha256"], best["sha256"], record["decision"])
@@ -144,6 +147,22 @@ class StrategyTests(unittest.TestCase):
         self.assertTrue(h.variants["HR"]["blockers"])
         self.assertEqual(h.line["nominee"]["variant"], "R")
         self.assertEqual(record["decision"]["sha256"], h.line["nominee"]["sha256"], record["decision"])
+
+    def test_the_next_phase_builds_on_an_accepted_decomposition_only(self):
+        h = StrategyRun(self, sets=["combined.search_phases=2"])
+        h.launch()
+        h.phases()
+        self.assertEqual(h.errors(), [])
+        second = next(line for tag, line in h.st["paired"]["lines"].items() if tag.startswith("search-2-"))
+        base = next(v for v in second["variants"] if v["variant"] == "B")
+        self.assertEqual((base["score"], base["blockers"]), (1.0, []))  # the first phase's HR, its prices accepted
+        parent = h.nominees["hr-gpt-m1-h(opus)"]["id"]
+        self.assertEqual(base["candidate"], parent)
+        run = h.coordinator()
+        other = run.solution(parent)
+        self.assertEqual(run.decomposition_blockers(other, None), [])  # approved when it was accepted
+        other.solver = tagged("unreviewed")
+        self.assertTrue(run.decomposition_blockers(other, None))
 
     def test_a_rejected_decomposition_leaves_the_unpriced_search(self):
         h = StrategyRun(self)

@@ -71,9 +71,11 @@ reviewing model, or both for a solver both wrote.
 | `advance` | Every pilot passes with the same benefit, the same conditions and scored cases never used before |
 
 The budget covers the final step too. A saving must hold over all problems and also over those eligible in both arms.
-The same conditions are the same code, problems, settings and models, and for each problem the same registry records and
-failure histories at the start: prepare a repeat before anything else runs on these problems. A3 calls that A4 left
-unused, and the A2 calls of a track's guaranteed chain, are granted by the coordinator and exceed no budget.
+The same conditions are the same code, problems, settings and models, the same number of problems at once on the same
+kind of host, and for each problem the same registry records and failure histories at the start: prepare a repeat before
+anything else runs on these problems. The shared `state/` (for example the lessons in memory) is not bound by them;
+`matched.snapshot` in `pilot.json` records its digest. A3 calls that A4 left unused, and the A2 calls of a track's
+guaranteed chain, are granted by the coordinator and exceed no budget; so is the time C5 gets from its start.
 
 The report counts eligible, fallback, none and unresolved problems apart, and gives quality, time, tokens and review
 status. "Eligible" needs a kept control, or a challenger that passed C5 and C5A; an approval that was not run is
