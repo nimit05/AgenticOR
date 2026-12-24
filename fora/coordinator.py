@@ -364,6 +364,7 @@ class _Run:
         self._suite_store: suites.Store | None = None
         self.final_problem = ""  # why the last C5 final suite was rejected or is short (a hold reason)
         self.pin = self._load_pin()  # a paired run's pinned incumbent (fora.paired; {} otherwise)
+        self.compared: dict[str, tuple[Candidate, Report]] = {}  # variant -> what the last nomination measured
         self.exact: dict[str, str] = self._load_exact()  # candidate id -> its exact recorded bytes (a historical
         # version's C5, a registry seed of the feasibility-repair line)
         self.last_seed_search: dict = {}  # the line's last seed search: considered sources and every exclusion
@@ -2402,11 +2403,14 @@ class _Run:
                    why=f"identical diagnostic context to {previous['subject']} ({origin}): no new A5 call")
         return review
 
-    def develop(self, method: Method, *, start: Candidate | None = None, repair: str | None = None) -> bool:
+    C1_HOLD_ADVANCES = True  # a combined run's team does not go on to C2 without C1's PASS (fora.team)
+
+    def develop(self, method: Method, *, start: Candidate | None = None, repair: str | None = None,
+                stage: str = "C2") -> bool:
         """Steps 3-6 for one method: build, C1, C2, freeze, release, with C1/C2 routing. True once a baseline
         is frozen (released or not).
 
-        Failure-driven repair (`repair` = why; improve phase): start from `start` at C2 (or from a fresh build
+        Failure-driven repair (`repair` = why; improve phase): start from `start` at `stage` (or from a fresh build
         of `method` at C1 when start is None). Every repaired candidate reruns its checkpoint's full set (C2:
         public, tiny, every regression case, stress and the gate cases); a PASS freezes it as the new baseline
         and incumbent and releases it without grace (the caller restores the previous incumbent unless that
@@ -2421,7 +2425,7 @@ class _Run:
                 return False
             stage = "C1"
         else:
-            cand, stage = start, "C2"
+            cand = start
         repairs = revisions = rebuilds = 0
         seen: Counter = Counter()
         frozen = False
@@ -2440,11 +2444,14 @@ class _Run:
                                                 decision=verdict)
                 self.learn(cand, report, stage="C1", label=f"C1-{self.st['counters'].get('C1', 0)}", review=review)
                 self.route_feedback(review, "C1")
-                if review.decision in (PASS, HOLD):
+                if review.decision == PASS or (review.decision == HOLD and self.C1_HOLD_ADVANCES):
                     if review.decision == HOLD:
                         self.event("C1", "hold", why="continuing to C2 with the untested assumptions carried")
                     stage = "C2"
                     continue
+                if review.decision == HOLD and not self.owners(review):
+                    self.held(cand, review)
+                    return frozen
             else:
                 cases = [*self.p.public, *self.kit.tiny, *self.kit.regression, *self.kit.stress, *gate]
                 self.need("C2", self.estimate(cases))
@@ -3965,7 +3972,8 @@ class _Run:
                 budget.deadline = ends
             line["nominee"] = nominee if nominee is not None else line.get("default")
         finally:
-            self.reviewed = saved
+            if self.reviewed is formulation:  # else C0 corrected it meanwhile (a combined run)
+                self.reviewed = saved
 
     @staticmethod
     def window_note(plan: dict) -> str:
@@ -4056,6 +4064,7 @@ class _Run:
         allowed = ({parent.strengthening.strip()} if parent.strengthening else set()) | (
             {module.code.strip()} if module is not None and module.admitted() else set())
         rows, reports, seen = [], {}, {}
+        self.compared = reports
 
         def measure(name: str, cand: Candidate | None, skipped: str | None) -> None:
             if cand is None:
@@ -4095,6 +4104,7 @@ class _Run:
         if self.ablation_wanted(line):  # plan task 13: the five-variant development ablation
             study = self.development_ablation(tag, line, rows, reports, dev)
             self.ablation_blockers(rows, study)
+        self.component_blockers(rows)
         base = next((r for r in rows if r["variant"] == "B" and not r["skipped"]), None)
         line["variants"] = [dict(r) for r in rows]
         if dropped:
@@ -4332,6 +4342,9 @@ class _Run:
         self.event("ablation", "done", why=f"{tag}: " + "; ".join(
             f"{k} {c['verdict']}" for k, c in result["contributions"].items()))
         return result
+
+    def component_blockers(self, rows: list[dict]) -> None:
+        """Development evidence against a combination of measured parts: a combined run's rule (fora.team)."""
 
     @staticmethod
     def ablation_blockers(rows: list[dict], study: dict | None) -> None:

@@ -28,12 +28,13 @@ from pathlib import Path
 from fora import changes, combined, config, coordinator, evolve_store, llm, registry, tasks, team_evidence
 from fora.agents import a1_formulation as a1
 from fora.agents import a5_checker as a5
-from fora.types import (HOLD, PASS, PUBLIC, REVISE, TRAIN, BudgetExceeded, Candidate, Case, Context, Finding, Report,
-                        Review)
+from fora.types import (HOLD, PASS, PUBLIC, REVISE, TRAIN, BudgetExceeded, Candidate, Case, Context, Finding,
+                        Formulation, Report, Review)
 
 PROBE_SHARE = 4  # A6's loops against one set of solvers take at most 1/PROBE_SHARE of the time left
 SEED_TRIES = 2  # recorded seeds whose lineage is reviewed before a build starts from the formulation
 SETTLE_ROUNDS = 3  # times a draft is checked again because the required list moved while it was under review
+APPROVED = "a1/approved.json"  # the last formulation that passed C0
 POLL_S = 15.0  # the longest sleep while both providers, or a reviewer, are out
 INPUTS = {"a1": ("statement", "schemas", "dossier", "lessons"), "literature": ("statement",),
           "a2": ("statement", "formulation", "accepted parent", "development cases", "lessons"),
@@ -67,6 +68,11 @@ def _hold(checkpoint: str, subject: str, why: str) -> Review:
     return Review(checkpoint, HOLD, subject, findings=[Finding(observation=why, owner="A5", severity="major")])
 
 
+def _parts(family: str) -> set[str]:
+    """"cp-sat + matheuristic" -> its families."""
+    return {part.strip().lower() for part in family.split("+")} - {""}
+
+
 def _candidates(out) -> list[Candidate]:
     """The programs among what an author call returned."""
     return [out] if isinstance(out, Candidate) else [c for c in out if isinstance(c, Candidate)] \
@@ -74,6 +80,8 @@ def _candidates(out) -> list[Candidate]:
 
 
 class Team(coordinator._Run):
+    C1_HOLD_ADVANCES = False
+
     def __init__(self, problem, ctx: Context, state: dict | None = None):
         super().__init__(problem, team_evidence.private_context(ctx), state)
         self.policy_ = combined.policy(ctx.settings)
@@ -121,8 +129,9 @@ class Team(coordinator._Run):
         return self.candidate({"path": f"solutions/{candidate_id}/candidate.json"})
 
     def base_sha(self, cand: Candidate) -> str:
-        """The recorded program `cand` stands for: a seed's exact bytes, else its composition."""
-        return self.st.get("roots", {}).get(cand.id) or self.sha_of(cand)
+        """The program that is measured for `cand` and that its changes start from: a seed's exact bytes, else its
+        composition (adopt_loader)."""
+        return self.exact_sha(cand)
 
     def draft_of(self, cand: Candidate | None) -> dict | None:
         """The draft record of a program that is not accepted yet."""
@@ -178,20 +187,20 @@ class Team(coordinator._Run):
     def settle(self, cand: Candidate, checkpoint: str) -> Review | None:
         """Make `cand` an accepted program: None, or the review that says why not. Its checks run on the required list
         in force when it is accepted; a list that moves meanwhile is checked again."""
-        sha, review = self.sha_of(cand), None
+        sha, review = self.base_sha(cand), None
         for _ in range(SETTLE_ROUNDS):
             evidence, problem = self.verified(cand)
             if problem is not None or self.covered(sha):
                 return problem
+            held = self.formulation_held(cand)
+            if held:
+                return _hold("CR", cand.id, held)
             draft = self.drafts.get(cand.id)
             if draft is None:
                 return _hold("CR", cand.id, "nobody is recorded as its writer: an unreviewed edit")
-            base = draft["base"]
-            if base and not self.covered(base):
-                parent = self.settle(self.solution(draft["start"]), "handoff")
-                if parent is not None:
-                    return _hold("CR", cand.id, f"its parent {draft['start']} was not accepted: "
-                                 + "; ".join(f.observation for f in parent.findings)[:300])
+            base, held = draft["base"], self.parent_held(cand)
+            if held:
+                return _hold("CR", cand.id, held)
             if review is None:
                 review = self.change_review(cand, draft, evidence)
                 if review.decision != PASS:
@@ -228,7 +237,9 @@ class Team(coordinator._Run):
 
     def accept_change(self, review: Review, cand: Candidate, checkpoint: str) -> Review:
         """`review`, a PASS, once the change behind `cand` is accepted; otherwise what stands in its way."""
+        record = self.last_record
         found = self.settle(cand, checkpoint)
+        self.last_record = record  # `review`'s, whatever settle() had reviewed
         if found is None:
             return review
         if cand.id in self.pending:
@@ -237,6 +248,97 @@ class Team(coordinator._Run):
                    + "; ".join(f.observation for f in found.findings)[:400])
         return replace(review, decision=found.decision, findings=[*review.findings, *found.findings],
                        feedback=dict(review.feedback) | found.feedback)
+
+    def hand_off(self, cand: Candidate) -> Review | None:
+        """Before a draft becomes part of another program it passes its own C3, against its parent on the development
+        cases, and is accepted: None, or the review that says why not."""
+        draft = self.draft_of(cand)
+        if draft is None:
+            return self.settle(cand, "C3")  # accepted already, or an edit nobody is recorded for
+        parent, dev = self.solution(draft["start"]) if draft["start"] else self.candidate(self.st["baseline"]), \
+            self.dev_cases()
+        known = {c.id: report for c, report in self.compared.values()}
+        before, after = (known.get(c.id) or team_evidence.measured(self, c, dev, "hand-off") for c in (parent, cand))
+        refs, names = before.objectives(), {c.name for c in dev if c.kind in (PUBLIC, TRAIN)}
+        scores = {c.id: self.dev_score(r, refs, names) for c, r in ((parent, before), (cand, after))}
+        waited = cand.id in self.pending
+        review = self.review(
+            "C3", a5.review_candidate, self.p, self.kit, parent, cand,
+            {"candidate": after.to_dict(), "incumbent": before.to_dict(), "incumbent_id": parent.id,
+             "references": {k: v for k, v in refs.items() if k in names}, "proposed": "a part of another candidate",
+             "outcome": "development comparison (no validation case)", "judgement": f"development scores {scores}"},
+            self.ctx, checkpoint="C3", formulation=self.reviewed, cases=dev, subject=cand.id, author=cand.origin,
+            artifact=cand)
+        if not waited:  # only what contains it waits: by itself it was not proposed
+            with self.lock:
+                self.pending.pop(cand.id, None)
+        return None if review.decision == PASS else review
+
+    def parent_held(self, cand: Candidate) -> str | None:
+        """Why the draft `cand` starts from may not be built on; an unreviewed one is reviewed now."""
+        draft = self.drafts.get(cand.id)
+        if draft is None or not draft["base"] or self.covered(draft["base"]):
+            return None
+        found = self.hand_off(self.solution(draft["start"]))
+        return found and f"its parent {draft['start']} was not accepted: " + "; ".join(
+            f.observation for f in found.findings)[:300]
+
+    def parent_waits(self, cand: Candidate) -> str | None:
+        """The writer of the draft `cand` starts from while that writer's reviewer is out."""
+        writer = self.drafts.get(self.drafts[cand.id]["start"], {}).get("writer")
+        return writer if writer and not self.cast.available(combined.opposite(writer)) else None
+
+    def component_blockers(self, rows: list[dict]) -> None:
+        """HC, A4's cuts on A3's improvement, must beat both parts, not only their common parent."""
+        measured = {r["variant"]: r for r in rows if not r["skipped"]}
+        both, parts = measured.get("HC"), [r for v, r in measured.items() if v in ("H", "C") and not r["blockers"]]
+        best = max(parts, key=lambda r: r["score"], default=None)
+        if both and best and both["score"] - best["score"] <= self.policy.min_gain:
+            both["blockers"].append(f"development score {both['score']} not above its part {best['variant']}'s "
+                                    f"{best['score']} by more than {self.policy.min_gain}")
+
+    # ------------------------------------------------------------------------------------------- the formulation
+
+    @property
+    def c0_waits(self) -> bool:
+        return self.reviewed is not None and f"formulation v{self.reviewed.version}" in self.pending
+
+    def refused_formulation(self) -> str | None:
+        """Why nothing is built: C0 ended without a PASS. While C0 waits for its reviewer drafts may be written."""
+        found = self.st.get("formulation") or {}
+        if self.reviewed is not None and (self.c0_waits or (found.get("c0"), found.get("version")) == (
+                PASS, self.reviewed.version)):
+            return None
+        return f"no formulation passed C0 (v{found.get('version')}: {found.get('c0')})"
+
+    def formulation_held(self, cand: Candidate) -> str | None:
+        """Why no program counts now: its formulation has no C0 PASS. A C0 that waited is asked as soon as its reviewer
+        is back; a draft judged on the version before its correction goes through its checkpoints again."""
+        before = self.reviewed
+        if self.c0_waits:
+            self.ask_c0()
+        if self.refused_formulation():
+            return self.refused_formulation()
+        if self.c0_waits or self.reviewed.version != before.version:
+            self.set_pending(cand.id, "C2", self.writer_of("", cand))
+            return "C0 waits for its reviewer" if self.c0_waits else "C0 corrected the formulation: C2 again"
+        return None
+
+    def ask_c0(self) -> None:
+        if self.cast.available(self.pending[f"formulation v{self.reviewed.version}"]["reviewer"]):
+            self.set_reviewed(*self.c0(self.reviewed))
+
+    def set_reviewed(self, formulation: Formulation, review: Review) -> None:
+        """A refused revision leaves the last approved formulation in force."""
+        approved = self.ctx.run_dir / APPROVED
+        if review.decision == PASS:
+            self.ctx.save(APPROVED, formulation.to_dict())
+        elif f"formulation v{formulation.version}" not in self.pending and approved.is_file():
+            self.event("C0", "revision refused", why=f"v{formulation.version}: {review.decision}: the approved version "
+                                                     "stays in force")
+            formulation = Formulation.from_dict(json.loads(approved.read_text()))
+            review = Review("C0", PASS, f"formulation v{formulation.version}")
+        super().set_reviewed(formulation, review)
 
     # ---------------------------------------------------------------------------------------------------- writing
 
@@ -288,9 +390,10 @@ class Team(coordinator._Run):
         if purpose in ("search", "integrate"):
             side, fixed = self.sides["a3" if role == "a3" else "a4"], True
             if purpose == "integrate" and self.draft_of(start) is not None:  # the writer reads it: a handoff
-                held = self.settle(start, "handoff")
+                held = self.hand_off(start)
                 if held is not None:
-                    raise NoParent(f"{start.id} was not accepted: {held.findings[0].observation[:200]}")
+                    raise NoParent(f"{start.id} was not accepted: "
+                                   + "; ".join(f.observation for f in held.findings)[:200])
         elif purpose == "model" and self.st.get("formulator"):
             side, fixed = self.st["formulator"], False
         else:
@@ -331,6 +434,8 @@ class Team(coordinator._Run):
             job = self.cast.context(self.ctx, side, task=task)
             try:
                 out = work(job, start)
+                if role == "a1":  # C0 is asked of the side opposite this writer: another model's answer is refused
+                    changes.writer_models(self.ctx.run_dir, job.calls, self.pair[side])
             except Exception as error:
                 if not isinstance(error, BudgetExceeded) and not fixed and not self.cast.available(side):
                     self.cast.queue.release(task, f"its provider is out: {str(error)[:200]}")
@@ -445,7 +550,17 @@ class Team(coordinator._Run):
     def review(self, checkpoint: str, fn, /, *args, subject: str, author: str, artifact: Candidate | None = None,
                **kw) -> Review:
         """A review by the side opposite the writer. A C3 or C4 PASS of a program also has its change accepted; C2 does
-        so after the blocking check (enforce_blocking)."""
+        so after the blocking check (enforce_blocking). A REVISE there stays with the bytes: they are not asked about
+        again, and nothing that contains them is."""
+        if artifact is not None and checkpoint in ("C3", "C4"):
+            sha, vetoes = self.base_sha(artifact), self.st.setdefault("vetoes", {})
+            held = f"{vetoes[sha]} asked for changes to these bytes" if sha in vetoes else self.parent_held(artifact)
+            if held:
+                away = None if sha in vetoes else self.parent_waits(artifact)
+                if away:  # asked again, its parent first, when the parent's reviewer is back
+                    self.set_pending(subject, checkpoint, away)
+                    self.keep_question(subject, args[2], args[4], kw.get("bind"))
+                return _hold(checkpoint, subject, held)
         self.reviewing = artifact
         writer = self.writer_of(author, artifact)
         draft = self.drafts.get(artifact.id) if artifact is not None else None
@@ -464,10 +579,16 @@ class Team(coordinator._Run):
             self.close_review(started, review, subject, checkpoint)
         else:
             self.set_pending(subject, checkpoint, writer)
+        if checkpoint == "C0" and review.decision == HOLD and review.evidence.get("critique") == "ok" and any(
+                f.owner in ("A1", author) for f in review.findings):  # an answer A1 can act on, not an outage
+            self.event("C0", "hold", why=f"{subject}: its open points are A1's: a revision is asked for")
+            return replace(review, decision=REVISE)
         if artifact is None or checkpoint not in ("C3", "C4"):
             return review
         if review.decision == PASS:
             review = self.accept_change(review, artifact, checkpoint)
+        if review.decision == REVISE:
+            vetoes[sha] = self.last_record
         if subject in self.pending:  # nominate()'s question: (problem, kit, parent, candidate, evidence, context)
             self.keep_question(subject, args[2], args[4], kw.get("bind"))
         return review
@@ -517,35 +638,45 @@ class Team(coordinator._Run):
             (f.owner, f.observation[:200]) for f in review.findings))
 
     def reviewers_back(self, *, wait: bool = False, only: str | None = None) -> bool:
-        """What waits for a reviewer first, now that it is back: the formulation through C0; a draft through C2 again,
-        for the purpose it was written for; a nominee through its C3 or C4. True once a baseline is frozen. `wait`:
-        until each reviewer is back or time is up. `only`: the drafts of that purpose."""
-        for subject, row in sorted(self.pending.items(), key=lambda kv: kv[1]["checkpoint"] != "C0"):
-            if only and row.get("purpose") != only:
-                continue
+        """What waits for a reviewer first, now that it is back: the formulation through C0, and no draft before it; a
+        draft through the checkpoint it waits for, for the purpose it was written for; a nominee through its C3 or C4.
+        True once a baseline is frozen. `wait`: until each reviewer is back or time is up. `only`: the drafts of that
+        purpose."""
+        rows = {s: r for s, r in self.pending.items() if r["checkpoint"] == "C0" or only in (None, r.get("purpose"))}
+        if only and all(r["checkpoint"] == "C0" for r in rows.values()):
+            return False
+        for subject, row in sorted(rows.items(), key=lambda kv: kv[1]["checkpoint"] != "C0"):
             while wait and not self.cast.available(row["reviewer"]):
                 self.pause(f"the review of {subject}")
             if not self.cast.available(row["reviewer"]):
                 continue
-            purpose = row.get("purpose")
             if row["checkpoint"] == "C0":
                 if subject == f"formulation v{self.reviewed.version}":
-                    self.set_reviewed(*self.c0(self.reviewed))
+                    self.ask_c0()
                 else:
                     self.withdraw(subject, "a later version took its place")
+                continue
+            if self.c0_waits:
+                return False
+            purpose = row.get("purpose")
+            if self.refused_formulation():
+                self.withdraw(subject, self.refused_formulation())
             elif row["checkpoint"] not in ("C1", "C2"):
-                if self.line_of(subject) and self.question(subject).is_file():
+                line = self.lines.get(self.line_of(subject)) or {}
+                if (line.get("nominee") or {}).get("variant") not in (None, "B"):  # add_nominee() takes no second one
+                    self.withdraw(subject, "its line has its nominee")
+                elif line and self.question(subject).is_file():
                     self.ask_again(subject, row["checkpoint"])
                 else:  # no nominee, or one of a phase that was killed: it starts again
                     self.withdraw(subject, "it is not asked again")
             elif purpose == "alternative":
                 cand = self.solution(subject)
-                self.alternative(self.line_method(cand), start=cand)
+                self.alternative(self.line_method(cand), start=cand, stage=row["checkpoint"])
             elif self.st.get("incumbent") and self.baseline_stands():
                 self.withdraw(subject, "another baseline passed meanwhile")
             else:
                 cand = self.solution(subject)
-                if self.develop(self.line_method(cand), start=cand,
+                if self.develop(self.line_method(cand), start=cand, stage=row["checkpoint"],
                                 repair="its review was obtained later" if purpose == "repair" else None):
                     return True
             if self.pending.get(subject) is row:  # asked, and not waiting anew
@@ -586,7 +717,7 @@ class Team(coordinator._Run):
             self.choose_gate(self.train_cases())
         self.sync_required()
         self.coverage()
-        if formulation is not self.reviewed:
+        if self.reviewed is None or self.c0_waits or self.refused_formulation():  # each phase asks once more
             self.set_reviewed(*self.c0(formulation))
 
     def recover(self) -> None:
@@ -665,15 +796,35 @@ class Team(coordinator._Run):
             return self.unresolved(f"held: {held}")
         if self.st.get("incumbent") or self.adopt_incumbent() or self.reviewers_back():
             return
+        if self.refused_formulation():
+            return self.unresolved(f"held: {self.refused_formulation()}")
         super().build_baseline()
         while not self.st.get("incumbent") and self.pending:
             if self.reviewers_back(wait=True):
                 return
 
     def next_method(self, tried: list[str]):
+        """The next ranked method. Beside a baseline, whose method may come from another run's list: never one of its
+        name, and one of another family first."""
         if self.stage == "baseline" and self.pending and self.reviewers_back():
             return None
-        return super().next_method(tried)
+        if self.refused_formulation():
+            return None
+        base = self.st.get("baseline")
+        if base is None:
+            return super().next_method(tried)
+        known = self.families(base["method"])
+        left = [m for m in self.reviewed.methods if m.name not in {*tried, base["method"]}]
+        return min(left, key=lambda m: (bool(_parts(m.family) & known), m.rank), default=None)
+
+    def families(self, method: str) -> set[str]:
+        """The strategy families of a method by name: of the formulation in force, else of the pinned incumbent's."""
+        lists = [self.reviewed.methods]
+        try:
+            lists.append(Formulation.from_dict(json.loads(Path(self.pin["formulation"]).read_text())).methods)
+        except (OSError, ValueError, KeyError, TypeError):
+            pass  # not recorded
+        return next((_parts(m.family) for methods in lists for m in methods if m.name == method), set())
 
     def adopt_incumbent(self) -> bool:
         """The pinned incumbent's editable copy as the baseline. Its approval stands, so a copy that passes every
@@ -686,8 +837,6 @@ class Team(coordinator._Run):
         if cand is None or not self.rooted(sha, cand):
             return False
         self.store(cand)
-        if self.sha_of(cand) != sha and not self.covered(self.sha_of(cand)):
-            self.ledger.recompose(sha, cand)  # only the framework's loader differs
         cases = [*self.p.public, *self.kit.tiny, *self.kit.regression, *self.kit.stress, *self.gate_cases()]
         self.need("the incumbent's checks", self.estimate(cases))
         report = team_evidence.measured(self, cand, cases, "incumbent-check")
@@ -702,7 +851,7 @@ class Team(coordinator._Run):
             return True
         self.event("baseline", "the incumbent's copy fails current checks", why=f"{cand.id}: "
                    f"{len(failing)} case(s) not passed: C2 judges it")
-        return self.develop(self.line_method(cand), start=cand)
+        return not self.refused_formulation() and self.develop(self.line_method(cand), start=cand)
 
     def freeze(self, cand: Candidate, review: Review, why: str | None = None) -> None:
         """The working baseline is an accepted program. A different method's is kept apart (alternative)."""
@@ -731,6 +880,7 @@ class Team(coordinator._Run):
         """Whether a recorded solver may start the team's work: accepted already, released with an approval, or its
         complete program reviewed now by a family outside its authors (by both when both wrote it)."""
         if self.covered(sha):
+            self.adopt_loader(sha, cand)
             return True
         try:
             self.ledger.root(self.ctx.settings, self.key, sha)
@@ -748,10 +898,24 @@ class Team(coordinator._Run):
                 self.st.setdefault("refused_seeds", []).append(sha)
                 self.event("change", "seed refused", why=f"{sha[:12]}: {str(error)[:300]}")
                 return False
-        if self.sha_of(cand) != sha or self.exact.get(cand.id):
-            self.st.setdefault("roots", {})[cand.id] = sha
         self.event("change", "root", why=f"{cand.id}: the recorded solver {sha[:12]}")
+        self.adopt_loader(sha, cand)
         return True
+
+    def adopt_loader(self, sha: str, cand: Candidate) -> None:
+        """Work goes on with the editable copy under the present loader, an accepted step of its own; a recorded solver
+        that differs in more is measured, and changed, as its exact bytes."""
+        if self.sha_of(cand) != sha and not self.covered(self.sha_of(cand)):
+            try:
+                self.ledger.recompose(sha, cand)
+            except changes.Damaged:
+                raise
+            except changes.Refused:
+                self.st.setdefault("roots", {})[cand.id] = sha
+                return
+        self.exact.pop(cand.id, None)
+        self.st.get("exact_bytes", {}).pop(cand.id, None)
+        self.store(cand)
 
     def seed_reviews(self, sha: str) -> list[Review]:
         authors = coordinator.recorded_authors(self.ctx.settings, self.key, sha)["models"]
@@ -861,8 +1025,9 @@ class Team(coordinator._Run):
             self.build_baseline()
         if not self.st.get("incumbent"):
             return self.unresolved("no verified baseline to improve")
-        if self.held_verifiers():
-            return self.unresolved(f"held: {self.held_verifiers()}")
+        held = self.held_verifiers() or self.refused_formulation()
+        if held:
+            return self.unresolved(f"held: {held}")
         self.defend()
         done = sum(1 for line in self.lines.values() if line.get("finished"))
         for k in range(done, self.policy_.search_phases):
@@ -1028,24 +1193,27 @@ class Team(coordinator._Run):
         self.lines["fresh"] = {"tag": "fresh", "parent": None, "why": "no other method"}
         if method is not None and self.cast.pools.left("alternative") > 0:
             self.st["methods"]["tried"].append(method.name)
-            self.event("method", "alternative", why=f"{method.name}: nothing better was found")
+            used = self.st["baseline"]["method"]
+            known = ", ".join(sorted(self.families(used))) or "family not recorded"
+            self.event("method", "alternative", why=f"{method.name} ({method.family}) beside {used} ({known}): nothing "
+                                                    "better was found")
             self.alternative(method)
         self.record_lines(self.lines)
 
-    def alternative(self, method, *, start: Candidate | None = None) -> None:
+    def alternative(self, method, *, start: Candidate | None = None, stage: str = "C2") -> None:
         """`method` from the same formulation, built without sight of any solver, or its draft `start` whose reviewer is
         back. The working baseline stays, unless it no longer passes the required list."""
         line = self.lines.setdefault("fresh", {"tag": "fresh", "parent": None})
         line["why"] = f"{method.name}: not verified at C2"
-        stage, self.verified_alternative = self.stage, None
+        before, self.verified_alternative = self.stage, None
         self.stage, self.pool_name = f"alternative-{method.name}"[:60], "alternative"
         try:
             self.need("a different method", 2 * self.estimate(self.dev_cases()))
-            self.develop(method, start=start)
+            self.develop(method, start=start, stage=stage)
         except BudgetExceeded as error:
             line["why"] = str(error)[:300]
         finally:
-            self.stage, self.pool_name = stage, "build"
+            self.stage, self.pool_name = before, "build"
         made = self.verified_alternative
         if made is None:
             return self.record_lines(self.lines)

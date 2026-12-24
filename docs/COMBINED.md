@@ -254,7 +254,8 @@ side without a generator leaves its cells uncovered: reported, not a hold.
 ## The team coordinator
 
 `fora.team.Team` is `fora.coordinator._Run` with four things of its own; every checkpoint, gate, search and comparison is
-inherited. Outside this class the coordinator changed in one way: each A1-A4 call goes through `_Run.author`.
+inherited. Outside this class the coordinator changed in few ways: each A1-A4 call goes through `_Run.author`, and the
+rules of C1 (`C1_HOLD_ADVANCES`) and of a combination's parts (`component_blockers`) can be set apart.
 
 **Who writes** (`author`, `write`). Each author call is a task of the queue. What it returns is a private *draft*:
 `state["drafts"]` names its writer, its model calls and the accepted program it started from. A repair stays with the
@@ -264,9 +265,21 @@ sides of the phase and is not handed over: when that side is out, the phase ends
 
 **Who reviews** (`review`). Always the side opposite the writer, in a context of its own. While that provider is out the
 draft is held (`state["pending"]`) and other work goes on. When the provider is back it is reviewed first, for the purpose
-it was written for: as the baseline, as a repair or as a different method. The formulation's C0 is asked again too. A
-nominee's C3 or C4 is asked again on its recorded comparison (`<run>/evaluator/a5_private/waiting/`), after a restart as
-well; one of a phase that was killed is dropped, because the phase starts again.
+it was written for (as the baseline, as a repair or as a different method), from the checkpoint it waited for. The
+formulation's C0 comes before any draft. A nominee's C3 or C4 is asked again on its recorded comparison
+(`<run>/evaluator/a5_private/waiting/`), after a restart as well; one of a phase that was killed is dropped, because the
+phase starts again.
+
+**The formulation** (`refused_formulation`, `formulation_held`). A1's answers must come from the writer's pinned model,
+so that C0 is the opposite one's. Without a C0 PASS nothing is built. The one exception is a C0 that waits for a
+provider: drafts may be written meanwhile, and none is accepted before C0 passed. A HOLD whose open points are A1's asks
+A1 for a revision, like a REVISE. When C0 ends as REVISE after the last revision, or as HOLD, the phase ends unresolved;
+the next phase asks once more, and after that the final step's chain gives the problem its flagged fallback. A refused
+revision leaves the last approved version (`a1/approved.json`) in force. Programs accepted under an earlier approved
+version stay accepted.
+
+**C1.** A new build goes on to C2 only with C1's PASS; a HOLD ends its method, as a HOLD at C2 does. A repair of an accepted
+or recorded solver starts at C2, whose cases include C1's.
 
 **Outages.** No short outage ends a phase: the inputs, a seed's review and a baseline's review wait for the provider, up
 to the development deadline. A search is not handed over; it ends with what it found.
@@ -274,21 +287,29 @@ to the development deadline. A search is not handed over; it ends with what it f
 **What counts** (`settle`). A draft becomes a program that others may build on when, in this order: it passes the public,
 tiny and gate cases and the present required list; its parent is accepted; the opposite family passes its complete net
 change; the ledger accepts it. If the required list moved meanwhile, the checks run again. This happens at a PASS of C2, C3
-or C4 and at each handoff. `freeze` refuses a baseline that is not accepted.
+or C4. A draft that becomes part of another program (H in HC or HR) passes its own C3 first (`hand_off`); while
+that review's provider is out, HC waits with it. A REVISE at C3 or
+C4 stays with those bytes: they are not asked about again and nothing is built from them. `freeze` refuses a baseline that
+is not accepted.
+
+**Parts and combinations.** HC must beat H and C on development cases by more than `min_gain`, not only their parent. HR must
+win its ablation, as in a paired run.
 
 **The flow.**
 
 1. *Formulation*: two proposals written apart, then one writer answers the other's proposal; C0 by the opposite side.
 2. *Baseline*: the eligible incumbent's editable copy if it passes every current check, else a repair of it, else a repair
    of a recorded solver of either family, else a new build. A recorded solver without a release approval first needs a
-   complete review of its whole program (`seed_reviews`); one of unknown authorship is never used.
+   complete review of its whole program (`seed_reviews`); one of unknown authorship is never used. One with an older loader
+   is recomposed with the present one, a ledger step of its own, and measured and built on as those bytes.
 3. *Defence* (`defend`), before the first search and after every phase: both A6 generators against the baseline and every
    nominee, then all of them and the control on what the required list gained. A counterexample that a reviewer reproduced
    enters the list the same way. A defeated baseline is repaired first.
 4. *Search phases*, each from the best accepted program that passes the whole list; without one no search starts. A3 is on
    one side, A4 on the other, swapped at the next phase. A phase that was killed starts again.
 5. *A different method*, once, when a phase brings nothing better or nothing passes (pool `alternative`). The working
-   baseline stays unless it is defeated.
+   baseline stays unless it is defeated. The method is never the baseline's own, by name, and one of another family goes
+   first; the incumbent's families are read from its recorded formulation.
 6. *Shortlist* (`close_track`): at most `[combined] nominees` distinct programs, each accepted and none failing the present
    list, which is brought up to date once more, with its review status and changes. A case that came too late to be
    measured (`unmeasured`) is a gate of the final comparison. A side whose probe never finished is named (`unprobed`).
@@ -300,6 +321,7 @@ or C4 and at each handoff. `freeze` refuses a baseline that is not accepted.
 - A recorded seed that is known to fail can be refused by its review, and the team then builds afresh.
 - One side writes the literature dossier; both read it, or both go on without one when that stage fails. Each proposal
   has its own files (`a1/<side>/`).
+- Two methods of one family under different names count as different: the plans' texts are not compared.
 - A handoff's checks leave out the private stress cases; C2 and the final step run them.
 - The team runs no fallback chain. The final step does, on its own suites and reserve.
 
