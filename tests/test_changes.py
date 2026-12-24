@@ -18,7 +18,7 @@ from fora.changes import Damaged, Ledger, Refused
 from fora.tasks import Cast
 from fora.types import (HOLD, OK, PASS, PUBLIC, STRESS, VALIDATION, Budget, Candidate, Context, Report, Review,
                         RunResult)
-from tests.support import algo_python, as_json
+from tests.support import FIXTURES, algo_python, as_json
 from tests.test_paired import Paired, approval, tagged
 
 PAIR = {side: config.PAIRED[side] for side in config.SIDES}
@@ -625,6 +625,56 @@ class ReleaseTests(unittest.TestCase):
             self.assertEqual([("# THE MIDDLE" in p, "characters omitted" in p) for p in prompts],
                              [(True, False)] if whole else [])
             self.assertEqual(result["approval"]["decision"], PASS if whole else HOLD, result["why"])
+
+    def build(self, name: str) -> tuple[Path, dict]:
+        out = self.t.tmp / name
+        return out, submission.build(self.t.base, ["toyknap"], out, data_dir=FIXTURES, log=lambda m: None)
+
+    def damage(self, sha: str) -> None:
+        for path in registry.record_dir(self.t.base, self.t.key, sha).rglob(changes.BUNDLE):
+            path.chmod(0o644)
+            path.write_text("{}")
+
+    def test_an_incumbent_whose_changes_cannot_be_verified_is_not_packaged(self):
+        for third in (False, True):  # cross-reviewed, and made independent by a third reviewer
+            with self.subTest(third=third):
+                self.t = Team(self, sets=[f'combined.third_reviewer="{THIRD}"'] if third else [])
+                sha, result = self.release()
+                self.assertTrue(result["passed"], result.get("why"))
+                self.assertEqual(registry.review_status(self.t.base, self.t.key, sha),
+                                 registry.INDEPENDENT if third else registry.CROSS_REVIEWED)
+                out, manifest = self.build("clean")
+                self.assertEqual(manifest["counts"]["incumbent"], 1)
+                self.assertEqual(submission.verify(self.t.base, out), {"ok": True, "problems": []})
+                self.damage(sha)
+                self.assertRegex(" ".join(submission.verify(self.t.base, out)["problems"]), "cannot be verified")
+                with self.assertRaisesRegex(submission.Refused, "cannot be verified"):
+                    self.build("damaged")
+
+    def test_the_kept_changes_are_the_ones_the_approval_was_given_for(self):
+        sha, _ = self.release()
+        self.assertIsNone(changes.unverified(self.t.base, self.t.key, sha))
+        pub = registry.publication(self.t.base, self.t.key, sha)
+        pub["info"]["provenance"]["changes"]["digest"] = "0" * 64
+        with mock.patch.object(registry, "publication", return_value=pub):
+            self.assertIn("not the changes its approval names", changes.unverified(self.t.base, self.t.key, sha))
+
+    def test_a_solver_whose_changes_cannot_be_verified_never_returns_but_may_be_the_flagged_fallback(self):
+        sha, _ = self.release()
+        settings, key = self.t.base, self.t.key
+        self.damage(sha)
+        newer = self.t.publish("newer = 1\n", registry.INDEPENDENT)
+        registry.suspend(settings, key, newer, why="a confirmed failure")
+        before = self.t.view()
+        with mock.patch.object(registry, "_check_recheck"), \
+                self.assertRaisesRegex(registry.Refused, "cannot be verified"):
+            registry.rollback(settings, key, sha, expected=before["token"], recheck={}, why="back")
+        self.assertEqual(self.t.view(), before)
+        registry.set_fallback(settings, key, sha, tier="fallback", why="test")
+        out, manifest = self.build("fallback")
+        self.assertEqual((manifest["counts"]["incumbent"], manifest["fallback_entries"]), (0, ["toyknap"]))
+        self.assertTrue(any("cannot be verified" in f for f in manifest["problems"][0]["flags"]))
+        self.assertTrue(submission.verify(settings, out)["ok"])
 
 
 class ProtectionTests(unittest.TestCase):

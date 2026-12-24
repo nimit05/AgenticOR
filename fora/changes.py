@@ -985,6 +985,21 @@ def recorded(settings, key: dict, sha: str) -> Coverage:
     return from_bundle(data, sha)
 
 
+def unverified(settings, key: dict, sha: str) -> str | None:
+    """Why the approval of a combined run's released solver no longer stands: the accepted changes it rests on cannot be
+    verified, or are not the ones it was given for. None when they are, and for a release that names no changes (a
+    paired or an older one)."""
+    info = (registry.publication(settings, key, sha) or registry.record(settings, key, sha) or {}).get("info") or {}
+    approved = (info.get("provenance") or {}).get("changes")
+    if not approved and registry.review_status(settings, key, sha) != STATUS_CROSS:
+        return None
+    found = recorded(settings, key, sha)
+    problems = list(found.problems[:3])
+    if not problems and approved and found.summary()["digest"] != approved.get("digest"):
+        problems = ["they are not the changes its approval names"]
+    return f"the accepted changes of {sha[:12]} cannot be verified: {'; '.join(problems)}" if problems else None
+
+
 def displaces(settings, key: dict, candidate: str | None, incumbent: str | None) -> str | None:
     """Why `candidate` (a review status such as Coverage.status, or the SHA-256 of a recorded solver) may not replace
     `incumbent` (a SHA-256, or None); None: it may. A status that is missing or unknown displaces nothing. The final

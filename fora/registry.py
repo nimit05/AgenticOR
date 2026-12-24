@@ -1503,6 +1503,11 @@ def rollback(settings, key: dict, sha: str, *, expected: str, recheck: dict, why
         refused = displaced(settings, key, review_status(settings, key, sha), previous) if previous != sha else None
         if refused:
             raise Refused(f"{key['problem']}: no rollback to {sha[:12]}: {refused}")
+        from fora import changes
+
+        broken = changes.unverified(settings, key, sha)
+        if broken:
+            raise Refused(f"{key['problem']}: no rollback to {sha[:12]}: {broken}")
         data["incumbent"] = sha
         _save_eligibility(folder, data, key)
         _supersede_fallback(folder, f"rolled back to {sha[:12]}")

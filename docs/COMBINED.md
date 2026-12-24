@@ -75,6 +75,7 @@ are of the composed solver (`_Run.sha_of`).
 - `STATUS_CROSS = "cross-reviewed"`; `approve_mixed(...)`: C5A, called by `_Run.approve` when `_Run.accepted` is set.
 - `displaces(settings, key, status_or_sha, incumbent) -> str | None`: why a candidate may not replace the incumbent; ask
   it about `attainable(settings, coverage)` before shortlisting.
+- `unverified(settings, key, sha) -> str | None`: why a released solver's approval no longer stands on its changes.
 
 ### `fora/team_evidence.py`: verifiers, cases, required list
 
@@ -187,7 +188,10 @@ before statuses were recorded can still return by a rechecked rollback. Identica
 **Recorded.** `<team>/changes/`: `ledger.jsonl` (hash-chained, fsynced), `head.json`, `programs/`, `objects/` (diffs and
 review packages). `reviews/CR-<n>.json` with a binding of `"scope": "change"`: it names one change's writer and is never
 read as the authorship of the whole program. The chain travels with released bytes as `evidence/changes.json` and is
-verified again at a historical recheck, for a submission manifest (`changes`, and a flag when it fails) and as a root.
+verified again at a historical recheck, a rollback, a submission's build and verification, and as a root. An incumbent
+released with changes that no longer verify (`changes.unverified`) is refused by the package builder until it is
+released again or suspended, and never returns by rollback; as a designated fallback it is flagged. Releases that name no
+changes (older, paired) are not affected.
 A fallback designation names missing independence among its unresolved points; a designation is no approval.
 
 Limits:
