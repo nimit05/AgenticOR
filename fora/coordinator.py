@@ -1365,12 +1365,12 @@ class _Run:
     # ----------------------------------------------------------------- kit, formulation, candidates
 
     def _load_kit(self) -> Kit | None:
-        path = self.ctx.run_dir / KIT
+        path = self.ctx.private_root / KIT
         return Kit.from_dict(json.loads(path.read_text())) if path.is_file() else None
 
     def set_kit(self, kit: Kit) -> None:
         self.kit = kit
-        self.ctx.save(KIT, kit.to_dict())
+        self.ctx.save(str(self.ctx.private_root / KIT), kit.to_dict())
         self.st["kit"] = {"path": KIT, "invariants": len(kit.invariants), "tiny": len(kit.tiny),
                           "stress": len(kit.stress), "regression": [c.name for c in kit.regression],
                           "notes": kit.notes[:500]}
@@ -4974,7 +4974,7 @@ class _Run:
         """Write coverage.json (features exercised per dataset, scale reached, witness rate, gaps). Advisory:
         a failure is logged, never fatal. Holds counts only, so sealed names stay out of it."""
         try:
-            run = self.ctx.run_dir
+            run, private = self.ctx.run_dir, self.ctx.private_root / "a5_private"
             spec_file, detector_file = run / "cases" / "a6" / "spec.json", run / "cases" / "a6" / "detector.py"
             spec = json.loads(spec_file.read_text()) if spec_file.is_file() else {}
             features = [f for f in spec.get("features", []) if f.get("source") == "statement"]
@@ -4987,13 +4987,13 @@ class _Run:
             if final is not None:
                 datasets["final_stress"] = list(final)
             records = {}
-            for folder in ("cases/train", "cases/holdout", "cases/adversarial", "a5_private/cases"):
-                records |= instances.records(run / folder)
-            for found in sorted((run / "a5_private" / "suites").glob("*/*/records.json")):
-                records |= instances.records(found.parent)
-            for folder in sorted((run / "a5_private" / "final").glob("*")) if (run / "a5_private" / "final").is_dir() else []:
+            for folder in (run / "cases/train", run / "cases/holdout", run / "cases/adversarial", private / "cases"):
                 records |= instances.records(folder)
-            rows_file = run / "a5_private" / "coverage-rows.json"  # measurements, keyed by (sealed) names
+            for found in sorted((private / "suites").glob("*/*/records.json")):
+                records |= instances.records(found.parent)
+            for folder in sorted((private / "final").glob("*")) if (private / "final").is_dir() else []:
+                records |= instances.records(folder)
+            rows_file = private / "coverage-rows.json"  # measurements, keyed by (sealed) names
             rows = json.loads(rows_file.read_text()) if rows_file.is_file() else {}
             report = coverage.report(self.p, self.ctx, datasets, features=features, detector=detector,
                                      records=records, rows=rows)

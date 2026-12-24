@@ -18,6 +18,7 @@ team folder and two isolated verifier folders:
     changes/       the accepted transitions          (fora/changes.py)
   verify-opus/     one A5 session of the opus side: its kit, verifier, tiny cases and sealed suites (a5_private/)
   verify-gpt/      one A5 session of the gpt side
+  evaluator/       the team's private kit, how it was merged, its reviews' private evidence (a5_private/)
   final/           the one comparison, C5 and paired.json (its "experiment.mode" is "combined")
 ```
 
@@ -72,11 +73,19 @@ are of the composed solver (`_Run.sha_of`).
 
 ### `fora/team_evidence.py`: verifiers, cases, required list
 
+`run` is the team's coordinator, `run_dir` the run folder (the parent of `team/`).
+
+- `private_context(ctx) -> Context`: the team's context (`evaluator`, `kit_runs`); build the coordinator on it.
 - `prepare(run) -> Kit`: both isolated A5 sessions, each audited by the opposite family; the merged development kit.
-- `verifiers(run_dir) -> list`: both verifier implementations (the judge without a published checker uses them).
-- `probe(run, solvers)`: both models' A6 generators on one coverage plan.
-- `Required(team_dir)`: `version`, `cases`, `add(cases, why) -> version`, `missing(sha) -> cases not yet passed`,
-  `passed(sha, report)`: a pass at an older version is incomplete until the new inputs are covered.
+- `verifiers(run_dir) -> tuple of folders`: always both, as `Context.kit_runs` takes them (fora/recompute.py judges).
+- `defects(run_dir) -> {side: why}`, `holds(run_dir, problem) -> [why]`: verifier defects that hold decisions.
+- `training_cases(run) -> [Case]`, `coverage_plan(run)`, `probe(run, solvers, required=, until=)`: both models' A6
+  generators on one coverage plan.
+- `Required(team_dir)`: `version`, `digest`, `cases`, `add(cases, why) -> version`, `missing(sha) -> cases not yet
+  passed`, `passed(sha, report, cases=()) -> complete`, `failed(sha)`, `complete(sha)`, `kit()`: a pass at an older
+  version is incomplete until the new inputs are covered.
+- `block(run, required, cases, why)`, `reconcile(run, required)`, `triage(run, cases, report)`,
+  `recheck(run, required, {label: Candidate})`: how cases enter the list and every solver is measured on it.
 
 ### `fora/team.py`: the development coordinator
 
@@ -132,6 +141,43 @@ source), and not the pause after a call's last failed request.
 ## Changes and review status
 
 ## Verifiers, cases and the required list
+
+`fora/team_evidence.py`; tests in `tests/test_team_evidence.py`.
+
+**Two sessions.** Each `verify-<side>/` is a coordinator folder with its own context, call record, log and private
+files, no research memory, "a5" on that side's pinned model and "audit" on the opposite one. It gets the specification
+only. A session may use a third of the team's A5 calls; every call is also charged to the shared pool. `test_audit`
+(with its one correction) audits each kit. The verifier is then tested on both kits' enumerated tiny cases
+(`a5_private/self-test.json`, bound to the code tested).
+
+**A verifier defect holds, and is never a solver's failure.** `defects` names a missing verifier, an audit that is
+missing or still reproduces a finding, a failed or outdated self-test, an unexpected model. `holds` is not empty when
+too few sound verifiers are left: both are needed without a published checker, one beside it.
+
+**The shared kit.** Tiny cases, private stress, regressions and invariants of both, one per canonical content
+(`suites.hashes`). Both sessions enumerate every tiny case. On a conflict the best solution the judge accepts decides;
+when none is accepted the case is excluded and reported (`evaluator/a5_private/merge.json`, state `verifiers`). Only
+tiny cases and disclosed regressions are written to the team folder. Private stress names can appear in the team's own
+solution reports, as in a track, never in a prompt.
+
+**Exposure.** `register` puts every development input and its generator in the suite store and refuses one it cannot
+record. The four validation suites (two per session) are frozen after that. Just before use, `suites.Store.available`
+and `_Run.labelled` (`suites.honest`) check them against the record again.
+
+**The required list** (`team/required.json`; sealed, locked, replaced atomically) has one entry per canonical input. A
+case enters only with a witness the judge accepted under the active specification. A new input or stricter limit advances
+the version; `recheck` runs each candidate and the control on what it has not passed. A confirmed feasibility failure
+of the same bytes stays. A checker error, host sleep or missing row is run again once, then waits as `unmeasured`. A
+damaged or lost list, input or witness raises `Damaged`. A quality gap is training evidence.
+
+**One coverage plan** (`team/cases/coverage-plan.json`): both ends of size, density and tightness, optional fields and
+constraint families, symmetry, misleading choices. The first side's generator writes to `cases/`, the second's to
+`cases/<side>/` after being told, by feature, what is uncovered. `probe` runs both adversarial loops against each solver
+once per SHA-256, within the deadline; a loop that measured nothing is `incomplete`. Calls stay within the team's A6
+ceiling.
+
+**Limits.** Symmetry and misleading choices are covered on the generators' own reported measures, not verified. An A6
+side without a generator leaves its cells uncovered: reported, not a hold.
 
 ## The team coordinator
 

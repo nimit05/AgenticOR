@@ -524,6 +524,12 @@ class Context:
     log: Callable[[str], None] = print
     workers: int = 2  # concurrent case runs
     kit_runs: tuple = ()  # run folders whose A5 kits judge without a published checker (fora.recompute); () = own
+    evaluator: Path | None = None  # the folder holding a5_private/ when run_dir must not (a combined run's team)
+
+    @property
+    def private_root(self) -> Path:
+        """The folder whose a5_private/ keeps the evaluator's material of this run: run_dir unless `evaluator` is set."""
+        return self.evaluator or self.run_dir
 
     @property
     def record(self) -> Path:
