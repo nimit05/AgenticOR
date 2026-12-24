@@ -2074,7 +2074,7 @@ def unclosed_fallback(problem, settings, run_dir: Path, kits: dict, by_name: dic
     Else the guaranteed chain ranks the team's own solvers (its baseline first of all) with the registry's records; with
     none at all the rescue phase constructs one. The team's folder counts only when its baseline phase ran under the
     protocol frozen at launch."""
-    from fora import coordinator
+    from fora import coordinator, team_evidence
 
     if registry.view(settings, registry.key_of(problem, settings))["incumbent"]:
         return None
@@ -2084,7 +2084,8 @@ def unclosed_fallback(problem, settings, run_dir: Path, kits: dict, by_name: dic
                   budget=Budget(dict(settings.budget.get("calls") or {}), None))
     state = coordinator.load_state(folder) or coordinator.new_state(problem.slug, FINAL)
     run = coordinator._Run(problem, ctx, state=state)
-    run.regression_kits = [(n, kit) for n, kit in kits.items() if kit is not None]
+    listed = kits | {combined.TEAM: team_evidence.required_kit(run_dir)}
+    run.regression_kits = [(n, kit) for n, kit in listed.items() if kit is not None]
     team = states[combined.TEAM]
     baseline = (team.get("protocol") or {}).get("baseline") if isinstance(team.get("protocol"), dict) else None
     trusted = isinstance(baseline, dict) and baseline.get("held") is False and baseline.get("digest") == digest
@@ -2609,6 +2610,11 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
     # Issue 07: the ONE required regression list (both kits and the registry's suite, by canonical content, unique
     # ids), resolved once here and passed as the same object to C5 (natively and in Docker) and to a rollback's recheck
     kit_list = [(n, kits[n]) for n in sources if kits.get(n) is not None]
+    if combined.TEAM in names:
+        from fora import team_evidence
+
+        # what A6 and A5 found during development; a damaged list holds every nominee (portfolio_audit)
+        kit_list += [(combined.TEAM, kit) for kit in [team_evidence.required_kit(run_dir)] if kit is not None]
     reserved = {c.name for c in gates}  # kept: a refresh before C5 resolves the same ids (experiment_coverage)
     required = coordinator.required_regressions(problem, base, kit_list, reserved=reserved)
     run.regression_kits, run.required_base = kit_list, required

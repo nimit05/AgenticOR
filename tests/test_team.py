@@ -17,7 +17,8 @@ from fora.agents import a2_programmer as a2
 from fora.agents import a3_evolution as a3
 from fora.agents import a4_research as a4
 from fora.agents import a5_checker as a5
-from fora.types import HOLD, PASS, REGRESSION, REVISE, TRAIN, VALIDATION, Candidate, Case, Review, Strengthening
+from fora.types import (HOLD, PASS, REGRESSION, REVISE, TRAIN, VALIDATION, BudgetExceeded, Candidate, Case, Finding,
+                        Review, Strengthening)
 from tests.support import algo_python
 from tests.test_changes import Model, sha_of
 from tests.test_combined_run import VG, VO, Combined
@@ -274,9 +275,26 @@ class MixedAuthorTests(Base):
             with self.assertRaises(KeyboardInterrupt):
                 h.coordinator().improve_phase()
         h.coordinator().improve_phase()
+        self.assertEqual([t for t in h.coordinator().cast.queue.open() if t.kind != tasks.REVIEW], [])
         self.assertEqual([w for w in h.wrote if w[0] == "evolve"],
                          [("evolve", "opus", "gpt-m1"), ("evolve", "gpt", "gpt-m1-h(opus)")])
         self.assertIn("gpt-m1-h(opus)-h(gpt)", h.nominees)
+
+
+    def test_a_phase_killed_in_its_search_starts_again(self):
+        h = self.team()
+        h.values = {"gpt-m1": 10.0, "gpt-m1-h(opus)": 11.0, "gpt-m1-h(opus)-h(gpt)": 12.0}
+        h.launch()
+        h.coordinator().baseline_phase()
+        with mock.patch.object(a3, "evolve", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            h.coordinator().improve_phase()
+        with mock.patch.object(tasks, "_PROCESS", "the next process"):
+            h.coordinator().improve_phase()
+        self.assertEqual(h.errors(), [])
+        self.assertEqual([w for w in h.wrote if w[0] == "evolve"],
+                         [("evolve", "opus", "gpt-m1"), ("evolve", "gpt", "gpt-m1-h(opus)")])
+        board = h.coordinator().cast.queue.board().entries.values()
+        self.assertEqual([e.task.id for e in board if e.status == tasks.RUNNING], [])
 
 
 class IntegrationTests(Base):
@@ -368,6 +386,90 @@ class FailureTests(Base):
         self.assertNotIn("gpt-m1-h(opus)", h.nominees)
         self.assertFalse(h.ledger().coverage(sha_of(Candidate(solver=tagged("gpt-m1-h(opus)"), origin="A3"))).ok)
 
+    def test_a_counterexample_a_reviewer_reproduced_binds_the_whole_portfolio_and_the_final_step(self):
+        h = self.team(sets=["combined.search_phases=1"])
+        h.values = {"gpt-m1": 10.0, "gpt-m1-h(opus)": 11.0}
+        case = h.witness("a5-found")
+        h.blocked = {"gpt-m1-h(opus)": set(), "gpt-m1": {case.name}}  # the baseline fails it, the improvement does not
+        inner = h.reviewer("review_candidate")
+
+        def reproduces(*args, **kw):
+            return replace(inner(*args, **kw), evidence={"regression_cases": [case.to_dict()]})
+
+        with mock.patch.object(a5, "review_candidate", side_effect=reproduces):
+            record = h.run()
+        self.assertEqual(h.errors(), [])
+        self.assertNotIn("gpt-m1", h.nominees)
+        self.assertIn("gpt-m1-h(opus)", h.nominees)
+        self.assertEqual(record["evidence"]["required_regressions"]["count"], 1)
+        self.assertEqual(tag_of(h.text(h.nominees["gpt-m1-h(opus)"])), "gpt-m1-h(opus)")
+
+    def test_a_damaged_required_list_holds_every_nominee(self):
+        h = self.team(sets=["combined.search_phases=1"])
+        h.values = {"gpt-m1": 10.0, "gpt-m1-h(opus)": 11.0}
+        h.launch()
+        h.coordinator().baseline_phase()
+        run = h.coordinator()
+        h.block(run, run.required_list)
+        run.improve_phase()
+        path = h.run_dir / combined.TEAM / "required.json"
+        path.write_text(path.read_text().replace("late", "lost"))
+        record = h.finalize()
+        self.assertEqual(record["shortlist"], [])
+        self.assertIsNone(h.view()["incumbent"])
+
+    def test_nothing_is_searched_while_no_program_passes_the_required_list(self):
+        h = self.team()
+        h.launch()
+        h.coordinator().baseline_phase()
+        run = h.coordinator()
+        h.block(run, run.required_list, *(f"{side}-{m}" for side in config.SIDES for m in ("m1", "m2")))
+        run.improve_phase()
+        self.assertEqual(h.errors(), [])
+        self.assertEqual([w for w in h.wrote if w[0] == "evolve"], [])
+        self.assertEqual({w[2] for w in h.wrote if w[0] == "build"}, {"m1", "m2"})
+        self.assertEqual(h.nominees, {})
+        self.assertTrue(any("no search starts" in u for u in h.st["unresolved"]))
+
+    def test_a_different_method_takes_the_place_of_a_baseline_nobody_can_repair(self):
+        h = self.team(sets=["budget.repair_switches=0", "combined.search_phases=1"])
+        h.launch()
+        h.coordinator().baseline_phase()
+        run = h.coordinator()
+        h.block(run, run.required_list, "gpt-m1", "opus-m1")
+        run.improve_phase()
+        self.assertEqual(h.errors(), [])
+        self.assertTrue(h.st["baseline"]["method"] == "m2")
+        self.assertTrue([w for w in h.wrote if w[0] == "evolve"])
+        self.assertTrue(all("m2" in w[2] for w in h.wrote if w[0] == "evolve"), h.wrote)
+
+    def test_a_draft_without_its_review_can_be_a_fallback_but_never_the_incumbent(self):
+        h = self.team()
+        h.launch()
+
+        def provider(role, side):
+            if role == "a2:build":
+                h.gone.add("opus")
+
+        def until_the_deadline(run, what, longest=None):
+            run.ctx.budget.deadline = time.time() - 1
+            raise BudgetExceeded(what)
+
+        h.on_call = provider
+        with mock.patch.object(team.Team, "pause", autospec=True, side_effect=until_the_deadline):
+            h.coordinator().baseline_phase()
+            h.coordinator().improve_phase()
+        self.assertEqual(h.nominees, {})
+        h.gone, h.on_call = set(), lambda role, side: None
+        record = h.finalize()
+        self.assertIsNone(record["decision"]["released"])
+        self.assertIsNone(h.view()["incumbent"])
+        chosen = (record.get("fallback") or {}).get("sha256")
+        self.assertEqual(h.view()["fallback"], chosen)
+        for sha in filter(None, [chosen]):
+            self.assertNotIn(registry.review_status(h.base, registry.key_of(h.problem, h.base), sha),
+                             (registry.INDEPENDENT, changes.STATUS_CROSS))
+
     def test_a_result_whose_parent_is_gone_is_refused(self):
         h = self.team()
         h.launch()
@@ -376,8 +478,8 @@ class FailureTests(Base):
         run.sides = {"a3": "opus", "a4": "gpt"}
         base = run.candidate(run.st["baseline"])
         with mock.patch.object(run, "standing", return_value=False), self.assertRaises(tasks.Stale):
-            run.author("a3", lambda job, start: h.evolve(h.problem, start, None, [], {}, job, out_dir=".", iterations=1),
-                       start=base, purpose="search")
+            run.author("a3", lambda job, start: h.evolve(h.problem, start, None, [], {}, job, out_dir=".",
+                                                         iterations=1), start=base, purpose="search")
 
     def test_an_unreviewed_edit_is_no_candidate(self):
         h = self.team()
@@ -474,6 +576,134 @@ class FailureTests(Base):
         self.assertEqual(h.ledger().rows(), [])
         self.assertTrue(h.st["pending"])
 
+    def test_a_short_outage_of_both_providers_does_not_end_the_phase(self):
+        h = self.team()
+        h.gone = {"opus", "gpt"}
+        waits = []
+
+        def back(run, what, longest=None):
+            waits.append(what)
+            h.gone = set()
+            for side in config.SIDES:
+                run.cast.answered(side)
+
+        h.launch()
+        with mock.patch.object(team.Team, "pause", autospec=True, side_effect=back):
+            h.coordinator().baseline_phase()
+        self.assertTrue(waits)
+        self.assertEqual(h.errors(), [])
+        self.assertIsNotNone(h.st["baseline"])
+
+    def test_c0_is_asked_again_when_its_reviewer_is_back(self):
+        h = self.team()
+        h.launch()
+        run = h.coordinator()
+        run.set_reviewed(formulation(1), Review("C0", HOLD, "formulation v1"))
+        run.set_pending("formulation v1", "C0", "opus")
+        run.st["formulator"] = "opus"
+        run.save()
+        run.baseline_phase()
+        self.assertEqual(h.st["formulation"]["c0"], PASS)
+        self.assertEqual(h.st["pending"], {})
+
+    def test_a_draft_that_waited_is_reviewed_for_the_purpose_it_was_written_for(self):
+        for purpose in ("alternative", "repair"):
+            with self.subTest(purpose):
+                h = self.team()
+                h.values = {"gpt-m1": 10.0, "gpt-m2": 12.0}
+                h.launch()
+                h.coordinator().baseline_phase()
+                run = h.coordinator()
+                run.prepare_inputs()
+                run.lines = {}
+                method = run.reviewed.methods[1]
+                with run.avoiding(("opus",)):
+                    cand = run.author("a2", lambda job, _start, m=method: h.build(h.problem, run.reviewed, m, job))
+                run.pending[cand.id] = {"checkpoint": "C2", "reviewer": "opus", "purpose": purpose}
+                if purpose == "repair":  # the baseline is defeated: the draft takes its place
+                    h.block(run, run.required_list, "gpt-m1")
+                    team_evidence.recheck(run, run.required_list, {"B": run.candidate(run.st["baseline"])})
+                self.assertEqual(run.reviewers_back(), purpose == "repair")
+                self.assertTrue(run.covered(run.sha_of(cand)))
+                self.assertEqual(run.pending, {})
+                if purpose == "repair":
+                    self.assertEqual(run.st["baseline"]["id"], cand.id)
+                else:
+                    self.assertNotEqual(run.st["baseline"]["id"], cand.id)
+                    self.assertEqual(run.lines["fresh"]["nominee"]["id"], cand.id)
+
+    def test_an_outage_ends_a_search_with_what_it_found(self):
+        h = self.team(sets=["combined.search_phases=1"])
+        h.launch()
+        h.coordinator().baseline_phase()
+        run = h.coordinator()
+        run.sides = {"a3": "opus", "a4": "gpt"}
+        base = run.candidate(run.st["baseline"])
+
+        def out(job, start):
+            run.cast.outage("opus", time.time() + 60)
+            raise llm.LLMError("no answer")
+
+        with self.assertRaises(BudgetExceeded):  # what a3_rounds keeps its earlier rounds on
+            run.author("a3", out, start=base, purpose="search")
+        with self.assertRaises(BudgetExceeded):
+            run.author("a3", out, start=base, purpose="search")
+        self.assertEqual([e.status for e in run.cast.queue.board().entries.values()
+                          if e.status in (tasks.OPEN, tasks.RUNNING) and e.task.role != "a3"], [])
+
+    def test_finished_work_is_committed_for_its_writer_while_providers_are_out(self):
+        h = self.team()
+        h.launch()
+        h.coordinator().baseline_phase()
+        run = h.coordinator()
+
+        def work(job, _start):
+            h.block(run, run.required_list)
+            for side in config.SIDES:
+                run.cast.outage(side, time.time() + 60)
+            return Candidate(solver=tagged("late"), origin="A2", method="m1")
+
+        with mock.patch.object(run, "pause", side_effect=AssertionError("it waited")):
+            out, job = run.write("a2", work, side="opus", start=None, purpose="build", fixed=False)
+        last = list(run.cast.queue.board().entries.values())[-1]
+        self.assertEqual((last.status, last.task.writer, last.task.required_version), (tasks.DONE, "opus", 1))
+        self.assertEqual(run.drafts[out.id]["writer"], "opus")
+
+    def test_an_outage_never_refuses_a_recorded_seed(self):
+        h = self.team()
+        h.seed_incumbent("inc")
+        asked = []
+
+        def provider(role, side):
+            if role == changes.ROLE and not asked:
+                asked.append(side)
+                h.gone = {side}
+            elif role != changes.ROLE:
+                h.gone = set()
+
+        def back(run, what, longest=None):
+            h.gone = set()
+            for side in config.SIDES:
+                run.cast.answered(side)
+
+        h.on_call = provider
+        h.launch()
+        with mock.patch.object(team.Team, "pause", autospec=True, side_effect=back):
+            h.coordinator().baseline_phase()
+        self.assertTrue(asked)
+        self.assertEqual(h.errors(), [])
+        self.assertEqual(h.st.get("refused_seeds", []), [])
+        self.assertEqual(tag_of(h.text(h.st["baseline"])), "inc")
+
+    def test_different_objections_are_no_repeated_failure(self):
+        def said(*what):
+            return Review("C2", REVISE, "x", findings=[
+                Finding(observation=w, owner="A2", confirmed=False) for w in what])
+
+        sign = team.Team.signature
+        self.assertNotEqual(sign(None, said("the merge drops a cut")), sign(None, said("no time check")))
+        self.assertEqual(sign(None, said("no time check")), sign(None, said("no time check")))
+
     def test_a_substituted_reviewer_approves_nothing(self):
         h = self.team()
         h.model.answered = {OPUS: "claude-haiku-5"}
@@ -483,6 +713,7 @@ class FailureTests(Base):
         self.assertEqual({w[1] for w in h.wrote}, {"gpt", "opus"})
         self.assertEqual(h.ledger().rows(), [])
         self.assertIsNone(h.st.get("baseline"))
+        self.assertEqual([e for e in h.st["history"] if e["stage"] == "fallback"], [])  # the final step's alone
 
     def test_a_defective_pair_of_verifiers_holds_the_problem(self):
         h = self.team()
@@ -518,6 +749,241 @@ class FailureTests(Base):
         record = h.finalize()
         why = next(row["why"] for row in record["held"] if row["sha256"] == entry["sha256"])
         self.assertTrue(any("claims to be independent" in w for w in why), why)
+
+
+class RuleTests(Base):
+    """Each rule of the coordinator on its own, after a baseline phase (GPT's gpt-m1 is the accepted baseline)."""
+
+    def ready(self, **kw):
+        h = self.team(**kw)
+        h.launch()
+        h.coordinator().baseline_phase()
+        run = h.coordinator()
+        run.prepare_inputs()
+        run.lines, run.sides = {}, {"a3": "opus", "a4": "gpt"}
+        return h, run
+
+    def draft(self, h, run, tag: str, *, side: str = "gpt", start: str = "baseline") -> Candidate:
+        """A program `side` wrote from the baseline (or from nothing), not accepted."""
+        parent = run.candidate(run.st["baseline"]) if start == "baseline" else None
+
+        def work(job, base):
+            job.ask("a2:repair", [{"role": "user", "content": "write"}])
+            return Candidate(solver=tagged(tag), origin="A2", method="m1", parent=base.id if base else None)
+
+        with run.avoiding((combined.opposite(side),)):
+            return run.author("a2", work, start=parent)
+
+    def nominee(self, h, run, tag: str, gain: float = 0.5) -> dict:
+        cand = self.draft(h, run, tag, side="opus")
+        self.assertIsNone(run.settle(cand, "C3"))
+        entry = run.entry(cand, line=tag, variant="H", sha256=run.sha_of(cand), review_record="",
+                          development={"gain": gain})
+        run.lines[tag] = {"tag": tag, "parent": None, "nominee": entry}
+        return entry
+
+    def losing(self, h, tag: str):
+        """The measurement of `tag` on required cases is lost (a checker error)."""
+        def evaluate(source, cases, **kw):
+            report = h.evaluate(source, cases, **kw)
+            if tag_of(source).startswith(tag):
+                report.results = [replace(r, status="checker_error", objective=None) if r.kind == REGRESSION else r
+                                  for r in report.results]
+            return report
+        return mock.patch.object(engine, "evaluate", side_effect=evaluate)
+
+    # what counts
+    def test_the_checks_of_an_accepted_program(self):
+        h, run = self.ready()
+        public = h.problem.public[0].name
+        h.blocked["own"] = {public}
+        self.assertEqual(run.verified(self.draft(h, run, "own"))[1].decision, REVISE)
+        h.blocked["tiny"] = {"tiny-a"}
+        self.assertEqual(run.verified(self.draft(h, run, "tiny"))[1].decision, REVISE)
+        h.block(run, run.required_list, "required")
+        self.assertEqual(run.verified(self.draft(h, run, "required"))[1].decision, REVISE)
+        with self.losing(h, "lost"):
+            self.assertEqual(run.verified(self.draft(h, run, "lost"))[1].decision, HOLD)
+        found = h.witness("reproduced")  # by a reviewer: in the kit only
+        h.blocked["found"] = {found.name}
+        run.set_kit(replace(run.kit, regression=[*run.kit.regression, found]))
+        self.assertEqual(run.verified(self.draft(h, run, "found"))[1].decision, REVISE)
+        self.assertIsNone(run.verified(self.draft(h, run, "good"))[1])
+
+    def test_a_list_that_moves_during_the_review_is_checked_before_acceptance(self):
+        h, run = self.ready()
+        cand, review = self.draft(h, run, "gpt-new"), run.change_review
+
+        def moves(*args):
+            out = review(*args)
+            h.block(run, run.required_list, "gpt-new")
+            return out
+
+        with mock.patch.object(run, "change_review", side_effect=moves):
+            self.assertEqual(run.settle(cand, "C2").decision, REVISE)
+        self.assertFalse(run.covered(run.sha_of(cand)))
+
+    def test_a_draft_is_no_baseline(self):
+        h, run = self.ready()
+        with self.assertRaises(changes.Refused):
+            run.freeze(self.draft(h, run, "gpt-new"), Review("C2", PASS, "x"))
+
+    def test_the_portfolio_holds_accepted_programs_that_pass(self):
+        h, run = self.ready()
+        good, bad = self.nominee(h, run, "good", 0.1), self.nominee(h, run, "bad", 0.9)
+        draft = self.draft(h, run, "draft")
+        run.lines["draft"] = {"nominee": run.entry(draft, variant="H", sha256=run.sha_of(draft))}
+        self.assertEqual([e["id"] for e in run.entries()], [good["id"], bad["id"]])
+        h.block(run, run.required_list, "bad")
+        base = run.candidate(run.st["baseline"])
+        team_evidence.recheck(run, run.required_list, {"B": base})
+        self.assertEqual(run.strongest().id, base.id)  # neither nominee is measured on the new case
+        with mock.patch.object(run, "check_incumbent_line") as control:
+            run.defend()
+        self.assertTrue(control.called)
+        self.assertEqual([e["id"] for e in run.entries()], [good["id"]])
+        self.assertTrue(run.required_list.complete(good["sha256"]))
+        self.assertEqual(run.strongest().id, good["id"])
+
+    def test_the_shortlist_is_checked_once_more_when_it_closes(self):
+        h, run = self.ready()
+        good, bad, lost = (self.nominee(h, run, t) for t in ("good", "bad", "lost"))
+        found = h.witness("last")
+        h.blocked["bad"] = {found.name}
+        run.set_kit(replace(run.kit, regression=[*run.kit.regression, found]))
+        with self.losing(h, "lost"):
+            run.close_track()
+        ids = [n["id"] for n in run.st["paired"]["nominees"]]
+        self.assertIn(good["id"], ids)
+        self.assertNotIn(bad["id"], ids)
+        self.assertNotIn(lost["id"], ids)
+        self.assertTrue(any(lost["id"] in why for why in run.st["paired"]["left_out"]))
+
+    # handoffs
+    def test_the_other_writer_gets_the_accepted_program_never_the_draft(self):
+        h, run = self.ready()
+        base, draft = run.st["baseline"]["id"], self.draft(h, run, "gpt-new")
+        got = []
+        with run.avoiding(("gpt",)):  # after a stall
+            run.author("a2", lambda job, start: got.append((job.side, start.id)), start=draft)
+
+        def out(job, start):  # after an outage
+            got.append((job.side, start.id))
+            if job.side == "gpt":
+                run.cast.outage("gpt", time.time() + 60)
+                raise llm.LLMError("no answer")
+
+        run.author("a2", out, start=draft)
+        self.assertEqual(got, [("opus", base), ("gpt", draft.id), ("opus", base)])
+
+    def test_a_rebuild_starts_from_the_last_accepted_version(self):
+        h, run = self.ready()
+        report = h.evaluate("# TAG:gpt-bad", [], slug="", python="", checker=None)
+        run.failure = (self.draft(h, run, "gpt-bad"), Review("C2", REVISE, "x"), report)
+        run.build(run.reviewed.methods[0], how="rebuild")
+        self.assertEqual(h.wrote[-1], ("repair", "opus", "gpt-m1"))
+
+    def test_integration_extends_accepted_programs_step_by_step(self):
+        h, run = self.ready()
+        mine = self.draft(h, run, "gpt-new")
+        module = Strengthening(code=f"# cuts by gpt\n{CUTS}", families=["F"], arguments={"F": "valid"})
+        run.mathematics = run.drafts[mine.id]["calls"]
+        cand, _why = run.integrate(mine, module)  # one writer, two changes: each is reviewed
+        self.assertEqual(run.drafts[cand.id]["start"], mine.id)
+        self.assertEqual(cand.parent, mine.id)
+        run.author("a2", lambda job, start: None, start=mine, purpose="integrate")
+        self.assertTrue(run.covered(run.sha_of(mine)))  # accepted before the integrating writer reads it
+
+    # seeds, repairs and stalls
+    def test_an_incumbent_that_fails_a_current_check_is_no_baseline_as_it_is(self):
+        h = self.team()
+        h.seed_incumbent("inc")
+        h.launch()
+        h.blocked = {"inc-r": set(), "inc": {h.kit.stress[0].name}}
+        h.reviews["review_baseline"] = [REVISE]
+        with mock.patch.object(registry, "review_status", return_value=registry.INDEPENDENT):
+            h.coordinator().baseline_phase()
+        self.assertEqual(h.errors(), [])
+        self.assertTrue(tag_of(h.text(h.st["baseline"])).startswith("inc-r"))
+
+    def test_a_solver_of_unknown_authorship_is_no_seed(self):
+        h, run = self.ready()
+        self.assertTrue(run.seed_permission(h.seed_incumbent("known"))[0])
+        self.assertFalse(run.seed_permission(h.seed_incumbent("unknown", authors=()))[0])
+
+    def test_a_stalled_repair_line_changes_its_writer(self):
+        h, run = self.ready()
+        h.blocked["gpt-bad"] = {h.problem.public[0].name}
+        attempts = []
+        for tag in ("gpt-bad1", "gpt-bad2"):
+            cand = self.draft(h, run, tag)
+            run.line_reports[cand.id] = h.evaluate(cand.solver, h.problem.public, slug="", python="", checker=None)
+            attempts.append({"candidate": cand.id, "kept": False})
+        seen = []
+        with mock.patch.object(coordinator._Run, "feasibility_repair",
+                               side_effect=lambda *a, **kw: seen.append(run.avoid)):
+            run.feasibility_repair(None, None, [], {}, attempts=attempts[:1])
+            run.feasibility_repair(None, None, [], {}, attempts=attempts)
+        self.assertEqual(seen, [(), ("gpt",)])
+
+    def test_a_lost_measurement_is_nobodys_failure(self):
+        h, run = self.ready()
+        report = h.evaluate("# TAG:x", h.problem.public, slug="", python="", checker=None)
+        report.results = [replace(r, status="checker_error") for r in report.results]
+        self.assertEqual(run.signature(report, Review("C2", HOLD, "x")), ())
+
+    # budget
+    def test_a_phase_leaves_calls_and_time_to_the_next(self):
+        _h, run = self.ready()
+        budget = run.ctx.budget
+        used, total = budget.used.get("a3", 0), budget.calls["a3"]
+        with run.phase_calls(2):
+            self.assertEqual(budget.calls["a3"], used + (total - used + 1) // 2)
+        self.assertEqual(budget.calls["a3"], total)
+        plan = {"window_s": 30000.0, "search_min_s": 900.0}
+        with mock.patch.object(coordinator._Run, "line_window", side_effect=lambda *a: dict(plan)):
+            first, last = (run.line_window(f"search-{k}-opus", [], 1000.0, [])["window_s"] for k in (1, 2))
+        self.assertEqual(last, 30000.0)
+        self.assertTrue(900.0 < first < 15000.0, first)
+
+    def test_a_defeated_baseline_opens_every_pool_to_its_repair(self):
+        h, run = self.ready()
+        self.assertTrue(run.cast.pools.summary()["feasible_baseline"])
+        h.block(run, run.required_list, *(f"{s}-m1" for s in config.SIDES), *(f"{s}-m2" for s in config.SIDES))
+        run.st.setdefault("paired", {})
+        run.defend()
+        self.assertFalse(run.cast.pools.summary()["feasible_baseline"])
+
+    # holds
+    def test_improvement_waits_for_sound_verifiers(self):
+        h, _run = self.ready()
+        for name in (VO, VG):
+            h.verifier(name, None)
+        h.coordinator().improve_phase()
+        self.assertEqual([w for w in h.wrote if w[0] == "evolve"], [])
+        self.assertTrue(any("verifier defect" in u for u in h.st["unresolved"]))
+
+    def test_a_nominee_whose_review_waited_joins_the_portfolio(self):
+        h = self.team(sets=["combined.search_phases=1"])
+        h.values = {"gpt-m1": 10.0, "gpt-m1-h(opus)": 11.0}
+        h.launch()
+        h.coordinator().baseline_phase()
+
+        def provider(role, side):
+            if role == "a3":
+                h.gone = {"gpt"}
+
+        def back(run, what, longest=None):
+            h.gone = set()
+            for side in config.SIDES:
+                run.cast.answered(side)
+
+        h.on_call = provider
+        with mock.patch.object(team.Team, "pause", autospec=True, side_effect=back):
+            h.coordinator().improve_phase()
+        self.assertEqual(h.errors(), [])
+        self.assertIn("gpt-m1-h(opus)", h.nominees)
+        self.assertEqual(h.nominees["gpt-m1-h(opus)"]["why"], "its review was obtained later")
 
 
 class FlowTests(Base):

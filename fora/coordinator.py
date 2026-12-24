@@ -4472,7 +4472,7 @@ class _Run:
             return None
         return self.scale_train(built)
 
-    def scale_train(self, built: dict) -> dict:
+    def scale_train(self, built: dict, ctx: Context | None = None) -> dict:
         """Reviewer item P1-b and plan task 3: before A2 builds, TRAIN must reach the problem's real sizes and the
         STRUCTURE of its failures, not only the small cases of [data] train. A6's saved training generator adds the
         scale ladder (a6.scale_targets, a6.scale_cases): the medium and large tiers of its own size axis (level 1 =
@@ -4486,7 +4486,8 @@ class _Run:
         like the rest of TRAIN, so A5's validation and final generators never draw them. state.json "scale" records
         per tier the target and achieved dimensions, seed, generator version, status and rejection reasons, and the
         gaps. [data] scale = false turns it off; [data] scale_regression bounds the near-failure tiers (default 2).
-        The gate takes the best witnessed scale case by structure (choose_gate, [data] scale_gate). Never fatal."""
+        The gate takes the best witnessed scale case by structure (choose_gate, [data] scale_gate). Never fatal. `ctx`:
+        whose A6 revises a generator (default: the run's)."""
         data = self.ctx.settings.data or {}
         if built is None or data.get("scale", True) is False:
             return built
@@ -4500,7 +4501,7 @@ class _Run:
             settings = a6.scale_settings(self.ctx)
             targets = a6.scale_targets(self.p, references, regression_tiers=int(data.get("scale_regression", 2)),
                                        spec=spec, extreme=settings["extreme"])
-            cases, problems = a6.scale_cases(self.p, self.ctx, out_dir=cases_dir, seed=self._a6_seed(), targets=targets)
+            cases, problems = a6.scale_cases(self.p, ctx or self.ctx, out_dir=cases_dir, seed=self._a6_seed(), targets=targets)
         except Exception as error:  # noqa: BLE001 - BudgetExceeded too: the small TRAIN cases stay usable
             self.event("cases", "scale ladder failed", why=f"{type(error).__name__}: {str(error)[:300]}")
             return built

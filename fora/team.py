@@ -43,6 +43,20 @@ class NoParent(RuntimeError):
     """Work on a draft moved to the other side and there is no accepted program to start it from."""
 
 
+class SideOut(BudgetExceeded):
+    """The provider of a side whose work is not handed over is out. Like a spent budget, it ends that work and keeps
+    what was found so far."""
+
+
+def _outage(error: BaseException | None) -> bool:
+    """Whether a provider that answers nothing caused `error`."""
+    while error is not None:
+        if isinstance(error, SideOut) or getattr(error, "outage", False):
+            return True
+        error = error.__cause__ or error.__context__
+    return False
+
+
 def _unavailable(*_args, **_kw):
     raise llm.LLMError("the reviewer's provider is out")
 
@@ -67,6 +81,8 @@ class Team(coordinator._Run):
         self.pair = changes.pair_of(self)
         self.stage = "baseline"  # what the open tasks are for: the "strategy" of the queue's records
         self.pool_name = "build"  # the A2 pool of construction and repair now ("alternative" for a different method)
+        self.repairing = False  # the baseline in force is defeated and being repaired
+        self.verified_alternative: dict | None = None  # the entry of a different method that passed C2
         self.sides: dict[str, str] = {}  # of the present search phase: who evolves (a3), who does the mathematics (a4)
         self.mathematics: list[str] = []  # A4's answered calls of the present phase: C, HC, R and HR contain its work
         self.avoid: tuple[str, ...] = ()  # sides that stalled on the present failure
@@ -93,7 +109,8 @@ class Team(coordinator._Run):
 
     @property
     def pending(self) -> dict[str, dict]:
-        """Candidate id -> {"checkpoint", "reviewer"} of the drafts that wait for a reviewer whose provider is out."""
+        """Subject -> {"checkpoint", "reviewer", "purpose" ("baseline", "repair" or "alternative")} of what waits for a
+        reviewer whose provider is out."""
         return self.st.setdefault("pending", {})
 
     def covered(self, sha: str) -> bool:
@@ -129,8 +146,10 @@ class Team(coordinator._Run):
         self.store(cand)
 
     def verified(self, cand: Candidate) -> tuple[dict, Review | None]:
-        """The development checks every accepted program passed: the public, tiny and gate cases and the present required
-        list. Returns (evidence, None), or a REVISE (its own confirmed failures) or a HOLD (no measurement)."""
+        """The development checks every accepted program passed: the public, tiny and gate cases and the present
+        required list, a counterexample its reviewer just reproduced included. Returns (evidence, None), or a REVISE
+        (its own confirmed failures) or a HOLD (no measurement)."""
+        self.sync_required()
         version = self.required_list.version
         cases = [*self.p.public, *self.kit.tiny, *self.gate_cases()]
         report = team_evidence.measured(self, cand, cases, "accept")
@@ -148,6 +167,12 @@ class Team(coordinator._Run):
             return {}, _hold("CR", cand.id, f"no measurement on {[*unmeasured, *row['unmeasured']][:8]}")
         return {"passed": True, "required_version": version, "required_digest": self.required_list.digest,
                 "cases": len(cases) + len(self.required_list.cases)}, None
+
+    def sync_required(self) -> None:
+        """Require what the kit and the registry gained: reproduced counterexamples, disclosed stress failures."""
+        problems = team_evidence.reconcile(self, self.required_list)["problems"]
+        if problems:
+            self.event("required", "registry evidence unavailable", why="; ".join(problems)[:400])
 
     def settle(self, cand: Candidate, checkpoint: str) -> Review | None:
         """Make `cand` an accepted program: None, or the review that says why not. Its checks run on the required list
@@ -214,13 +239,14 @@ class Team(coordinator._Run):
 
     # ---------------------------------------------------------------------------------------------------- writing
 
-    def pause(self, what: str) -> None:
-        """Wait a moment for a provider; the development deadline ends the waiting."""
+    def pause(self, what: str, longest: float | None = None) -> None:
+        """Wait a moment (at most `longest`, by default POLL_S) for a provider; the development deadline ends the
+        waiting."""
         left = self.ctx.budget.remaining_s()
         if left <= 0:
             raise BudgetExceeded(f"{what}: the providers stayed out until the development deadline")
         out = [t - time.time() for t in self.cast.queue.board().out.values()]
-        time.sleep(max(0.05, min([POLL_S, left, *(t for t in out if t > 0)])))
+        time.sleep(max(0.05, min([longest or POLL_S, left, *(t for t in out if t > 0)])))
 
     def choose(self, role: str, **kw) -> str:
         while True:
@@ -291,10 +317,15 @@ class Team(coordinator._Run):
             inputs=INPUTS.get(role, ()), expected="a formulation" if role in ("a1", "literature") else "drafts")
         while True:
             if fixed and not self.cast.available(side):
-                raise llm.LLMError(f"{side}'s provider is out: its {purpose} waits for a later phase")
+                raise SideOut(f"{side}'s provider is out: its {purpose} waits for a later phase")
             task = self.begun(task)
             if task.writer != side:
-                side, start = task.writer, None if purpose == "fallback" else self.approved(start)
+                side = task.writer
+                try:
+                    start = None if purpose == "fallback" else self.approved(start)
+                except NoParent as error:
+                    self.cast.queue.fail(task, str(error), "no accepted parent")
+                    raise
             job = self.cast.context(self.ctx, side, task=task)
             try:
                 out = work(job, start)
@@ -303,6 +334,8 @@ class Team(coordinator._Run):
                     self.cast.queue.release(task, f"its provider is out: {str(error)[:200]}")
                     continue
                 self.cast.queue.fail(task, str(error)[:300], type(error).__name__)
+                if fixed and not isinstance(error, BudgetExceeded) and not self.cast.available(side):
+                    raise SideOut(f"{side}'s provider went out during its {purpose}: {str(error)[:200]}") from error
                 raise
             break
         self.finish(task, _candidates(out))
@@ -313,7 +346,8 @@ class Team(coordinator._Run):
 
     def finish(self, task: tasks.Task, found: list[Candidate]) -> None:
         """Commit a task against the parents and the required list in force now. When only the list moved the work is
-        re-issued under the new version (settle() tests every draft on it). A parent that is gone ends it: Stale."""
+        re-issued under the new version, for its writer and without a provider: it is done (settle() tests every
+        draft). A parent that is gone ends it: Stale."""
         result = {"candidates": [c.id for c in found]}
         while True:
             parents = [p for p in task.parents if self.standing(p)]
@@ -323,8 +357,8 @@ class Team(coordinator._Run):
             except tasks.Stale:
                 if sorted(parents) != sorted(task.parents):
                     raise
-                task = self.begun(self.cast.queue.reissue(task, "retest on the new required list",
-                                                          required_version=version))
+                again = self.cast.queue.reissue(task, "retest on the new required list", required_version=version)
+                task = self.cast.queue.take(lambda t, _board, new=again.id: t.id == new)
 
     def standing(self, sha: str) -> bool:
         """Whether a declared parent may still be built on: accepted, or a draft its own writer goes on with."""
@@ -387,7 +421,10 @@ class Team(coordinator._Run):
 
     def set_pending(self, subject: str, checkpoint: str, writer: str) -> None:
         with self.lock:
-            self.pending[subject] = {"checkpoint": checkpoint, "reviewer": combined.opposite(writer)}
+            self.pending[subject] = {
+                "checkpoint": checkpoint, "reviewer": combined.opposite(writer),
+                "purpose": "alternative" if self.pool_name == "alternative" else
+                "repair" if self.repairing else "baseline"}
 
     def close_review(self, task: tasks.Task, review: Review, subject: str, checkpoint: str) -> None:
         """Commit a review, or give it back when its provider gave no answer."""
@@ -444,53 +481,87 @@ class Team(coordinator._Run):
 
     @staticmethod
     def signature(report: Report | None, review: Review) -> tuple:
-        """Only a solver's own confirmed failures repeat: a checker crash or a lost measurement is nobody's stall."""
+        """Only a solver's own confirmed failures repeat: a checker crash or a lost measurement is nobody's stall. A
+        review that objects to a solver without a failing case repeats only when it says the same again."""
         if report is not None:
             report = Report([r for r in report.results if r.ok or r.status in tasks.SOLVER_FAILURES])
-        return coordinator._Run.signature(report, review)
+        return coordinator._Run.signature(report, review) or tuple(sorted(
+            (f.owner, f.observation[:200]) for f in review.findings))
 
-    def reviewers_back(self, *, wait: bool = False) -> bool:
-        """Drafts that wait for a reviewer first, now that it is back: a baseline draft goes through C2 again (True once
-        one is frozen), a nominee through its C3 or C4. `wait`: until the reviewer is back or time is up."""
-        for subject, row in list(self.pending.items()):
+    def reviewers_back(self, *, wait: bool = False, only: str | None = None) -> bool:
+        """What waits for a reviewer first, now that it is back: the formulation through C0; a draft through C2 again,
+        for the purpose it was written for; a nominee through its C3 or C4. True once a baseline is frozen. `wait`:
+        until each reviewer is back or time is up. `only`: the drafts of that purpose."""
+        for subject, row in sorted(self.pending.items(), key=lambda kv: kv[1]["checkpoint"] != "C0"):
+            if only and row.get("purpose") != only:
+                continue
             while wait and not self.cast.available(row["reviewer"]):
                 self.pause(f"the review of {subject}")
             if not self.cast.available(row["reviewer"]):
                 continue
-            again = self.waiting.pop(subject, None)
-            if again is not None:
+            again, purpose = self.waiting.pop(subject, None), row.get("purpose")
+            if row["checkpoint"] == "C0":
+                self.set_reviewed(*self.c0(self.reviewed))
+            elif again is not None:
                 checkpoint, fn, args, kw = again
                 if self.review(checkpoint, fn, *args, **kw).decision == PASS:
                     self.add_nominee(kw["artifact"], self.last_record, "its review was obtained later")
-            elif row["checkpoint"] in ("C1", "C2") and not self.st.get("incumbent"):
+            elif row["checkpoint"] not in ("C1", "C2"):
+                self.withdraw(subject, "it is not asked again")
+            elif purpose == "alternative":
                 cand = self.solution(subject)
-                if self.develop(self.line_method(cand), start=cand):
-                    return True
+                self.alternative(self.line_method(cand), start=cand)
+            elif self.st.get("incumbent") and self.baseline_stands():
+                self.withdraw(subject, "another baseline passed meanwhile")
             else:
-                with self.lock:
-                    self.pending.pop(subject, None)
+                cand = self.solution(subject)
+                if self.develop(self.line_method(cand), start=cand,
+                                repair="its review was obtained later" if purpose == "repair" else None):
+                    return True
         return False
+
+    def withdraw(self, subject: str, why: str) -> None:
+        with self.lock:
+            self.pending.pop(subject, None)
+        self.event("review", "withdrawn", why=f"{subject}: {why}")
 
     # --------------------------------------------------------------------------------- the inputs and the baseline
 
     def prepare_inputs(self) -> None:
-        """The two verifiers and their kit, the two proposals and the one formulation, both generators' training cases."""
+        """The two verifiers and their kit, the two proposals and the one formulation, both sides' training cases."""
         if not self.resumed:
-            self.cast.resume(self.ctx.budget)
-            self.resumed = True
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            model = pool.submit(self.propose) if self.reviewed is None else None
-            team_evidence.prepare(self)
-            team_evidence.training_cases(self)
-            formulation = model.result() if model else None
+            self.recover()
+        formulation = self.reviewed
+        while True:
+            try:
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    model = pool.submit(self.propose) if formulation is None else None
+                    try:
+                        team_evidence.prepare(self)
+                        team_evidence.training_cases(self)
+                    finally:  # what one half finished is not asked for again
+                        formulation = model.result() if model else formulation
+                break
+            except Exception as error:
+                if not _outage(error):
+                    raise
+                self.event("inputs", "provider out", why=f"{str(error)[:300]}: tried again")
+                self.pause("the inputs", tasks.OUTAGE_S)
         if not self.gate_cases():
             self.choose_gate(self.train_cases())
-        problems = team_evidence.reconcile(self, self.required_list)["problems"]
-        if problems:
-            self.event("required", "registry evidence unavailable", why="; ".join(problems)[:400])
+        self.sync_required()
         self.coverage()
-        if formulation is not None:
+        if formulation is not self.reviewed:
             self.set_reviewed(*self.c0(formulation))
+
+    def recover(self) -> None:
+        """Once per process. The work an earlier one left open is closed: the phase does it again from its records. Only
+        a review that a recorded draft still waits for stays."""
+        self.cast.resume(self.ctx.budget)
+        waits = {f"review of {subject}" for subject in self.pending}
+        while task := self.cast.queue.take(lambda t, _board: t.kind != tasks.REVIEW or t.expected not in waits):
+            self.cast.queue.fail(task, "an earlier process left it", "interrupted")
+        self.resumed = True
 
     def train_cases(self) -> list[Case]:
         return [Case.from_dict(c) for c in (self.st.get("cases") or {}).get(TRAIN, [])]
@@ -522,8 +593,8 @@ class Team(coordinator._Run):
         if other is None:
             self.event("A1", "one proposal", why=f"{type(errors[0]).__name__}: {str(errors[0])[:200]}")
             return mine
-        ask = ("Another model formulated the same problem independently (below). Reconcile the two against the statement "
-               "and the tiny examples: variables, constraints, objective direction, tolerances, decision encoding, "
+        ask = ("Another model formulated the same problem independently (below). Reconcile the two against the "
+               "statement and the tiny examples: variables, constraints, objective direction, tolerances, decision encoding, "
                "recovery and the ranked methods. Take what is right in each and resolve every disagreement.")
         review = Review("C0", REVISE, f"formulation v{mine.version}",
                         findings=[Finding(observation=ask, owner="A1", severity="major")],
@@ -535,7 +606,8 @@ class Team(coordinator._Run):
         except Exception as error:  # noqa: BLE001 - C0 still judges the writer's own proposal
             self.event("A1", "reconcile failed", why=f"{type(error).__name__}: {str(error)[:300]}")
             return mine
-        self.event("A1", "reconciled", why=f"two proposals into formulation v{merged.version} by {self.st['formulator']}")
+        self.event("A1", "reconciled",
+                   why=f"two proposals into formulation v{merged.version} by {self.st['formulator']}")
         return merged
 
     def fresh_build_boundary(self, before: str) -> None:
@@ -564,8 +636,8 @@ class Team(coordinator._Run):
         return super().next_method(tried)
 
     def adopt_incumbent(self) -> bool:
-        """The pinned incumbent's editable copy as the baseline. Its approval stands, so a copy that passes every current
-        check needs no new review; one that fails is repaired. The pinned bytes stay the control."""
+        """The pinned incumbent's editable copy as the baseline. Its approval stands, so a copy that passes every
+        current check needs no new review; any other goes through C2 and its repairs. The pinned bytes stay the control."""
         sha = self.pin.get("sha256")
         if not sha or not self.pin.get("editable") or not self.pin_eligible():
             return False
@@ -579,19 +651,26 @@ class Team(coordinator._Run):
         self.need("the incumbent's checks", self.estimate(cases))
         report = team_evidence.measured(self, cand, cases, "incumbent-check")
         _evidence, problem = self.verified(cand)
-        if problem is None and not self.blocking_failures(report, cases=cases):
+        infeasible = {c.name for c in cases if (c.expected or {}).get("feasible") is False}
+        failing = sorted(r.case for r in report.results if not r.ok and r.case not in infeasible)
+        if problem is None and not failing:
             self.last_record = ""
             self.freeze(cand, Review("C2", PASS, cand.id), why=f"the pinned incumbent {sha[:12]} passes every current "
                                                                "check")
             self.release(grace=False)
             return True
         self.event("baseline", "the incumbent's copy fails current checks", why=f"{cand.id}: "
-                   f"{self.blocking_failures(report, cases=cases)[:6]}: repaired as the baseline")
+                   f"{len(failing)} case(s) not passed: C2 judges it")
         return self.develop(self.line_method(cand), start=cand)
 
     def freeze(self, cand: Candidate, review: Review, why: str | None = None) -> None:
+        """The working baseline is an accepted program. A different method's is kept apart (alternative)."""
         if not self.covered(self.base_sha(cand)):
             raise changes.Refused(f"{cand.id} is no accepted program: it cannot be the baseline")
+        if self.pool_name == "alternative":
+            self.verified_alternative = self.entry(cand, verified=True, released=False, checkpoint="C2",
+                                                   review_record=self.last_record, why="C2 PASS: a different method")
+            return self.event("C2", "alternative verified", why=f"{cand.id} ({cand.method})")
         super().freeze(cand, review, why)
         self.cast.pools.baseline(True, f"{cand.id} is frozen")
 
@@ -635,14 +714,18 @@ class Team(coordinator._Run):
         for side in (outside[:1] or config.SIDES) if authors else ():
             writer = combined.opposite(side)
             task = self.review_task("seed", f"{sha[:12]} by {side}", writer, [])
-            if self.start(task) is None:
-                return []
-            job = self.cast.context(self.ctx, writer, task=task)
-            try:
-                review = changes.review_seed(self, self.key, sha, side=side, ctx=job, formulation=self.reviewed)
-            except Exception as error:
-                self.cast.queue.fail(task, str(error)[:300], type(error).__name__)
-                raise
+            while True:  # without this reviewer nothing the other side writes can be accepted either: wait for it
+                while self.start(task) is None:
+                    self.pause(f"the review of seed {sha[:12]}")
+                job = self.cast.context(self.ctx, writer, task=task)
+                try:
+                    review = changes.review_seed(self, self.key, sha, side=side, ctx=job, formulation=self.reviewed)
+                except Exception as error:
+                    self.cast.queue.fail(task, str(error)[:300], type(error).__name__)
+                    raise
+                if review.decision != HOLD or self.cast.available(side):
+                    break
+                self.cast.queue.release(task, "the reviewer's provider is out")
             self.cast.queue.commit(task, result={"decision": review.decision}, parents=(),
                                    required_version=task.required_version)
             if review.decision != PASS:
@@ -700,7 +783,8 @@ class Team(coordinator._Run):
             if a.get("candidate") in self.drafts and a["candidate"] in self.line_reports]
         found = tasks.stall(done, self.policy_.stall_repeats)
         if found is not None:
-            self.event("repair", "stalled", why=f"{found.failure[0]} ({found.failure[1]}) again: another {found.switch}")
+            self.event("repair", "stalled",
+                       why=f"{found.failure[0]} ({found.failure[1]}) again: another {found.switch}")
             if found.switch == "strategy":
                 return None
         with self.avoiding(found.avoid if found else self.avoid):
@@ -732,18 +816,29 @@ class Team(coordinator._Run):
             return self.unresolved("no verified baseline to improve")
         if self.held_verifiers():
             return self.unresolved(f"held: {self.held_verifiers()}")
-        if self.defend({}) is None:
-            return
-        done = sum(1 for tag in self.lines if tag.startswith("search-"))
+        self.defend()
+        done = sum(1 for line in self.lines.values() if line.get("finished"))
         for k in range(done, self.policy_.search_phases):
             self.reviewers_back()
-            improved = self.search_phase(k, self.strongest())
+            if self.strongest() is None:  # nothing passes: a different method before any search
+                self.different_method()
+            parent = self.strongest()
+            if parent is None:
+                self.unresolved("no program passes the required list: no search starts")
+                break
+            improved = self.search_phase(k, parent)
             if self.out_of_time():
                 break
-            if not improved and "fresh" not in self.lines:
-                self.alternative()
-        self.reviewers_back(wait=bool(self.waiting))
+            if not improved:
+                self.different_method()
+        if self.pending:
+            self.reviewers_back(wait=True)
+            self.defend()
         self.measure_portfolio()
+
+    def baseline_stands(self) -> bool:
+        """Whether the working baseline passed every case of the present required list."""
+        return self.required_list.complete(self.base_sha(self.candidate(self.st["baseline"])))
 
     def load_lines(self) -> dict:
         """The portfolio's lines as an earlier process recorded them."""
@@ -752,31 +847,38 @@ class Team(coordinator._Run):
             out[tag] = dict(row) | {"parent": self.candidate(row["parent"]) if row.get("parent") else None}
         return out
 
-    def defend(self, solvers: dict[str, Candidate]) -> Candidate | None:
-        """Both generators against the baseline and `solvers`; every program of the portfolio and the control is then
-        measured on what the required list gained. A defeated baseline is repaired and probed once more. Returns the
-        baseline in force, None when none passes."""
+    def defend(self) -> None:
+        """Both generators against the baseline, then every nominee; then the baseline, every nominee and the control on
+        what the required list gained. A defeated baseline is repaired and probed once more; while none passes, only a
+        nominee that does can be a parent (strongest). A probe that did not finish shows nothing and is tried again at
+        the next defence."""
         for _ in range(2):
+            self.sync_required()
             base = self.candidate(self.st["baseline"])
             until = None if self.ctx.budget.deadline is None else \
                 time.time() + self.ctx.budget.remaining_s() / PROBE_SHARE
-            team_evidence.probe(self, {"B": base, **solvers}, required=self.required_list, until=until)
-            others = {e["id"]: self.candidate(e) for e in self.entries()}
-            found = team_evidence.recheck(self, self.required_list, {"B": base, **solvers, **others})
+            probed = team_evidence.probe(self, {"B": base} | self.nominees(), required=self.required_list, until=until)
+            if probed.get("incomplete"):
+                self.event("required", "probes missing", why=f"{probed['incomplete'][:4]}")
+            found = team_evidence.recheck(self, self.required_list, {"B": base} | self.nominees())
             self.check_incumbent_line({"parent": None, "why": ""})  # the control, on the same cases
             for label, row in found.items():
                 if row["failed"] and label != "B":
                     self.event("required", "candidate defeated", why=f"{label}: {sorted(row['failed'])[:6]}")
-            if found["B"]["complete"]:
-                return base
             if not found["B"]["failed"]:
-                self.event("required", "baseline not measured", why=f"{found['B']['unmeasured'][:6]}: held")
-                return None
+                if not found["B"]["complete"]:
+                    self.event("required", "baseline not measured", why=f"{found['B']['unmeasured'][:6]}: held")
+                return
             self.cast.pools.baseline(False, f"{base.id} fails {sorted(found['B']['failed'])[:4]}")
-            if self.repair_failures(base).id == base.id:
-                return None
-        base = self.candidate(self.st["baseline"])
-        return base if self.required_list.complete(self.base_sha(base)) else None
+            self.repairing = True
+            try:
+                if self.repair_failures(base).id == base.id and not self.reviewers_back(wait=True, only="repair"):
+                    return
+            finally:
+                self.repairing = False
+
+    def nominees(self) -> dict[str, Candidate]:
+        return {e["id"]: self.candidate(e) for e in self.entries()}
 
     def entries(self) -> list[dict]:
         """The portfolio's nominees that still stand: accepted changes, no confirmed failure on the required list.
@@ -789,22 +891,30 @@ class Team(coordinator._Run):
                 out[entry["sha256"]] = entry
         return list(out.values())
 
-    def strongest(self) -> Candidate:
-        """Where the next phase starts: the best accepted program by development gain, whoever wrote it."""
+    def strongest(self) -> Candidate | None:
+        """Where the next phase starts: the best accepted program by development gain, whoever wrote it. It passed the
+        present required list; None when nothing did."""
         best = max((e for e in self.entries() if self.required_list.complete(e["sha256"])),
                    key=lambda e: (e.get("development") or {}).get("gain") or 0.0, default=None)
-        if best is not None and ((best.get("development") or {}).get("gain") or 0.0) > self.policy.min_gain:
+        stands = self.baseline_stands()
+        if best is not None and (not stands
+                                 or ((best.get("development") or {}).get("gain") or 0.0) > self.policy.min_gain):
             return self.candidate(best)
-        return self.candidate(self.st["baseline"])
+        return self.candidate(self.st["baseline"]) if stands else None
 
     def search_phase(self, k: int, parent: Candidate) -> bool:
         """One bounded phase from `parent`: A3 and A4 on opposite sides, then the inherited development comparison. The
         roles' sides swap from phase to phase (Cast.writer), so either model goes on from the other's accepted work.
-        True when it nominated something better than its parent."""
-        evolver = self.choose("a3")
+        A phase that an earlier process left unfinished starts again with its sides. True when it nominated something
+        better than its parent."""
+        before = next((line["sides"] for tag, line in self.lines.items()
+                       if tag.startswith(f"search-{k + 1}-") and not line.get("finished")), None)
+        evolver = self.choose("a3", prefer=before["a3"] if before else None)
         self.sides = {"a3": evolver, "a4": self.choose("a4", prefer=combined.opposite(evolver))}
         self.mathematics = []
         tag = self.stage = f"search-{k + 1}-{evolver}"
+        if before and before["a3"] != evolver:
+            del self.lines[f"search-{k + 1}-{before['a3']}"]
         known = [e for e in (self.st["baseline"], *(line.get("nominee") for line in self.lines.values()))
                  if e and e["id"] == parent.id and e.get("review_record")]
         line = {"tag": tag, "parent": parent, "sides": dict(self.sides), "why": f"from {parent.id}",
@@ -817,13 +927,13 @@ class Team(coordinator._Run):
         except BudgetExceeded as error:
             line["stopped"] = str(error)[:300]
             self.event("paired", "line stopped", why=f"{tag}: {error}")
+        line["finished"] = True
         self.record_lines(self.lines)
+        if not self.out_of_time():
+            self.defend()
+            self.measure_portfolio()
         found = line.get("nominee")
-        if not found or found["id"] == parent.id or self.out_of_time():
-            return bool(found and found["id"] != parent.id)
-        self.defend({found["id"]: self.candidate(found)})
-        self.measure_portfolio()
-        return found in self.entries()
+        return bool(found and found["id"] != parent.id and found in self.entries())
 
     @contextmanager
     def phase_calls(self, phases: int):
@@ -862,33 +972,44 @@ class Team(coordinator._Run):
         return [] if self.covered(self.sha_of(cand)) else \
             coordinator._Run.decomposition_blockers(cand, decomposition)
 
-    def alternative(self) -> None:
-        """A different method from the same formulation, built without sight of any solver, as one more member of the
-        portfolio. The working baseline stays."""
+    def different_method(self) -> None:
+        """The next ranked method as one more member of the portfolio, once per run."""
+        if "fresh" in self.lines:
+            return
         method = self.next_method(self.st["methods"]["tried"])
-        line = self.lines["fresh"] = {"tag": "fresh", "parent": None, "why": "no other method"}
-        kept = self.st["baseline"], self.st["incumbent"]
-        try:
-            if method is None or self.cast.pools.left("alternative") <= 0:
-                return
-            self.need("a different method", 2 * self.estimate(self.dev_cases()))
+        self.lines["fresh"] = {"tag": "fresh", "parent": None, "why": "no other method"}
+        if method is not None and self.cast.pools.left("alternative") > 0:
             self.st["methods"]["tried"].append(method.name)
-            self.stage, self.pool_name = f"alternative-{method.name}"[:60], "alternative"
-            self.event("method", "alternative", why=f"{method.name}: the search brought nothing better")
-            line["why"] = f"{method.name}: not verified at C2"
-            if self.develop(method):
-                made = self.st["baseline"]
-                line.update(why=method.name, nominee=self.nominee_entry(
-                    "fresh", "Fresh", self.candidate(made), made["review_record"], development=None,
-                    why=f"a different method ({method.name}); A5 C2 PASS"))
+            self.event("method", "alternative", why=f"{method.name}: nothing better was found")
+            self.alternative(method)
+        self.record_lines(self.lines)
+
+    def alternative(self, method, *, start: Candidate | None = None) -> None:
+        """`method` from the same formulation, built without sight of any solver, or its draft `start` whose reviewer is
+        back. The working baseline stays, unless it no longer passes the required list."""
+        line = self.lines.setdefault("fresh", {"tag": "fresh", "parent": None})
+        line["why"] = f"{method.name}: not verified at C2"
+        stage, self.verified_alternative = self.stage, None
+        self.stage, self.pool_name = f"alternative-{method.name}"[:60], "alternative"
+        try:
+            self.need("a different method", 2 * self.estimate(self.dev_cases()))
+            self.develop(method, start=start)
         except BudgetExceeded as error:
             line["why"] = str(error)[:300]
         finally:
-            self.pool_name = "build"
-            self.st["baseline"], self.st["incumbent"] = kept
-            self.record_lines(self.lines)
-        if line.get("nominee") and not self.out_of_time():
-            self.defend({line["nominee"]["id"]: self.candidate(line["nominee"])})
+            self.stage, self.pool_name = stage, "build"
+        made = self.verified_alternative
+        if made is None:
+            return self.record_lines(self.lines)
+        line.update(why=method.name, nominee=self.nominee_entry(
+            "fresh", "Fresh", self.candidate(made), made["review_record"], development=None,
+            why=f"a different method ({method.name}); A5 C2 PASS"))
+        self.record_lines(self.lines)
+        if not self.baseline_stands():
+            self.st["baseline"] = self.st["incumbent"] = made
+            self.cast.pools.baseline(True, f"{made['id']} ({method.name}) takes the defeated baseline's place")
+        if not self.out_of_time():
+            self.defend()
             self.measure_portfolio()
 
     def add_nominee(self, cand: Candidate, record: str, why: str) -> None:
@@ -908,7 +1029,7 @@ class Team(coordinator._Run):
         self.record_lines(self.lines)
 
     def measure_portfolio(self) -> None:
-        """Every nominee and the baseline on the same development cases: their gains become comparable. A screen only."""
+        """Every nominee and the baseline on the same development cases, so that their gains compare. A screen only."""
         entries, dev = self.entries(), self.dev_cases()
         if not entries:
             return
@@ -920,7 +1041,8 @@ class Team(coordinator._Run):
             floor = self.dev_score(base, refs, names)
             for entry in entries:
                 self.need("the portfolio's comparison", self.expect(dev))
-                score = self.dev_score(team_evidence.measured(self, self.candidate(entry), dev, "portfolio"), refs, names)
+                report = team_evidence.measured(self, self.candidate(entry), dev, "portfolio")
+                score = self.dev_score(report, refs, names)
                 entry["development"] = (entry.get("development") or {}) | {
                     "score": score, "parent_score": floor, "gain": round(score - floor, 6), "against": "baseline"}
         except BudgetExceeded as error:
@@ -929,10 +1051,17 @@ class Team(coordinator._Run):
 
     def close_track(self) -> None:
         """The frozen shortlist: at most [combined] nominees distinct programs, each accepted change by change and
-        complete on the present required list, with its review status and its changes. The unchanged control is the final
-        step's own."""
+        complete on the present required list, with its review status and its changes. The unchanged control is the
+        final step's own."""
         rec = self.st.setdefault("paired", {})
         self.lines = self.lines or self.load_lines()
+        if self.kit is not None and self.st.get("baseline"):  # what the last reviews found counts too
+            try:
+                self.sync_required()
+                team_evidence.recheck(self, self.required_list,
+                                      {"B": self.candidate(self.st["baseline"])} | self.nominees())
+            except BudgetExceeded as error:  # what was not measured is left out below
+                self.event("required", "last recheck stopped", why=str(error)[:300])
         if self.st.get("baseline") and self.st["baseline"].get("review_record"):
             base = self.candidate(self.st["baseline"])
             if self.sha_of(base) != self.pin.get("sha256"):
@@ -950,7 +1079,9 @@ class Team(coordinator._Run):
             elif len(nominees) >= self.policy_.nominees:
                 left_out.append(f"{entry['id']}: beyond the {self.policy_.nominees} nominees")
             else:
-                nominees.append(entry | {"review_status": changes.attainable(self.ctx.settings, cover),
+                done = self.st.get("probes") or {}
+                nominees.append(entry | {"unprobed": [s for s in config.SIDES if f"{entry['sha256']}:{s}" not in done],
+                                         "review_status": changes.attainable(self.ctx.settings, cover),
                                          "changes": cover.summary(), "required_version": self.required_list.version})
         self.record_lines(self.lines)
         rec.update(nominees=nominees, left_out=left_out, closed=coordinator._now(),

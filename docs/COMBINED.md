@@ -247,7 +247,11 @@ draft's writer. After a repeated failure, or when that writer's provider is out,
 sides of the phase and is not handed over: when that side is out, the phase ends without it.
 
 **Who reviews** (`review`). Always the side opposite the writer, in a context of its own. While that provider is out the
-draft is held (`state["pending"]`) and other methods go on. It is reviewed first when the provider is back.
+draft is held (`state["pending"]`) and other work goes on. When the provider is back it is reviewed first, for the purpose
+it was written for: as the baseline, as a repair or as a different method. The formulation's C0 is asked again too.
+
+**Outages.** No short outage ends a phase: the inputs, a seed's review and a baseline's review wait for the provider, up
+to the development deadline. A search is not handed over; it ends with what it found.
 
 **What counts** (`settle`). A draft becomes a program that others may build on when, in this order: it passes the public,
 tiny and gate cases and the present required list; its parent is accepted; the opposite family passes its complete net
@@ -260,13 +264,16 @@ or C4 and at each handoff. `freeze` refuses a baseline that is not accepted.
 2. *Baseline*: the eligible incumbent's editable copy if it passes every current check, else a repair of it, else a repair
    of a recorded solver of either family, else a new build. A recorded solver without a release approval first needs a
    complete review of its whole program (`seed_reviews`); one of unknown authorship is never used.
-3. *Defence* (`defend`): both A6 generators against the baseline before any search. A blocker is repaired first; without a
-   passing baseline no search starts.
-4. *Search phases*, each from the best accepted program: A3 on one side, A4 on the other, swapped at the next phase. Each new
-   nominee is probed, and every nominee is measured again on what the required list gained.
-5. *A different method*, once, when a phase brings nothing better (pool `alternative`). The working baseline stays.
+3. *Defence* (`defend`), before the first search and after every phase: both A6 generators against the baseline and every
+   nominee, then all of them and the control on what the required list gained. A counterexample that a reviewer reproduced
+   enters the list the same way. A defeated baseline is repaired first.
+4. *Search phases*, each from the best accepted program that passes the whole list; without one no search starts. A3 is on
+   one side, A4 on the other, swapped at the next phase. A phase that was killed starts again.
+5. *A different method*, once, when a phase brings nothing better or nothing passes (pool `alternative`). The working
+   baseline stays unless it is defeated.
 6. *Shortlist* (`close_track`): at most `[combined] nominees` distinct programs, each accepted and complete on the present
-   list, with its review status and changes. What was left out is recorded with the reason.
+   list, with its review status and changes. The list is brought up to date once more. What was left out is recorded with
+   the reason, and so is a side whose probe never finished (`unprobed`).
 
 **Limits.**
 
@@ -274,6 +281,7 @@ or C4 and at each handoff. `freeze` refuses a baseline that is not accepted.
 - A pinned incumbent without editable source is a control only: the team does not migrate it.
 - A recorded seed that is known to fail can be refused by its review, and the team then builds afresh.
 - One side writes the literature dossier; both read it.
+- A handoff's checks leave out the private stress cases; C2 and the final step run them.
 - The team runs no fallback chain. The final step does, on its own suites and reserve.
 
 ## Launch, final step and round scheduling
@@ -297,6 +305,8 @@ deadlines from them. An interrupt during a phase stops no clock. A damaged recor
 - Kits and sealed suites come from both verifier folders. A defective verifier (`team_evidence.defects`) loses its kit;
   when `team_evidence.holds` is not empty, every nominee is held.
 - Without a published checker, both verifiers must agree (`paired.kit_runs`).
+- The team's required list joins the kits' and the registry's (`team_evidence.required_kit`): the comparison and C5 run all
+  of it. When it is damaged, every nominee is held.
 - A candidate that `changes.displaces` refuses against an eligible incumbent leaves the shortlist. It is measured with the
   time C5 does not need and recorded under `apart`; it never wins.
 - C5 uses the model opposite the winner's authors, if there is one, with that verifier's kit unless it is defective.

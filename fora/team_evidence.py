@@ -147,11 +147,13 @@ def defects(run_dir: Path) -> dict[str, str]:
 
 def holds(run_dir: Path, problem: Problem) -> list[str]:
     """Why no decision that rests on the verifiers may be taken now ([]: none). Both must be sound when they alone
-    judge; beside a published checker one sound verifier is enough. A5's defects, never a solver's."""
+    judge; beside a published checker one sound verifier is enough. A5's defects, never a solver's. A damaged required
+    list holds everything too: nobody can say what a solver must pass."""
+    lost = [] if required_kit(run_dir) else [f"the shared required list of {combined.TEAM} is damaged"]
     found = {side: why for side, why in defects(run_dir).items() if why}
     if not found or (problem.checker and len(found) < len(config.SIDES)):
-        return []
-    return [f"verifier defect ({combined.VERIFIERS[side]}): {why}" for side, why in found.items()]
+        return lost
+    return lost + [f"verifier defect ({combined.VERIFIERS[side]}): {why}" for side, why in found.items()]
 
 
 def _self_test(session, other: Path) -> None:
@@ -591,6 +593,14 @@ class Required:
         return Kit(invariants=[], verifier="", tiny=[], stress=[], regression=list(self.cases))
 
 
+def required_kit(run_dir: Path) -> Kit | None:
+    """The team's required list as a kit, for the final step of the run in `run_dir`; None when damaged (holds())."""
+    try:
+        return Required(Path(run_dir) / combined.TEAM).kit()
+    except (Damaged, OSError, KeyError, TypeError, ValueError):
+        return None
+
+
 # ------------------------------------------------------------------------- what may enter the required list
 
 
@@ -792,7 +802,7 @@ def training_cases(run) -> list[Case]:
                 c["text"] for c in uncovered if not first or c["id"] in TRAPS)[:2000]
             built = a6.build(run.p, ctx, out_dir=folder, seed=run._a6_seed() + A6_SEED[side], spec=spec)
             if first:
-                built = run.scale_train(built)
+                built = run.scale_train(built, ctx)
             cases = run.a6_cases(built)
             register(run, cases)
         except Exception as error:  # noqa: BLE001 - an outage or a failed generator is a gap in the plan, recorded
