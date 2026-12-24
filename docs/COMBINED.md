@@ -119,7 +119,10 @@ is out. For a review the context is still the change's writer's: its "a5" is the
   row and `reissue(task, why, parents=..., required_version=...)` declares the work again, naming what it replaces.
 - **Kill.** `recover()` re-opens what an earlier process left running, with a `reopen` row; the second time the task
   fails as "interrupted". The earlier process can no longer commit it. One process per phase is assumed: a second one
-  calling `recover()` would take the first one's tasks (and the first would get `Stale`).
+  calling `recover()` would take the first one's tasks (and the first would get `Stale`). `resume()` also counts, for
+  every role, the calls on record (the team's and both A5 sessions' `calls.jsonl`, by call id, less the refunds) where
+  `state.json` was saved before them, and keeps A4's calls that A3 took over. Only a request in flight at the kill
+  leaves no trace, except A2's, which are charged before they are sent.
 - **Pools** (`pool_order`). Without a verified feasible baseline, build may take build, flexible, alternative, integrate
   in that order and optional work only its own pool. With one, build takes build and flexible; optional work takes its
   own, then unused build, then flexible. A job with a pool is limited by the pools and only counted in the budget.

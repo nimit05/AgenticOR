@@ -29,12 +29,13 @@ import hashlib
 import json
 import os
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 
 from fora import (combined, config, coordinator, coverage, engine, feasibility, instances, llm, recompute, registry,
-                  suites, tracks)
+                  suites, tasks, tracks)
 from fora.agents import a5_audit
 from fora.agents import a5_checker as a5
 from fora.agents import a6_adversary as a6
@@ -84,14 +85,15 @@ class Share(Budget):
 
 @dataclass
 class SessionContext(Context):
-    """An A5 session's Context. `silent` is not empty while its provider answers nothing: the session itself reads an
-    outage as a missing kit or audit, which would pass for a verifier defect."""
+    """The Context of an A5 session and of A6, whose calls are no task's: each names its id in the call record, so that
+    a restart can count it (fora.tasks.Cast.resume). `silent` is not empty while the provider answers nothing: a session
+    reads an outage as a missing kit or audit, which would pass for a verifier defect."""
 
     silent: list[str] = field(default_factory=list)
 
     def ask(self, role: str, messages: list[dict], **kw) -> str:
         try:
-            reply = super().ask(role, messages, **kw)
+            reply = super().ask(role, messages, tags={"call": uuid.uuid4().hex}, **kw)
         except llm.LLMError as error:
             if error.outage:
                 self.silent.append(role)
@@ -126,7 +128,8 @@ def _session(run, side: str) -> coordinator._Run:
     ctx = SessionContext(run_dir=folder, settings=settings, python=run.ctx.python, budget=Share(run.ctx.budget, calls),
                   memory=None, log=log, workers=max(1, run.ctx.workers // len(config.SIDES)))
     session = coordinator._Run(run.p, ctx)
-    ctx.budget.used = {k: int(v) for k, v in (session.st.get("calls_used") or {}).items()}
+    used, made = session.st.get("calls_used") or {}, tasks.calls_made(folder)
+    ctx.budget.used = {role: max(int(used.get(role, 0)), len(made.get(role, ()))) for role in {*used, *made}}
     return session
 
 
@@ -744,7 +747,8 @@ def _a6_context(run, side: str, *, calls: dict | None = None, **data) -> Context
     model = config.paired_pair(settings.paired)[side]
     settings.models_by_role |= {"a6": [model], "generator": [model]}
     settings.data = dict(settings.data or {}) | data
-    return replace(run.ctx, settings=settings, budget=Share(run.ctx.budget, calls or {}))
+    shared = {f.name: getattr(run.ctx, f.name) for f in fields(Context)}
+    return SessionContext(**shared | {"settings": settings, "budget": Share(run.ctx.budget, calls or {})})
 
 
 def _train(run) -> list[Case]:
