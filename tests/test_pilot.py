@@ -1,6 +1,6 @@
-"""The matched pilot (fora/pilot.py), offline: both arms run through the paired harness (test_paired.Paired: mocked
-agents, a fake engine, the production comparison, C5 and approval) in the places `prepare` built; the combined arm's
-folder is then written in its own layout. The decision rule is table-driven.
+"""The matched pilot (fora/pilot.py), offline: in the places `prepare` built, the control is a whole paired run
+(test_paired.Paired) and the experiment a whole combined run (test_team.TeamRun): scripted agents and solver runs, the
+production coordinators, reviews, comparison, C5 and approvals. The decision rule is table-driven.
 
     starter/.venv/bin/python -m unittest tests.test_pilot -v
 """
@@ -14,15 +14,21 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from fora import config, coordinator, llm, pilot, registry, selection, suites
+from fora import (changes, combined, config, engine, llm, paired, pilot, preflight, recompute, registry, selection,
+                  suites)
 from fora import problem as problem_loader
 from fora.agents import a5_checker as a5
-from fora.types import ADV_VALIDATION, REGRESSION, VALIDATION, Case
-from tests.support import FIXTURES, ROOT, algo_python
-from tests.test_paired import ASTRA, NAMES, OPUS, Paired, tag_of, tagged
+from fora.types import (ADV_VALIDATION, CHECKER_ERROR, INFEASIBLE, OK, REGRESSION, VALIDATION, Case, Kit, Report,
+                        RunResult)
+from tests.support import FIXTURES, ROOT, algo_python, toy_problem
+from tests.test_paired import ASTRA, NAMES, OPUS, Paired, approval, tag_of, tagged
+from tests.test_recompute import HONEST, LIAR, SECOND, TWO, VERIFIER, Judged
+from tests.test_team import TeamRun
 
 SLUG = "toyknap"
-SETS = ["run.docker=false", "run.literature=false", "paired.compute_minutes=300"]
+SETS = ["run.docker=false", "run.literature=false", "paired.compute_minutes=600"]
+MIXED = "gpt-m1-h(opus)-h(gpt)"  # the team's finalist that both models wrote (tests/test_team.py)
+TEAM_VALUES = {"gpt-m1-h(opus)": 11.0, MIXED: 13.0}  # each step better, so that the next one starts from it
 TOKENS = {"prompt_tokens": 100, "completion_tokens": 10}
 
 
@@ -32,14 +38,20 @@ def tree(folder: Path) -> dict:
 
 
 class World(Paired):
-    """A live-like parent folder (registry beside a worktree with its history) and a pilot prepared from it."""
+    """A live-like parent folder (registry beside a worktree with its history) and a pilot prepared from it. `checker`
+    False: the problem publishes none, and its earlier run left two verifiers."""
 
-    def __init__(self, test, *, incumbent: str | None = "inc", generators=NAMES):
+    def __init__(self, test, *, incumbent: str | None = "inc", generators=NAMES, checker: bool = True):
         super().__init__(test)
-        self.arm = ""  # prefixes every tag the agents write, so the arms' solvers have different bytes
+        self.defeats: list[str] = []  # what the team's adversary defeats (TeamRun.defeats)
+        self.prefix = ""  # of every tag the control's agents write, so the arms' solvers have different bytes
         self.live, self.history = self.tmp / "live", self.tmp / "live" / "worktree"
         self.out = self.tmp / "pilot"
-        shutil.copytree(FIXTURES / "problems" / SLUG, self.history / "data" / "problems" / SLUG)
+        data = self.history / "data" / "problems" / SLUG
+        shutil.copytree(FIXTURES / "problems" / SLUG, data)
+        if not checker:
+            meta = data / "problem.json"
+            meta.write_text(json.dumps(json.loads(meta.read_text()) | {"checker": None}))
         for folder in ("algorithms/toyknap", "submissions/round", "state/memory"):
             (self.history / folder).mkdir(parents=True)
             (self.history / folder / "kept.txt").write_text(folder)
@@ -49,9 +61,12 @@ class World(Paired):
             for spec in a5.SUITES.values():
                 (folder / "a5_private" / "suites" / spec["folder"]).mkdir(parents=True)
                 (folder / "a5_private" / "suites" / spec["folder"] / "generator.py").write_text(f"# {name}\n")
+            (folder / "a5_private" / "kit.json").write_text(json.dumps(Kit([], f"# {name}\n", [], []).to_dict()))
             (folder / "failure-history.json").write_text(json.dumps({"entries": [], "earlier": []}))
-        os.environ["FORA_REGISTRY"] = str(self.live / "registry")  # restored by the harness's environment patch
+        self.registry = str(self.live / "registry")
+        os.environ["FORA_REGISTRY"] = self.registry  # restored by the harness's environment patch
         (self.live / "registry").mkdir()
+        self.problem = problem_loader.load(data)
         self.sets, self.root = list(SETS), self.history
         self.base = self.settings(None)
         self.sha = self.seed_incumbent(incumbent) if incumbent else None
@@ -69,7 +84,7 @@ class World(Paired):
 
     def build(self, *args, **kw):
         made = super().build(*args, **kw)
-        return type(made)(solver=tagged(self.arm + tag_of(made.solver)), origin=made.origin, method=made.method,
+        return type(made)(solver=tagged(self.prefix + tag_of(made.solver)), origin=made.origin, method=made.method,
                           formulation_version=made.formulation_version)
 
     def prepare_pilot(self, **kw) -> dict:
@@ -83,36 +98,45 @@ class World(Paired):
     def folder(self, name: str) -> Path:
         return self.place(name).root / "runs" / SLUG / self.manifest["pilot"]
 
-    def run_arm(self, arm: pilot.Arm) -> dict:
-        """One arm's whole run in its place, its agents' tags prefixed with the arm's name."""
-        place = self.place(arm.name)
-        self.arm, self.root, self.run_dir = f"{arm.name}-", place.root, self.folder(arm.name)
-        self.sets = [*SETS, *arm.sets]
-        self.problem = problem_loader.load(place.root / "data" / "problems" / SLUG)
-        with place.active(), mock.patch.object(self, "tmp", place.root):
-            self.base = self.settings(None)
-            return self.run()
+    def run_arm(self, name: str) -> dict:
+        """One arm's whole run in its place, from launch to its own final step."""
+        arm = next(a for a in pilot.ARMS if a.name == name)
+        place, harness = self.place(name), self
+        if name == pilot.EXPERIMENT:  # scripted by its own harness; the objectives stay this world's
+            self.team = harness = TeamRun(self.test)
+            harness.values, harness.blocked, harness.defeats = self.values, self.blocked, list(self.defeats)
+        else:
+            self.prefix = "control-"
+        harness.root, harness.run_dir, harness.sets = place.root, self.folder(name), [*SETS, *arm.sets]
+        harness.problem = problem_loader.load(place.root / "data" / "problems" / SLUG)
+        with place.active(), mock.patch.object(harness, "tmp", place.root):
+            harness.base = harness.settings(None)
+            record = harness.run()
+        os.environ["FORA_REGISTRY"] = self.registry
+        return record
 
-    def as_combined(self, *, status="cross-reviewed", authors=(OPUS, ASTRA), only: str | None = None) -> None:
-        """Rewrite the experimental arm's folder in the combined layout: one portfolio in the run folder."""
-        folder = self.folder(pilot.EXPERIMENT)
-        record = json.loads((folder / "final" / "paired.json").read_text())
-        record["shortlist"] = [row | {"authors": list(authors), "review_status": status} for row in record["shortlist"]
-                               if only in (None, row["name"])]
-        used: dict = {}
-        for name in NAMES:
-            shutil.copytree(folder / name / "solutions", folder / "solutions", dirs_exist_ok=True)
-            for role, n in coordinator.load_state(folder / name)["paired"]["calls_used"].items():
-                used[role] = used.get(role, 0) + n
-        record["budget"]["calls_used"] = used
-        (folder / "final" / "combined.json").write_text(json.dumps(record))
-        (folder / "final" / "paired.json").unlink()
-
-    def both(self, **combined) -> None:
+    def both(self) -> dict:
         self.manifest = self.prepare_pilot()
-        for arm in pilot.ARMS:
-            self.run_arm(arm)
-        self.as_combined(**combined)
+        return {arm.name: self.run_arm(arm.name) for arm in pilot.ARMS}
+
+    def read(self, name: str) -> pilot.Shortlist:
+        place = self.place(name)
+        with place.active():
+            return pilot.read_run(place, self.folder(name), self.problem)
+
+    def registries(self) -> dict:
+        return {n: {(folder.name, k): v[0] for folder in (self.place(n).registry, self.place(n).root / "algorithms")
+                    for k, v in tree(folder).items()} for n in (pilot.CONTROL, pilot.EXPERIMENT)}
+
+    def authority(self, registry_folder: Path) -> tuple:
+        """What a registry would submit: its incumbent, its designation and every authorization it ever wrote."""
+        with mock.patch.dict(os.environ, {"FORA_REGISTRY": str(registry_folder)}):
+            settings = self.place("evaluator").settings(SETS)
+            key = registry.key_of(self.problem, settings)
+            view = registry.view(settings, key)
+            return view["incumbent"], view["fallback_digest"], [
+                p.name for p in sorted(registry_folder.rglob("*.json"))
+                if p.parent.name in (registry.AUTHORIZATIONS, registry.PUBLICATIONS)]
 
     def evaluate_pilot(self, **kw) -> dict:
         result = pilot.evaluate(self.out, python=algo_python(), log=lambda m: None, **kw)
@@ -142,35 +166,58 @@ class PrepareTests(unittest.TestCase):
                          {(n, k) for n in NAMES for k in (VALIDATION, ADV_VALIDATION)})  # both families, both kinds
         for name in pilot.SEALED:
             self.assertEqual(stat.S_IMODE((evaluator.root / name).stat().st_mode), 0)
-        self.assertEqual(m["matched"]["calls_total"]["a2"], 2 * config.load().budget["calls"]["a2"])
+        totals = m["matched"]["calls_total"]
+        self.assertEqual(totals["control"], totals["combined"])
+        self.assertEqual(totals["control"]["a2"], 2 * config.load().budget["calls"]["a2"])
+        self.assertEqual(tree(w.live), w.before)
+
+    def test_the_command_line_prepares_both_arms_with_the_launch_profile(self):
+        w = World(self)
+        pilot.main(["prepare", SLUG, "--out", str(w.out), "--history", str(w.history), "--python", algo_python(),
+                    "--data", str(w.history / "data"), "--minutes", "600", "--set", "run.docker=false"])
+        manifest = pilot.load_manifest(w.out)
+        self.assertEqual(manifest["sets"], [*preflight.profile(600), "run.docker=false"])
+        for name in ("control", "combined"):
+            found = manifest["matched"]["protocols"][name][SLUG]
+            self.assertTrue(found["configuration"]["strategy"]["hybrid"])
         self.assertEqual(tree(w.live), w.before)
 
     def test_commands_name_isolated_places_and_run_the_arms_in_turn(self):
         w = World(self)
-        m = w.prepare_pilot()
+        m = w.prepare_pilot(concurrency=2)
         rows = pilot.launch_commands(w.out)
         self.assertEqual([what for what, _ in rows], ["control", "combined", "evaluate"])
-        for (what, command), flag in zip(rows, ("--paired", "--combined")):
+        # two problems at once in either arm: a paired problem takes two of fora.run's jobs, a combined one takes one
+        for (what, command), flag, jobs in zip(rows, ("--paired", "--combined"), (4, 2)):
             for part in (f"FORA_REGISTRY={w.place(what).registry}", f"FORA_STATE_DIR={w.place(what).root / 'state'}",
-                         f"fora.run {flag} {SLUG} --run-id {m['pilot']}", "--set run.docker=false"):
+                         f"fora.run {flag} {SLUG} --run-id {m['pilot']} --concurrency {jobs}",
+                         "--set run.docker=false"):
                 self.assertIn(part, command)
         self.assertIn(f"cd {w.place('evaluator').root}", rows[2][1])
 
     def test_only_the_mode_may_differ(self):
-        base = {"configuration": {"combined": {}, "budget": {"calls": {"a2": 16}}}, "review": {"experiment": "x"}}
-        other = copy.deepcopy(base)
-        other["configuration"]["combined"]["enabled"] = True
-        other["review"]["experiment"] = "y"
-        self.assertEqual(pilot.differences(pilot.ARMS[1], base, other), [])
-        other["configuration"]["budget"]["calls"]["a2"] = 32
-        self.assertEqual(pilot.differences(pilot.ARMS[1], base, other), ["configuration.budget.calls.a2"])
+        def protocol(**sections) -> dict:
+            return paired.resolved_protocol(config.load(overrides=sections), toy_problem(), code={})
+
+        control, on = protocol(), {"enabled": True}
+        self.assertEqual(pilot.differences(control, protocol(combined=on)), [])
+        self.assertEqual(pilot.differences(control, protocol(combined=on | {"nominees": 3})),
+                         ["configuration.combined.nominees"])
+        self.assertIn("configuration.budget.calls.a3", pilot.differences(
+            control, protocol(combined=on, budget={"calls": {"a3": 1}})))
+        swapped = protocol()
+        swapped["review"]["tracks"]["opus-author"] = "gpt"  # a track with another side is not a track that is gone
+        self.assertEqual(pilot.differences(control, swapped), ["review.tracks.opus-author"])
+
+    def test_arms_with_other_settings_or_total_calls_are_refused(self):
         w = World(self)
-        extra = pilot.Arm("combined", "--combined", ("combined.enabled=true", "budget.calls.a2=20"), "combined",
-                          pilot.ARMS[1].differs)
+        extra = pilot.Arm("combined", "--combined", ("combined.enabled=true", "budget.calls.a3=20"), 1)
         with mock.patch.object(pilot, "ARMS", (pilot.ARMS[0], extra)), \
                 self.assertRaisesRegex(pilot.Refused, "differ in more than the mode"):
             w.prepare_pilot()
         self.assertFalse(w.out.exists())  # a refused preparation leaves nothing behind
+        with self.assertRaisesRegex(pilot.Refused, "calls_total"):  # half of each track's A2 calls, not of the pools
+            w.prepare_pilot(sets=[*SETS, "paired.calls_per_track=0.5"])
 
     def test_refusals_before_anything_is_measured(self):
         w = World(self, generators=NAMES[:1])  # one family's generator alone would not be neutral
@@ -194,55 +241,122 @@ class PrepareTests(unittest.TestCase):
 
 
 class EvaluateTests(unittest.TestCase):
+    """On the output of a real offline paired run and a real offline combined run."""
+
     def test_one_measurement_two_decisions_two_dry_releases_and_nothing_published(self):
-        w = World(self)
-        w.values = {"inc": 10.0, "control-opus-author-m1-h": 11.0, "combined-opus-author-m1-h": 13.0}
-        w.both(status="independent", authors=(OPUS,), only="O/fresh")
-        places = {n: tree(w.place(n).registry) | tree(w.place(n).root / "algorithms") for n in ("control", "combined")}
-        self.assertEqual(tree(w.live), w.before)  # each arm's finalize published into its own registry only
-        for name in places:
-            place = w.place(name)
-            with place.active():
-                key = registry.key_of(w.problem, place.settings(SETS))
-                self.assertNotEqual(registry.view(place.settings(SETS), key)["incumbent"], w.sha)
-        seen = []
-        real = pilot.engine.evaluate
-        with mock.patch.object(pilot.engine, "evaluate", side_effect=lambda source, cases, **kw: (
+        w = World(self, incumbent=None)
+        w.values |= {"control-opus-author-m1-h": 11.0} | TEAM_VALUES
+        records = w.both()
+        self.assertEqual(w.team.errors(), [])
+        self.assertTrue(all(r["decision"]["released"] for r in records.values()))  # each arm in its own registry
+        self.assertEqual(tree(w.live), w.before)
+        before, seen, asked = w.registries(), [], []
+        real, answer = engine.evaluate, w.team.respond
+        llm.set_responder(lambda role, messages, model: asked.append((role, model)) or answer(role, messages, model))
+        with mock.patch.object(engine, "evaluate", side_effect=lambda source, cases, **kw: (
                 seen.append((tag_of(source), str(kw.get("keep")), {c.name for c in cases})),
                 real(source, cases, **kw))[1]):
             row = w.evaluate_pilot(approve=True)
         self.assertEqual(row["evidence"], [])
         union = [(tag, frozenset(cases)) for tag, keep, cases in seen if keep.endswith("/pilot")]
-        self.assertEqual(len(union), len({tag for tag, _ in union}))  # exact bytes ran once, the shared control too
+        self.assertEqual(len(union), len({tag for tag, _ in union}))  # exact bytes ran once
         self.assertEqual(len({cases for _, cases in union}), 1)  # on identical cases
-        self.assertIn("inc", {tag for tag, _ in union})
-        for name, value in (("control", 11.0), ("combined", 13.0)):
+        self.assertEqual({tag for tag, _ in union}, {tag_of(e["text"]) for n in before for e in w.read(n).entries})
+        # the control's winner has one author family and its opposite approves; the team's has two and both do
+        for name, value, status in (("control", 11.0, "independent"), ("combined", 13.0, "cross-reviewed")):
             arm = row["arms"][name]
-            self.assertEqual(arm["selection"]["outcome"], selection.PROMOTE)
-            self.assertEqual((arm["release"]["c5"], arm["release"]["c5a"]), ("pass", "pass"))
+            self.assertEqual(arm["selection"]["outcome"], selection.FIRST)
+            self.assertEqual({k: arm["release"][k] for k in ("c5", "c5a", "review_status")},
+                             {"c5": "pass", "c5a": "pass", "review_status": status}, arm["release"])
             self.assertEqual(arm["standing"]["status"], "eligible")
             self.assertEqual(max(c["V"] for c in arm["candidates"]), value / 10)
             self.assertEqual((arm["reviews"], arm["isolation"]), ([], []))
             self.assertEqual(arm["budget"], {"respected": True, "why": []})
-        self.assertEqual(row["quality"]["evidence"], "complete")
+            self.assertGreater(arm["seconds"], 0)
+        approvers = [model for role, model in asked if role == a5.APPROVAL_ROLE]
+        self.assertEqual(sorted(approvers), sorted([ASTRA, OPUS, ASTRA]))
         self.assertAlmostEqual(row["quality"]["gain"]["V"], 0.2)
-        # published nothing: the live-like world and both arms' registries and algorithms are byte for byte as before
+        # published nothing: the live-like world and both arms are byte for byte as before, and even the disposable
+        # copies name the same incumbent and designation, with no authorization added
         self.assertEqual(tree(w.live), w.before)
-        for name, before in places.items():
-            now = tree(w.place(name).registry) | tree(w.place(name).root / "algorithms")
-            self.assertEqual({k: v[0] for k, v in now.items()}, {k: v[0] for k, v in before.items()})
-        self.assertFalse(list(w.place("evaluator").folder.glob("dry/*/*/AgenticOR/algorithms/*/solve.py")))
+        self.assertEqual(w.registries(), before)
+        for name in before:
+            dry = w.place("evaluator").folder / "dry" / name / SLUG
+            self.assertEqual(w.authority(dry / "registry")[1:], w.authority(w.place(name).registry)[1:])
+            self.assertIn(w.authority(dry / "registry")[0], (None, w.authority(w.place(name).registry)[0]))
+            self.assertFalse(list(dry.glob("AgenticOR/algorithms/*/solve.py")))
+            self.assertFalse(list(dry.rglob("submissions")))
         store = suites.Store.of(w.place("evaluator").settings(SETS), SLUG, w.problem)
         self.assertEqual({store.suite(r["id"])["status"] for r in w.manifest["suites"][SLUG]}, {"retired"})
         with mock.patch.object(pilot, "evaluate_problem", side_effect=AssertionError("measured twice")):
             self.assertEqual(w.evaluate_pilot()["cases"], row["cases"])
-        text = pilot.report([json.loads((w.out / pilot.EVALUATION).read_text())],
-                            pilot.decide([json.loads((w.out / pilot.EVALUATION).read_text())]))
-        self.assertIn("dry C5 pass, C5A pass", text)
+        evaluation = json.loads((w.out / pilot.EVALUATION).read_text())
+        text = pilot.report([evaluation], pilot.decide([evaluation]))
+        for part in ("1 eligible, 0 fallback", "dry C5 pass, C5A pass (cross-reviewed)", "tokens unknown",
+                     "ordinary +0.2"):
+            self.assertIn(part, text)
+
+    def test_the_reading_is_what_each_run_wrote(self):
+        w = World(self, incumbent=None)
+        w.values |= TEAM_VALUES
+        w.defeats = ["gpt-m1-h(opus)"]  # a required case the team adds during its run
+        records = w.both()
+        for name, record in records.items():
+            found = w.read(name)
+            self.assertEqual((found.evidence, found.reviews, found.control), ([], [], None))
+            self.assertEqual({e["name"] for e in found.entries if e["kind"] == "nominee"},
+                             {r["name"] for r in [*record["shortlist"], *record.get("apart", [])]})
+        found = w.read("combined")
+        self.assertEqual(found.calls, w.team.st["paired"]["calls_used"])
+        required, = found.required.regression
+        union, _ = pilot.union_required(w.problem, w.place("evaluator"), SETS, {
+            n: (w.place(n), w.read(n)) for n in records}, reserved=set())
+        self.assertIn(required.path, [c.path for c in union])  # the control's candidates face it too
+        self.assertEqual(set(found.kits), set(combined.VERIFIERS.values()))
+        self.assertEqual(set(w.read("control").kits), set(NAMES))
+        with mock.patch.object(pilot.team_evidence, "defects", return_value={"opus": "unsound", "gpt": ""}):
+            self.assertIsNone(w.read("combined").kits["verify-opus"])  # as finalize: a defective kit is no gate
+        (w.folder("combined") / "team" / "required.json").write_text("{")
+        self.assertIn("required list", " ".join(w.read("combined").evidence))
+
+    def test_a_mixed_solver_needs_both_models_and_one_veto_holds_it(self):
+        w = World(self, incumbent=None)
+        w.values |= TEAM_VALUES
+        w.both()
+        w.team.model.release = lambda messages, model: approval(messages, decision="PASS" if model == OPUS else "HOLD")
+        arm = w.evaluate_pilot(approve=True)["arms"]["combined"]
+        self.assertEqual((arm["release"]["c5"], arm["release"]["c5a"]), ("pass", "hold"))
+        self.assertEqual(arm["standing"]["status"], "unresolved")
+
+    def test_an_uncovered_change_fails_the_reviews(self):
+        w = World(self, incumbent=None)
+        w.values |= TEAM_VALUES
+        w.both()
+        with mock.patch.object(changes, "team_coverage", side_effect=lambda team, sha, pin: changes.Coverage(
+                sha, None, ("claude", "gpt"), (OPUS, ASTRA), (), ("a change is missing",), {})):
+            arm = w.evaluate_pilot()["arms"]["combined"]
+        self.assertTrue(arm["reviews"])
+        self.assertEqual({c["review"] for c in arm["candidates"]}, {None})
+        self.assertNotIn(arm["selection"]["outcome"], (selection.FIRST, selection.PROMOTE))
+
+    def test_a_cross_reviewed_solver_is_measured_beside_an_independent_incumbent_and_never_wins(self):
+        w = World(self)
+        w.values |= {"inc-h(opus)": 11.0, "inc-h(opus)-h(gpt)": 13.0}
+        with mock.patch.object(registry, "review_status", side_effect=lambda s, k, sha: (
+                registry.INDEPENDENT if sha == w.sha else None)):
+            w.both()
+            arm = w.evaluate_pilot()["arms"]["combined"]
+        apart = [c for c in arm["candidates"] if c["review"] == changes.STATUS_CROSS]
+        self.assertTrue(apart)
+        for candidate in apart:
+            self.assertIn("never displaces", " ".join(candidate["blocked"]))
+            self.assertIsNotNone(candidate["V"])
+        self.assertNotIn(arm["selection"]["winner"], [c["sha256"][:12] for c in apart])
 
     def test_without_approval_c5a_is_not_run_and_never_passed(self):
         w = World(self, incumbent=None)
-        w.both(status="cross-reviewed")
+        w.values |= TEAM_VALUES
+        w.both()
         with mock.patch.object(llm, "chat", side_effect=AssertionError("a model was asked")):
             row = w.evaluate_pilot()
         for name in ("control", "combined"):
@@ -252,32 +366,30 @@ class EvaluateTests(unittest.TestCase):
         evaluation = json.loads((w.out / pilot.EVALUATION).read_text())
         self.assertNotIn(pilot.decide([evaluation])["verdict"], (pilot.ADVANCE, pilot.REPEAT))
 
-    def test_a_solver_by_both_families_is_never_approved_by_one_of_them(self):
-        w = World(self, incumbent=None)
-        w.both(status="cross-reviewed")
-        arm = w.evaluate_pilot(approve=True)["arms"]["combined"]
-        self.assertEqual((arm["release"]["c5"], arm["release"]["c5a"]), ("pass", "not run"))
-        self.assertEqual({c["review"] for c in arm["candidates"]}, {"cross-reviewed"})
-
-    def test_a_false_claim_of_independence_fails_the_reviews(self):
-        w = World(self, incumbent=None)
-        w.both(status="independent", authors=(OPUS, ASTRA))
-        arm = w.evaluate_pilot()["arms"]["combined"]
-        self.assertTrue(arm["reviews"])
-        self.assertEqual({c["review"] for c in arm["candidates"]}, {None})
-        self.assertNotIn(arm["selection"]["outcome"], (selection.FIRST, selection.PROMOTE))
+    def test_a_historical_winner_goes_through_its_own_release_step(self):
+        w = World(self)
+        w.both()
+        place, found = w.place("control"), w.read("control")
+        entry = next(e for e in found.entries if e["kind"] == "control") | {"name": "hist/x", "kind": "historical",
+                                                                            "authors": [OPUS]}
+        pilot._seal(w.place("evaluator"), closed=False)
+        evaluator = w.place("evaluator")
+        required = pilot.union_required(w.problem, evaluator, SETS, {"control": (place, found)}, reserved=set())
+        row = pilot.dry_release(w.problem, "control", place, evaluator, found, entry,
+                                {"outcome": selection.FIRST, "why": "best"}, required, python=algo_python(),
+                                approve=True, log=lambda m: None)
+        self.assertEqual((row["c5"], row["c5a"], row["review_status"]), ("pass", "pass", "independent"), row)
 
     def test_missing_evidence_leaves_the_suite_sealed(self):
         w = World(self)
         w.manifest = w.prepare_pilot()
-        w.run_arm(pilot.ARMS[0])
+        w.run_arm(pilot.CONTROL)
         row = w.evaluate_pilot()  # the experimental arm never finished
         self.assertFalse(row["opened"])
-        self.assertIn("no finished final/combined.json", row["evidence"][0])
+        self.assertIn("no finished final/paired.json", row["evidence"][0])
         store = suites.Store.of(w.place("evaluator").settings(SETS), SLUG, w.problem)
         self.assertEqual({store.suite(r["id"])["status"] for r in w.manifest["suites"][SLUG]}, {"frozen"})
-        w.run_arm(pilot.ARMS[1])
-        w.as_combined()
+        w.run_arm(pilot.EXPERIMENT)
         self.assertTrue(w.evaluate_pilot()["opened"])
 
     def test_an_interrupted_measurement_uses_the_suite_up(self):
@@ -302,8 +414,7 @@ class EvaluateTests(unittest.TestCase):
         (w.out / pilot.MANIFEST).write_text(json.dumps(changed))
         self.assertIn("prepared conditions", w.evaluate_pilot()["evidence"][0])
         (w.out / pilot.MANIFEST).write_text(json.dumps(manifest))
-        path = next((w.folder("combined") / "solutions").glob("*/candidate.json"))
-        for path in (w.folder("combined") / "solutions").glob("*/candidate.json"):
+        for path in (w.folder("combined") / "team" / "solutions").glob("*/candidate.json"):
             data = json.loads(path.read_text())
             path.write_text(json.dumps(data | {"solver": data["solver"] + "\n# edited\n"}))
         row = w.evaluate_pilot()
@@ -325,39 +436,139 @@ class EvaluateTests(unittest.TestCase):
     def test_the_required_union_holds_both_arms_cases(self):
         w = World(self)
         w.both()
-        arms = {}
-        for k, arm in enumerate(pilot.ARMS):
-            place = w.place(arm.name)
-            with place.active():
-                found = pilot.LAYOUTS[arm.layout](place, w.folder(arm.name), w.problem)
-            found.kits[0][1].regression.append(Case("same-name", w.variant(f"own-{k}"), 5, REGRESSION,
-                                                    expected=w.witnessed(f"own-{k}")))
-            found.kits[0][1].regression.append(Case("shared", w.variant("shared"), 5 - k, REGRESSION,
-                                                    expected=w.witnessed("shared")))
-            arms[arm.name] = place, found
+        arms = {arm.name: (w.place(arm.name), w.read(arm.name)) for arm in pilot.ARMS}
+        lists = (arms["control"][1].kits["opus-author"], arms["combined"][1].required)  # a track's, the team's
+        for k, kit in enumerate(lists):
+            kit.regression.append(Case("same-name", w.variant(f"own-{k}"), 5, REGRESSION,
+                                       expected=w.witnessed(f"own-{k}")))
+            kit.regression.append(Case("shared", w.variant("shared"), 5 - k, REGRESSION,
+                                       expected=w.witnessed("shared")))
         cases, record = pilot.union_required(w.problem, w.place("evaluator"), SETS, arms, reserved=set())
         self.assertEqual(record["problems"], [])
         self.assertEqual(len({c.name for c in cases}), 3)
         self.assertEqual([c.time_limit for c in cases if c.name == "shared"], [4])  # the stricter limit
 
 
-class SelectionRules(unittest.TestCase):
-    """The per-arm decision's two standing rules, on fake measurements."""
+class UncheckedTests(unittest.TestCase):
+    """A problem without a published checker, both arms real offline runs."""
 
-    def decide(self, *, review, control_review):
-        entries = [{"name": "control", "kind": "control", "sha256": "c", "text": "", "review": control_review},
-                   {"name": "new", "kind": "nominee", "sha256": "n", "text": "", "review": review, "authors": [OPUS]}]
+    def test_every_answer_is_judged_by_the_verifiers_of_both_arms(self):
+        w = World(self, incumbent=None, checker=False)
+        w.values |= TEAM_VALUES
+        w.both()
+        folders = {(w.folder("control") / n).resolve() for n in NAMES} | {
+            (w.folder("combined") / n).resolve() for n in combined.VERIFIERS.values()}
+        real, judges = engine.evaluate, []
+
+        def spy(source, cases, **kw):
+            judges.append((str(kw.get("keep")), kw["checker"]))
+            return real(source, cases, **kw)
+
+        with mock.patch.object(engine, "evaluate", side_effect=spy):
+            row = w.evaluate_pilot(approve=True)
+        self.assertEqual(row["evidence"], [])
+        shared = [j for keep, j in judges if "/evaluation/" in keep]
+        self.assertTrue(shared)
+        for judge in shared:
+            self.assertEqual((set(judge.runs), judge.required), (folders, 4))
+        for name in ("control", "combined"):  # an arm's own release step keeps its own two verifiers
+            own = [j for keep, j in judges if f"/dry/{name}/" in keep]
+            self.assertTrue(own)
+            self.assertEqual({(frozenset(j.runs), j.required) for j in own},
+                             {(frozenset(f for f in folders if w.folder(name).resolve() in f.parents), 2)})
+            self.assertEqual(row["arms"][name]["release"]["c5a"], "pass", row["arms"][name]["release"])
+
+    def test_a_disagreement_holds_both_arms(self):
+        w = World(self, incumbent=None, checker=False)
+        w.values |= TEAM_VALUES
+        w.both()
+        real = engine.evaluate
+
+        def unsettled(source, cases, **kw):
+            report = real(source, cases, **kw)
+            if tag_of(source) != MIXED or "/evaluation/" not in str(kw["keep"]):
+                return report
+            first, *rest = report.results
+            lost = RunResult(first.case, first.kind, CHECKER_ERROR, recompute.UNSETTLED, None, 1.0, 0.1, 5)
+            return Report([lost, *rest])
+
+        with mock.patch.object(engine, "evaluate", side_effect=unsettled):
+            row = w.evaluate_pilot(approve=True)
+        self.assertIn("no decision for either arm", " ".join(row["evidence"]))
+        self.assertTrue(all("standing" not in arm for arm in row["arms"].values()))
+        self.assertEqual(pilot.decide([json.loads((w.out / pilot.EVALUATION).read_text())])["verdict"], "inconclusive")
+
+    def test_the_suite_needs_two_earlier_verifiers_or_writes_its_own(self):
+        w = World(self, checker=False)
+        old = w.history / "runs" / SLUG / "old"
+        self.assertEqual(pilot.witness_kits(w.history, SLUG, list(NAMES)), tuple(old / n for n in NAMES))
+        (old / NAMES[0] / "a5_private" / "kit.json").unlink()
+        with self.assertRaisesRegex(pilot.Refused, "no two A5 verifiers"):
+            w.prepare_pilot()
+
+        def prepare(problem, ctx):
+            ctx.save("a5_private/kit.json", Kit([], f"# new {ctx.run_dir.name}\n", [], []).to_dict())
+
+        with mock.patch.object(a5, "prepare", side_effect=prepare):
+            self.assertTrue(w.prepare_pilot(write_generators=True)["suites"][SLUG])
+
+
+class NeutralJudgeTests(Judged):
+    """The judge of both arms' verifiers on real answers (tests/test_recompute.py's verifiers and solvers)."""
+
+    def judge(self, *verifiers: str) -> recompute.Judge:
+        names = [*(f"control/{n}" for n in NAMES), *(f"combined/{n}" for n in combined.VERIFIERS.values())]
+        for name, verifier in zip(names, verifiers):
+            self.kit(name, verifier)
+        arms = {arm: (None, pilot.Shortlist(self.tmp / arm, kits=dict.fromkeys(kits))) for arm, kits in (
+            ("control", NAMES), ("combined", combined.VERIFIERS.values()))}
+        return pilot.neutral_judge(self.problem, arms, python=self.python)
+
+    def test_all_four_must_agree_and_no_arm_judges_alone(self):
+        sound = [VERIFIER, SECOND, VERIFIER + "\n# team\n", SECOND + "\n# team\n"]
+        judge = self.judge(*sound)
+        self.assertEqual((self.one(HONEST, judge).status, self.one(HONEST, judge).objective), (OK, 7.0))
+        self.assertEqual(self.one(LIAR, judge).status, INFEASIBLE)
+        rejects = ("def verify(instance, solution):\n"
+                   "    return {'feasible': False, 'violations': ['no'], 'objective': None}\n")
+        for k in range(4):  # one dissenting verifier, of whichever arm, leaves no verdict
+            with self.subTest(verifier=k):
+                shutil.rmtree(self.tmp / "control")
+                shutil.rmtree(self.tmp / "combined")
+                found = self.one(HONEST, self.judge(*(rejects if i == k else v for i, v in enumerate(sound))), TWO)
+                self.assertEqual(found.status, CHECKER_ERROR)
+        shutil.rmtree(self.tmp / "combined" / "verify-gpt")
+        self.assertEqual(self.one(HONEST, self.judge(*sound[:3])).status, CHECKER_ERROR)  # a missing one is no assent
+
+    def test_a_published_checker_judges_alone(self):
+        self.assertEqual(pilot.neutral_judge(toy_problem(), {"control": (None, pilot.Shortlist(self.tmp))},
+                                             python=self.python), toy_problem().checker)
+
+
+class SelectionRules(unittest.TestCase):
+    """The standing rules of a final step, on fake measurements."""
+
+    def decide(self, **entry):
+        entries = [{"name": "control", "kind": "control", "sha256": "c", "review": "independent"},
+                   {"name": "new", "kind": "nominee", "sha256": "n", "review": "independent",
+                    "authors": [OPUS]} | entry]
         with mock.patch.object(selection, "head_to_head", return_value={}) as rule:
-            _, blocked = pilot.select(pilot.Shortlist(entries=entries), {"c": "control", "n": "new"}, {}, [],
-                                      texts={"control": "", "new": ""}, direction="maximize", policy=None, sealed=set())
+            _, blocked = pilot.select(
+                pilot.Shortlist(Path("/r"), entries=entries), {"c": "control", "n": "new"}, {}, [],
+                texts={"control": "", "new": ""}, direction="maximize", policy=None, sealed=set())
         self.assertEqual(rule.call_args.kwargs["extra_blockers"], blocked)
         return blocked
 
-    def test_cross_reviewed_never_displaces_an_independent_incumbent(self):
-        self.assertIn("new", self.decide(review="cross-reviewed", control_review="independent"))
-        self.assertEqual(self.decide(review="cross-reviewed", control_review="cross-reviewed"), {})
-        self.assertEqual(self.decide(review="independent", control_review="independent"), {})
-        self.assertIn("new", self.decide(review=None, control_review=None))
+    def test_what_may_not_win_is_blocked(self):
+        self.assertEqual(self.decide(), {})
+        self.assertIn("new", self.decide(apart="it never displaces the incumbent"))
+        self.assertIn("new", self.decide(review=None))
+        self.assertIn("new", self.decide(kind="archived", authors=[]))
+
+    def test_the_time_a_problem_waited_between_waves_is_not_its_own(self):
+        found = pilot.Shortlist(Path("/r"), budget={"declared": 100.0}, record={
+            "time": 900.0, "seconds": 50.0, "budget": {"clock": {"paused_s": 300.0}}})
+        self.assertEqual(pilot.elapsed(found), 550.0)
 
 
 class UsageTests(unittest.TestCase):

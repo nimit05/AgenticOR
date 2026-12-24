@@ -1,12 +1,12 @@
-"""The matched pilot: the paired runner (control) against one experimental mode, on identical fresh evidence.
+"""The matched pilot: the paired runner (control) against the combined mode, on identical fresh evidence.
 
-    python -m fora.pilot prepare SLUG ... --out DIR [--history ROOT] [--set SECTION.KEY=VALUE]
+    python -m fora.pilot prepare SLUG ... --out DIR [--minutes N] [--history ROOT] [--set SECTION.KEY=VALUE]
     python -m fora.pilot launch-command DIR        # what a person runs, arm by arm; nothing here starts a run
     python -m fora.pilot evaluate DIR [--approve]  # after both arms finished
     python -m fora.pilot decide DIR [--earlier DIR ...] [--prices FILE]
     python -m fora.pilot report DIR [--earlier DIR ...] [--prices FILE] [--json]
 
-Rules and limits: docs/PILOT.md. Generic: the problems are arguments and the arms are data (ARMS).
+Rules and limits: docs/PILOT.md. Generic: the problems are arguments.
 
 prepare       Copies ONE snapshot (registry, state/, failure histories) into three places, DIR/<arm>/ and
               DIR/evaluator/, each with its own copy of the code in AgenticOR/ beside its own registry/. Every path the
@@ -15,7 +15,8 @@ prepare       Copies ONE snapshot (registry, state/, failure histories) into thr
               the mode itself. Then the evaluator freezes one suite per problem and closes its folder to reading.
 evaluate      Freezes both shortlists, measures their union once (fora.selection.measure) and lets the unchanged rule
               (fora.selection.head_to_head) decide for each arm from its own contenders by replaying those
-              measurements. Each arm's selected challenger gets a dry C5 in a disposable copy of its registry.
+              measurements. Each arm's selected challenger goes through that arm's own C5 and C5A (fora.paired) in a
+              disposable copy of its registry, against a token no registry has.
 decide        A pure function of the evaluations (docs/PILOT.md, "Decision").
 """
 
@@ -34,11 +35,12 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from fora import config, coordinator, engine, lessons, lineage, paired, preflight, registry, selection, suites, tracks
+from fora import (changes, combined, config, coordinator, engine, lessons, lineage, paired, preflight, recompute,
+                  registry, selection, suites, tasks, team_evidence, tracks)
 from fora import problem as problem_loader
 from fora import required as required_list
 from fora.agents import a5_checker as a5
-from fora.types import ADV_VALIDATION, VALIDATION, Budget, Candidate, Case, Context, Kit
+from fora.types import ADV_VALIDATION, CHECKER_ERROR, PASS, VALIDATION, Budget, Candidate, Case, Context, Kit
 
 VERSION = 1
 MANIFEST, EVALUATION = "pilot.json", "evaluation.json"
@@ -48,7 +50,6 @@ SEALED = ("runs", "state")  # the evaluator's folders no process can read betwee
 DRAW, DRAWS = 900, 3  # the evaluation's draw numbers, apart from every draw a run makes (0, 100, 200); tries per suite
 DEADLINE_SLACK_S = 300.0  # a case run or review in flight at the development deadline may still finish
 RECORD_KEYS = ("shortlist", "held", "control", "contenders", "outcome", "decision", "budget")
-INDEPENDENT, CROSS_REVIEWED = coordinator.INDEPENDENT, "cross-reviewed"
 PINNED_MODELS = "run.paired=evaluator"  # with a track, [run] paired selects the pinned pair (fora.config.load)
 DRY_TOKEN = "dry-run"  # no registry ever has this token, so a passing C5 can never publish
 # The standing of an arm on one problem
@@ -66,13 +67,10 @@ class Arm:
     name: str
     flag: str  # of fora.run
     sets: tuple[str, ...]  # the settings the flag stands for
-    layout: str  # LAYOUTS: how its run folder is read
-    differs: tuple[str, ...] = ()  # protocol paths (and everything below) where it may differ from the control
+    jobs: int  # what one problem takes of fora.run's --concurrency
 
 
-ARMS = (Arm("control", "--paired", (), "paired"),
-        Arm("combined", "--combined", ("combined.enabled=true",), "combined",
-            ("configuration.combined", "combined", "review.experiment")))
+ARMS = (Arm("control", "--paired", (), 2), Arm("combined", "--combined", ("combined.enabled=true",), 1))
 CONTROL, EXPERIMENT = (arm.name for arm in ARMS)
 
 
@@ -185,16 +183,30 @@ def migrate(place: Place, history: Path, slugs: list[str], sets: list[str]) -> N
         lineage.backfill(settings, slugs, apply=True)
 
 
-def differences(arm: Arm, control: dict, other: dict) -> list[str]:
-    """The protocol paths where `other` differs from the control's protocol beyond what its mode may change."""
-    return [d["path"] for d in config.protocol_differences(control, other)
-            if not any(d["path"] == p or d["path"].startswith(p + ".") for p in arm.differs)]
+def differences(control: dict, other: dict) -> list[str]:
+    """The protocol paths where `other` differs from the control's protocol by more than the combined mode itself: its
+    switch, its experiment id, and the two author tracks it does not have."""
+    def of_the_mode(d: dict) -> bool:
+        return d["path"] == "review.experiment" or (d["path"], d["now"]) == ("configuration.combined.enabled", True) \
+            or (d["path"].startswith("review.tracks.") and d["now"] is None)
+
+    return [d["path"] for d in config.protocol_differences(control, other) if not of_the_mode(d)]
 
 
-def match_arms(out: Path, arms: dict[str, Place], problems: dict, sets: list[str]) -> dict:
+def total_calls(settings) -> dict[str, int]:
+    """The model calls per role a problem may make before its final step, as fora.paired.declare_budget grants them."""
+    if combined.enabled(settings):
+        return tasks.ceilings(settings)
+    share = float(settings.paired.get("calls_per_track", 1.0))
+    return {role: len(paired.track_names(settings)) * int(round(share * int(n)))
+            for role, n in settings.budget["calls"].items()}
+
+
+def match_arms(arms: dict[str, Place], problems: dict, sets: list[str]) -> dict:
     """Resolve each arm's whole protocol per problem (models, budgets, limits, seed blocks, code, registry key: what a
-    run freezes at launch, fora.paired.resolved_protocol) and refuse any difference but the mode's. Returns it."""
-    record: dict = {"protocols": {}, "snapshot": {}}
+    run freezes at launch, fora.paired.resolved_protocol) and refuse any difference but the mode's, other total calls
+    or another starting snapshot. Returns it."""
+    record: dict = {"protocols": {}, "snapshot": {}, "calls_total": {}}
     for arm in ARMS:
         place = arms[arm.name]
         with place.active():
@@ -202,22 +214,19 @@ def match_arms(out: Path, arms: dict[str, Place], problems: dict, sets: list[str
             code = config.code_revision(place.root / "fora")
             record["protocols"][arm.name] = {
                 slug: paired.resolved_protocol(settings, p, code=code) for slug, p in problems.items()}
+        record["calls_total"][arm.name] = total_calls(settings)
         record["snapshot"][arm.name] = {"registry": tree_digest(place.registry),
                                         "state": tree_digest(place.root / "state"),
                                         "runs": tree_digest(place.root / "runs")}
-        found = {slug: differences(arm, record["protocols"][CONTROL][slug], protocol)
+        found = {slug: differences(record["protocols"][CONTROL][slug], protocol)
                  for slug, protocol in record["protocols"][arm.name].items()}
         if any(found.values()):
             raise Refused(f"the arms differ in more than the mode: {found}")
-        if record["snapshot"][arm.name] != record["snapshot"][CONTROL]:
-            raise Refused("the arms do not start from the same snapshot")
+        for what in ("calls_total", "snapshot"):
+            if record[what][arm.name] != record[what][CONTROL]:
+                raise Refused(f"the arms do not start with the same {what}: {record[what]}")
     one = next(iter(record["protocols"][CONTROL].values()))
-    settings = arms[CONTROL].settings(sets)
-    names = paired.track_names(settings)
-    calls, share = settings.budget["calls"], float(settings.paired.get("calls_per_track", 1.0))
-    return record | {"pair": one["review"]["pair"], "code": one["code"]["digest"], "seeds": one["seeds"],
-                     "limits": one["limits"], "compute_minutes": settings.paired.get("compute_minutes"),
-                     "calls_total": {role: len(names) * int(share * int(n)) for role, n in sorted(calls.items())},
+    return record | {"pair": one["review"]["pair"], "code": one["code"]["digest"],
                      "host": {"machine": os.uname().machine, "cpus": os.cpu_count()}}
 
 
@@ -235,23 +244,43 @@ def generators(history: Path, slug: str, names: list[str]) -> dict[tuple[str, st
     return found
 
 
+def witness_kits(history: Path, slug: str, names: list[str]) -> tuple[Path, ...]:
+    """The tracks of the newest earlier paired run in which both left an A5 verifier: two that must agree on a witness
+    when no checker is published (fora.recompute). Empty: there is none."""
+    runs = sorted((history / "runs" / slug).glob("*/"), key=lambda p: p.stat().st_mtime, reverse=True)
+    found = (tuple(run / n for n in names) for run in runs)
+    return next((kits for kits in found if len(recompute.Judge("", kits).verifiers()) == recompute.PAIR), ())
+
+
 def freeze_suite(place: Place, problem, sets: list[str], pilot: str, *, history: Path, python: str,
                  write: bool = False, log=print) -> list[dict]:
     """The neutral suite of one problem: ordinary and adversarial cases from each family's A5 generator on fresh seeds,
     frozen in the evaluator's own store (verified witnesses only, no input known to the snapshot in any role). A
-    problem without earlier generators needs `write`: both families then write one here, in the evaluator's folder
-    (model calls), before any arm starts. Refused when a suite stays below its minimum: never a partial evaluation."""
+    problem without earlier generators (or, without a published checker, earlier verifiers) needs `write`: both families
+    then write theirs here, in the evaluator's folder (model calls), before any arm starts. Refused when a suite stays
+    below its minimum: never a partial evaluation."""
     base = place.settings(sets)
     names = paired.track_names(base)
     earlier = generators(history, problem.slug, names)
     minimum = {VALIDATION: "validation_min", ADV_VALIDATION: "adversarial_min"}
     rows = []
     store = suites.Store.of(base, problem.slug, problem)
+    contexts = {}
     for name in names:
         settings = place.settings([*sets, PINNED_MODELS], track=name)
-        folder = place.root / "runs" / problem.slug / pilot / name
-        ctx = Context(folder, settings, python, Budget(dict(settings.budget["calls"]) if write else {"a5": 0}), log=log)
-        kit = Kit(invariants=[], verifier="", tiny=[], stress=[])
+        contexts[name] = Context(place.root / "runs" / problem.slug / pilot / name, settings, python,
+                                 Budget(dict(settings.budget["calls"]) if write else {"a5": 0}), log=log)
+    kits = () if problem.checker else witness_kits(history, problem.slug, names)
+    if not problem.checker and not kits:
+        if write:
+            kits = tuple(ctx.run_dir for ctx in contexts.values())
+            for ctx in contexts.values():
+                a5.prepare(problem, ctx)
+        if len(recompute.Judge(python, kits).verifiers()) < recompute.PAIR:
+            raise Refused(f"{problem.slug}: no published checker and no two A5 verifiers of an earlier paired run to "
+                          "check witnesses; --write-generators lets both families write theirs (model calls)")
+    for name, ctx in contexts.items():
+        folder, ctx.kit_runs = ctx.run_dir, kits
         for kind in suites.SCORED_KINDS:
             source = earlier.get((name, kind))
             if source is None and not write:
@@ -261,14 +290,9 @@ def freeze_suite(place: Place, problem, sets: list[str], pilot: str, *, history:
                 target = folder / "a5_private" / "suites" / a5.SUITES[kind]["folder"] / "generator.py"
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(source, target)
-                if not problem.checker:  # its witnesses need that run's verified A5 verifier
-                    data = _read(source.parents[3] / coordinator.KIT)
-                    kit = Kit.from_dict(data) if data else kit
-            if not problem.checker and not kit.verifier:
-                raise Refused(f"{problem.slug}: no published checker and no earlier A5 verifier to check witnesses")
             least = int(((base.data or {}).get("suites") or {}).get(minimum[kind], suites.MINIMUM[kind]))
             for draw in range(DRAW, DRAW + DRAWS):
-                cases, info = a5.draw_suite(problem, kit, ctx, kind, draw=draw, write=write and source is None)
+                cases, info = a5.draw_suite(problem, None, ctx, kind, draw=draw, write=write and source is None)
                 try:
                     frozen = store.freeze(kind, cases, run=f"{problem.slug}/{pilot}", track=name, minimum=least,
                                           generator={k: v for k, v in info.items() if k != "cases"},
@@ -348,7 +372,7 @@ def prepare(slugs: list[str], out: Path, *, sets=(), source: Path = config.ROOT,
         for place in arms.values():  # copies of the one snapshot, taken before the evaluator draws anything
             shutil.copytree(evaluator.root, place.root, symlinks=True)
             preflight.isolated_registry(evaluator.registry, place.folder)
-        matched = match_arms(out, arms, problems, sets)
+        matched = match_arms(arms, problems, sets)
         frozen = {}
         for slug, problem in problems.items():
             with evaluator.active():
@@ -372,7 +396,8 @@ def prepare(slugs: list[str], out: Path, *, sets=(), source: Path = config.ROOT,
 
 def launch_commands(out: Path) -> list[tuple[str, str]]:
     """(what, shell command) in the order a person runs them: one arm after the other on the same host, so neither
-    competes with the other for it; then the evaluation, from the evaluator's own copy of the same code."""
+    competes with the other for it, with the same number of problems at once; then the evaluation, from the evaluator's
+    own copy of the same code."""
     manifest = load_manifest(out)
     options = [part for item in manifest["sets"] for part in ("--set", item)]
     rows = []
@@ -385,7 +410,7 @@ def launch_commands(out: Path) -> list[tuple[str, str]]:
     for arm in manifest["arms"]:
         rows.append((arm["name"], command(place_of(out, arm["name"]), "fora.run", arm["flag"], *manifest["slugs"],
                                           "--run-id", manifest["pilot"], "--concurrency",
-                                          str(manifest["concurrency"]), *options)))
+                                          str(manifest["concurrency"] * arm["jobs"]), *options)))
     rows.append(("evaluate", command(place_of(out, "evaluator"), "fora.pilot", "evaluate", str(Path(out).resolve()),
                                      "--approve")))
     return rows
@@ -396,164 +421,135 @@ def launch_commands(out: Path) -> list[tuple[str, str]]:
 
 @dataclass
 class Shortlist:
-    """One arm's closed run of one problem, as the evaluation needs it, whatever its folder looks like."""
+    """One arm's closed run of one problem, as the evaluation needs it."""
 
-    entries: list[dict] = field(default_factory=list)  # {"name", "sha256", "text", "kind", "authors", "review", ...}
-    control: str | None = None  # the pinned incumbent's sha256 while it is eligible
-    kits: list[tuple[str, Kit]] = field(default_factory=list)
-    pinned: str | None = None
+    run_dir: Path
+    pin: dict = field(default_factory=dict)
+    budget: dict = field(default_factory=dict)  # budget.json
+    record: dict = field(default_factory=dict)  # final/paired.json
     protocol: dict = field(default_factory=dict)
-    overrides: dict = field(default_factory=dict)  # the frozen configuration, for the dry C5
-    folders: dict[str, Path] = field(default_factory=dict)  # kit label -> the folder holding that kit
-    suspended: set[str] = field(default_factory=set)
+    overrides: dict = field(default_factory=dict)  # the frozen configuration
+    entries: list[dict] = field(default_factory=list)  # {"name", "kind", "sha256", "text", "review", ...}
+    control: str | None = None  # the pinned incumbent's sha256 while it is eligible
+    kits: dict[str, Kit | None] = field(default_factory=dict)  # as finalize holds them: None for a defective verifier
+    required: Kit | None = None  # the team's required list
     fallback: bool = False
+    calls: dict = field(default_factory=dict)  # role -> calls charged for the whole problem before its final step
     evidence: list[str] = field(default_factory=list)  # what is missing or unreadable: no decision without it
     reviews: list[str] = field(default_factory=list)  # required reviews that do not hold
-    calls: dict | None = None  # role -> calls charged for the whole problem
-    budget: dict = field(default_factory=dict)  # budget.json
-    record: dict = field(default_factory=dict)  # the arm's own final record
 
 
-def _candidate(folder: Path, name: str) -> tuple[Candidate, str]:
-    found = Candidate.from_dict(json.loads((folder / "solutions" / name / "candidate.json").read_text()))
-    return found, engine.compose(found.solver, found.strengthening)
-
-
-def _families(models) -> set[str]:
-    return {config.family(m) for m in models or []}
-
-
-def _common(place: Place, run_dir: Path, problem, file: str) -> Shortlist:
-    """What both layouts share: the finished record, the launch metadata authenticated, the control, the historical
-    contenders with their exact registry bytes, and the fallback designation."""
-    out = Shortlist()
-    record, pin = _read(run_dir / paired.FINAL / file), _read(run_dir / paired.PIN)
-    out.budget = _read(run_dir / paired.BUDGET) or {}
-    if not isinstance(record, dict) or not pin or not out.budget:
-        out.evidence.append(f"no finished final/{file} with its pin and budget")
+def read_run(place: Place, run_dir: Path, problem) -> Shortlist:
+    """A finished paired or combined run: the launch metadata authenticated, final/paired.json, the control, the
+    compared historical versions with their exact registry bytes, and every shortlisted nominee, checked again by the
+    functions fora.paired.finalize uses. A combined nominee that may not displace the control ("apart") is read too."""
+    out = Shortlist(run_dir)
+    out.record, out.pin, out.budget = (_read(run_dir / f, {}) for f in (
+        Path(paired.FINAL) / paired.RECORD, paired.PIN, paired.BUDGET))
+    if not (out.record and out.pin and out.budget):
+        out.evidence.append(f"no finished {paired.FINAL}/{paired.RECORD} with its pin and budget")
         return out
-    out.record = record
-    out.evidence += [f"final/{file} lacks {key!r}" for key in RECORD_KEYS if key not in record]
-    if out.budget.get("hold") or (record.get("protocol") or {}).get("held"):
-        out.evidence.append(f"the run held: {(record.get('decision') or {}).get('why')}")
+    out.evidence += [f"{paired.FINAL}/{paired.RECORD} lacks {key!r}" for key in RECORD_KEYS if key not in out.record]
+    if out.budget.get("hold") or (out.record.get("protocol") or {}).get("held"):
+        out.evidence.append(f"the run held: {(out.record.get('decision') or {}).get('why')}")
     saved, integrity = paired.load_protocol(run_dir, out.budget)
     out.protocol = saved or {}
     out.overrides, report = paired.apply_protocol(saved, {}, problem, place.root, integrity=integrity)
     if not saved or report["held"]:
         out.evidence.append(f"its frozen protocol cannot be reproduced: {integrity or report.get('unrestorable')}")
-    if out.evidence:
-        return out
-    settings = tracks._load(out.overrides, None, place.root)
-    key = registry.key_of(problem, settings)
-    view = registry.view(settings, key)
-    out.pinned, out.fallback, out.suspended = pin.get("sha256"), bool(view["fallback"]), set(view["suspended"])
-    if record.get("control"):
-        text = Path(pin["path"]).read_text()
-        if _sha(text) != out.pinned:
+    if not out.evidence:
+        settings = tracks._load(out.overrides, None, place.root)
+        key = registry.key_of(problem, settings)
+        view = registry.view(settings, key)
+        out.fallback = bool(view["fallback"])
+        _read_registry(out, settings, key, view["suspended"])
+        _read_kits(out, settings)
+        _read_nominees(out, settings, key, view["suspended"], problem, place.root)
+    return out
+
+
+def _read_registry(out: Shortlist, settings, key: dict, suspended) -> None:
+    """The control and the historical contenders. One suspended since is no contender: its witness is
+    a required case."""
+    def review(sha: str) -> str | None:
+        return coordinator.release_review_status(settings, key, sha)
+
+    if out.record["control"]:
+        text = Path(out.pin["path"]).read_text()
+        sha = out.pin["sha256"]
+        if _sha(text) != sha:
             out.evidence.append("the pinned incumbent's bytes changed")
-        elif out.pinned not in out.suspended:  # suspended during the run: its witness is a required case now
-            out.control = out.pinned
-            out.entries.append({"name": paired.CONTROL, "kind": "control", "sha256": out.pinned, "text": text,
-                                "review": coordinator.release_review_status(settings, key, out.pinned)})
-    compared = set(record.get("contenders") or [])
-    for row in record.get("historical") or []:
-        if row.get("name") in compared and row["sha256"] not in out.suspended:
-            authors = coordinator.recorded_authors(settings, key, row["sha256"])["models"]
+        elif sha not in suspended:
+            out.control = sha
+            out.entries.append({"name": paired.CONTROL, "kind": "control", "sha256": sha, "text": text,
+                                "review": review(sha)})
+    for row in out.record.get("historical") or []:
+        if row.get("name") in set(out.record["contenders"]) and row["sha256"] not in suspended:
+            sha = row["sha256"]
             out.entries.append({"name": row["name"], "kind": "archived" if row.get("awaiting") else "historical",
-                                "sha256": row["sha256"], "authors": authors, "origin": row.get("origin"),
-                                "text": registry.solver_bytes(settings, key, row["sha256"]).decode(),
-                                "review": coordinator.release_review_status(settings, key, row["sha256"])})
-    return out
+                                "sha256": sha, "authors": coordinator.recorded_authors(settings, key, sha)["models"],
+                                "origin": row.get("origin"), "review": review(sha),
+                                "text": registry.solver_bytes(settings, key, sha).decode()})
 
 
-def _nominee(out: Shortlist, folder: Path, row: dict, **fields) -> dict | None:
-    """The entry of one shortlisted new candidate with its exact bytes, or None (suspended since, or unreadable)."""
-    try:
-        candidate, text = _candidate(folder, row["candidate"])
-    except (OSError, ValueError, TypeError, KeyError) as error:
-        out.evidence.append(f"nominee {row.get('name')} unreadable: {type(error).__name__}: {error}")
-        return None
-    if _sha(text) != row.get("sha256"):
-        out.evidence.append(f"nominee {row.get('name')}: its bytes changed since the shortlist froze")
-        return None
-    if row["sha256"] in out.suspended:
-        return None
-    return {"name": row["name"], "kind": "nominee", "sha256": row["sha256"], "text": text, "origin": candidate.origin,
-            "candidate": folder / "solutions" / row["candidate"] / "candidate.json",
-            "formulation": folder / coordinator.FORMULATION} | fields
+def _read_kits(out: Shortlist, settings) -> None:
+    defects = team_evidence.defects(out.run_dir) if combined.enabled(settings) else {}
+    defective = {combined.VERIFIERS[side] for side, why in defects.items() if why}
+    for name, folder in paired.kit_sources(out.run_dir, settings).items():
+        kit = _read(folder / coordinator.KIT)  # a track's; a verifier folder has A5's own record
+        out.kits[name] = None if name in defective else Kit.from_dict(kit) if kit else a5.load_kit(folder)
+    if combined.enabled(settings):
+        try:
+            out.required = team_evidence.Required(out.run_dir / combined.TEAM).kit()
+        except team_evidence.Damaged as error:
+            out.evidence.append(f"the team's required list: {error}")
 
 
-def read_paired(place: Place, run_dir: Path, problem) -> Shortlist:
-    """A paired run: final/paired.json and one folder per author track. Every nominee is checked again as finalize does
-    (fora.paired.check_nominee: bytes, bound PASS review, independence, experiment, audit)."""
-    out = _common(place, run_dir, problem, paired.RECORD)
-    if out.evidence:
-        return out
-    pin = _read(run_dir / paired.PIN)
-    overrides = {**out.overrides, "run": {**out.overrides.get("run", {}), "paired": str(run_dir / paired.PIN)}}
-    calls: dict[str, int] = {}
-    for name in paired.track_names(tracks._load(out.overrides, None, place.root)):
-        folder = run_dir / name
-        state = _read(folder / coordinator.STATE) or {}
+def _read_nominees(out: Shortlist, settings, key: dict, suspended, problem, root: Path) -> None:
+    team = combined.enabled(settings)
+    pinned = {**out.overrides, "run": {**out.overrides.get("run", {}), "paired": str(out.run_dir / paired.PIN)}}
+    found: dict[str, dict] = {}
+    for name in paired.track_names(settings):
+        folder = out.run_dir / name
+        state = _read(folder / coordinator.STATE, {})
         track = state.get("paired") or {}
-        kit = _read(folder / coordinator.KIT)
-        if state.get("status") != "closed" or not track.get("closed") or not kit:
-            out.evidence.append(f"{name}: the track did not close its shortlist with a verification kit")
+        if state.get("status") != "closed" or not track.get("closed") or not isinstance(track.get("calls_used"), dict):
+            out.evidence.append(f"{name} did not close its shortlist with its calls")
             continue
-        out.kits.append((name, Kit.from_dict(kit)))
-        out.folders[name] = folder
-        if isinstance(track.get("calls_used"), dict) and calls is not None:
-            calls = {r: calls.get(r, 0) + int(track["calls_used"].get(r, 0)) for r in {*calls, *track["calls_used"]}}
-        else:
-            calls = None
-        settings = tracks._load(overrides, name, place.root)
+        for role, n in track["calls_used"].items():
+            out.calls[role] = out.calls.get(role, 0) + int(n)
+        if team:
+            track = track | {"audit": paired.portfolio_audit(out.run_dir, problem)}
         nominees = {(n.get("id"), n.get("line")): n for n in track.get("nominees") or []}
-        for row in out.record["shortlist"]:
-            if row.get("track") != name:
+        for row in [*out.record["shortlist"], *(out.record.get("apart") or [])]:
+            if row["track"] != name or row["sha256"] in suspended:
                 continue
-            nominee = nominees.get((row.get("candidate"), row.get("line")))
+            try:
+                cand = Candidate.from_dict(json.loads(
+                    (folder / "solutions" / row["candidate"] / "candidate.json").read_text()))
+            except (OSError, ValueError, TypeError) as error:
+                out.evidence.append(f"nominee {row['name']} unreadable: {type(error).__name__}: {error}")
+                continue
+            text = engine.compose(cand.solver, cand.strengthening)
+            if _sha(text) != row["sha256"]:
+                out.evidence.append(f"nominee {row['name']}: its bytes changed since the shortlist froze")
+                continue
+            nominee = nominees.get((row["candidate"], row["line"]))
             reasons = ["not among the track's nominees"] if nominee is None else paired.check_nominee(
-                folder, nominee, pin=pin, settings=settings, track_rec=track)
-            authors = paired.nominee_authors(folder, row)
-            if len(_families(authors)) != 1:
-                reasons.append(f"its authors {authors} are not one family")
-            out.reviews += [f"{row.get('name')}: {why}" for why in reasons]
-            entry = _nominee(out, folder, row, authors=authors, review=None if reasons else INDEPENDENT)
-            if entry:
-                out.entries.append(entry)
-    out.calls = calls or None
-    return out
-
-
-def read_combined(place: Place, run_dir: Path, problem) -> Shortlist:
-    """A run of one coordinator over one portfolio: final/combined.json in the paired record's shape, solutions/ and
-    calls.jsonl in the run folder. A shortlist row also states "authors" and "review_status"; a solver by both families
-    can only be cross-reviewed (neither author approves the whole), whatever its row claims."""
-    out = _common(place, run_dir, problem, "combined.json")
-    if out.evidence:
-        return out
-    for path in sorted([*run_dir.glob(coordinator.KIT), *run_dir.glob(f"*/{coordinator.KIT}")]):
-        folder = path.parents[1]
-        if folder.name != paired.FINAL:
-            out.kits.append((folder.name, Kit.from_dict(json.loads(path.read_text()))))
-            out.folders[folder.name] = folder
-    if not out.kits:
-        out.evidence.append("no verification kit")
-    charged = (out.record["budget"] or {}).get("calls_used")
-    out.calls = dict(charged) if isinstance(charged, dict) else None
-    for row in out.record["shortlist"]:
-        authors, status = row.get("authors") or [], row.get("review_status")
-        mixed = len(_families(authors)) != 1
-        if status not in (INDEPENDENT, CROSS_REVIEWED) or not authors or (mixed and status == INDEPENDENT):
-            out.reviews.append(f"{row.get('name')}: review status {status!r} with authors {authors}")
-            status = None
-        entry = _nominee(out, run_dir, row, authors=authors, review=status)
-        if entry:
-            out.entries.append(entry)
-    return out
-
-
-LAYOUTS = {"paired": read_paired, "combined": read_combined}
+                folder, nominee, pin=out.pin, settings=tracks._load(pinned, name, root), track_rec=track)
+            if team:
+                cover = changes.team_coverage(folder, row["sha256"], out.pin)
+                authors, status = list(cover.models), changes.attainable(settings, cover)
+            else:
+                authors, status = paired.nominee_authors(folder, row), registry.INDEPENDENT
+                if len({config.family(m) for m in authors}) != 1:
+                    reasons.append(f"its authors {authors} are not one family")
+            out.reviews += [f"{row['name']}: {why}" for why in reasons]
+            found[row["name"]] = {k: v for k, v in row.items() if k not in ("apart", "measured")} | {
+                "kind": "nominee", "text": text, "_cand": cand, "authors": authors,
+                "review": None if reasons else status, "review_status": status}
+    apart = paired.set_apart(settings, key, found, out.control) if team else {}
+    out.entries += [apart.get(name, entry) for name, entry in found.items()]
 
 
 # ------------------------------------------------------------------------------------------- cost, budget, isolation
@@ -594,10 +590,10 @@ def usage(run_dir: Path, forbidden: list[str]) -> dict:
 def budget_check(found: Shortlist, control: Shortlist) -> dict:
     """Whether an arm kept the matched budget of the problem: the same wall clock and the same total calls per role as
     declared by the control (both tracks together), no role above its total, development ended by its deadline.
-    {"respected": True, False or None (unknown), "why"}."""
+    A combined team's calls include its verifier sessions'. {"respected": True, False or None (unknown), "why"}."""
     mine, theirs = found.budget, control.budget
     totals = theirs.get("calls_total")
-    if not totals or found.calls is None or not isinstance(mine.get("calls_total"), dict):
+    if not totals or not found.calls or not isinstance(mine.get("calls_total"), dict):
         return {"respected": None, "why": ["declared or charged calls are not recorded"]}
     why = [f"{key} is {mine.get(key)}, the control's {theirs.get(key)}" for key in ("compute_minutes", "calls_total")
            if mine.get(key) != theirs.get(key)]
@@ -612,11 +608,13 @@ def budget_check(found: Shortlist, control: Shortlist) -> dict:
 
 
 def elapsed(found: Shortlist) -> float | None:
-    """Wall-clock seconds from the declared budget (the problem's start) to the end of the arm's own final step."""
+    """Wall-clock seconds from the declared budget (the problem's start) to the end of the arm's own final step, without
+    the time a combined run's problem waited between the waves (fora.round: its clock stood still)."""
     values = [found.record.get("time"), found.record.get("seconds"), found.budget.get("declared")]
     if not all(isinstance(v, (int, float)) for v in values):
         return None
-    return round(values[0] + values[1] - values[2], 1)
+    paused = ((found.record.get("budget") or {}).get("clock") or {}).get("paused_s", 0.0)
+    return round(values[0] + values[1] - values[2] - paused, 1)
 
 
 def isolation(place: Place, run_dir: Path, used: dict) -> list[str]:
@@ -633,11 +631,12 @@ def isolation(place: Place, run_dir: Path, used: dict) -> list[str]:
 
 
 def union_required(problem, evaluator: Place, sets: list[str], arms: dict, *, reserved: set[str]) -> tuple:
-    """The union of both arms' required cases: every kit and each arm's registry suite, deduplicated by content with the
-    stricter limit (fora.required.build)."""
+    """The union of both arms' required cases: every kit, the team's required list and each arm's registry suite,
+    deduplicated by content with the stricter limit (fora.required.build)."""
     kits, missing = [], []
     for name, (place, found) in arms.items():
-        kits += [(f"{name}/{label}", kit) for label, kit in found.kits]
+        kits += [(f"{name}/{label}", kit) for label, kit in found.kits.items() if kit is not None]
+        kits += [(f"{name}/{combined.TEAM}", found.required)] if found.required else []
         with place.active():
             settings = place.settings(sets)
             suite = registry.regression_suite(settings, registry.key_of(problem, settings))
@@ -648,6 +647,21 @@ def union_required(problem, evaluator: Place, sets: list[str], arms: dict, *, re
         cases, record = required_list.build(problem, evaluator.settings(sets), kits, reserved=reserved)
     record["problems"] = [*missing, *record["problems"]]
     return cases, record
+
+
+def neutral_judge(problem, arms: dict, *, python: str):
+    """Who judges every answer of the shared evaluation: the published checker, else ONE judge made of both arms'
+    verifiers. All of them must accept an answer with one objective, or all must reject it; anything else is no verdict
+    (fora.recompute.Judge). So no arm is judged by its own verifiers alone, and neither arm's opinion outweighs the
+    other's."""
+    folders = []
+    for _, found in arms.values():
+        ctx = Context(found.run_dir, None, python, Budget({}), kit_runs=paired.kit_runs(found.run_dir, found.kits))
+        judge = recompute.checker_for(problem, ctx)
+        if problem.checker:
+            return judge
+        folders += judge.runs
+    return recompute.Judge(python, folders, required=len(folders))
 
 
 def replay(measurement: dict[tuple[str, str], object]):
@@ -663,9 +677,9 @@ def replay(measurement: dict[tuple[str, str], object]):
 
 def select(found: Shortlist, names: dict[str, str], runs: dict, cases: list[Case], *, texts: dict, direction: str,
            policy, sealed: set[str]) -> tuple[dict, dict[str, list[str]]]:
-    """One arm's decision from its own contenders under the unchanged rule. Two standing rules enter as blockers: an
-    archive of unknown authorship never qualifies, and a solver without an independent review never displaces an
-    independently approved incumbent. Returns (decision, blockers)."""
+    """One arm's decision from its own contenders under the unchanged rule. The final step's standing rules enter as
+    blockers: an archive of unknown authorship never qualifies, a nominee needs its review, and one whose review status
+    may not displace the incumbent (fora.paired.set_apart) is only measured. Returns (decision, blockers)."""
     control = next((e for e in found.entries if e["kind"] == "control"), None)
     blocked: dict[str, list[str]] = {}
     for entry in found.entries:
@@ -674,9 +688,8 @@ def select(found: Shortlist, names: dict[str, str], runs: dict, cases: list[Case
             why.append(coordinator.UNKNOWN_AUTHORS)
         if entry["kind"] == "nominee" and entry["review"] is None:
             why.append("no valid review of the complete solver")
-        if entry["kind"] == "nominee" and entry["review"] == CROSS_REVIEWED and control \
-                and control["review"] == INDEPENDENT:
-            why.append("cross-reviewed: it cannot displace an independently approved incumbent")
+        if entry.get("apart"):
+            why.append(entry["apart"])
         if why:
             blocked[names[entry["sha256"]]] = why
     contenders = list(dict.fromkeys(names[e["sha256"]] for e in found.entries))
@@ -688,61 +701,53 @@ def select(found: Shortlist, names: dict[str, str], runs: dict, cases: list[Case
         extra_blockers=blocked, label="pilot"), blocked
 
 
-def dry_release(problem, arm: str, place: Place, evaluator: Place, found: Shortlist, entry: dict, required: tuple, *,
-                python: str, approve: bool, log=print) -> dict:
-    """C5 of one selected challenger's exact bytes (fora.coordinator.historical_release: public and required cases, a
-    fresh final suite bound to these bytes, Docker as configured), in a disposable copy of the arm's registry and state
-    and against a token no registry has, so nothing can be published. C5A, one model call to the family opposite the
-    authors, runs only with `approve`. A solver by both families has no opposite: its approval (lineage coverage and a
-    critique by each family) is the combined mode's own step and is reported as not run, never as passed."""
+def dry_release(problem, arm: str, place: Place, evaluator: Place, found: Shortlist, entry: dict, decision: dict,
+                required: tuple, *, python: str, approve: bool, log=print) -> dict:
+    """The arm's own release step for its selected challenger: fora.paired's C5 of a nominee or of a historical version
+    (public and required cases, a fresh final suite bound to the bytes, Docker as configured), then its approval path,
+    the opposite model for one author family and both models for a solver both wrote (fora.changes.approve_mixed).
+    It runs in a disposable copy of the arm's registry and state, against a token no registry has, so publication is
+    always refused. Without `approve` the reviewers get no call and C5A is "not run", never passed."""
     dry = Place(evaluator.folder / "dry" / arm / problem.slug)
-    dry.root.mkdir(parents=True)
+    run_dir = dry.root / "runs" / problem.slug / found.run_dir.name
+    run_dir.mkdir(parents=True)
     link(dry, evaluator.root, evaluator.root / "data")
+    for path in found.run_dir.iterdir():  # the run as the release step reads it, with a final folder of its own
+        if path.name != paired.FINAL:
+            (run_dir / path.name).symlink_to(path)
     shutil.copytree(place.root / "state", dry.root / "state",
                     ignore=shutil.ignore_patterns("usage.jsonl", "*.lock", "literature"))
     preflight.isolated_registry(place.registry, dry.folder)
-    families = _families(entry["authors"])
+    overrides = {**found.overrides, "run": {**found.overrides.get("run", {}), "paired": str(run_dir / paired.PIN)}}
+    if not approve:
+        overrides["tracks"] = {**overrides.get("tracks", {}), "cross_calls": 0}
     with dry.active():
-        overrides = {**found.overrides, "run": {**found.overrides.get("run", {}), "paired": "evaluator"}}
-        maps = {n: tracks._load(overrides, n, dry.root)
-                for n in paired.track_names(tracks._load(found.overrides, None, dry.root))}
-        opposite = [n for n, s in maps.items() if not _families(s.models("a5")) & families]
-        ask = approve and bool(opposite)
-        name = opposite[0] if opposite else next(iter(maps))
-        settings = maps[name]
-        settings.run = dict(settings.run, paired=None)  # C5 here belongs to no paired run
-        settings.extra = dict(settings.extra, track=None, sections={
-            **settings.extra["sections"], "release": {"independent_review": "require" if opposite else "label"}})
-        key = registry.key_of(problem, settings)
-        if entry.get("candidate"):  # the editable source: C5A binds the candidate's real parent
-            registry.save_record(settings, key, entry["text"].encode(), parent={"candidate.json": entry["candidate"]},
-                                 info={"origin": entry["origin"], "candidate": entry["candidate"].parent.name})
-        kits = dict(found.kits)
-        chosen = name if name in kits else next(iter(kits))
-        folder = dry.root / "runs" / problem.slug / "dry" / "C5"
-        written = found.folders[chosen] / "a5_private" / "suites"
-        if written.is_dir():  # A5's ordinary generator draws the final suite's typical case; its old draws stay out
-            shutil.copytree(written, folder / "a5_private" / "suites",
-                            ignore=shutil.ignore_patterns("draw-*", "final-*", "seed.json"))
-        result = coordinator.historical_release(
-            problem, settings, folder, entry, kit=kits[chosen],
-            formulation=entry.get("formulation"), python=python, log=log,
-            workers=int(settings.run.get("workers", 2)), deadline=None, token=DRY_TOKEN, anchor=None,
-            why="the pilot's dry C5", a5_calls=int(settings.tracks.get("cross_calls", 6)) if ask else 0,
-            regression_kits=[(n, k) for n, k in kits.items() if n != chosen], authors=entry["authors"],
-            required_base=required)
+        base = tracks._load(overrides, None, dry.root)
+        key = registry.key_of(problem, base)
+        own = registry.view(base, key)["incumbent"]
+        if own not in (None, found.control, entry["sha256"]):  # not what this decision was made against
+            registry.suspend(base, key, own, why="published by the arm's own final step (disposable copy)")
+        shared = dict(overrides=overrides, root=dry.root, python=python, log=log, token=DRY_TOKEN, required=required,
+                      control={"sha256": found.control} if found.control else None,
+                      deadline=time.time() + float(found.budget["reserve_s"]))
+        final = run_dir / paired.FINAL
+        final.mkdir()
+        if entry["kind"] == "nominee":
+            result = paired._c5(problem, run_dir, final, entry, decision, found.pin, found.kits, **shared)
+        else:
+            out = paired._republish(problem, base, key, entry, decision, found.pin, found.kits, folder=final,
+                                    workers=int(base.run.get("workers", 2)), **shared)
+            result = (out.get("c5") or {}) | {"why": out["why"], "published": out["released"] is not None}
     if result.get("published"):
         raise RuntimeError("a dry C5 published")
     approval = result.get("approval") or {}
     reached = approval.get("requested") is True  # only after every deterministic check passed
-    row = {"c5": "pass" if reached else "fail" if result.get("gate") else "hold", "c5a": "not reached",
-           "why": result.get("why"), "docker": (result.get("docker") or {}).get("status")}
-    if reached:
-        passed = result.get("passed") and approval.get("independent") is True
-        row["c5a"] = "not run" if not ask else "pass" if passed else "hold"
-        if not ask:
-            row["why"] = "C5A was not requested" if opposite else "the combined mode's own approval was not run"
-    return row
+    return {"c5": "pass" if reached else "fail" if result.get("gate") else "hold",
+            "c5a": "not reached" if not reached else "not run" if not approve else
+                   "pass" if result.get("passed") and approval.get("decision") == PASS else "hold",
+            "review_status": approval.get("review_status") if approve else None,
+            "why": "C5A was not requested" if reached and not approve else result.get("why"),
+            "docker": (result.get("docker") or {}).get("status")}
 
 
 def standing(found: Shortlist, decision: dict, release: dict | None) -> dict:
@@ -771,7 +776,7 @@ def evaluate_problem(out: Path, manifest: dict, problem, *, python: str, approve
         place = place_of(out, arm["name"])
         run_dir = place.root / "runs" / slug / manifest["pilot"]
         with place.active():
-            found = LAYOUTS[arm["layout"]](place, run_dir, problem)
+            found = read_run(place, run_dir, problem)
         arms[arm["name"]] = place, found
         row["evidence"] += [f"{arm['name']}: {why}" for why in found.evidence]
     if row["evidence"]:
@@ -780,9 +785,8 @@ def evaluate_problem(out: Path, manifest: dict, problem, *, python: str, approve
     for arm in ARMS:
         place, found = arms[arm.name]
         others = [str(place_of(out, name).folder) for name in ("evaluator", *arms) if name != arm.name]
-        run_dir = place.root / "runs" / slug / manifest["pilot"]
-        used = usage(run_dir, others)
-        crossed = isolation(place, run_dir, used)
+        used = usage(found.run_dir, others)
+        crossed = isolation(place, found.run_dir, used)
         prepared = manifest["matched"]["protocols"][arm.name][slug]
         changed = [d["path"] for d in config.protocol_differences(prepared, found.protocol)]
         if changed:  # the two prepared protocols differ in the mode only (match_arms)
@@ -790,7 +794,7 @@ def evaluate_problem(out: Path, manifest: dict, problem, *, python: str, approve
         row["arms"][arm.name] = {"budget": budget_check(found, control), "usage": used, "seconds": elapsed(found),
                                  "reviews": found.reviews, "isolation": crossed, "own_decision": {
                                      k: (found.record.get("decision") or {}).get(k) for k in ("outcome", "released")}}
-    if len({found.pinned for _, found in arms.values()}) != 1:
+    if len({found.pin["sha256"] for _, found in arms.values()}) != 1:
         row["evidence"].append("the arms pinned different incumbents")
     with evaluator.active():
         scored = suite_cases(evaluator, sets, problem, manifest["suites"][slug])
@@ -830,6 +834,7 @@ def evaluate_problem(out: Path, manifest: dict, problem, *, python: str, approve
 def measure_and_select(row: dict, arms: dict, evaluator: Place, problem, scored: list[Case], required: tuple,
                        sets: list[str], *, python: str, approve: bool, log=print) -> None:
     """Measure the union of both shortlists once, then decide, release (dry) and account per arm, into `row`."""
+    checker = neutral_judge(problem, arms, python=python)
     controls = {found.control for _, found in arms.values()}
     entries = {e["sha256"]: e for _, found in arms.values() for e in found.entries}  # exact bytes run once
     names = {sha: paired.CONTROL if sha in controls else sha[:12] for sha in entries}
@@ -845,7 +850,7 @@ def measure_and_select(row: dict, arms: dict, evaluator: Place, problem, scored:
     def run(name: str, batch: list[Case], label: str, seed: int | None):
         reports[name, label] = engine.evaluate(
             engine.seeded(texts[name], seed) if seed is not None else texts[name], batch, slug=problem.slug,
-            python=python, checker=problem.checker, workers=int(base.run.get("workers", 2)), keep=keep / name / label)
+            python=python, checker=checker, workers=int(base.run.get("workers", 2)), keep=keep / name / label)
         return reports[name, label]
 
     profiles = {}
@@ -854,6 +859,12 @@ def measure_and_select(row: dict, arms: dict, evaluator: Place, problem, scored:
         measured = selection.measure(list(texts), cases, plan["repeat"], run, retries=policy.retries, label="pilot",
                                      rounds=policy.repeats if plan["repeat"] else 0,
                                      seeded={n: selection.takes_seed(t) for n, t in texts.items()})
+        unsettled = {r.case for reps in measured["runs"].values() for rep in reps for r in rep.results
+                     if r.status == CHECKER_ERROR}
+        if unsettled and not problem.checker:  # the judge itself is in doubt: no arm gains from whose answer showed it
+            row["evidence"].append(f"the arms' verifiers do not settle the answers to {len(unsettled)} case(s): no "
+                                   "decision for either arm")
+            return
         profiles = {n: selection.profile(measured["runs"][n], cases, plan, problem.direction, policy,
                                          observed=measured["observed"][n]) for n in texts}
     shas = {name: sha for sha, name in names.items()}
@@ -863,7 +874,7 @@ def measure_and_select(row: dict, arms: dict, evaluator: Place, problem, scored:
         release = None
         if decision["outcome"] in (selection.PROMOTE, selection.FIRST):
             entry = next(e for e in found.entries if names[e["sha256"]] == decision["winner"])
-            release = dry_release(problem, arm, place, evaluator, found, entry, required, python=python,
+            release = dry_release(problem, arm, place, evaluator, found, entry, decision, required, python=python,
                                   approve=approve, log=log)
         stands = standing(found, decision, release)
         stands["sha"] = stands["sha"] or shas.get(stands.pop("winner"))
@@ -1073,6 +1084,9 @@ def report(evaluations: list[dict], decision: dict) -> str:
         for name in (CONTROL, EXPERIMENT):
             counts = judged["counts"][name]
             lines.append(f"  {name}: " + ", ".join(f"{n} {status}" for status, n in counts.items()))
+        lines.append("  the combined arm against the control: " + ", ".join(
+            f"{name} {'unknown' if judged[name] is None else 'yes' if judged[name] else 'no'}"
+            for name in ("cheaper", "faster")))
         for slug in evaluation.get("slugs") or []:
             row = (evaluation.get("problems") or {}).get(slug) or {"evidence": ["not evaluated"]}
             lines.append(f"  {slug}")
@@ -1081,13 +1095,15 @@ def report(evaluations: list[dict], decision: dict) -> str:
                 if "standing" not in arm:
                     continue
                 stands, used, release = arm["standing"], arm["usage"], arm.get("release")
-                reviews = [f"{c['name']} {c['review'] or 'no valid review'}" for c in arm["candidates"]
-                           if c["kind"] == "nominee"]
+                reviews = [f"{c['name']} {c['review'] or 'none on record'}" + (" (blocked)" if c["blocked"] else "")
+                           for c in arm["candidates"] if c["kind"] in ("control", "nominee")]
                 lines.append(f"    {name}: {stands['status']}" + (" (control kept)" if stands["kept"] else "")
                              + f"; selection {arm['selection']['outcome']}"
-                             + (f"; dry C5 {release['c5']}, C5A {release['c5a']}" if release else "")
-                             + f"; nominees: {', '.join(reviews) or 'none'}")
-                tokens = "unknown" if used["tokens"] is None else sum(sum(v) for v in used["tokens"].values())
+                             + (f"; dry C5 {release['c5']}, C5A {release['c5a']}"
+                                f" ({release['review_status'] or 'no review status'})" if release else "")
+                             + f"; review status: {', '.join(reviews) or 'no candidate'}")
+                tokens = "unknown" if used["tokens"] is None else ", ".join(
+                    f"{model} {read} in {written} out" for model, (read, written) in sorted(used["tokens"].items()))
                 lines.append(f"      {arm['seconds'] if arm['seconds'] is not None else 'unknown'} s; "
                              f"{used['attempted']} requests, {used['replies']} replies, {used['wait_s']} s waiting; "
                              f"tokens {tokens}")
@@ -1112,10 +1128,12 @@ def main(argv=None) -> None:
     one.add_argument("--history", type=Path, help="the worktree whose state/ and runs/ are the history (default: this)")
     one.add_argument("--data", type=Path, help="data folder holding problems/<slug>/ (default: data/)")
     one.add_argument("--python", help="the algorithm environment's interpreter")
-    one.add_argument("--concurrency", type=int, default=1)
+    one.add_argument("--concurrency", type=int, default=1, help="problems at once in each arm")
+    one.add_argument("--minutes", type=int, default=540,
+                     help="each problem's budget, with the launch profile of fora.preflight (default 540)")
     one.add_argument("--set", action="append", default=[], metavar="SECTION.KEY=VALUE", help="for both arms alike")
     one.add_argument("--write-generators", action="store_true",
-                     help="let both model families write the evaluator's missing generators (model calls)")
+                     help="let both families write the evaluator's missing generators and verifiers (model calls)")
     sub.add_parser("launch-command", help="print the commands of both arms and the evaluation").add_argument(
         "out", type=Path)
     two = sub.add_parser("evaluate", help="measure both frozen shortlists once (after both arms finished)")
@@ -1132,8 +1150,9 @@ def main(argv=None) -> None:
     args = parser.parse_args(argv)
     try:
         if args.command == "prepare":
-            manifest = prepare(args.slugs, args.out, sets=args.set, history=args.history, data=args.data,
-                               python=args.python, concurrency=args.concurrency, write_generators=args.write_generators)
+            manifest = prepare(args.slugs, args.out, sets=[*preflight.profile(args.minutes), *args.set],
+                               history=args.history, data=args.data, python=args.python, concurrency=args.concurrency,
+                               write_generators=args.write_generators)
             print(f"{manifest['pilot']} is ready in {args.out}; nothing was launched")
         elif args.command == "launch-command":
             print("\n".join(f"# {what}\n{command}" for what, command in launch_commands(args.out)))
