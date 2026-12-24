@@ -101,7 +101,7 @@ def _solves(verdict: dict, case: Case) -> bool:
 
 
 def examine(python: str, verifier: Verifier) -> str:
-    """Why the verifier is defective on its own enumerated cases, "" when it is not (or has none to be examined on).
+    """Why the verifier is defective on its kit's enumerated cases, "" when it is not (or has none to be examined on).
     Per case: the optimal solution; the same decisions with a wrong objective_value (the reported value must not
     become the recomputed one); every decision field replaced by a value of the wrong type (never feasible)."""
     with _examining:
@@ -127,7 +127,7 @@ def _examine(python: str, verifier: Verifier) -> str:
         verdicts = _run(python, verifier, jobs, EXAMPLE_SECONDS)
     for k, case in enumerate(cases):
         if not _solves(verdicts[f"{k}-known"], case):
-            return f"it does not recompute the enumerated optimum of its own tiny case {case.name}"
+            return f"it does not recompute the enumerated optimum of the tiny case {case.name}"
         claim = verdicts[f"{k}-claim"]
         if claim["feasible"] is True and not _solves(claim, case):
             return f"it takes the reported objective for the recomputed one on {case.name}"
@@ -265,7 +265,8 @@ def latest(settings, problem: Problem, python: str) -> str | Judge:
     """checker_for outside a run (a rollback's or a pinned incumbent's recheck, a replay of recorded bytes): the
     published checker, or the kits of the problem's newest run that has any (a run's own, or its tracks'). Once the
     problem has a combined run two verifiers are always required, and the newest run with a complete pair gives them (a
-    combined run's only when both are sound: fora.team_evidence.defects), so a later, partial run lowers nothing."""
+    combined run's only when both are sound: fora.team_evidence.defects), so a later, partial run lowers nothing. While
+    no run has such a pair, nobody judges: every answer is unmeasured."""
     from fora import combined, team_evidence  # imported late: the evolve workers import this module
 
     if problem.checker:
@@ -292,7 +293,9 @@ def latest(settings, problem: Problem, python: str) -> str | Judge:
         return len(judge(name).verifiers()) >= PAIR and not (
             name in teams and any(team_evidence.defects(root / name).values()))
 
-    return judge(next(filter(qualified, names), names[0]) if teams else names[0])
+    if not teams:
+        return judge(names[0])
+    return next((judge(n) for n in names if qualified(n)), Judge(python, [], PAIR))
 
 
 def witness_verifier(ctx: Context):

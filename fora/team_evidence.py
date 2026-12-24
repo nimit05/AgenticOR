@@ -178,7 +178,7 @@ def _self_test(session, other: Path) -> None:
     """Test the session's verifier: on its own enumerated tiny cases (recompute.examine: the known optimum, a wrong
     reported objective, malformed decisions) and on the other kit's (recompute.diagnose). Where the verifiers alone
     judge, one without a settled case of its own is examined on the other kit's, and one no case tested is a defect.
-    Only the pinned model may have written it. Written to SELF_TEST, bound to the code and cases tested."""
+    Only the pinned model may have written it. Written to SELF_TEST, bound to its code and its own cases."""
     folder = session.ctx.run_dir
     verifier, against = (recompute.Verifier(run, a5.load_kit(run)) for run in (folder, other))
     python, failed = session.ctx.python, []
@@ -257,6 +257,11 @@ def _hold_session(session) -> dict[str, tuple[list[Case], dict]]:
         drawn = {kind: job.result() for kind, job in draws.items()}
         if kit is not None:
             session.set_kit(kit.result())
+    if not session.p.checker and session.kit.verifier.strip() and not recompute.examples(session.kit):
+        try:  # once per preparation, within the session's share of calls: no settled case could test the verifier
+            _set_kit(session, a5.redraw_tiny(session.p, session.kit, session.ctx))
+        except Exception as error:  # noqa: BLE001 - BudgetExceeded too: the kit stands, holds() reports what it lacks
+            session.event("A5", "no new tiny cases", why=f"{type(error).__name__}: {str(error)[:300]}")
     record = session.st.setdefault("paired", {})
     for _ in range(TRIES):
         if (record.get("audit") or {}).get("decision") == a5_audit.UNAVAILABLE:

@@ -204,8 +204,9 @@ Limits:
 files, no research memory, "a5" on that side's pinned model and "audit" on the opposite one. It gets the specification
 only. A session may use a third of the team's A5 calls; every call is also charged to the shared pool. `test_audit`
 (with its one correction) audits each kit. The verifier is then tested on both kits' enumerated tiny cases
-(`a5_private/self-test.json`, bound to the code and the cases tested). Without a published checker, a verifier with no
-settled case of its own is examined on the other kit's; one that no case tested is defective.
+(`a5_private/self-test.json`, bound to its code and its own kit's cases). Without a published checker, a kit
+with no settled tiny case draws new ones once per preparation (a resume tries again, within the session's calls); a
+verifier still without one is examined on the other kit's, and one that no case tested is defective.
 
 **A verifier defect holds, and is never a solver's failure.** `defects` names a missing verifier, an audit that is
 missing or still reproduces a finding, a failed or outdated self-test, an unexpected model. `holds` is not empty when
@@ -233,8 +234,8 @@ constraint families, symmetry, misleading choices. The first side's generator wr
 `cases/<side>/` after being told, by feature, what is uncovered. `probe` runs both adversarial loops against each solver
 once per SHA-256, within the deadline; a loop that measured nothing is `incomplete`. Each round's inputs are on the
 exposure record before the solver runs on them. Every feasibility failure of a loop is required, whatever sample
-(`[data.adversary] keep`) joins the training cases; a lost measurement is taken again, then `held`. Calls stay within
-the team's A6 ceiling.
+(`[data.adversary] keep`) joins the training cases; a lost measurement is taken again once; still lost, it is
+reported and counted as `held`, and neither blocks a solver nor is tried again. Calls stay within the team's A6 ceiling.
 
 **Limits.** Symmetry and misleading choices are covered on the generators' own reported measures, not verified. An A6
 side without a generator leaves its cells uncovered: reported, not a hold.
@@ -310,6 +311,7 @@ deadlines from them. An interrupt during a phase stops no clock. A damaged recor
   when `team_evidence.holds` is not empty, every nominee is held.
 - Without a published checker, both verifiers must agree (`paired.kit_runs`). A replay outside the run
   (`recompute.latest`) takes the newest run with a complete, sound pair; a later partial run never lowers the count.
+  While no run has one, nothing is measured, so no rollback passes.
 - The team's required list joins the kits' and the registry's (`team_evidence.required_kit`): the comparison and C5 run all
   of it. When it is damaged, every nominee is held.
 - A candidate that `changes.displaces` refuses against an eligible incumbent leaves the shortlist. It is measured with the

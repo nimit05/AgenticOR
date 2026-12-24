@@ -1073,6 +1073,30 @@ def disclose_cases(kit: Kit, cases: list[Case], ctx: Context, *, why: str) -> Ki
     return updated
 
 
+def _tiny_cases(problem: Problem, ctx: Context, rows: list[dict], settled: dict) -> list[Case]:
+    limit = _tiny_limit(problem, ctx)
+    shared = ctx.run_dir / "cases" / "tiny"  # tiny cases are shareable regression evidence (not a5_private)
+    shared.mkdir(parents=True, exist_ok=True)
+    tiny = []
+    for row in rows:
+        expected, _, _ = settled[row["name"]]
+        expected["why"] = (row.get("why") or "") + (f" | {expected['why']}" if expected.get("why") else "")
+        path = shared / f"a5_{row['name']}.json"
+        shutil.copyfile(row["file"], path)
+        tiny.append(Case(name=f"a5_{row['name']}", path=str(path.resolve()), time_limit=limit, kind=TINY,
+                         expected=expected))
+    return tiny
+
+
+def redraw_tiny(problem: Problem, kit: Kit, ctx: Context) -> Kit:
+    """The kit with newly drawn tiny cases, settled by its unchanged verifier; the same kit when none was drawn."""
+    rows, source, notes = _make_tiny(problem, _spec_context(problem), ctx, int(ctx.settings.data.get("tiny_cases", 4)))
+    if rows:
+        kit = replace(kit, tiny=_tiny_cases(problem, ctx, rows, _settle(problem, ctx, rows, kit.verifier)))
+        _save_kit(ctx, kit, tiny_source=source)
+    return replace(kit, notes="\n".join([kit.notes, "REDRAWN tiny cases", *notes]))
+
+
 def prepare(problem: Problem, ctx: Context) -> Kit:
     """Build the independent kit (saved under <run>/a5_private/). Verifies its own verifier against the
     published checker on whatever solutions it can produce for its tiny cases (e.g. its brute-force
@@ -1135,17 +1159,7 @@ def prepare(problem: Problem, ctx: Context) -> Kit:
     notes += [f"DISAGREE {d}" for d in disputes]
     notes += [f"BRUTE {i}" for _, _, i in settled.values() if i]
 
-    limit = _tiny_limit(problem, ctx)
-    shared = ctx.run_dir / "cases" / "tiny"  # tiny cases are shareable regression evidence (not a5_private)
-    shared.mkdir(parents=True, exist_ok=True)
-    tiny = []
-    for row in rows:
-        expected, _, _ = settled[row["name"]]
-        expected["why"] = (row.get("why") or "") + (f" | {expected['why']}" if expected.get("why") else "")
-        path = shared / f"a5_{row['name']}.json"
-        shutil.copyfile(row["file"], path)
-        tiny.append(Case(name=f"a5_{row['name']}", path=str(path.resolve()), time_limit=limit, kind=TINY,
-                         expected=expected))
+    tiny = _tiny_cases(problem, ctx, rows, settled)
     stress = _stress_expectations(problem, ctx, stress, verifier)
     kit = Kit(invariants=invariants, verifier=verifier, tiny=tiny, stress=stress, generator=generator,
               notes="\n".join(notes))

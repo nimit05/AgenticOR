@@ -19,8 +19,8 @@ from fora import combined, config, coordinator, llm, recompute, suites
 from fora import team_evidence as te
 from fora.agents import a5_checker as a5
 from fora.agents import a6_adversary as a6
-from fora.types import (CHECKER_ERROR, CRASH, INFEASIBLE, OK, PASS, REGRESSION, STRESS, TRAIN, Candidate, Case, Kit,
-                        Report, RunResult)
+from fora.types import (CHECKER_ERROR, CRASH, INFEASIBLE, OK, PASS, REGRESSION, STRESS, TRAIN, BudgetExceeded,
+                        Candidate, Case, Kit, Report, RunResult)
 from tests.support import as_json, fenced, make_ctx, toy_problem
 from tests.test_a5_checker import CRASHING_TINY, GOOD_TINY, GOOD_VERIFIER, STRICT_VERIFIER, kit_reply
 from tests.test_a6_adversary import ANALYSIS, FRAGILE, KNOB_GEN, QUICK, TRAIN_KNOBS
@@ -274,6 +274,27 @@ class NoCheckerTests(Base):
             self.assertIn("no settled tiny case of either kit", why)
         self.assertEqual(len(te.holds(root, self.problem)), 2)
 
+    def test_a_resume_draws_missing_tiny_cases_again_and_nothing_else(self):
+        good, self.tiny = self.tiny, dict.fromkeys(SIDE.values(), CRASHING_TINY)
+        run = self.team()
+        te.prepare(run)
+        root = run.ctx.run_dir.parent
+        for tiny, held in ((self.tiny, 2), (good, 0)):
+            self.tiny, self.requests = tiny, []
+            te.prepare(self.team())
+            self.assertEqual({role for role, _side, _text in self.requests}, {"a5:tiny"})
+            self.assertEqual(len(te.holds(root, self.problem)), held)
+        self.requests = []
+        te.prepare(self.team())
+        self.assertEqual(self.requests, [])
+
+    def test_a_redraw_without_calls_left_leaves_the_hold(self):
+        self.tiny = dict.fromkeys(SIDE.values(), CRASHING_TINY)
+        with mock.patch.object(a5, "redraw_tiny", side_effect=BudgetExceeded("a5")):
+            run = self.team()
+            te.prepare(run)
+        self.assertEqual(len(te.holds(run.ctx.run_dir.parent, self.problem)), 2)
+
     def test_a_verifier_without_cases_of_its_own_is_tested_on_the_other_kits(self):
         self.tiny["gpt"] = CRASHING_TINY
         run = self.team()
@@ -297,8 +318,15 @@ class NoCheckerTests(Base):
         shutil.copytree(root / "verify-opus", root.parent / "R2" / "verify-opus")  # a newer run that stopped early
         os.utime(root.parent / "R2" / "verify-opus" / "a5_private" / "kit.json", (2e9, 2e9))
         self.assertEqual(judges(), ({"R1"}, 2))
-        (root / "verify-gpt" / te.SELF_TEST).unlink()  # no run has a sound pair: the newest one's, which must be two
-        self.assertEqual(judges(), ({"R2"}, 2))
+        shutil.rmtree(root.parent / "R2")
+        (root / "verify-gpt" / te.SELF_TEST).unlink()  # two verifiers, one defective: no run has a sound pair
+        self.assertEqual(judges(), (set(), 2))
+        case = self.witnessed("any")
+        judge = recompute.latest(settings, self.problem, first.ctx.python)
+        found = judge(case.path, Path(case.expected["witness"]), 7.0)
+        self.assertEqual(found["status"], CHECKER_ERROR)
+        published = toy_problem()
+        self.assertEqual(recompute.latest(settings, published, first.ctx.python), published.checker)
 
     def test_the_self_test_names_the_defective_verifier(self):
         self.verifier["gpt"] = STRICT_VERIFIER
