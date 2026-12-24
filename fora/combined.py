@@ -16,6 +16,7 @@ import hashlib
 import json
 import math
 from dataclasses import asdict, dataclass, field, fields
+from pathlib import Path
 
 from fora import config
 
@@ -99,6 +100,12 @@ def models(paired: dict, name: str) -> dict[str, list[str]]:
         raise ValueError(f"{name!r} is no folder of a combined run ({[TEAM, *VERIFIERS.values()]})")
     pair = config.paired_pair(paired)
     return none | {"a5": [pair[side]], "audit": [pair[opposite(side)]]}
+
+
+def kit_folders(run_dir: Path) -> tuple[Path, ...]:
+    """Whose A5 kits judge a combined run's answers when no checker is published (Context.kit_runs): both verifier
+    folders, so a result needs two agreeing verifiers. The team folder holds no kit."""
+    return tuple(Path(run_dir) / folder for folder in VERIFIERS.values())
 
 
 def experiment(settings) -> dict:

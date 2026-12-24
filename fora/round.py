@@ -31,7 +31,7 @@ import threading
 import time
 from pathlib import Path
 
-from fora import combined
+from fora import combined, registry
 
 DISPATCH = "dispatch.json"  # fora.paired.DISPATCH: binds the pin and the budget these records belong to
 PAUSE, RESUME = "pause.json", "resume.json"
@@ -53,6 +53,11 @@ def declared(settings) -> dict | None:
     return {"coverage_first": found.coverage_first, "ends_at": float(found.round_ends_at) or None, "rule": RULE}
 
 
+def by_waves(settings) -> bool:
+    """Whether run_all schedules this launch in two waves (a combined run with coverage_first)."""
+    return bool((declared(settings) or {}).get("coverage_first"))
+
+
 def grant_s(settings, minutes: float, started: float) -> float:
     """The wall clock a problem's budget declares, in seconds: `minutes`, capped by what is left of the round."""
     rule = declared(settings) or {}
@@ -72,6 +77,10 @@ def _digest(path: Path) -> str | None:
 
 def _number(value) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _now(binding: Path) -> dict:
+    return {"version": VERSION, "at": round(time.time(), 3), "binds": _digest(binding)}
 
 
 def _write_once(path: Path, record: dict) -> None:
@@ -150,14 +159,14 @@ def pause(run_dir: Path, budget: dict) -> None:
     """The baseline phase has ended: the problem waits for its next step, and its clock stops (once)."""
     if _pausable(budget) and not budget.get("hold"):
         run_dir = Path(run_dir)
-        _write_once(run_dir / PAUSE, {"version": VERSION, "at": round(time.time(), 3), "binds": _digest(run_dir / DISPATCH)})
+        _write_once(run_dir / PAUSE, _now(run_dir / DISPATCH))
 
 
 def resume(run_dir: Path, budget: dict) -> None:
     """The problem's next step starts: its clock runs again (once). Nothing to do for a run that is not waiting."""
     run_dir = Path(run_dir)
     if clock(run_dir, budget)["waiting"]:
-        _write_once(run_dir / RESUME, {"version": VERSION, "at": round(time.time(), 3), "binds": _digest(run_dir / PAUSE)})
+        _write_once(run_dir / RESUME, _now(run_dir / PAUSE))
 
 
 def baseline_over(run_dir: Path, budget: dict) -> bool:
@@ -222,6 +231,55 @@ def estimate(count: int, *, concurrency: int, baseline_min: float, improve_min: 
         heapq.heappush(slots, done[-1])
     return {"baselines_started": max(begun, default=0.0), "baselines_ended": max(ended, default=0.0),
             "round": max(done, default=0.0)}
+
+
+# ------------------------------------------------------------------------------------------- the round's report
+
+
+def _score(record: dict, sha: str) -> float | None:
+    """The combined score Q these bytes got in a problem's final step (paired.json), None when not measured there."""
+    rows = [*(record.get("head_to_head") or []), *((record.get("fallback") or {}).get("ranking") or [])]
+    return next((float(r["Q"]) for r in rows if isinstance(r, dict) and r.get("sha256") == sha and _number(r.get("Q"))),
+                None)
+
+
+def report(settings, problems: dict, run_ids: dict[str, str]) -> dict:
+    """What the round left for each problem ({slug: Problem}): "eligible", "fallback" or "unresolved" as the registry
+    stands now, the review status of an eligible solver, and its score in this run's final step. The mean gives every
+    problem the same weight: an unresolved one counts 0, one not measured in this run is left out and counted."""
+    from fora import coordinator
+
+    rows = []
+    for slug, problem in problems.items():
+        key = registry.key_of(problem, settings)
+        try:
+            view = registry.view(settings, key)
+        except Exception as error:  # noqa: BLE001 - reported, and never counted as a solver
+            rows.append({"slug": slug, "state": "unresolved", "error": f"{type(error).__name__}: {error}", "Q": 0.0})
+            continue
+        sha = view["incumbent"] or view["fallback"]
+        state = "eligible" if view["incumbent"] else "fallback" if sha else "unresolved"
+        folder = Path(settings.runs_dir) / slug / str(run_ids.get(slug))
+        try:
+            record = json.loads((folder / "final" / "paired.json").read_text())
+        except (OSError, ValueError):
+            record = {}
+        rows.append({"slug": slug, "state": state, "sha256": sha, "Q": _score(record, sha) if sha else 0.0,
+                     "review_status": coordinator.release_review_status(settings, key, view["incumbent"])})
+    scored = [r["Q"] for r in rows if r["Q"] is not None]
+    return {"problems": rows, "mean_Q": sum(scored) / len(scored) if scored else None, "counted": len(scored),
+            "unmeasured": [r["slug"] for r in rows if r["Q"] is None],
+            "note": "a local estimate on our own sealed suites, one weight per problem: not the official score"}
+
+
+def report_lines(found: dict) -> list[str]:
+    """report() for the launch's log."""
+    lines = [f"{r['slug']}: {r['state']}" + (f", {r['review_status'] or 'review status not recorded'}"
+             if r["state"] == "eligible" else "") + (f", Q {r['Q']:.4f}" if r["Q"] is not None else ", Q not measured")
+             for r in found["problems"]]
+    mean = "none" if found["mean_Q"] is None else f"{found['mean_Q']:.4f}"
+    return [*lines, f"equal-problem mean Q {mean} over {found['counted']} problem(s), not measured in this run: "
+                    f"{len(found['unmeasured'])} ({found['note']})"]
 
 
 # ------------------------------------------------------------------------------------------- host load

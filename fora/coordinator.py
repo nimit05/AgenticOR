@@ -7428,9 +7428,14 @@ def historical_release(problem: Problem, settings, folder: Path, entry: dict, *,
 # ---------------------------------------------------------------------------------------- public API
 
 
+def _is_team(settings) -> bool:
+    """Whether these settings are the team folder's of a combined run (docs/COMBINED.md)."""
+    return settings.track == combined.TEAM and combined.enabled(settings)
+
+
 def runner_of(problem: Problem, ctx: Context) -> _Run:
-    """The coordinator of a phase: fora.team.Team in a combined run's team folder (docs/COMBINED.md), else _Run."""
-    if ctx.settings.track == combined.TEAM and combined.enabled(ctx.settings):
+    """The coordinator of a phase: fora.team.Team in a combined run's team folder, else _Run."""
+    if _is_team(ctx.settings):
         from fora.team import Team
 
         return Team(problem, ctx)
@@ -7582,7 +7587,8 @@ def build_context(slug: str, phase: str, *, run_id: str | None = None, data: str
         memory = None
         log(f"research memory unavailable: {type(error).__name__}: {error}")
     ctx = Context(run_dir=run_dir, settings=settings, python=python, budget=budget, memory=memory, log=log,
-                  workers=int(settings.run.get("workers", 2)))
+                  workers=int(settings.run.get("workers", 2)),
+                  kit_runs=combined.kit_folders(run_dir.parent) if _is_team(settings) else ())
     return problem, ctx
 
 

@@ -661,10 +661,18 @@ def _main(argv=None) -> None:
                              "pinned incumbent copy and a fresh solver; one common comparison; C5 on the one winner")
     parser.add_argument("--combined", action="store_true",
                         help="one coordinator per problem, both models on one portfolio (docs/COMBINED.md)")
+    parser.add_argument("--round-minutes", type=float, metavar="N",
+                        help="with --combined: no problem's budget goes beyond N minutes from now (a resume keeps the "
+                             "end declared at launch)")
     args = parser.parse_args(argv)
     if args.combined:
         args.paired = True
         args.set.append("combined.enabled=true")
+    if args.round_minutes is not None:
+        if not args.combined or args.round_minutes <= 0:
+            raise SystemExit("--round-minutes takes a positive number of minutes and needs --combined")
+        if not args.run_id:
+            args.set.append(f"combined.round_ends_at={time.time() + 60.0 * args.round_minutes:.0f}")
 
     sets = list(args.set) + (["run.docker=false"] if args.no_docker else [])
     settings = config.load(overrides=parse_sets(sets))
