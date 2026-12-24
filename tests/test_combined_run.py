@@ -1,6 +1,7 @@
 """A combined run from launch to its released solver (docs/COMBINED.md, "Launch, final step and round scheduling"),
 offline: the paired harness with one team folder and two verifier folders. The team is the ordinary coordinator with
-the opus side's models, standing in for fora.team; fora.changes.displaces is faked."""
+the opus side's models, standing in for fora.team; it keeps no change ledger, so what fora.changes establishes from one
+is faked (tests/test_changes.py covers it)."""
 
 import json
 import sys
@@ -10,7 +11,7 @@ from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
-from fora import combined, config, coordinator, paired, preflight, recompute, registry, submission, tasks, tracks
+from fora import changes, combined, config, coordinator, paired, preflight, recompute, registry, submission, tasks, tracks
 from fora import round as rounds
 from fora.types import ADV_VALIDATION, PASS, VALIDATION
 from tests.support import algo_python, toy_problem
@@ -25,10 +26,10 @@ class Combined(Paired):
     def __init__(self, test, *, sets=None):
         super().__init__(test, sets=["combined.enabled=true", *(sets or [])])
         self.held: str | None = None
-        changes = types.ModuleType("fora.changes")
-        changes.displaces = self.displaces
-        for patcher in (mock.patch.dict(sys.modules, {"fora.changes": changes}),
-                        mock.patch("fora.changes", changes, create=True)):
+        for name, fake in (("displaces", lambda *args: self.displaces(*args)), ("nominee_reasons", lambda *args: []),
+                           ("team_coverage", lambda team, sha, pin: changes.Coverage(
+                               sha, registry.INDEPENDENT, ("claude",), (OPUS,), (), (), {}))):
+            patcher = mock.patch.object(changes, name, fake)
             patcher.start()
             test.addCleanup(patcher.stop)
         self.asked: list = []
@@ -249,7 +250,6 @@ class FinalStepTests(unittest.TestCase):
         inc = h.seed_incumbent("inc")
         h.values = {"inc-h": 11.0, "team-m1-h": 12.0}
         h.displaces = mock.Mock(side_effect=RuntimeError("ledger damaged"))
-        sys.modules["fora.changes"].displaces = h.displaces
         record = h.run()
         self.assertEqual(record["shortlist"], [])
         self.assertTrue(all("ledger damaged" in a["apart"] for a in record["apart"]))
