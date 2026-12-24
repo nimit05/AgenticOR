@@ -25,7 +25,7 @@ from tests.support import algo_python
 from tests.test_changes import Model, sha_of
 from tests.test_combined_run import VG, VO, Combined
 from tests.test_coord_flow import formulation
-from tests.test_paired import ASTRA, OPUS, Paired, tag_of, tagged
+from tests.test_paired import ASTRA, OPUS, Paired, approval, tag_of, tagged
 
 SIDE = {OPUS: "opus", ASTRA: "gpt"}
 FORMULATE = a1.formulate  # the harness replaces it
@@ -229,6 +229,36 @@ class MixedAuthorTests(Base):
                          changes.STATUS_CROSS)
         approvals = {model for role, model, _ in h.model.asked if role == a5.APPROVAL_ROLE}
         self.assertEqual(approvals, {OPUS, ASTRA})
+
+    def test_a_mixed_solver_whose_critique_is_missing_is_not_settled_and_a_veto_is(self):
+        def out(messages):
+            raise urllib.error.HTTPError("http://proxy", 503, "unavailable", {}, None)
+
+        def other(messages):  # another model answered in its place
+            return approval(messages), {"answered_model": "some-other-model"}
+
+        for replies, settled in (({OPUS: out}, False), ({OPUS: other}, False),
+                                 ({OPUS: lambda m: approval(m, decision="REVISE")}, True),
+                                 ({OPUS: out, ASTRA: lambda m: approval(m, decision="REVISE")}, True)):
+            with self.subTest(replies=list(replies), settled=settled):
+                h = self.team(sets=["combined.search_phases=1"])
+                h.values = {"gpt-m1": 10.0, "gpt-m1-h(opus)": 11.0}
+                h.model.release = lambda messages, model, r=replies: r.get(model, approval)(messages)
+                record = h.run()
+                self.assertEqual(record["release"]["outcome"], "hold")
+                self.assertEqual(record["fallback"]["tier"], "fallback")
+                self.assertEqual(paired.settled(h.base, h.problem, h.run_dir), settled)
+
+    def test_a_critique_that_fails_before_any_answer_is_no_verdict(self):
+        for values in ({"gpt-m1": 10.0, "gpt-m1-h(opus)": 11.0}, {"gpt-m1": 12.0, "gpt-m1-h(opus)": 11.0}):
+            with self.subTest(values=values):  # both critiques of a mixed solver; the one of a single family's
+                h = self.team(sets=["combined.search_phases=1"])
+                h.values = values
+                with mock.patch.object(a5, "approve_release", side_effect=BudgetExceeded("no budget left")):
+                    record = h.run()
+                self.assertEqual(record["release"]["outcome"], "hold")
+                self.assertTrue(record["release"]["approval"]["requested"])
+                self.assertFalse(paired.settled(h.base, h.problem, h.run_dir))
 
     def test_two_proposals_make_one_formulation_reviewed_by_the_other_side(self):
         h = self.team()
@@ -1207,6 +1237,22 @@ class FlowTests(Base):
         self.assertEqual(tag_of(h.text(h.st["baseline"])), "gpt-m1")  # the working baseline stayed
         pools = [json.loads(line) for line in (h.run_dir / combined.TEAM / "pools.jsonl").read_text().splitlines()]
         self.assertTrue(any(row.get("purpose") == "alternative" or row.get("pool") == "alternative" for row in pools))
+
+    def test_a_solver_that_cannot_win_takes_no_place_of_one_that_can(self):
+        h = self.team(sets=["combined.nominees=1", 'release.independent_review="require"'])
+        h.values = {"gpt-m1": 10.0, "gpt-m1-h(opus)": 11.0}  # the better one is written by both
+        h.launch()
+        h.phases()
+        self.assertEqual([n["review_status"] for n in h.nominees.values()], [registry.INDEPENDENT], h.nominees)
+        self.assertEqual(h.st["paired"]["required_digest"], h.coordinator().required_list.digest)
+
+    def test_the_fallback_reserve_is_taken_out_of_development_once(self):
+        h = self.team()
+        h.launch()  # no incumbent: the budget plan keeps the chain's reserve outside the team's window
+        self.assertGreater(h.budget["plan"]["fallback_reserve_s"], 0)
+        run = h.coordinator()
+        run.dev_deadline()
+        self.assertEqual(run.ctx.budget.deadline, h.budget["tracks_deadline"])
 
     def test_the_shortlist_is_capped_distinct_and_complete(self):
         h = self.team(sets=["combined.nominees=1"])

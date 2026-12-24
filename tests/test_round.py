@@ -272,6 +272,23 @@ class RunAllTests(unittest.TestCase):
         self.launch(f"combined.round_ends_at={time.time() - 5:.0f}")
         self.assertEqual(self.order(), [("finalize", s) for s in self.SLUGS])
 
+    def test_a_resume_decides_a_settled_problem_only_once(self):
+        self.launch(slugs=["p1", "p2"])
+        self.events.clear()
+        with mock.patch.object(paired, "settled", lambda st, problem, folder: problem.slug == "p1"):
+            self.launch(slugs=["p1", "p2"], resume=True)
+        self.assertEqual([s for k, s in self.order() if k == "finalize"], ["p2"])
+
+    def test_the_watchdog_leaves_the_chain_its_whole_reserve(self):
+        self.launch("fallback.reserve_minutes=30", "paired.compute_minutes=30", slugs=["p1"])  # held: finalize alone
+        budget = json.loads((self.folder() / paired.BUDGET).read_text())
+        left = budget["deadline"] - time.time() + 1800 + run.WATCHDOG_SLACK_S
+        self.assertAlmostEqual(self.events[-1][2], left, delta=30)
+        self.events.clear()
+        ends = time.time() + 1800
+        self.launch("fallback.reserve_minutes=30", f"combined.round_ends_at={ends:.0f}", slugs=["p2"])
+        self.assertAlmostEqual(self.events[-1][2], 1800 + run.WATCHDOG_SLACK_S, delta=30)  # never past the round
+
     def test_a_run_is_resumed_in_its_own_mode_only(self):
         self.launch(slugs=["p1"])
         self.events.clear()
@@ -326,6 +343,20 @@ class LaunchOptionTests(unittest.TestCase):
     def test_a_combined_launch_names_the_strategies_it_leaves_out(self):
         self.assertIn("OFF: alns, relaxation, hybrid", self.launch("--combined")[1])
         self.assertEqual(self.launch("--paired")[1], "")
+
+    def test_a_named_run_gets_its_round_end_and_a_resume_keeps_it(self):
+        def asked(*args):
+            with mock.patch.object(paired, "run_all") as run_all, \
+                    mock.patch.object(run.problem_loader, "load_all", return_value=[mock.Mock(slug="p1")]):
+                run._main(["p1", "--combined", "--python", "py", "--run-id", "R1", *args])
+            return run_all.call_args.kwargs["settings"]
+
+        first, later = asked("--round-minutes", "60"), asked("--round-minutes", "600")
+        ends = combined.policy(first).round_ends_at
+        self.assertAlmostEqual(ends, time.time() + 3600, delta=60)
+        frozen = {"configuration": config.configuration(first.extra["sections"])}
+        for resumed in (later, asked()):  # the frozen protocol decides, whatever the resume asks
+            self.assertEqual(combined.policy(paired._launch_settings(resumed, frozen)).round_ends_at, ends)
 
     def test_a_schedule_with_an_early_improve_phase_is_refused(self):
         self.assertTrue(preflight.schedule(["a", "b"], 540, 1)["baselines_first"])

@@ -1133,17 +1133,28 @@ def _complete(run, cand: Candidate, checks: Review, model: str, asked: dict, fac
         review = view.review(a5.APPROVAL, ask, run.p, _kit(run), cand, checks, view.ctx, **asked, subject=cand.id,
                              author=cand.origin, artifact=cand, authors=authors, bind=bind)
     except BudgetExceeded as error:
-        return _settle(run, cand, asked["sha256"], [f"no independent approval within budget: {error}"], [], facts)
+        why = f"no independent approval within budget: {error}"
+        return _settle(run, cand, asked["sha256"], [why], [_silent(model, why)], facts)
     label = view.approval_label(view.last_record)
-    if review.decision == PASS and label["review_status"] != registry.INDEPENDENT:
-        return _settle(run, cand, asked["sha256"], [f"{model}: {label['not_independent']}"], [], facts)
+    said = ((review.evidence or {}).get("approval") or {}).get("model_decision")
+    substituted = bool(bind.get("reviewer_fallback")) and said == PASS  # held by _Run.review: no verdict of `model`
+    if (review.decision == PASS or substituted) and label["review_status"] != registry.INDEPENDENT:
+        why = f"{model}: {label['not_independent']}"
+        silent = [_silent(model, why)] if substituted else []
+        return _settle(run, cand, asked["sha256"], [why], silent, facts)
     return review, view.last_record
 
 
+def _silent(model: str, why: str) -> dict:
+    """A critique `model` never gave (no answer, or another model answered in its place): no verdict on the solver."""
+    return {"model": model, "record": None, "why": why, "answered": False}
+
+
 def _half(run, cand: Candidate, checks: Review, model: str, asked: dict, facts: dict) -> dict:
-    """One model's separate final critique: {"model", "record", "why" (None: PASS)}. Its binding is judged by the rules
-    of every approval (coordinator.review_status), as the outside reviewer of what the other family wrote: this model
-    answered, nobody else, about exactly these bytes, their parent and the frozen protocol."""
+    """One model's separate final critique: {"model", "record", "why" (None: PASS), "answered" (whether the model gave
+    a verdict)}. Its binding is judged by the rules of every approval (coordinator.review_status), as the outside
+    reviewer of what the other family wrote: this model answered, nobody else, about exactly these bytes, their parent
+    and the frozen protocol."""
     from fora import coordinator
 
     view, folder, authors = _as_reviewer(run, model), run.ctx.run_dir / "reviews", asked["author_models"]
@@ -1151,7 +1162,7 @@ def _half(run, cand: Candidate, checks: Review, model: str, asked: dict, facts: 
     try:
         review = a5.approve_release(run.p, _kit(run), cand, checks, view.ctx, **asked)
     except Exception as error:  # noqa: BLE001 - a critique that could not be obtained never passes
-        return {"model": model, "record": None, "why": f"no critique: {type(error).__name__}: {str(error)[:200]}"}
+        return _silent(model, f"no critique: {type(error).__name__}: {str(error)[:200]}")
     record = next(iter(own_record(sorted(set(run._records(folder, a5.APPROVAL)) - before), review)), None)
     if record is None:
         return {"model": model, "record": None, "why": "its record is missing or does not hold this critique"}
@@ -1165,7 +1176,9 @@ def _half(run, cand: Candidate, checks: Review, model: str, asked: dict, facts: 
         why = f"{review.decision}: " + "; ".join(f.observation[:200] for f in review.findings[-2:])
     _record(record, review, binding | {"decision": HOLD if why else PASS} | ({"not_independent": why} if why else {}))
     run.event(a5.APPROVAL, "critique", decision=HOLD if why else PASS, subject=cand.id, record=binding["record"])
-    return {"model": model, "record": binding["record"], "sha256": sha256(record.read_bytes()), "why": why}
+    answered = given.get("answered") is True and not (review.decision == PASS and binding["reviewer_fallback"])
+    return {"model": model, "record": binding["record"], "sha256": sha256(record.read_bytes()), "why": why,
+            "answered": answered}
 
 
 def _binding(run, cand: Candidate, sha: str, path: Path) -> dict:
