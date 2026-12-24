@@ -262,7 +262,7 @@ class Paired:
                 "validation": [], "adversarial": {"train": [], "twins": [], "rows": [{}], "minutes": 0.1, "calls": 0},
                 "records": {}, "seconds": 1.0}
 
-    def a6_challenge(self, problem, ctx, spec, code, incumbent, *, out_dir, seed):
+    def a6_challenge(self, problem, ctx, spec, code, incumbent, *, out_dir, seed, expose=None):
         self.order.append(("a6_challenge", ctx.run_dir.name, tag_of(incumbent)))
         return {"train": [], "twins": [], "validation": [], "rows": [{}, {}], "generator": code, "minutes": 0.1,
                 "calls": 0}

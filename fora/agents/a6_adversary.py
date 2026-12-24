@@ -1071,10 +1071,13 @@ def _probe_levels(items) -> list[tuple[str, dict]]:
 
 
 def challenge(problem: Problem, ctx: Context, spec: Spec, code: str, incumbent: str, *, out_dir: Path,
-              seed: int) -> dict:
+              seed: int, expose=None) -> dict:
     """The adversarial loop: the fixed LADDER, then up to `rounds` A6-guided rounds, within `minutes`.
     Returns {"train": [Case], "twins": [Case], "validation": [] (A6 makes no scored case), "rows": [...],
-    "generator": code, "minutes", "calls"}; every case is of kind TRAIN."""
+    "generator": code, "minutes", "calls", "unsampled": [Case]}; every case is of kind TRAIN. `keep` bounds "train", a
+    sample of the defeats; "unsampled" holds every other witnessed probe with a feasibility failure or no usable
+    measurement (expected["class"]; None: the host slept). `expose`(cases, generator source) is called before the
+    incumbent runs on a round's cases."""
     cfg = settings(ctx)
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1108,6 +1111,8 @@ def challenge(problem: Problem, ctx: Context, spec: Spec, code: str, incumbent: 
         if problems:
             notes.append(f"round {round_index} generation: {problems[:3]}")
         records = instances.records(folder)
+        if made and expose is not None:
+            expose(made, current)
         wall, mono = time.time(), time.monotonic()
         report = engine.evaluate(incumbent, made, slug=problem.slug, python=ctx.python,
                                  checker=recompute.checker_for(problem, ctx), workers=ctx.workers,
@@ -1146,6 +1151,10 @@ def challenge(problem: Problem, ctx: Context, spec: Spec, code: str, incumbent: 
     kept = _keep(rows, int(cfg["keep"]))
     train, twins = _twins(problem, ctx, current, [cases_by_name[r["case"]] for r in kept], kept, out_dir, seed,
                           twin=bool(cfg.get("twins", True)))
+    sampled = {r["case"] for r in kept}
+    unsampled = [dataclasses.replace(cases_by_name[r["case"]], kind=TRAIN, expected=cases_by_name[r["case"]].expected
+                                     | {"class": None if r.get("suspect") else r["class"]})
+                 for r in rows if r["case"] not in sampled and r["class"] not in (None, feasibility.GAP)]
     record = {"rows": rows, "kept": [r["case"] for r in kept], "train": [c.name for c in train],
               "twins": [c.name for c in twins], "notes": notes,
               "minutes": round((time.time() - start) / 60, 2), "calls": ctx.budget.used.get(ROLE, 0) - calls_before,
@@ -1155,7 +1164,7 @@ def challenge(problem: Problem, ctx: Context, spec: Spec, code: str, incumbent: 
         (out_dir / "generator.py").write_text(current)
     ctx.log(f"A6: adversarial loop kept {len(kept)} defeating case(s) of {len(rows)} in {record['minutes']} min")
     return {"train": train, "twins": twins, "validation": [], "rows": rows, "generator": current, "notes": notes,
-            "minutes": record["minutes"], "calls": record["calls"]}
+            "minutes": record["minutes"], "calls": record["calls"], "unsampled": unsampled}
 
 
 def _slept(wall: float, mono: float) -> float:

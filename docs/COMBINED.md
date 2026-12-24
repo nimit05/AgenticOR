@@ -231,8 +231,10 @@ witness raises `Damaged`. A quality gap is training evidence.
 **One coverage plan** (`team/cases/coverage-plan.json`): both ends of size, density and tightness, optional fields and
 constraint families, symmetry, misleading choices. The first side's generator writes to `cases/`, the second's to
 `cases/<side>/` after being told, by feature, what is uncovered. `probe` runs both adversarial loops against each solver
-once per SHA-256, within the deadline; a loop that measured nothing is `incomplete`. Calls stay within the team's A6
-ceiling.
+once per SHA-256, within the deadline; a loop that measured nothing is `incomplete`. Each round's inputs are on the
+exposure record before the solver runs on them. Every feasibility failure of a loop is required, whatever sample
+(`[data.adversary] keep`) joins the training cases; a lost measurement is taken again, then `held`. Calls stay within
+the team's A6 ceiling.
 
 **Limits.** Symmetry and misleading choices are covered on the generators' own reported measures, not verified. An A6
 side without a generator leaves its cells uncovered: reported, not a hold.

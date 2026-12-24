@@ -18,6 +18,7 @@ from unittest import mock
 from fora import combined, config, coordinator, llm, recompute, suites
 from fora import team_evidence as te
 from fora.agents import a5_checker as a5
+from fora.agents import a6_adversary as a6
 from fora.types import (CHECKER_ERROR, CRASH, INFEASIBLE, OK, PASS, REGRESSION, STRESS, TRAIN, Candidate, Case, Kit,
                         Report, RunResult)
 from tests.support import as_json, fenced, make_ctx, toy_problem
@@ -473,6 +474,44 @@ class ProbeTests(Base):
         asked = len(self.requests)
         again = te.probe(run, {"baseline": baseline}, required=self.required)
         self.assertEqual((again["blocked"], len(self.requests)), ([], asked))
+
+    def sampled(self) -> tuple[coordinator._Run, Candidate]:
+        """A team whose loop keeps one defeat of its ladder's six, and a solver that crashes on every input."""
+        run = self.team(adversary=QUICK | {"rounds": 0, "keep": 1})
+        run.set_kit(Kit(invariants=[], verifier="", tiny=[], stress=[]))
+        te.training_cases(run)
+        return run, Candidate(solver=FRAGILE.replace("150", "0"), origin="A2")
+
+    def test_every_feasibility_failure_blocks_although_training_keeps_a_sample(self):
+        run, cand = self.sampled()
+        result = te._challenge(run, cand, "opus", 600.0)
+        self.assertEqual((len(result["rows"]), len(result["train"])), (6, 1))
+        out = te._absorb(run, self.required, cand, "opus", result)
+        self.assertEqual((len(out["blocked"]), out["held"]), (6, []))
+        self.assertEqual(len(self.required.cases), 6)
+        self.assertEqual(len([c for c in te._train(run) if (c.expected or {}).get("defeat")]), 1)
+
+    def test_a_lost_measurement_outside_the_sample_is_taken_again(self):
+        run, cand = self.sampled()
+        with mock.patch.object(a6, "_slept", return_value=900.0):  # these outcomes say nothing about the solver
+            result = te._challenge(run, cand, "opus", 600.0)
+        self.assertEqual((result["train"], {c.expected["class"] for c in result["unsampled"]}), ([], {None}))
+        out = te._absorb(run, self.required, cand, "opus", result)
+        self.assertEqual((len(out["blocked"]), out["held"]), (6, []))
+
+    def test_an_adversarial_input_is_on_the_exposure_record_before_a_solver_runs_on_it(self):
+        run, solver = self.team_run, Candidate(solver=GREEDY, origin="A2")
+        te.training_cases(run)
+        seen = []
+
+        def killed(source, cases, **kw):
+            seen.extend(cases)
+            raise KeyboardInterrupt  # the process ends while the batch runs
+
+        with mock.patch.object(a6.engine, "evaluate", side_effect=killed), self.assertRaises(KeyboardInterrupt):
+            te._challenge(run, solver, "opus", 600.0)
+        self.assertTrue(seen)
+        self.assertEqual(set(run.suite_store.overlaps(seen)), {c.name for c in seen})
 
     def test_a_checker_crash_in_a_probe_is_held_and_never_blocks(self):
         case = self.witnessed("adv-train-1", kind=TRAIN)
