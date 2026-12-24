@@ -280,7 +280,8 @@ or C4 and at each handoff. `freeze` refuses a baseline that is not accepted.
 - The phases run one after the other; only A3 and A4, the two proposals and the evidence sessions run in parallel.
 - A pinned incumbent without editable source is a control only: the team does not migrate it.
 - A recorded seed that is known to fail can be refused by its review, and the team then builds afresh.
-- One side writes the literature dossier; both read it.
+- One side writes the literature dossier; both read it, or both go on without one when that stage fails. Each proposal
+  has its own files (`a1/<side>/`).
 - A handoff's checks leave out the private stress cases; C2 and the final step run them.
 - The team runs no fallback chain. The final step does, on its own suites and reserve.
 

@@ -578,13 +578,18 @@ class Team(coordinator._Run):
     def propose(self):
         """Two formulations written without sight of each other on one dossier, then one: a designated writer answers
         the other's proposal (C0 by the opposite side follows)."""
+        dossier = None
         if self.ctx.settings.run.get("literature", False):
-            self.write("literature", lambda job, _start: a1._dossier(self.p, job), side=self.choose("literature"),
-                       start=None, purpose="model", fixed=False)
+            dossier = self.write("literature", lambda job, _start: a1._dossier(self.p, job),
+                                 side=self.choose("literature"), start=None, purpose="model", fixed=False)[0]
+
+        def formulate(job, _start):
+            if dossier is None:  # that stage gave none: not once more by each side, into one file
+                job.settings.run = job.settings.run | {"literature": False}
+            return a1.formulate(self.p, job)
 
         def one(side: str):
-            return self.write("a1", lambda job, _start: a1.formulate(self.p, job), side=side, start=None,
-                              purpose="model", fixed=True)[0]
+            return self.write("a1", formulate, side=side, start=None, purpose="model", fixed=True)[0]
 
         found, errors = {}, []
         with ThreadPoolExecutor(max_workers=len(config.SIDES)) as pool:

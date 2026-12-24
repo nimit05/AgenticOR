@@ -5,6 +5,7 @@ C5 and C5A; the models, the solvers' runs and A6's loops are scripted. Every aut
 the fake transport, so who wrote and who reviewed is read from real call records."""
 
 import json
+import threading
 import time
 import unittest
 import urllib.error
@@ -13,6 +14,7 @@ from pathlib import Path
 from unittest import mock
 
 from fora import changes, combined, config, coordinator, engine, llm, paired, registry, tasks, team, team_evidence
+from fora.agents import a1_formulation as a1
 from fora.agents import a2_programmer as a2
 from fora.agents import a3_evolution as a3
 from fora.agents import a4_research as a4
@@ -26,6 +28,7 @@ from tests.test_coord_flow import formulation
 from tests.test_paired import ASTRA, OPUS, Paired, tag_of, tagged
 
 SIDE = {OPUS: "opus", ASTRA: "gpt"}
+FORMULATE = a1.formulate  # the harness replaces it
 CUTS = "def separate(instance, point, round_index):\n    return []\n"
 
 
@@ -237,6 +240,28 @@ class MixedAuthorTests(Base):
         binding = json.loads(next((h.run_dir / combined.TEAM / "reviews").glob("C0-*.binding.json")).read_text())
         writer = h.st["formulator"]
         self.assertEqual(binding["reviewer_models_used"], [ASTRA if writer == "opus" else OPUS])
+
+    def test_parallel_proposals_keep_their_own_files_and_start_no_second_literature_stage(self):
+        h = self.team()
+        h.launch()
+        run = h.coordinator()
+        run.ctx.memory = None
+        run.ctx.settings.run = run.ctx.settings.run | {"literature": True}
+        together = threading.Barrier(2)
+
+        def ask(ctx, role, messages, parse):  # each writes its files only when both have answered
+            found = replace(formulation(1), notes=f"by {h.side(ctx)}")
+            together.wait(10)
+            return found
+
+        with mock.patch.object(a1, "formulate", FORMULATE), mock.patch.object(a1, "_ask_json", side_effect=ask), \
+                mock.patch.object(a1.literature_stage, "review", return_value=None) as stage:
+            run.propose()
+        self.assertEqual(stage.call_count, 1)  # it failed once: the proposals go on without a dossier
+        for side in config.SIDES:
+            folder = h.run_dir / combined.TEAM / "a1" / side
+            self.assertEqual(json.loads((folder / "formulation-v1.json").read_text())["notes"], f"by {side}")
+            self.assertTrue((folder / "literature.json").is_file())
 
     def test_every_review_was_answered_by_the_side_opposite_the_writer(self):
         h = self.team(cuts=True)
