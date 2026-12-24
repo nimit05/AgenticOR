@@ -459,3 +459,18 @@ audit = "hold"             # the opposite-model audit of A5's test logic (a defe
                            # only when no confirmed finding still reproduces), "hold-missing" (only a missing audit holds;
                            # confirmed defects are recorded with each nominee), "record" (never holds) or "off"
 audit_calls = 2            # model calls of the audit per track (role "audit")
+
+[combined]
+# COMBINED RUN (docs/COMBINED.md, fora/combined.py): `python -m fora.run --combined [SLUG ...]`. The [paired] pair on ONE
+# portfolio: either model may extend a solver the other wrote, and each change is reviewed by the opposite family.
+# Off: a paired run is unchanged (the pilot's control).
+enabled = false
+# A2's development calls per problem, both models together: construction and repair, a different method, integration,
+# and flexible ones (feasibility first). 32 = the two paired tracks' 16 + 16. Fixes and handoffs charge the same pools.
+a2_pools = { build = 12, alternative = 8, integrate = 8, flexible = 4 }
+nominees = 4               # new candidates nominated from the whole portfolio, at most
+search_phases = 2          # bounded A3/A4 phases per admitted parent; either model may continue at a phase boundary
+stall_repeats = 2          # the same confirmed failure this often without progress: switch the writer or the strategy
+pending_reviews = 2        # drafts that may wait for a review while the reviewer's provider is unavailable
+coverage_first = true      # missing feasible baselines are scheduled before any problem's optional optimization
+third_reviewer = ""        # a model of neither author family that approves mixed-author solvers as "independent"

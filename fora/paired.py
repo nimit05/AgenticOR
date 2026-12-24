@@ -104,7 +104,7 @@ import sys
 import time
 from pathlib import Path
 
-from fora import config, engine, failures, registry, selection, suites, track_lines
+from fora import combined, config, engine, failures, registry, selection, suites, track_lines
 from fora import release as releases
 from fora import required as required_list
 from fora.types import (ADV_VALIDATION, PASS, REGRESSION, VALIDATION, Budget, BudgetExceeded,
@@ -177,7 +177,7 @@ def pin_incumbent(settings, problem, run_dir: Path, *, python: str, log=print, q
     # the rotation; never eligible here, the original never un-suspended (fora.registry.requalify_loader)
     requalified = registry.requalify_at_pin(settings, key, actor=f"paired {problem.slug}/{run_dir.name}", log=log)
     view = registry.view(settings, key)
-    experiment = config.paired_experiment(settings.paired)
+    experiment = combined.experiment(settings)
     pin = {"time": _now(), "problem": problem.slug, "experiment": experiment, "key": key, "key_id": view["key_id"],
            "registry": str(registry.location(settings)), "token": view["token"], "sha256": view["incumbent"],
            "editable": False, "loader": None, "qualified": None}
@@ -297,7 +297,7 @@ def resolved_protocol(settings, problem, *, code: dict | None = None) -> dict:
     data = settings.data or {}
     found = data.get("suites") or {}
     cfg, tcfg = settings.paired, settings.tracks
-    experiment = config.paired_experiment(cfg)
+    experiment = combined.experiment(settings)
     return {
         "version": PROTOCOL_VERSION, "dispatch_version": 1,
         "selection": asdict(policy),
@@ -3207,7 +3207,7 @@ def run_all(slugs: list[str], *, root: Path, settings, python: str, data: str | 
             slugs = [s for s in slugs if s != slug]
     runner._say(f"Paired run {stamp}: tracks {names} x starting points {list(LINES)} for {len(slugs)} problem(s), "
                 f"concurrency {concurrency} (a problem starts when both its tracks can run; its budget starts then); "
-                f"experiment {config.paired_experiment(settings.paired)['id']}")
+                f"experiment {combined.experiment(settings)['id']}")
     exits: dict[str, dict] = {slug: {} for slug in slugs}
     budgets: dict[str, dict] = {}
 

@@ -659,7 +659,12 @@ def _main(argv=None) -> None:
     parser.add_argument("--paired", action="store_true",
                         help="a paired run (amendment section 2, fora/paired.py): both [paired] tracks improve the "
                              "pinned incumbent copy and a fresh solver; one common comparison; C5 on the one winner")
+    parser.add_argument("--combined", action="store_true",
+                        help="one coordinator per problem, both models on one portfolio (docs/COMBINED.md)")
     args = parser.parse_args(argv)
+    if args.combined:
+        args.paired = True
+        args.set.append("combined.enabled=true")
 
     sets = list(args.set) + (["run.docker=false"] if args.no_docker else [])
     settings = config.load(overrides=parse_sets(sets))
