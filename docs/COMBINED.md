@@ -177,8 +177,9 @@ parent, each answered by the model asked. The approval is then "cross-reviewed".
 independent_review = "require"` and no third reviewer, a mixed solver holds.
 
 **Protection.** A cross-reviewed solver never displaces an independently approved incumbent: `displaces()` says so before
-shortlisting, and `registry.publish` and `registry.rollback` refuse it (`registry.displaced`). Identical bytes keep their
-stronger approval (`registry.kept_status`); only a new independent approval raises a status.
+shortlisting (a missing or unknown status displaces no incumbent either), and `registry.publish` and `registry.rollback`
+refuse it (`registry.displaced`). Identical bytes keep their stronger approval (`registry.kept_status`);
+only a new independent approval raises a status.
 
 **Recorded.** `<team>/changes/`: `ledger.jsonl` (hash-chained, fsynced), `head.json`, `programs/`, `objects/` (diffs and
 review packages). `reviews/CR-<n>.json` with a binding of `"scope": "change"`: it names one change's writer and is never

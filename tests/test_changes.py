@@ -72,7 +72,7 @@ class Team(Paired):
         if launched:  # under a protocol frozen at launch, as fora.paired leaves it
             self.pin, _ = paired.prepare(self.base, self.problem, self.run_dir, python=algo_python(),
                                          log=lambda m: None)
-            self.base = self.settings(None, self.run_dir / paired.PIN)
+            self.base = self.settings(combined.TEAM, self.run_dir / paired.PIN)  # no model outside a job
         self.model = Model()
         llm.set_responder(self.model)
         self.key = registry.key_of(self.problem, self.base)
@@ -620,6 +620,8 @@ class ProtectionTests(unittest.TestCase):
         self.assertTrue(changes.displaces(*self.args, registry.CROSS_REVIEWED, strong))
         self.assertIsNone(changes.displaces(*self.args, registry.INDEPENDENT, strong))
         self.assertIsNone(changes.displaces(*self.args, registry.CROSS_REVIEWED, None))
+        for unknown in (None, "unverified", "same-family", "0" * 64):  # missing, unknown, or bytes never recorded
+            self.assertIn("cannot be judged", changes.displaces(*self.args, unknown, strong))
         with self.assertRaisesRegex(registry.Refused, "never displaces"):
             self.t.publish("mixed = 1\n", registry.CROSS_REVIEWED)
         mixed = self.t.publish("mixed = 1\n", registry.CROSS_REVIEWED, incumbent=False)
@@ -703,22 +705,34 @@ class LaunchedRunTests(unittest.TestCase):
         (self.t.ledger.folder / changes.HEAD).unlink()
         self.assertTrue(any("not covered" in r for r in self.reasons(nominee)))
 
-    def test_the_paired_final_step_releases_a_mixed_nominee_only_with_both_critiques(self):
-        cand, sha = self.t.mixed()
-        nominee = self.nominee(cand, sha)
-        final = replace(self.t.base, run=self.t.base.run | {"paired_final": True})
+    def test_the_final_step_releases_and_republishes_a_mixed_solver_only_with_both_critiques(self):
+        t, (cand, sha) = self.t, self.t.mixed()
+        nominee, kits = self.nominee(cand, sha), {name: t.kit for name in combined.VERIFIERS.values()}
+        overrides = coordinator.parse_sets(t.sets)
+        overrides["run"]["paired"] = str(t.run_dir / paired.PIN)
+        common = dict(python=algo_python(), log=lambda m: None, overrides=overrides, root=t.tmp, deadline=0.0,
+                      control=None, decision_record={"qualified": True})
+        decision = {"outcome": "promote", "why": "test"}
+
+        def verdicts(veto: str | None) -> None:
+            t.model.release = lambda messages, model: approval(messages, decision="REVISE" if model == veto else PASS)
+
         for veto in (OPUS, GPT, None):
-            self.t.model.release = lambda messages, model, v=veto: approval(
-                messages, decision="REVISE" if model == v else PASS)
-            with mock.patch("fora.tracks._load", return_value=final):
-                folder = self.t.run_dir / "final" / f"release-{veto}"
-                result = paired._c5(self.t.problem, self.t.run_dir, folder, nominee,
-                                    {"outcome": "promote", "why": "test"}, self.t.pin, {combined.TEAM: self.t.kit},
-                                    overrides={}, root=self.t.tmp, python=algo_python(), log=lambda m: None,
-                                    deadline=0.0, control=None, decision_record={"qualified": True})
-            self.assertEqual((result["passed"], self.t.view()["incumbent"]), (not veto, None if veto else sha),
+            verdicts(veto)
+            result = paired._c5(t.problem, t.run_dir, t.run_dir / "final" / f"release-{veto}", nominee, decision,
+                                t.pin, kits, **common)
+            self.assertEqual((result["passed"], t.view()["incumbent"]), (not veto, None if veto else sha),
                              result.get("why"))
-        self.assertEqual(registry.review_status(self.t.base, self.t.key, sha), registry.CROSS_REVIEWED)
+        self.assertEqual(registry.review_status(t.base, t.key, sha), registry.CROSS_REVIEWED)
+        entry = {"sha256": sha, "name": "hist/x", "text": registry.solver_bytes(t.base, t.key, sha).decode()}
+        for veto, given in ((GPT, kits), (None, kits), (None, kits | {combined.VERIFIERS["opus"]: None})):
+            verdicts(veto)
+            asked = len(t.model.asked)
+            result = paired._republish(t.problem, t.base, t.key, entry, decision, t.pin, given, workers=1,
+                                       folder=t.run_dir / f"again-{asked}", token=t.view()["token"], **common)
+            self.assertEqual(result["c5"]["passed"], not veto, result)
+            self.assertEqual({m for role, m, _ in t.model.asked[asked:] if role == a5.APPROVAL_ROLE}, {OPUS, GPT})
+        self.assertEqual(registry.review_status(t.base, t.key, sha), registry.CROSS_REVIEWED)
 
     def test_a_jobs_review_names_its_own_reviewer_while_other_jobs_are_reviewed(self):
         cand = Candidate(solver=solver("one"), origin="A2")
