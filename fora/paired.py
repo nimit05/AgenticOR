@@ -1839,7 +1839,7 @@ def check_nominee(track_dir: Path, nominee: dict, *, pin: dict, settings, track_
         if why:
             reasons.append(why)
     if combined.enabled(settings):  # every change back to an approved root, whoever wrote it (fora.changes)
-        reasons += changes.nominee_reasons(Path(track_dir), nominee, sha, pin)
+        reasons += changes.nominee_reasons(Path(track_dir), nominee, sha, pin, settings)
     mode = str(settings.paired.get("audit", AUDIT_DEFAULT)).lower()
     audit = track_rec.get("audit") or {}
     if mode in ("hold", "hold-missing") and audit.get("decision") not in (PASS, "REVISE"):

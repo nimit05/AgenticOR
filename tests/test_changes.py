@@ -671,7 +671,7 @@ class NomineeTests(unittest.TestCase):
 
         def reasons(sha=sha, digest=t.run_.approval_protocol(), problems=(), **claims):
             with mock.patch.object(paired, "authenticate", return_value=({"digest": digest}, list(problems))):
-                return changes.nominee_reasons(t.team, claims, sha, pin)
+                return changes.nominee_reasons(t.team, claims, sha, pin, t.base)
 
         self.assertEqual(reasons(), [])
         self.assertEqual(reasons(review_status=registry.CROSS_REVIEWED), [])

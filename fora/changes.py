@@ -962,12 +962,12 @@ def team_coverage(team_dir: Path, sha: str, pin: dict) -> Coverage:
     return found
 
 
-def nominee_reasons(team_dir: Path, nominee: dict, sha: str, pin: dict) -> list[str]:
-    """Why a combined run's nominee may not enter the comparison: every gap in its changes, or a claimed status its
-    changes do not support."""
+def nominee_reasons(team_dir: Path, nominee: dict, sha: str, pin: dict, settings) -> list[str]:
+    """Why a combined run's nominee may not enter the comparison: every gap in its changes, or a claimed status neither
+    its changes nor a configured third reviewer (attainable) can support."""
     found = team_coverage(team_dir, sha, pin)
     out = [f"its changes are not covered: {p}" for p in found.problems]
-    if found.ok and nominee.get("review_status") not in (None, found.status):
+    if found.ok and nominee.get("review_status") not in (None, found.status, attainable(settings, found)):
         out.append(f"it claims to be {nominee['review_status']}, its changes make it {found.status}")
     return out
 
