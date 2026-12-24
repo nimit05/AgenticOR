@@ -237,6 +237,45 @@ side without a generator leaves its cells uncovered: reported, not a hold.
 
 ## The team coordinator
 
+`fora.team.Team` is `fora.coordinator._Run` with four things of its own; every checkpoint, gate, search and comparison is
+inherited. Outside this class the coordinator changed in one way: each A1-A4 call goes through `_Run.author`.
+
+**Who writes** (`author`, `write`). Each author call is a task of the queue. What it returns is a private *draft*:
+`state["drafts"]` names its writer, its model calls and the accepted program it started from. A repair stays with the
+draft's writer. After a repeated failure, or when that writer's provider is out, the other side takes over from the last
+*accepted* version, never from the draft; without one it builds from the formulation. A3's and A4's work belongs to the
+sides of the phase and is not handed over: when that side is out, the phase ends without it.
+
+**Who reviews** (`review`). Always the side opposite the writer, in a context of its own. While that provider is out the
+draft is held (`state["pending"]`) and other methods go on. It is reviewed first when the provider is back.
+
+**What counts** (`settle`). A draft becomes a program that others may build on when, in this order: it passes the public,
+tiny and gate cases and the present required list; its parent is accepted; the opposite family passes its complete net
+change; the ledger accepts it. If the required list moved meanwhile, the checks run again. This happens at a PASS of C2, C3
+or C4 and at each handoff. `freeze` refuses a baseline that is not accepted.
+
+**The flow.**
+
+1. *Formulation*: two proposals written apart, then one writer answers the other's proposal; C0 by the opposite side.
+2. *Baseline*: the eligible incumbent's editable copy if it passes every current check, else a repair of it, else a repair
+   of a recorded solver of either family, else a new build. A recorded solver without a release approval first needs a
+   complete review of its whole program (`seed_reviews`); one of unknown authorship is never used.
+3. *Defence* (`defend`): both A6 generators against the baseline before any search. A blocker is repaired first; without a
+   passing baseline no search starts.
+4. *Search phases*, each from the best accepted program: A3 on one side, A4 on the other, swapped at the next phase. Each new
+   nominee is probed, and every nominee is measured again on what the required list gained.
+5. *A different method*, once, when a phase brings nothing better (pool `alternative`). The working baseline stays.
+6. *Shortlist* (`close_track`): at most `[combined] nominees` distinct programs, each accepted and complete on the present
+   list, with its review status and changes. What was left out is recorded with the reason.
+
+**Limits.**
+
+- The phases run one after the other; only A3 and A4, the two proposals and the evidence sessions run in parallel.
+- A pinned incumbent without editable source is a control only: the team does not migrate it.
+- A recorded seed that is known to fail can be refused by its review, and the team then builds afresh.
+- One side writes the literature dossier; both read it.
+- The team runs no fallback chain. The final step does, on its own suites and reserve.
+
 ## Launch, final step and round scheduling
 
 **Launch.** A problem runs one coordinator process per phase, in `team/` (`coordinator.runner_of` picks `fora.team.Team`).
