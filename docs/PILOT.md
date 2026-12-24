@@ -26,10 +26,12 @@ reviewing model, or both for a solver both wrote.
   writes derives from that root, so an arm's own finalize publishes into its own registry only. Package manifest paths
   are redirected. The usage ledger starts empty. Data and environments are plain links to the live folders: shared, and
   not write-protected.
-- **Matched conditions.** Both arms run this code; the control is the paired runner with the mode off. Each arm's whole
-  protocol is resolved and compared. Only what the mode itself causes may differ: `combined.enabled`, the experiment id
-  and the two author tracks it does not have. The total calls per role must be equal. `evaluate` checks that each arm
-  froze exactly the prepared protocol. The printed commands run the same number of problems at once in both arms.
+- **Matched conditions.** Both arms run this code; the control is the paired runner with the mode off. So the pilot
+  measures the switch on one revision. It is no comparison with an earlier one (`fcca949`): `--history` supplies
+  records, never code. Each arm's whole protocol is resolved and compared. Only what the mode itself causes may differ:
+  `combined.enabled`, the experiment id and the two author tracks it does not have. The total calls per role must be
+  equal. `evaluate` checks that each arm froze exactly the prepared protocol. The printed commands run the same number
+  of problems at once in both arms.
 - **A neutral suite.** Per problem, ordinary and adversarial cases from each family's A5 generator, on fresh seeds.
   Generators come from an earlier paired run, so they predate both arms. Without a published checker, that run's two
   verifiers must agree on each witness. A problem without them needs `--write-generators`: both families write theirs
@@ -66,13 +68,18 @@ reviewing model, or both for a solver both wrote.
 | `stop` | The combined arm loses an eligible problem, fails a required check, exceeds the budget, or shows no benefit |
 | `inconclusive` | Evidence is missing, the control broke a rule, or something unresolved could change the answer |
 | `repeat` | More problems end eligible, or cost or time falls with no quality loss beyond measured noise |
-| `advance` | Every pilot passes with the same benefit, unchanged code and evaluation cases never used before |
+| `advance` | Every pilot passes with the same benefit, the same conditions and scored cases never used before |
+
+The budget covers the final step too. A saving must hold over all problems and also over those eligible in both arms.
+The same conditions are the same code, problems, settings and models, and for each problem the same registry records and
+failure histories at the start: prepare a repeat before anything else runs on these problems. A3 calls that A4 left
+unused, and the A2 calls of a track's guaranteed chain, are granted by the coordinator and exceed no budget.
 
 The report counts eligible, fallback, none and unresolved problems apart, and gives quality, time, tokens and review
 status. "Eligible" needs a kept control, or a challenger that passed C5 and C5A; an approval that was not run is
 unresolved. A `cross-reviewed` solver counts as eligible and is named so. Cost is tokens from the call records, never
-the number of calls. Models have different prices, so without `--prices FILE` (`{"model": [input, output]}`) cost falls
-only when no model's input or output tokens rise.
+the number of calls; a missing record leaves it unknown. Models have different prices, so without `--prices FILE`
+(`{"model": [input, output]}`) cost falls only when no model's input or output tokens rise.
 
 ## Limits
 
