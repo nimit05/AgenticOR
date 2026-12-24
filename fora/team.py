@@ -25,7 +25,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 
-from fora import changes, combined, config, coordinator, llm, registry, tasks, team_evidence
+from fora import changes, combined, config, coordinator, evolve_store, llm, registry, tasks, team_evidence
 from fora.agents import a1_formulation as a1
 from fora.agents import a5_checker as a5
 from fora.types import (HOLD, PASS, PUBLIC, REVISE, TRAIN, BudgetExceeded, Candidate, Case, Context, Finding, Report,
@@ -429,7 +429,9 @@ class Team(coordinator._Run):
                 "repair" if self.repairing else "baseline"}
 
     def close_review(self, task: tasks.Task, review: Review, subject: str, checkpoint: str) -> None:
-        """Commit a review, or give it back when its provider gave no answer."""
+        """Commit a review, or give it back when its provider gave no answer. A nominee that waited for its C3 or C4
+        still waits after a PASS, its change review's included: until ask_again() has nominated it, or
+        reviewers_back() withdraws it."""
         if review.decision == HOLD and not self.cast.available(task.reviewer):
             self.cast.queue.release(task, "the reviewer's provider is out")
             self.set_pending(subject, checkpoint, task.writer)
@@ -437,7 +439,8 @@ class Team(coordinator._Run):
         self.cast.queue.commit(task, result={"decision": review.decision}, parents=task.parents,
                                required_version=task.required_version)
         with self.lock:
-            self.pending.pop(subject, None)
+            if review.decision != PASS or self.pending.get(subject, {}).get("checkpoint") not in ("C3", "C4"):
+                self.pending.pop(subject, None)
 
     def review(self, checkpoint: str, fn, /, *args, subject: str, author: str, artifact: Candidate | None = None,
                **kw) -> Review:
@@ -475,17 +478,23 @@ class Team(coordinator._Run):
 
     def keep_question(self, subject: str, parent: Candidate, evidence: dict, bind: dict | None) -> None:
         """What a C3 or C4 that waits for its reviewer is asked with, for this process or a later one."""
-        self.ctx.save(str(self.question(subject)), {"parent": parent.id, "evidence": evidence, "bind": bind})
+        evolve_store.write_json(self.question(subject), {"parent": parent.id, "evidence": evidence, "bind": bind})
 
     def ask_again(self, subject: str, checkpoint: str) -> None:
         """The waiting C3 or C4 of a nominee. A PASS counts only after accept_change ran the present checks."""
-        asked, cand = json.loads(self.question(subject).read_text()), self.solution(subject)
-        review = self.review(checkpoint, a5.review_candidate, self.p, self.kit, self.solution(asked["parent"]), cand,
-                             asked["evidence"], self.ctx, checkpoint=checkpoint, formulation=self.reviewed,
-                             cases=self.dev_cases(), subject=subject, author=cand.origin, artifact=cand,
-                             **({"bind": asked["bind"]} if asked["bind"] else {}))
+        try:
+            asked, cand = json.loads(self.question(subject).read_text()), self.solution(subject)
+            parent, evidence, bind = self.solution(asked["parent"]), asked["evidence"], asked["bind"]
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            return self.withdraw(subject, f"its comparison cannot be read ({type(error).__name__}: {error})")
+        review = self.review(checkpoint, a5.review_candidate, self.p, self.kit, parent, cand, evidence, self.ctx,
+                             checkpoint=checkpoint, formulation=self.reviewed, cases=self.dev_cases(),
+                             subject=subject, author=cand.origin, artifact=cand, **({"bind": bind} if bind else {}))
         if review.decision == PASS:
             self.add_nominee(cand, self.last_record, "its review was obtained later")
+            with self.lock:
+                self.pending.pop(subject, None)
+            self.save()
 
     def reuse_review(self, checkpoint: str, previous: dict | None, report: Report, cand: Candidate, **kw):
         self.reviewing = cand
