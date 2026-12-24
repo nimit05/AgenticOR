@@ -90,8 +90,8 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
 from pathlib import Path
 
-from fora import (config, coverage, docker_gate, engine, evidence, evolve_store, fallback as fallbacks, feasibility,
-                  instances, lessons, lineage, plateau, registry, selection, suites, tracks)
+from fora import (combined, config, coverage, docker_gate, engine, evidence, evolve_store, fallback as fallbacks,
+                  feasibility, instances, lessons, lineage, plateau, registry, selection, suites, tracks)
 from fora import evidence as evidence_reuse  # the P2 evidence store, by a name no local `evidence` ranking dict shadows
 from fora import problem as problem_loader
 from fora import recompute
@@ -7428,14 +7428,28 @@ def historical_release(problem: Problem, settings, folder: Path, entry: dict, *,
 # ---------------------------------------------------------------------------------------- public API
 
 
+def _is_team(settings) -> bool:
+    """Whether these settings are the team folder's of a combined run (docs/COMBINED.md)."""
+    return settings.track == combined.TEAM and combined.enabled(settings)
+
+
+def runner_of(problem: Problem, ctx: Context) -> _Run:
+    """The coordinator of a phase: fora.team.Team in a combined run's team folder, else _Run."""
+    if _is_team(ctx.settings):
+        from fora.team import Team
+
+        return Team(problem, ctx)
+    return _Run(problem, ctx)
+
+
 def baseline_phase(problem: Problem, ctx: Context) -> dict:
     """Steps 1-6. Returns the state dict (also saved)."""
-    return _Run(problem, ctx).baseline_phase()
+    return runner_of(problem, ctx).baseline_phase()
 
 
 def improve_phase(problem: Problem, ctx: Context) -> dict:
     """Steps 7-11, from the saved state of the baseline phase. Returns the state dict."""
-    return _Run(problem, ctx).improve_phase()
+    return runner_of(problem, ctx).improve_phase()
 
 
 def rescue_phase(problem: Problem, ctx: Context) -> dict:
@@ -7573,7 +7587,8 @@ def build_context(slug: str, phase: str, *, run_id: str | None = None, data: str
         memory = None
         log(f"research memory unavailable: {type(error).__name__}: {error}")
     ctx = Context(run_dir=run_dir, settings=settings, python=python, budget=budget, memory=memory, log=log,
-                  workers=int(settings.run.get("workers", 2)))
+                  workers=int(settings.run.get("workers", 2)),
+                  kit_runs=combined.kit_folders(run_dir.parent) if _is_team(settings) else ())
     return problem, ctx
 
 
