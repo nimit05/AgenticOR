@@ -7,8 +7,8 @@ neither the other session nor any candidate exists for it. Its "a5" is that side
 opposite one. Only afterwards does the coordinator (no model) merge what may be shared into the team's kit.
 
 Who judges an answer or a witness: the published checker, else both verifiers through the one rule of fora.recompute
-(Context.kit_runs = verifiers(run_dir)). holds() says when a verifier defect leaves too few to decide anything: A5's
-defect, never a solver's failure.
+(Context.kit_runs = combined.kit_folders(run_dir)). holds() says when a verifier defect leaves too few to decide
+anything: A5's defect, never a solver's failure.
 
 Private: the verifiers' code, the private stress inputs, the sealed suites and the merged kit stay in the verifier
 folders and in <run>/evaluator/ (Context.evaluator). The team folder gets the tiny cases and disclosed regressions only.
@@ -53,17 +53,11 @@ MIN_PROBE_S = 60.0  # a shorter adversarial loop measures nothing
 # ------------------------------------------------------------------------------------------------ contexts
 
 
-def verifiers(run_dir: Path) -> tuple[Path, ...]:
-    """Both verifier folders of the run folder `run_dir` (the parent of the team folder), as Context.kit_runs takes
-    them. Always both: fora.recompute then requires two, and one that is missing or defective gives no verdict."""
-    return tuple(Path(run_dir) / name for name in combined.VERIFIERS.values())
-
-
 def private_context(ctx: Context) -> Context:
     """The team's Context: private evaluator storage outside the team folder, and both verifiers as its judges.
     fora.team builds its _Run on it."""
     root = Path(ctx.run_dir).parent
-    return replace(ctx, evaluator=root / EVALUATOR, kit_runs=verifiers(root))
+    return replace(ctx, evaluator=root / EVALUATOR, kit_runs=combined.kit_folders(root))
 
 
 class Share(Budget):
@@ -285,7 +279,7 @@ def prepare(run) -> Kit:
     _Run.merge_regressions). Safe to call at every phase start: a finished preparation is only read; one with holds is
     tried again, keeping what the team disclosed meanwhile. The sealed suites are frozen last, so every shared input is
     already on the exposure record when their overlap is checked (suites.Store.freeze)."""
-    if run.ctx.evaluator is None or tuple(run.ctx.kit_runs) != verifiers(_run_root(run)):
+    if run.ctx.evaluator is None or tuple(run.ctx.kit_runs) != combined.kit_folders(_run_root(run)):
         raise ValueError("the team's Context must be a private_context()")
     root = _run_root(run)
     if run.kit is not None and _read(run.ctx.evaluator / MERGE) and not holds(root, run.p):
