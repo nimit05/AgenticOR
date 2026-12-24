@@ -62,14 +62,19 @@ are of the composed solver (`_Run.sha_of`).
 
 ### `fora/changes.py`: accepted transitions and review status
 
-- `Change` (one accepted transition): `kind ("root" | "change" | "merge"), writer, writer_models, reviewer_models,
-  call_ids, parents, result, diff_sha256, checkpoint, review_record, evidence, protocol_digest`.
-- `Ledger(team_dir)`: `root(...)`, `accept(...)` (refuses a self-review, an unreviewed or partial change, a review
-  bound to other bytes, a parent without coverage), `coverage(sha) -> Coverage(status, families, chain, problems)`.
-- `review_change(run, parent, cand, *, writer, ctx) -> Review`: the opposite family's review of the COMPLETE net change
-  in a clean session, split into fully reviewed parts when too large.
-- `STATUS_CROSS = "cross-reviewed"`; `approve_mixed(...)`: C5A by both models separately, either may veto.
-- `displaces(settings, key, sha_or_status, incumbent) -> str | None`: why a candidate may not replace the incumbent.
+- `Change` (one accepted transition): `kind ("root" | "change" | "merge" | "recomposed"), writer, writer_models,
+  reviewer_models, call_ids, parents, parent, result, diff_sha256, reviews, review_record, authors, approval, checkpoint,
+  evidence, protocol_digest`.
+- `Ledger.of(run)` (or `Ledger(team_dir, pair, protocol)`): `accept(cand, *, writer, calls, review, checkpoint, evidence,
+  parents=()) -> Change`, `root(settings, key, sha, *, reviews=()) -> Change`, `recompose(sha, cand) -> Change` (only the
+  fixed loader differs), `coverage(sha) -> Coverage(sha, status, families, models, chain, problems, bundle)`, `rows()`,
+  `text(sha)`. Each raises `Refused`, or `Damaged` for a ledger that cannot be trusted.
+- `review_change(run, parent, cand, *, writer, ctx, merged=(), formulation=None, evidence=None, bind=None) -> Review`: the
+  opposite family's review of the COMPLETE net change in a clean session; `ctx` is the writer's job context.
+  `review_seed(run, key, sha, *, side, ctx, formulation=None, evidence=None) -> Review`: a recorded seed's, for `root`.
+- `STATUS_CROSS = "cross-reviewed"`; `approve_mixed(...)`: C5A, called by `_Run.approve` when `_Run.accepted` is set.
+- `displaces(settings, key, status_or_sha, incumbent) -> str | None`: why a candidate may not replace the incumbent; ask
+  it about `attainable(settings, coverage)` before shortlisting.
 
 ### `fora/team_evidence.py`: verifiers, cases, required list
 
@@ -141,6 +146,54 @@ workers' calls are refunded after the worker ends. `accounting()` reports tokens
 source), and not the pause after a call's last failed request.
 
 ## Changes and review status
+
+`fora/changes.py`. Everything is recomputed from stored bytes, exact call ids and review files; nothing is taken from the
+caller's word.
+
+**Accepting a change.** `job = cast.context(ctx, task.writer, task=task)`; write with `job`; set `cand.parent` to the
+accepted parent's candidate id (never a private draft's); `review = review_change(run, parent_sha, cand,
+writer=task.writer, ctx=job)`; then `Ledger.of(run).accept(cand, writer=..., calls=job.calls, review=review,
+checkpoint="C3", evidence={"passed": True, ...}, parents=[parent_sha])`. It refuses unless
+
+- every named writer call has a recorded answer by the writer's pinned model, and the other family answered no author call
+  of the same task (integration glue included);
+- the review is a PASS by the opposite pinned model, bound to exactly this result, these parents, this diff and this
+  protocol, and the prompts it answered contained every hunk. The recorded reply is parsed again: an edited record does
+  not help. A change over 40,000 characters is reviewed in up to 8 parts; a larger one is refused;
+- no new line contains characters a reviewer cannot see, and every parent is itself covered.
+
+**Roots.** A program written from nothing (reviewed whole); a recorded solver that is eligible and has an independent or
+cross-reviewed approval; another recorded solver after `review_seed` by a family outside its recorded authors, or by both
+when both wrote it. Unknown authorship is never a root.
+
+**Coverage.** `coverage(sha)` verifies every step back to its roots again. Its authors are those of every step and of
+every row that gives the same bytes, so code of both models never becomes one model's by being entered again. One family:
+"independent" is attainable. Both: "cross-reviewed". Any problem: no status, and the candidate holds.
+
+**C5A.** After the deterministic checks pass, a solver of one family gets one complete review by the opposite model. One
+written by both gets a separate critique of the whole program by each model: both must PASS, about these bytes and their
+parent, each answered by the model asked. The approval is then "cross-reviewed". It is "independent" only when
+`[combined] third_reviewer` also approves the whole program; that reviewer cannot overrule a veto. With `[release]
+independent_review = "require"` and no third reviewer, a mixed solver holds.
+
+**Protection.** A cross-reviewed solver never displaces an independently approved incumbent: `displaces()` says so before
+shortlisting, and `registry.publish` and `registry.rollback` refuse it (`registry.displaced`). Identical bytes keep their
+stronger approval (`registry.kept_status`); only a new independent approval raises a status.
+
+**Recorded.** `<team>/changes/`: `ledger.jsonl` (hash-chained, fsynced), `head.json`, `programs/`, `objects/` (diffs and
+review packages). `reviews/CR-<n>.json` with a binding of `"scope": "change"`: it names one change's writer and is never
+read as the authorship of the whole program. The chain travels with released bytes as `evidence/changes.json` and is
+verified again at a historical recheck, for a submission manifest (`changes`, and a flag when it fails) and as a root.
+A fallback designation names missing independence among its unresolved points; a designation is no approval.
+
+Limits:
+
+- The ledger is tamper-evident, not signed: a process that may rewrite every file could forge all of it.
+- Calls prove who worked on a task, not that the bytes came from their replies. The caller must declare as a parent every
+  program whose code the writer was shown; an undeclared copy would hide its author.
+- For a merge the reviewer sees the net change from the first parent; the other parents count for coverage and authorship.
+- Authors are the writers of code. Who wrote the formulation is not counted.
+- An incumbent whose approval predates review statuses is not "independent" on record, so this rule does not protect it.
 
 ## Verifiers, cases and the required list
 
