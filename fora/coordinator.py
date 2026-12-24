@@ -1107,7 +1107,11 @@ class _Run:
         every row (fallback_ranking: one decision, its suites retired). A construction is never ranked from a cheaper
         measurement beside pool rows that also carry validation failures and Q. With an empty pool the constructions'
         own ranking uses the public and regression cases. `pool` (with chain()'s `notes`, `validation` and `ledger`):
-        the caller's own pool in place of steps 1 and 2's."""
+        the caller's own pool in place of steps 1 and 2's.
+
+        In a combined run the best solver known so far is designated BEFORE anything slow (`early`): before the
+        constructions, and after the end of the round once the first pool member is measured. A final step that dies
+        later leaves a solver in place; the chain's own end replaces it."""
         settings = self.ctx.settings
         if pool is None and self.shared and self.fallback(f"guaranteed chain: {why}") is not None:
             self.st["fallback"] = {"tier": None, "why": "an earlier eligible release was rechecked and rolled back",
@@ -1129,13 +1133,27 @@ class _Run:
         cands: dict[str, Candidate] = {}
         evidence = None  # the one open fallback ranking (fallback_evidence)
         ledger = {} if ledger is None else ledger  # plan task 5: every hash the chain considered (pool, PoolLedger)
+
+        def early(found: list[dict]) -> None:
+            if combined.enabled(settings) and self.designate(found, texts, cands, f"{why}; the chain goes on",
+                                                             notes=notes, ledger=ledger or None).get("registry"):
+                seen = self.designation_seen  # advanced by this one write: any other is still a conflict
+                self.designation_seen = seen | {"fallback_serial": int(seen.get("fallback_serial") or 0) + 1}
+                self.save()
+
         try:
             pool = self.pool(ledger) if pool is None else pool
             texts = {c["name"]: c["text"] for c in pool}
             cands = {c["name"]: c["_cand"] for c in pool if c.get("_cand") is not None}
             if pool:
-                evidence = self.fallback_evidence(pool, validation=validation)
+                late = self.ctx.budget.remaining_s() <= 0 and not (self.designation_seen or {}).get("fallback")
+                evidence = self.fallback_evidence(pool[:1] if late else pool, validation=validation)
+                if late:
+                    early(fallbacks.rank(evidence["rows"]))
+                    self.fallback_measure(evidence, pool)
                 ranked = self.fallback_docker(evidence)
+                if ranked[0]["tier"] != fallbacks.FALLBACK:
+                    early(ranked)
             previous, report, attempts = None, None, 0
             while (not ranked or ranked[0]["tier"] != fallbacks.FALLBACK) and self.ctx.budget.remaining_s() > 0 \
                     and self.ctx.budget.left("a2") > 0 and attempts < 4 * max(1, extra):

@@ -105,6 +105,7 @@ import time
 from pathlib import Path
 
 from fora import changes, combined, config, engine, failures, registry, selection, suites, tasks, track_lines
+from fora import fallback as fallbacks
 from fora import release as releases
 from fora import required as required_list
 from fora import round as rounds
@@ -1170,18 +1171,24 @@ REPAIR_RULE = (
     "independent approval make it eligible: a recomposition alone never does")
 
 
-def historical_plan(settings, key: dict, historical: list[str], rotation: dict, cfg: dict) -> dict:
+def historical_plan(settings, key: dict, historical: list[str], rotation: dict, cfg: dict, *,
+                    control: str | None = None) -> dict:
     """What the launch plan may reserve, from the historical versions in ROTATION order (plan task 9): ROUTE_RULE
     (historical_routes: diagnostic-only and ineligible versions are "held", never reserved) and REPAIR_RULE (the
     "priority" slots first). {"reservable": priority + the rest in rotation order, "priority", "held": {sha: route},
     "routes": {sha: route}, "recovered", "repaired": {sha: registry.repaired_release summary}, "error"?}. Records
-    recovered authorship as attachments ([paired] recover_authors); nothing else is written."""
+    recovered authorship as attachments ([paired] recover_authors); nothing else is written. A combined run holds a
+    version that finalize would skip against its `control` too (recorded_bar): it would keep a slot it can never use."""
     out: dict = {"reservable": list(historical), "priority": [], "held": {}, "routes": {}, "recovered": [],
                  "repaired": {}}
     if not historical:
         return out
     try:
         found = historical_routes(settings, key, historical, recover=bool(cfg.get("recover_authors", RECOVER_AUTHORS)))
+        for sha, r in found["routes"].items() if combined.enabled(settings) else ():
+            if r["route"] not in ("diagnostic-only", "ineligible") and (
+                    bar := recorded_bar(settings, key, sha, control)):
+                found["routes"][sha] = {"route": "ineligible", "why": bar}
     except Exception as error:  # noqa: BLE001 - unreadable evidence: every version keeps its rotation place
         return out | {"error": f"{type(error).__name__}: {error}"}
     out["routes"], out["recovered"] = found["routes"], found["recovered"]
@@ -1495,11 +1502,11 @@ def declare_budget(settings, problem, pin: dict, run_dir: Path, *, started: floa
     except Exception:  # noqa: BLE001 - no readable registry: nothing historical to reserve for
         historical, regressions = [], 0
     historical = rotation_order(rotation, historical)
-    # plan task 9: one route each (diagnostic-only and ineligible never reserved); a repaired release's slot first
-    found_routes = historical_plan(settings, key, historical, rotation, cfg) if key is not None else \
-        historical_plan(settings, key, [], rotation, cfg)
-    held, reservable, priority = found_routes["held"], found_routes["reservable"], found_routes["priority"]
     start = starting_points(settings, pin, view.get("suspended"))
+    # plan task 9: one route each (diagnostic-only and ineligible never reserved); a repaired release's slot first
+    found_routes = historical_plan(settings, key, historical if key is not None else [], rotation, cfg,
+                                   control=pin.get("sha256") if start["control"] else None)
+    held, reservable, priority = found_routes["held"], found_routes["reservable"], found_routes["priority"]
     fallback_s = 0.0 if start["control"] else 60.0 * float(selection.section(settings, "fallback").get("reserve_minutes", 10))
     # the development minimum is never below the protected A3/A4 windows of the starting points (fora.track_lines:
     # [paired] search_min_minutes x lines), so a plan that fits always leaves every line its guaranteed search window
@@ -2085,7 +2092,7 @@ def noncompeting(name: str, cases: list[Case], measure, *, cutoff: float, **prof
 
 
 def held_fallback(problem, settings, run_dir: Path, kits: dict, by_name: dict, states: dict, why: str, *,
-                      python: str, deadline: float, digest: str | None, log=print) -> dict | None:
+                  python: str, deadline: float, digest: str | None, log=print) -> dict | None:
     """A combined run whose comparison never opened (the team did not close its shortlist: a round cut short after the
     baseline wave, a killed phase; or missing evidence holds the decision): nothing is compared or released, but the
     problem still gets a solver. None: the eligible incumbent stays. Else the guaranteed chain ranks the team's own
@@ -2127,11 +2134,39 @@ def team_formulation(run_dir: Path) -> Formulation | None:
     return Formulation.from_dict(data) if isinstance(data, dict) else None
 
 
-def settled(run_dir: Path) -> bool:
-    """Whether the run's comparison was measured and its record finished: a resumed launch never decides again on other
-    suites. A hold that measured nothing, or a final step that was killed, is not settled."""
+def settled(settings, problem, run_dir: Path) -> bool:
+    """Whether a resumed launch leaves the run's final step alone: it finished, its comparison was measured and decided,
+    and the problem has an eligible solver or a designated one that passes every public case. Not settled: a killed
+    step, a comparison held for missing evidence, no solver or a last resort only, and a release that no reviewer
+    judged (unjudged). A veto is a verdict: it stays."""
     record = _read(Path(run_dir) / FINAL / RECORD, {}) or {}
-    return "seconds" in record and any(row.get("Q") is not None for row in record.get("head_to_head") or [])
+    if "seconds" not in record or not any(row.get("Q") is not None for row in record.get("head_to_head") or []) \
+            or (record.get("outcome") or {}).get("outcome") == selection.HOLD or unjudged(run_dir, record):
+        return False
+    try:
+        view = registry.view(settings, registry.key_of(problem, settings))
+    except Exception:  # noqa: BLE001 - nobody can say that a solver is in place
+        return False
+    chosen = record.get("fallback") or {}
+    return bool(view["incumbent"]) or chosen.get("tier") == fallbacks.FALLBACK and chosen["sha256"] == view["fallback"]
+
+
+def unjudged(run_dir: Path, record: dict) -> bool:
+    """Whether the winner's release was held without a verdict on it: C5 could not be completed (a hold before the
+    approval was asked), or the approval could not be obtained (no answer, or another model answered) while no reviewer
+    rejected it."""
+    release = record.get("release") or {}
+    approval = release.get("approval") or {}
+    if release.get("outcome") != "hold" or not approval.get("requested"):
+        return release.get("outcome") == "hold"
+    if not approval.get("record"):
+        return True  # the time ran out before anybody was asked
+    decision, folder = record.get("decision") or {}, Path(run_dir) / FINAL
+    if decision.get("historical"):
+        folder = folder / "historical" / decision["sha256"][:12]
+    evidence = (_read(folder / approval["record"], {}) or {}).get("evidence") or {}
+    halves = [h for h in evidence.get("critiques") or [] if h.get("why")] or [evidence.get("approval") or {}]
+    return all(h.get("answered") is False for h in halves)
 
 
 def held_budget(problem, run_dir: Path, pin: dict, budget: dict, *, overrides: dict, python: str, log=print,
@@ -3560,13 +3595,17 @@ def run_all(slugs: list[str], *, root: Path, settings, python: str, data: str | 
     def finish(slug) -> int:
         budget = budgets[slug]
         folder = runs_dir / slug / run_ids[slug]
-        if mode == "combined" and settled(folder):
+        if mode == "combined" and settled(settings, pinned[slug][0], folder):
             runner._say(f"[{slug}] the final step decided before this resume: its record stands "
                         f"(python -m fora.paired finalize {slug} --run-id {run_ids[slug]} compares again)")
             exits[slug]["finalize"] = "settled"
             return 0
         now = time.time()
-        end = rounds.capped(budget.get("round"), max(now + 600.0, rounds.clock(folder, budget)["deadline"]))
+        end = max(now + 600.0, rounds.clock(folder, budget)["deadline"])
+        if mode == "combined":  # the chain may construct for its whole reserve, however late it starts (rescue)
+            frozen = _launch_settings(settings, _read(folder / PROTOCOL, None))
+            end += runner.rescue_timeout(frozen) - runner.WATCHDOG_SLACK_S
+        end = rounds.capped(budget.get("round"), end)
         timeout = max(0.0, end - now) + runner.WATCHDOG_SLACK_S  # the slack records and designates what exists
         try:
             exits[slug]["finalize"] = _run_finalize_process(slug, run_ids[slug], root=root, python=python, data=data,

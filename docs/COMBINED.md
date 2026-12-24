@@ -303,8 +303,11 @@ deadlines from them. An interrupt during a phase stops no clock. A damaged recor
 designation of what exists, on the public and required cases, within the watchdog's 15 minutes. A run that launched keeps
 the end its frozen protocol names.
 
-**Resume.** A problem whose comparison was measured and whose final step finished is not compared again
-(`paired.settled`). `python -m fora.paired finalize SLUG --run-id ID` does compare again.
+**Resume.** A final step that finished is not repeated when its comparison was decided and the problem has an eligible
+solver, or a designated one that passes every public case (`paired.settled`). It is repeated when nothing or only a last
+resort is in place, when the comparison was held, or when nobody judged the winner: C5 could not be completed or the
+approval could not be obtained. A veto is a verdict and stays. `python -m fora.paired finalize SLUG --run-id ID` always
+compares again.
 
 **Final step** (`paired.finalize`).
 
@@ -316,13 +319,16 @@ the end its frozen protocol names.
   of it.
 - A candidate that `changes.displaces` refuses (against an eligible incumbent, or under a strict review rule without one)
   leaves the shortlist. It is measured with the time C5 does not need and recorded under `apart`; it never wins. A
-  recorded solver whose release would hold for the same reason is skipped (`paired.recorded_bar`).
+  recorded solver whose release would hold for the same reason is skipped and gets no reserved slot
+  (`paired.recorded_bar`).
 - C5 uses the model opposite the winner's authors, if there is one, with that verifier's kit unless it is defective.
 
 **A round cut short.** If the team never closed, nothing is released. An eligible incumbent stays. Otherwise the guaranteed
 chain ranks the team's own solvers with the registry's, and constructs one while none passes every public case. The same
-holds after a finished comparison without an eligible solver. The team's solvers count only if its baseline phase ran
-under the protocol frozen at launch. A run whose protocol fails authentication gets nothing new.
+holds after a finished comparison without an eligible solver. The best solver known is designated before any
+construction and replaced by a better one, so a final step that is killed leaves a solver in place. The team's solvers
+count only if its baseline phase ran under the protocol frozen at launch. A run whose protocol fails authentication gets
+nothing new.
 
 **Host.** Per problem at most 12 solver runs at once (8 of search, 4 of the verifiers) against 16 for two tracks, each under
 the engine's memory cap. `--concurrency` counts problems here and tracks in a paired run, so 2 matches a paired 4.

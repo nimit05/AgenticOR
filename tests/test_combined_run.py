@@ -8,17 +8,19 @@ import sys
 import time
 import types
 import unittest
+import urllib.error
 from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
-from fora import (changes, combined, config, coordinator, paired, preflight, recompute, registry, submission, tasks,
-                  team_evidence, tracks)
+from fora import (changes, combined, config, coordinator, llm, paired, preflight, recompute, registry, submission,
+                  tasks, team_evidence, tracks)
 from fora import round as rounds
 from fora.agents import a2_programmer as a2
 from fora.types import ADV_VALIDATION, PASS, VALIDATION, Budget, Candidate, Context
 from tests.support import algo_python, toy_problem
-from tests.test_paired import ASTRA, NAMES, OPUS, Paired, tagged
+from tests.test_paired import ASTRA, NAMES, OPUS, Paired, approval, responder, tagged
+from tests.test_paired_archived import archive
 
 TEAM, (VO, VG) = combined.TEAM, combined.VERIFIERS.values()
 
@@ -384,6 +386,28 @@ class AttainableTests(unittest.TestCase):
         self.assertEqual(record["decision"]["released"], "T/fresh", record["decision"])
         self.assertIn("both models wrote it", row["skipped"])
 
+    def test_a_solver_that_cannot_win_keeps_no_reserved_slot(self):
+        h = self.harness("paired.plan_historical=1")
+        good = h.seed_incumbent("good")
+        mixed = h.seed_incumbent("mixed", authors=(OPUS, ASTRA))  # the most recent: first in the rotation
+        h.seed_incumbent("inc")
+        h.prepare_run()
+        self.assertEqual(h.budget["plan"]["historical"], [good])
+        self.assertEqual(h.budget["plan"]["routes"][mixed], "ineligible")
+        self.assertIn("both models wrote it", next(d["reason"] for d in h.budget["plan"]["deferred"]
+                                                    if d["sha256"] == mixed))
+
+    def test_an_archived_solver_of_both_models_is_excluded_and_one_of_one_family_is_measured(self):
+        h = self.harness()
+        h.seed_incumbent("inc")
+        mixed, single = archive(h, "mixed", authors=(OPUS, ASTRA)), archive(h, "single")
+        h.values = {"mixed": 14.0, "team-m1-h": 12.0}
+        record = h.run(edit=self.independent)
+        rows = {r["sha256"]: r for r in record["archived"]}
+        self.assertIn("both models wrote it", rows[mixed]["excluded"])
+        self.assertEqual(rows[single]["outcome"], "qualified")
+        self.assertEqual(record["decision"]["released"], "T/fresh", record["decision"])
+
     def test_a_historical_solver_of_one_family_still_competes_and_wins(self):
         h = self.harness()
         old = h.seed_incumbent("old")
@@ -459,6 +483,71 @@ class GuaranteedSolverTests(unittest.TestCase):
             self.assertEqual(bool(record["fallback"]["sha256"]), left is not self.empty)  # what exists is designated
 
 
+class ProcessDies(BaseException):
+    """The watchdog's kill: nothing in the final step catches it."""
+
+
+class EarlyDesignationTests(unittest.TestCase):
+    """What exists is designated before anything slow: a final step that dies later leaves a solver in place."""
+
+    def test_a_last_resort_is_designated_before_the_first_construction(self):
+        h = Combined(self)
+
+        def edit(state):
+            h.blocked = {"team": {h.problem.public[0].name}}
+        with mock.patch.object(a2, "construct", side_effect=ProcessDies), self.assertRaises(ProcessDies):
+            h.run(edit=edit)
+        self.assertTrue(h.view()["fallback"])
+
+    def test_a_better_construction_replaces_it(self):
+        h = Combined(self)
+
+        def edit(state):
+            h.blocked = {"team": {h.problem.public[0].name}}
+        built = Candidate(solver=tagged("built"), origin="A2 (construction)", method="simple")
+        with mock.patch.object(a2, "construct", return_value=built):
+            record = h.run(edit=edit)
+        self.assertEqual((record["fallback"]["candidate"], record["fallback"]["designated"]), (built.id, True))
+        self.assertEqual(h.view()["fallback"], record["fallback"]["sha256"])
+
+    def test_a_paired_run_writes_one_designation(self):
+        h = Paired(self)
+        ctx = Context(run_dir=h.tmp / "final", settings=h.base, python=algo_python(), budget=Budget({}),
+                      log=lambda m: None)
+        ctx.run_dir.mkdir()
+        run = coordinator._Run(h.problem, ctx)
+        run.note_candidate(Candidate(solver=tagged("only"), origin="A2", method="m1"), "test")
+        h.blocked = {"only": {h.problem.public[0].name}}
+        with mock.patch.object(run, "construct", return_value=None):
+            run.rescue("test")
+        self.assertEqual(registry.view(h.base, registry.key_of(h.problem, h.base))["fallback_serial"], 1)
+
+    def test_after_the_round_the_first_solver_measured_is_designated_before_the_rest(self):
+        h = Combined(self)
+        real, inner, sizes = time.time, coordinator._Run.fallback_measure, []
+
+        def measure(run, evidence, entries):
+            sizes.append(len(entries))
+            if len(sizes) > 1:
+                raise ProcessDies
+            return inner(run, evidence, entries)
+
+        def edit(state):
+            state["paired"]["closed"] = None
+            coordinator._Run(h.problem, h.team_ctx(), state=state).note_candidate(
+                Candidate(solver=tagged("second"), origin="A3", method="m1"), "test")
+            patcher = mock.patch("time.time", lambda: real() + 10 ** 6)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        with mock.patch.object(coordinator._Run, "fallback_measure", autospec=True, side_effect=measure), \
+                mock.patch.object(coordinator._Run, "within_round", lambda run, at: 1.0), \
+                self.assertRaises(ProcessDies):
+            h.run(edit=edit)
+        self.assertEqual(sizes[0], 1)
+        self.assertGreater(sizes[1], 1)
+        self.assertTrue(h.view()["fallback"])
+
+
 class RoundEndTests(unittest.TestCase):
     """No step grants itself time past the end of the round; without one, a late step keeps its grace."""
 
@@ -502,19 +591,86 @@ class RoundEndTests(unittest.TestCase):
 
 
 class ResumeTests(unittest.TestCase):
+    def settled(self, h) -> bool:
+        return paired.settled(h.base, h.problem, h.run_dir)
+
+    def test_a_missing_approval_is_no_verdict_and_a_rejection_is(self):
+        def out(role, messages, model):
+            raise urllib.error.HTTPError("http://proxy", 503, "unavailable", {}, None)
+
+        def other(role, messages, model):  # another model answered in its place
+            return approval(messages), {"answered_model": "some-other-model"}
+
+        def veto(role, messages, model):
+            return approval(messages, decision="REVISE")
+
+        def other_veto(role, messages, model):
+            return approval(messages, decision="REVISE"), {"answered_model": "some-other-model"}
+
+        for reply, settled in ((out, False), (other, False), (veto, True), (other_veto, True)):
+            with self.subTest(reply=reply.__name__):
+                h = Combined(self)
+                h.seed_incumbent("inc")
+                h.values = {"team-m1-h": 12.0}
+                llm.set_responder(responder(release=reply))
+                record = h.run()
+                self.assertEqual((record["release"]["outcome"], record["decision"]["released"]), ("hold", None))
+                self.assertEqual(self.settled(h), settled)
+
+    def test_a_missing_approval_of_a_historical_winner_is_no_verdict(self):
+        for decision, settled in ((None, False), ("REVISE", True)):
+            with self.subTest(settled=settled):
+                h = Combined(self)
+                h.seed_incumbent("old")
+                h.seed_incumbent("inc")
+                h.values = {"old": 14.0}
+
+                def reply(role, messages, model, decision=decision):
+                    if decision is None:
+                        raise urllib.error.HTTPError("http://proxy", 503, "unavailable", {}, None)
+                    return approval(messages, decision=decision)
+                llm.set_responder(responder(release=reply))
+                record = h.run()
+                self.assertTrue(record["decision"]["historical"])
+                self.assertEqual(self.settled(h), settled)
+
+    def test_a_confirmed_c5_failure_is_settled(self):
+        h = Combined(self)
+        h.seed_incumbent("inc")
+        h.values = {"team-m1-h": 12.0}
+        h.blocked = {"team-m1-h": {f"final{a}-k0" for a in range(5)}}
+        self.assertEqual(h.run()["release"]["outcome"], "block")
+        self.assertTrue(self.settled(h))
+
+    def test_only_a_problem_with_a_passing_solver_is_settled(self):
+        for blocked, tier in (({"case"}, "fallback"), ({"public"}, "last-resort")):
+            with self.subTest(tier=tier):
+                h = Combined(self)
+
+                def edit(state, h=h, blocked=blocked):
+                    names = {h.problem.public[0].name} if blocked == {"public"} else \
+                        {f"{v}-{n}-d0" for v in (VO, VG) for n in ("val-0", "adv-x")}
+                    h.blocked = {"team": names}
+                with mock.patch.object(a2, "construct", side_effect=RuntimeError("no model answers")):
+                    record = h.run(edit=edit)
+                self.assertIsNone(record["decision"]["released"])
+                self.assertEqual(record["fallback"]["tier"], tier)
+                self.assertEqual(self.settled(h), tier == "fallback")
+
     def test_only_a_measured_and_finished_decision_is_settled(self):
         h = Combined(self)
         h.seed_incumbent("inc")
         h.values = {"team-m1-h": 12.0}
         h.run()
-        self.assertTrue(paired.settled(h.run_dir))
+        self.assertTrue(self.settled(h))
         path = h.run_dir / "final" / "paired.json"
         record = json.loads(path.read_text())
-        path.write_text(json.dumps({k: v for k, v in record.items() if k != "seconds"}))  # killed before its end
-        self.assertFalse(paired.settled(h.run_dir))
+        for change in ({"seconds": None}, {"outcome": {"outcome": "hold"}}):  # killed before its end; missing evidence
+            path.write_text(json.dumps({k: v for k, v in (record | change).items() if v is not None}))
+            self.assertFalse(self.settled(h))
         cut = Combined(self)
         cut.run(improve=False)  # the team never closed: nothing was measured
-        self.assertFalse(paired.settled(cut.run_dir))
+        self.assertFalse(self.settled(cut))
 
 
 class CutShortTests(unittest.TestCase):

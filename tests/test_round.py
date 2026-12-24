@@ -273,13 +273,20 @@ class RunAllTests(unittest.TestCase):
 
     def test_a_resume_decides_a_settled_problem_only_once(self):
         self.launch(slugs=["p1", "p2"])
-        for slug, record in (("p1", {"seconds": 1.0, "head_to_head": [{"sha256": "a", "Q": 1.0}]}),
-                             ("p2", {"head_to_head": [{"sha256": "a", "Q": 1.0}]})):  # p2 was killed in its final step
-            (self.folder(slug) / "final").mkdir(parents=True, exist_ok=True)
-            (self.folder(slug) / "final" / "paired.json").write_text(json.dumps(record))
         self.events.clear()
-        self.launch(slugs=["p1", "p2"], resume=True)
+        with mock.patch.object(paired, "settled", lambda st, problem, folder: problem.slug == "p1"):
+            self.launch(slugs=["p1", "p2"], resume=True)
         self.assertEqual([s for k, s in self.order() if k == "finalize"], ["p2"])
+
+    def test_the_watchdog_leaves_the_chain_its_whole_reserve(self):
+        self.launch("fallback.reserve_minutes=30", "paired.compute_minutes=30", slugs=["p1"])  # held: finalize alone
+        budget = json.loads((self.folder() / paired.BUDGET).read_text())
+        left = budget["deadline"] - time.time() + 1800 + run.WATCHDOG_SLACK_S
+        self.assertAlmostEqual(self.events[-1][2], left, delta=30)
+        self.events.clear()
+        ends = time.time() + 1800
+        self.launch("fallback.reserve_minutes=30", f"combined.round_ends_at={ends:.0f}", slugs=["p2"])
+        self.assertAlmostEqual(self.events[-1][2], 1800 + run.WATCHDOG_SLACK_S, delta=30)  # never past the round
 
     def test_a_run_is_resumed_in_its_own_mode_only(self):
         self.launch(slugs=["p1"])

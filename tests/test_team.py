@@ -23,7 +23,7 @@ from tests.support import algo_python
 from tests.test_changes import Model, sha_of
 from tests.test_combined_run import VG, VO, Combined
 from tests.test_coord_flow import formulation
-from tests.test_paired import ASTRA, OPUS, Paired, tag_of, tagged
+from tests.test_paired import ASTRA, OPUS, Paired, approval, tag_of, tagged
 
 SIDE = {OPUS: "opus", ASTRA: "gpt"}
 CUTS = "def separate(instance, point, round_index):\n    return []\n"
@@ -226,6 +226,36 @@ class MixedAuthorTests(Base):
                          changes.STATUS_CROSS)
         approvals = {model for role, model, _ in h.model.asked if role == a5.APPROVAL_ROLE}
         self.assertEqual(approvals, {OPUS, ASTRA})
+
+    def test_a_mixed_solver_whose_critique_is_missing_is_not_settled_and_a_veto_is(self):
+        def out(messages):
+            raise urllib.error.HTTPError("http://proxy", 503, "unavailable", {}, None)
+
+        def other(messages):  # another model answered in its place
+            return approval(messages), {"answered_model": "some-other-model"}
+
+        for replies, settled in (({OPUS: out}, False), ({OPUS: other}, False),
+                                 ({OPUS: lambda m: approval(m, decision="REVISE")}, True),
+                                 ({OPUS: out, ASTRA: lambda m: approval(m, decision="REVISE")}, True)):
+            with self.subTest(replies=list(replies), settled=settled):
+                h = self.team(sets=["combined.search_phases=1"])
+                h.values = {"gpt-m1": 10.0, "gpt-m1-h(opus)": 11.0}
+                h.model.release = lambda messages, model, r=replies: r.get(model, approval)(messages)
+                record = h.run()
+                self.assertEqual(record["release"]["outcome"], "hold")
+                self.assertEqual(record["fallback"]["tier"], "fallback")
+                self.assertEqual(paired.settled(h.base, h.problem, h.run_dir), settled)
+
+    def test_a_critique_that_fails_before_any_answer_is_no_verdict(self):
+        for values in ({"gpt-m1": 10.0, "gpt-m1-h(opus)": 11.0}, {"gpt-m1": 12.0, "gpt-m1-h(opus)": 11.0}):
+            with self.subTest(values=values):  # both critiques of a mixed solver; the one of a single family's
+                h = self.team(sets=["combined.search_phases=1"])
+                h.values = values
+                with mock.patch.object(a5, "approve_release", side_effect=BudgetExceeded("no budget left")):
+                    record = h.run()
+                self.assertEqual(record["release"]["outcome"], "hold")
+                self.assertTrue(record["release"]["approval"]["requested"])
+                self.assertFalse(paired.settled(h.base, h.problem, h.run_dir))
 
     def test_two_proposals_make_one_formulation_reviewed_by_the_other_side(self):
         h = self.team()
