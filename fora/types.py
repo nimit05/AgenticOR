@@ -497,6 +497,12 @@ class Budget:
         with self._lock:
             self.used[base] = self.used.get(base, 0) + max(0, int(n))
 
+    def refund(self, role: str) -> None:
+        """Give back one charged call (a request the provider never answered: fora.tasks decides and records it)."""
+        base = role.split(":")[0]
+        with self._lock:
+            self.used[base] = max(0, self.used.get(base, 0) - 1)
+
     def left(self, role: str) -> int:
         base = role.split(":")[0]
         limit = self.calls.get(base)
@@ -518,6 +524,12 @@ class Context:
     log: Callable[[str], None] = print
     workers: int = 2  # concurrent case runs
     kit_runs: tuple = ()  # run folders whose A5 kits judge without a published checker (fora.recompute); () = own
+    evaluator: Path | None = None  # the folder holding a5_private/ when run_dir must not (a combined run's team)
+
+    @property
+    def private_root(self) -> Path:
+        """The folder whose a5_private/ keeps the evaluator's material of this run: run_dir unless `evaluator` is set."""
+        return self.evaluator or self.run_dir
 
     @property
     def record(self) -> Path:

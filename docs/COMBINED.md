@@ -14,10 +14,11 @@ team folder and two isolated verifier folders:
   protocol.json launch.json pin.json budget.json dispatch.json     as in a paired run
   team/            the one development coordinator (state.json, calls.jsonl, reviews/, solutions/, cases/ ...)
     tasks.jsonl    the task queue's journal          (fora/tasks.py)
-    calls-pool.jsonl  the A2 pools' ledger           (fora/tasks.py)
+    pools.jsonl    the A2 pools' ledger            (fora/tasks.py)
     changes/       the accepted transitions          (fora/changes.py)
   verify-opus/     one A5 session of the opus side: its kit, verifier, tiny cases and sealed suites (a5_private/)
   verify-gpt/      one A5 session of the gpt side
+  evaluator/       the team's private kit, how it was merged, its reviews' private evidence (a5_private/)
   final/           the one comparison, C5 and paired.json (its "experiment.mode" is "combined")
 ```
 
@@ -41,36 +42,55 @@ are of the composed solver (`_Run.sha_of`).
 
 ### `fora/tasks.py`: queue, pools, casting
 
-- `Task` (frozen dataclass): `id, kind, role, strategy, writer, reviewer, parents (tuple of sha256), required_version,
-  inputs (tuple of names), deadline, pool, expected`; status lives in the journal.
-- `Queue(team_dir)`: `add(...) -> Task`, `next(ready=...)`, `start(task)`, `commit(task, *, result, parents,
-  required_version)` raising `Stale` when a declared parent or the required version moved, `fail(task, why, cause)`,
-  `open()`; journal-backed, so a resume sees every task and re-opens those a killed process left running.
-- `Pools(team_dir, policy)`: `charge(pool, purpose) -> str` (the pool charged; the flexible pool and unused optional
-  calls go to feasibility first), `left(pool)`, `refund(...)` for a request the provider never answered, `summary()`.
-- `Cast(settings, team_dir)`: `writer(role, *, avoid=(), prefer=None) -> side`, `context(ctx, side, *, pool=None) ->
-  Context` (a job's context: every author role on `side`'s pinned model, "a5" on the opposite one),
-  `outage(side, until)`, `available(side)`, `pending` (bounded drafts awaiting review, served first on recovery).
-- `accounting(run_dir) -> dict`: attempts, answers, rejections, retries, tokens and waiting per role and side.
+- `Task` (frozen dataclass): `id, problem, kind, role, strategy, writer, reviewer, parents (tuple of sha256),
+  required_version, inputs (tuple of names), expected, deadline, pool, avoid, replaces`; status lives in the journal
+  (`Queue.board().entries[id]`). `kind == REVIEW` is done by the reviewer side, every other kind by the writer side.
+- `Queue(team_dir)`: `add(...) -> Task`, `take(ready) -> Task | None` (chooses and starts in one step),
+  `commit(task, *, result, parents, required_version)` with the parents and version in force now, raising `Stale` when
+  one moved, `reissue(task, why, **changes) -> Task`, `fail(task, why, cause)`, `release(task, why)`, `open()`,
+  `recover()`; `Damaged` for a journal that cannot be read completely.
+- `Pools(team_dir, policy)`: `charge(purpose, *, call=None, **who) -> str` (the pool charged), `left(purpose)`,
+  `baseline(feasible, why)` (which side of the borrowing rule applies), `refund(role, call, why) -> bool`, `summary()`.
+  Purposes: "build" (construction and repair), "alternative", "integrate".
+- `Cast(settings, team_dir)` (holds `.queue` and `.pools`): `resume(budget)` once per phase, `writer(role, *, avoid=(),
+  prefer=None) -> side` (`NoWriter` when both are out), `context(ctx, side, *, pool=None, task=None) -> JobContext`,
+  `ready` (for `Queue.take`), `outage(side, until, why)`, `answered(side)`, `available(side)`, `pending`, `hand_over()`.
+- `JobContext.calls`: the ids of the job's answered calls; `answers(run_dir, ids) -> {id: {role, side, task, model,
+  answered, time}}` (an id without an answer is missing: hold).
+- `stall(attempts, repeats) -> Stall(switch, failure, avoid) | None`; `ceilings(settings)`: the team's calls per role
+  for budget.json; `accounting(run_dir, settings) -> {"roles": {role: {side: ...}}, "unreadable": n}`.
 
 ### `fora/changes.py`: accepted transitions and review status
 
-- `Change` (one accepted transition): `kind ("root" | "change" | "merge"), writer, writer_models, reviewer_models,
-  call_ids, parents, result, diff_sha256, checkpoint, review_record, evidence, protocol_digest`.
-- `Ledger(team_dir)`: `root(...)`, `accept(...)` (refuses a self-review, an unreviewed or partial change, a review
-  bound to other bytes, a parent without coverage), `coverage(sha) -> Coverage(status, families, chain, problems)`.
-- `review_change(run, parent, cand, *, writer, ctx) -> Review`: the opposite family's review of the COMPLETE net change
-  in a clean session, split into fully reviewed parts when too large.
-- `STATUS_CROSS = "cross-reviewed"`; `approve_mixed(...)`: C5A by both models separately, either may veto.
-- `displaces(settings, key, sha_or_status, incumbent) -> str | None`: why a candidate may not replace the incumbent.
+- `Change` (one accepted transition): `kind ("root" | "change" | "merge" | "recomposed"), writer, writer_models,
+  reviewer_models, call_ids, parents, parent, result, diff_sha256, reviews, review_record, authors, approval, checkpoint,
+  evidence, protocol_digest`.
+- `Ledger.of(run)` (or `Ledger(team_dir, pair, protocol)`): `accept(cand, *, writer, calls, review, checkpoint, evidence,
+  parents=()) -> Change`, `root(settings, key, sha, *, reviews=()) -> Change`, `recompose(sha, cand) -> Change` (only the
+  fixed loader differs), `coverage(sha) -> Coverage(sha, status, families, models, chain, problems, bundle)`, `rows()`,
+  `text(sha)`. Each raises `Refused`, or `Damaged` for a ledger that cannot be trusted.
+- `review_change(run, parent, cand, *, writer, ctx, merged=(), formulation=None, evidence=None, bind=None) -> Review`: the
+  opposite family's review of the COMPLETE net change in a clean session; `ctx` is the writer's job context.
+  `review_seed(run, key, sha, *, side, ctx, formulation=None, evidence=None) -> Review`: a recorded seed's, for `root`.
+- `STATUS_CROSS = "cross-reviewed"`; `approve_mixed(...)`: C5A, called by `_Run.approve` when `_Run.accepted` is set.
+- `displaces(settings, key, status_or_sha, incumbent) -> str | None`: why a candidate may not replace the incumbent; ask
+  it about `attainable(settings, coverage)` before shortlisting.
 
 ### `fora/team_evidence.py`: verifiers, cases, required list
 
+`run` is the team's coordinator, `run_dir` the run folder (the parent of `team/`).
+
+- `private_context(ctx) -> Context`: the team's context (`evaluator`, `kit_runs`); build the coordinator on it.
 - `prepare(run) -> Kit`: both isolated A5 sessions, each audited by the opposite family; the merged development kit.
-- `verifiers(run_dir) -> list`: both verifier implementations (the judge without a published checker uses them).
-- `probe(run, solvers)`: both models' A6 generators on one coverage plan.
-- `Required(team_dir)`: `version`, `cases`, `add(cases, why) -> version`, `missing(sha) -> cases not yet passed`,
-  `passed(sha, report)`: a pass at an older version is incomplete until the new inputs are covered.
+- `verifiers(run_dir) -> tuple of folders`: always both, as `Context.kit_runs` takes them (fora/recompute.py judges).
+- `defects(run_dir) -> {side: why}`, `holds(run_dir, problem) -> [why]`: verifier defects that hold decisions.
+- `training_cases(run) -> [Case]`, `coverage_plan(run)`, `probe(run, solvers, required=, until=)`: both models' A6
+  generators on one coverage plan.
+- `Required(team_dir)`: `version`, `digest`, `cases`, `add(cases, why) -> version`, `missing(sha) -> cases not yet
+  passed`, `passed(sha, report, cases=()) -> complete`, `failed(sha)`, `complete(sha)`, `kit()`: a pass at an older
+  version is incomplete until the new inputs are covered.
+- `block(run, required, cases, why)`, `reconcile(run, required)`, `triage(run, cases, report)`,
+  `recheck(run, required, {label: Candidate})`: how cases enter the list and every solver is measured on it.
 
 ### `fora/team.py`: the development coordinator
 
@@ -80,15 +100,218 @@ change chain on every nominee.
 
 ### `fora/paired.py`, `fora/run.py`: launch and final step
 
-`paired.track_names(settings)` is `["team"]` in a combined run; `paired.kit_sources(run_dir, settings)` names the folders
-whose kits and sealed suites finalize uses (the tracks, or the two verifier folders).
+`paired.track_names(settings)` is `["team"]` in a combined run; `paired.kit_sources(run_dir, settings) -> {name: folder}`
+gives the folders whose kits and sealed suites finalize uses (the tracks, or the two verifier folders). A verifier folder
+holds its kit (`a5_private/kit.json`), the suites it froze (run key `<slug>/<run id>/<folder>`, track `<folder>`) and
+`state.json` with the opposite family's audit of its tests at `["paired"]["audit"]`.
 
 ## Tasks, pools and casting
 
+`fora/tasks.py`. Both journals are append-only with numbered rows. Each operation is one transaction under the file's
+lock (read everything, decide, append, fsync), so threads, processes and a resume decide from the same record. A torn,
+renumbered or shortened journal raises `Damaged`; so does one that lost a task or pooled call named in `calls.jsonl`.
+
+**A phase.** `cast.resume(ctx.budget)`, then in each worker thread: `task = cast.queue.take(cast.ready)`, `job =
+cast.context(ctx, task.writer, task=task)`, the work with `job`, then `commit`, `fail`, or `release` when the provider
+is out. For a review the context is still the change's writer's: its "a5" is the opposite model.
+
+- **Commit.** Only against the declared parents and required version. Otherwise the offered result is kept in a `stale`
+  row and `reissue(task, why, parents=..., required_version=...)` declares the work again, naming what it replaces.
+- **Kill.** `recover()` re-opens what an earlier process left running, with a `reopen` row; the second time the task
+  fails as "interrupted". The earlier process can no longer commit it. One process per phase is assumed: a second one
+  calling `recover()` would take the first one's tasks (and the first would get `Stale`).
+- **Pools** (`pool_order`). Without a verified feasible baseline, build may take build, flexible, alternative, integrate
+  in that order and optional work only its own pool. With one, build takes build and flexible; optional work takes its
+  own, then unused build, then flexible. A job with a pool is limited by the pools and only counted in the budget.
+  Without one, A2 counts against the role's budget: the fallback chain's extra calls, which stay separate.
+- **Refunds.** A call the provider never answered (429, 5xx, 408, timeout, no connection, 401, 403 on every request:
+  `LLMError.outage`) is recorded and given back, at most 8 times per role and run (`REFUNDS`), then charged like any
+  other. A refused request and a rejected or useless reply stay charged.
+- **Casting.** Writers alternate per role from the journal's last task of that role. A1 and A3 start on "opus", A2 and
+  A4 on "gpt", so A3 and A4 start apart. When `writer()` returns a side in `avoid`, it was the only one available:
+  change the strategy.
+- **Outage.** Such a call marks its side out for 5 minutes (`OUTAGE_S`); any answer from it ends the outage.
+  `hand_over()` re-issues the side's open writing to the other side, never a review, A5's work or work the other side
+  stalled on. While a reviewer is out, writing starts only while drafts waiting for it (or being written) number fewer
+  than `pending_reviews`. `take` always serves reviews first.
+- **Stall.** `stall_repeats` occurrences of one confirmed failure (case content and `RunResult` status) under one
+  strategy without progress: switch the writer, or the strategy once both sides failed on it. Only the solver's own
+  outcomes count (`SOLVER_FAILURES`). The caller leaves out failures that are not confirmed.
+- **Recorded.** `tasks.jsonl`: add, start, commit, stale, fail, release, reopen, outage, answered. `pools.jsonl`: open,
+  charge, refund, baseline. Rows of `calls.jsonl` made through a job also carry `call`, `request`, `waited`, `side` (the
+  one that answers), `task`, `pool`, and `outage` when unanswered, including the A3/A4 search workers' rows.
+
+Limits: `fora.llm` itself waits out a rate limit for up to 15 minutes before a call counts as unanswered. The search
+workers' calls are refunded after the worker ends. `accounting()` reports tokens, not money (the repository has no price
+source), and not the pause after a call's last failed request.
+
 ## Changes and review status
+
+`fora/changes.py`. Everything is recomputed from stored bytes, exact call ids and review files; nothing is taken from the
+caller's word.
+
+**Accepting a change.** `job = cast.context(ctx, task.writer, task=task)`; write with `job`; set `cand.parent` to the
+accepted parent's candidate id (never a private draft's); `review = review_change(run, parent_sha, cand,
+writer=task.writer, ctx=job)`; then `Ledger.of(run).accept(cand, writer=..., calls=job.calls, review=review,
+checkpoint="C3", evidence={"passed": True, ...}, parents=[parent_sha])`. It refuses unless
+
+- every named writer call has a recorded answer by the writer's pinned model, and the other family answered no author call
+  of the same task (integration glue included);
+- the review is a PASS by the opposite pinned model, bound to exactly this result, these parents, this diff and this
+  protocol, and the prompts it answered contained every hunk. The recorded reply is parsed again: an edited record does
+  not help. A change over 40,000 characters is reviewed in up to 8 parts; a larger one is refused;
+- no new line contains characters a reviewer cannot see, and every parent is itself covered.
+
+**Roots.** A program written from nothing (reviewed whole); a recorded solver that is eligible and has an independent or
+cross-reviewed approval; another recorded solver after `review_seed` by a family outside its recorded authors, or by both
+when both wrote it. Unknown authorship is never a root.
+
+**Coverage.** `coverage(sha)` verifies every step back to its roots again. Its authors are those of every step and of
+every row that gives the same bytes, so code of both models never becomes one model's by being entered again. One family:
+"independent" is attainable. Both: "cross-reviewed". Any problem: no status, and the candidate holds.
+
+**C5A.** After the deterministic checks pass, a solver of one family gets one complete review by the opposite model. One
+written by both gets a separate critique of the whole program by each model: both must PASS, about these bytes and their
+parent, each answered by the model asked. The approval is then "cross-reviewed". It is "independent" only when
+`[combined] third_reviewer` also approves the whole program; that reviewer cannot overrule a veto. With `[release]
+independent_review = "require"` and no third reviewer, a mixed solver holds.
+
+**Protection.** A cross-reviewed solver never displaces an independently approved incumbent: `displaces()` says so before
+shortlisting (a missing or unknown status displaces no incumbent either), and `registry.publish` and `registry.rollback`
+refuse it (`registry.displaced`). Identical bytes keep their stronger approval (`registry.kept_status`);
+only a new independent approval raises a status.
+
+**Recorded.** `<team>/changes/`: `ledger.jsonl` (hash-chained, fsynced), `head.json`, `programs/`, `objects/` (diffs and
+review packages). `reviews/CR-<n>.json` with a binding of `"scope": "change"`: it names one change's writer and is never
+read as the authorship of the whole program. The chain travels with released bytes as `evidence/changes.json` and is
+verified again at a historical recheck, for a submission manifest (`changes`, and a flag when it fails) and as a root.
+A fallback designation names missing independence among its unresolved points; a designation is no approval.
+
+Limits:
+
+- The ledger is tamper-evident, not signed: a process that may rewrite every file could forge all of it.
+- Calls prove who worked on a task, not that the bytes came from their replies. The caller must declare as a parent every
+  program whose code the writer was shown; an undeclared copy would hide its author.
+- For a merge the reviewer sees the net change from the first parent; the other parents count for coverage and authorship.
+- Authors are the writers of code. Who wrote the formulation is not counted.
+- An incumbent whose approval predates review statuses is not "independent" on record, so this rule does not protect it.
 
 ## Verifiers, cases and the required list
 
+`fora/team_evidence.py`; tests in `tests/test_team_evidence.py`.
+
+**Two sessions.** Each `verify-<side>/` is a coordinator folder with its own context, call record, log and private
+files, no research memory, "a5" on that side's pinned model and "audit" on the opposite one. It gets the specification
+only. A session may use a third of the team's A5 calls; every call is also charged to the shared pool. `test_audit`
+(with its one correction) audits each kit. The verifier is then tested on both kits' enumerated tiny cases
+(`a5_private/self-test.json`, bound to the code tested).
+
+**A verifier defect holds, and is never a solver's failure.** `defects` names a missing verifier, an audit that is
+missing or still reproduces a finding, a failed or outdated self-test, an unexpected model. `holds` is not empty when
+too few sound verifiers are left: both are needed without a published checker, one beside it.
+
+**The shared kit.** Tiny cases, private stress, regressions and invariants of both, one per canonical content
+(`suites.hashes`). Both sessions enumerate every tiny case. On a conflict the best solution the judge accepts decides;
+when none is accepted the case is excluded and reported (`evaluator/a5_private/merge.json`, state `verifiers`). Only
+tiny cases and disclosed regressions are written to the team folder. Private stress names can appear in the team's own
+solution reports, as in a track, never in a prompt.
+
+**Exposure.** `register` puts every development input and its generator in the suite store and refuses one it cannot
+record. The four validation suites (two per session) are frozen after that. Just before use, `suites.Store.available`
+and `_Run.labelled` (`suites.honest`) check them against the record again.
+
+**The required list** (`team/required.json`; sealed, locked, replaced atomically) has one entry per canonical input. A
+case enters only with a witness the judge accepted under the active specification. A new input or stricter limit advances
+the version; `recheck` runs each candidate and the control on what it has not passed. A confirmed feasibility failure
+of the same bytes stays. A checker error, host sleep or missing row is run again once, then waits as `unmeasured`. A
+damaged or lost list, input or witness raises `Damaged`. A quality gap is training evidence.
+
+**One coverage plan** (`team/cases/coverage-plan.json`): both ends of size, density and tightness, optional fields and
+constraint families, symmetry, misleading choices. The first side's generator writes to `cases/`, the second's to
+`cases/<side>/` after being told, by feature, what is uncovered. `probe` runs both adversarial loops against each solver
+once per SHA-256, within the deadline; a loop that measured nothing is `incomplete`. Calls stay within the team's A6
+ceiling.
+
+**Limits.** Symmetry and misleading choices are covered on the generators' own reported measures, not verified. An A6
+side without a generator leaves its cells uncovered: reported, not a hold.
+
 ## The team coordinator
 
+`fora.team.Team` is `fora.coordinator._Run` with four things of its own; every checkpoint, gate, search and comparison is
+inherited. Outside this class the coordinator changed in one way: each A1-A4 call goes through `_Run.author`.
+
+**Who writes** (`author`, `write`). Each author call is a task of the queue. What it returns is a private *draft*:
+`state["drafts"]` names its writer, its model calls and the accepted program it started from. A repair stays with the
+draft's writer. After a repeated failure, or when that writer's provider is out, the other side takes over from the last
+*accepted* version, never from the draft; without one it builds from the formulation. A3's and A4's work belongs to the
+sides of the phase and is not handed over: when that side is out, the phase ends without it.
+
+**Who reviews** (`review`). Always the side opposite the writer, in a context of its own. While that provider is out the
+draft is held (`state["pending"]`) and other methods go on. It is reviewed first when the provider is back.
+
+**What counts** (`settle`). A draft becomes a program that others may build on when, in this order: it passes the public,
+tiny and gate cases and the present required list; its parent is accepted; the opposite family passes its complete net
+change; the ledger accepts it. If the required list moved meanwhile, the checks run again. This happens at a PASS of C2, C3
+or C4 and at each handoff. `freeze` refuses a baseline that is not accepted.
+
+**The flow.**
+
+1. *Formulation*: two proposals written apart, then one writer answers the other's proposal; C0 by the opposite side.
+2. *Baseline*: the eligible incumbent's editable copy if it passes every current check, else a repair of it, else a repair
+   of a recorded solver of either family, else a new build. A recorded solver without a release approval first needs a
+   complete review of its whole program (`seed_reviews`); one of unknown authorship is never used.
+3. *Defence* (`defend`): both A6 generators against the baseline before any search. A blocker is repaired first; without a
+   passing baseline no search starts.
+4. *Search phases*, each from the best accepted program: A3 on one side, A4 on the other, swapped at the next phase. Each new
+   nominee is probed, and every nominee is measured again on what the required list gained.
+5. *A different method*, once, when a phase brings nothing better (pool `alternative`). The working baseline stays.
+6. *Shortlist* (`close_track`): at most `[combined] nominees` distinct programs, each accepted and complete on the present
+   list, with its review status and changes. What was left out is recorded with the reason.
+
+**Limits.**
+
+- The phases run one after the other; only A3 and A4, the two proposals and the evidence sessions run in parallel.
+- A pinned incumbent without editable source is a control only: the team does not migrate it.
+- A recorded seed that is known to fail can be refused by its review, and the team then builds afresh.
+- One side writes the literature dossier; both read it.
+- The team runs no fallback chain. The final step does, on its own suites and reserve.
+
 ## Launch, final step and round scheduling
+
+**Launch.** A problem runs one coordinator process per phase, in `team/` (`coordinator.runner_of` picks `fora.team.Team`).
+No role of the team has a default model: outside a job `settings.models(role)` raises `config.Unassigned`. A verifier
+folder's A5 is its side's pinned model, audited by the opposite one (`combined.models`).
+
+**Budget.** `paired.declare_budget` plans as for two tracks (reserves first, the same work levels and shortfalls). Its call
+ceilings are `tasks.ceilings`, its nominee slots `[combined] nominees`, and it reserves two approvals. 540 minutes is the
+launch profile of `fora.preflight`, not a default. At a 300 s time limit the full work level does not fit it.
+
+**Coverage first** (`fora/round.py`). Every baseline phase is dispatched before any improve phase, problems without an
+eligible solver first. The clock rule: a problem's clock stops only while it waits between the waves. `pause.json` and
+`resume.json` are written once, bound to `dispatch.json` and to each other, and `round.clock` alone derives both
+deadlines from them. An interrupt during a phase stops no clock. A damaged record moves no deadline and holds the run.
+`--round-minutes N` ends the round: no deadline passes it.
+
+**Final step** (`paired.finalize`).
+
+- Kits and sealed suites come from both verifier folders. A defective verifier (`team_evidence.defects`) loses its kit;
+  when `team_evidence.holds` is not empty, every nominee is held.
+- Without a published checker, both verifiers must agree (`paired.kit_runs`).
+- A candidate that `changes.displaces` refuses against an eligible incumbent leaves the shortlist. It is measured with the
+  time C5 does not need and recorded under `apart`; it never wins.
+- C5 uses the model opposite the winner's authors, if there is one, with that verifier's kit unless it is defective.
+
+**A round cut short.** If the team never closed, nothing is released. An eligible incumbent stays. Otherwise the guaranteed
+chain ranks the team's own solvers with the registry's, or constructs one when there are none. The team's solvers count
+only if its baseline phase ran under the protocol frozen at launch. A run whose protocol fails authentication gets
+nothing new.
+
+**Host.** Per problem at most 12 solver runs at once (8 of search, 4 of the verifiers) against 16 for two tracks, each under
+the engine's memory cap. `--concurrency` counts problems here and tracks in a paired run, so 2 matches a paired 4.
+
+**Report.** The summary gives each problem's state (eligible, fallback, unresolved), its review status and an equal-problem
+mean of Q: a local estimate, in which an unresolved problem counts 0.
+
+**Rehearsal and archive.** `python -m fora.preflight --combined [--cold] [--concurrency N]` checks a launch offline and
+prints its command. `python -m fora.submission verify DIR --complete` also checks the size limit, the imports and that
+every problem has a solver.

@@ -52,6 +52,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 from pathlib import Path
 from typing import Callable
 
@@ -63,7 +64,10 @@ _lock = threading.Lock()
 
 
 class LLMError(RuntimeError):
-    """Every model of the role failed."""
+    """Every model of the role failed. `outage`: requests were sent and the provider answered none of them (_silent),
+    so the call is no evidence about the prompt or the model."""
+
+    outage = False
 
 
 class _CutAtCap(LLMError):
@@ -143,6 +147,20 @@ TRANSIENT_CODES = (408, 429, 500, 502, 503, 504, 529)
 _cooldown: dict[str, float] = {}  # model -> time until which it asked us to wait (429 Retry-After), this process
 
 
+def _silent(error: Exception) -> bool:
+    """The provider never answered this request: a rate limit, a server or login failure, a timeout or no connection.
+    A refused request (another 4xx) and a useless or malformed reply are answers."""
+    if isinstance(error, urllib.error.HTTPError):
+        return error.code in TRANSIENT_CODES or error.code in (401, 403)
+    return isinstance(error, (urllib.error.URLError, TimeoutError, OSError))
+
+
+def _failed(message: str, silent: list[bool]) -> LLMError:
+    error = LLMError(message)
+    error.outage = bool(silent) and all(silent)
+    return error
+
+
 def _retry_after(error: Exception) -> float | None:
     """Seconds from a 429's Retry-After header (None when absent or not a number of seconds)."""
     try:
@@ -178,14 +196,21 @@ def _claude_cap(model: str, kw: dict) -> int | None:
 
 def chat(role: str, messages: list[dict], *, models: list[str], record: Path | None = None,
          reasoning: str | None = None, timeout: float = 900, retries: int = 2, deadline: float | None = None,
-         whole: bool = False, **kw) -> tuple[str, str]:
+         whole: bool = False, tags: dict | None = None, **kw) -> tuple[str, str]:
     """Ask the first model that answers. Returns (reply, model). Raises LLMError if all fail.
     `deadline` (epoch seconds): no attempt starts after it and each request's timeout ends at it (at least
     MIN_CALL_S), so a slow or hung endpoint cannot hold the caller past its budget.
     `whole`: a reply cut at the output cap is not an answer (code): a claude-* model is asked again with a higher
     cap (see the module notes), and a reply cut where the cap cannot grow is never returned; an empty reply cut at
-    the cap is asked again so for every caller."""
-    errors = []
+    the cap is asked again so for every caller.
+    `tags` (a combined run's jobs, fora.tasks): fields copied into every row of this call, with its id ("call", made
+    here when not given), the request's number in it ("request"), the seconds waited before the request ("waited") and
+    "outage" on a request the provider never answered. Without tags the rows are unchanged."""
+    errors: list[str] = []
+    silent: list[bool] = []  # per failed request: the provider never answered it
+    if tags is not None:
+        tags = {"call": uuid.uuid4().hex} | tags
+    ended = None  # when the previous request of this call ended
     order = _order(list(models))
     for position, model in enumerate(order):
         attempt, waited, limited = 0, 0.0, 0
@@ -193,13 +218,15 @@ def chat(role: str, messages: list[dict], *, models: list[str], record: Path | N
         while attempt <= retries:
             start = time.time()
             if deadline is not None and start >= deadline:
-                raise LLMError(f"{role}: deadline reached before a model answered" +
-                               (": " + " | ".join(errors[-4:]) if errors else ""))
+                raise _failed(f"{role}: deadline reached before a model answered" +
+                              (": " + " | ".join(errors[-4:]) if errors else ""), silent)
             wanted = timeout if cap is None else max(timeout, cap * SECONDS_PER_OUTPUT_TOKEN)
             limit = wanted if deadline is None else min(wanted, max(MIN_CALL_S, deadline - start))
             row = {"time": start, "role": role, "model": model, "messages": messages}
             if cap is not None:
                 row["max_tokens"] = cap
+            if tags is not None:
+                row |= tags | {"request": len(errors) + 1, "waited": round(start - (ended or start), 2)}
             usage: dict | None = None  # set once a response arrived: kept even when the reply is rejected
             try:
                 if _responder is not None:  # a test responder may return (text, usage) to fake the answered id
@@ -234,7 +261,11 @@ def chat(role: str, messages: list[dict], *, models: list[str], record: Path | N
                     finally:
                         error.close()
                 errors.append(f"{model}: {detail}")
-                row |= {"error": detail, "seconds": round(time.time() - start, 2)}
+                silent.append(_silent(error))
+                ended = time.time()
+                row |= {"error": detail, "seconds": round(ended - start, 2)}
+                if tags is not None and silent[-1]:
+                    row["outage"] = True
                 if usage is not None:  # a response arrived and was rejected: not an answer, but its tokens were spent
                     row |= {"usage": usage, "rejected": str(error)[:300]} | ({"truncated": True} if _cut(usage) else {})
                     _spent(row, record)
@@ -278,7 +309,7 @@ def chat(role: str, messages: list[dict], *, models: list[str], record: Path | N
                 _append(record, row)
             _spent(row, record)
             return (Reply(text) if _cut(usage) else text), model
-    raise LLMError(f"{role}: no model answered: " + " | ".join(errors[-4:]))
+    raise _failed(f"{role}: no model answered: " + " | ".join(errors[-4:]), silent)
 
 
 def _cut(usage: dict) -> bool:

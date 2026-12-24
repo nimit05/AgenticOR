@@ -648,7 +648,7 @@ def _main(argv=None) -> None:
     parser = argparse.ArgumentParser(prog="python -m fora.run", description="Run the five-agent workflow over problems.")
     parser.add_argument("slugs", nargs="*", help="problems to run (default: every problem in the data folder)")
     parser.add_argument("--phase", choices=("baseline", "improve", "all"), default="all")
-    parser.add_argument("--concurrency", type=int, help="coordinators at once: problems, or (problem, track) jobs with --tracks/--paired, where a problem starts when all its tracks can (default: fora.toml [run] concurrency)")
+    parser.add_argument("--concurrency", type=int, help="coordinators at once: problems, or (problem, track) jobs with --tracks/--paired, where a problem starts when all its tracks can, or problems with --combined (default: fora.toml [run] concurrency)")
     parser.add_argument("--data", help="data folder holding problems/<slug>/ (default: data/)")
     parser.add_argument("--no-docker", action="store_true", help="skip the Docker replay at C5")
     parser.add_argument("--python", help="the algorithm environment's interpreter (default: build or reuse .envs/)")
@@ -661,10 +661,18 @@ def _main(argv=None) -> None:
                              "pinned incumbent copy and a fresh solver; one common comparison; C5 on the one winner")
     parser.add_argument("--combined", action="store_true",
                         help="one coordinator per problem, both models on one portfolio (docs/COMBINED.md)")
+    parser.add_argument("--round-minutes", type=float, metavar="N",
+                        help="with --combined: no problem's budget goes beyond N minutes from now (a resume keeps the "
+                             "end declared at launch)")
     args = parser.parse_args(argv)
     if args.combined:
         args.paired = True
         args.set.append("combined.enabled=true")
+    if args.round_minutes is not None:
+        if not args.combined or args.round_minutes <= 0:
+            raise SystemExit("--round-minutes takes a positive number of minutes and needs --combined")
+        if not args.run_id:
+            args.set.append(f"combined.round_ends_at={time.time() + 60.0 * args.round_minutes:.0f}")
 
     sets = list(args.set) + (["run.docker=false"] if args.no_docker else [])
     settings = config.load(overrides=parse_sets(sets))

@@ -7,7 +7,8 @@ every solver line comes from a recorded model reply.
 
 The design is [docs/FrontierOR-Agent-Architecture.md](docs/FrontierOR-Agent-Architecture.md). How each part of
 it maps to code, and where this build deliberately differs, is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
-The build contracts between modules are in [CONTRACTS.md](CONTRACTS.md).
+The build contracts between modules are in [CONTRACTS.md](CONTRACTS.md). The opt-in mode in which both models build one
+solver portfolio together (`fora.run --combined`) is in [docs/COMBINED.md](docs/COMBINED.md).
 
 | Agent | Module | Delivers |
 |---|---|---|
@@ -262,6 +263,8 @@ starter/.venv/bin/python -m fora.run --paired hoffman1993 --run-id ID     # resu
                                                                           # track that closed is not launched again
 starter/.venv/bin/python -m fora.paired finalize hoffman1993 --run-id ID  # the common comparison again
 starter/.venv/bin/python -m fora.paired show hoffman1993 --run-id ID      # the paired record
+starter/.venv/bin/python -m fora.run --combined hoffman1993               # one team of both models instead of two tracks
+starter/.venv/bin/python -m fora.preflight --combined                     # its offline rehearsal
 ```
 
 A6's datasets for one problem on their own (analysis, generator, TRAIN, coverage report; with

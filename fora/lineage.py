@@ -39,6 +39,8 @@ import json
 import sys
 from pathlib import Path
 
+from fora import combined
+
 VERSION = 1
 LINEAGE = "lineage"  # the attachment name (<record>/attachments/<time>-lineage.json)
 STEP_FOLDERS = ("final", "cross")  # folders of steps without development of their own: never a generating folder
@@ -176,6 +178,8 @@ def lineage_of(settings, slug: str, sha: str, candidate: str | None, *, runs_dir
     call_families = {_family(m) for m in calls}
     models, sources = [], []
     for path, data in bound:
+        if data.get("scope") == "change":  # a combined run's change review names one change's writer (fora.changes)
+            continue
         used = [str(m) for m in data.get("author_models_used") or [] if m]
         if used and call_families and not {_family(m) for m in used} <= call_families:
             rejected.append({"binding": path.name, "decision": data.get("decision"),
@@ -185,7 +189,7 @@ def lineage_of(settings, slug: str, sha: str, candidate: str | None, *, runs_dir
         if used:
             models += [m for m in used if m not in models]
             sources.append(f"review binding {path.name} of {_run_key(runs_dir, folder)}")
-    if not models and calls and len(call_families) == 1:
+    if not models and calls and (len(call_families) == 1 or folder.name == combined.TEAM):  # a team's: both families
         models, sources = list(calls), [f"author calls of run {_run_key(runs_dir, folder)}"]
     mismatch = any("mismatched" in r["why"] for r in rejected)
     if mismatch:  # one binding contradicts the run: nothing is established from this folder

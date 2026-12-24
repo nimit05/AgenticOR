@@ -19,6 +19,7 @@ generators and challenges the incumbent; A5 keeps its own private generator for 
 | Coordinator (starts work, retries, budgets, freezes versions, compares, preserves the incumbent) | `fora/coordinator.py` (one process per problem and phase), `fora/run.py` (a baseline-then-improve pipeline per problem under one concurrency limit, summary) |
 | Selection and release management | `fora/selection.py` (progressive, reliability-aware head-to-head), `fora/release.py` (release ledger, pointer, rollback, CLI), `fora/plateau.py` (unused search budget) |
 | Two concurrent tracks per problem, cross-track comparison and release | `fora/tracks.py` (track runs, the cross step, bindings to the models actually used), `fora/config.py` (track model maps), `fora.toml [tracks]` |
+| One development team of both models per problem (opt-in) | `fora/team.py` on `fora/tasks.py`, `fora/changes.py` and `fora/team_evidence.py`; see [COMBINED.md](COMBINED.md) |
 | Evaluation engine (isolated runs, fixed checks, measurements; tests and scoring outside the search space) | `fora/engine.py` (`compose`, `evaluate`, `check`, `run_helper`; host-sleep reruns), `fora/docker_gate.py` (official image replay) |
 | Research memory | `fora/memory.py` (`state/memory/*.jsonl`, A5's `state/memory_private/`) |
 | Static rules for generated code | `fora/safety.py` |

@@ -45,6 +45,7 @@ and `fora.relaxation` among them).
 | SEARCH | `fora/agents/a3_evolution.py`, `fora/agents/a4_research.py`, `fora/evolve_worker.py`, `fora/agents/cut_validator.py`, `fora/relaxation.py`, `fora/agents/relaxation_probe.py`, `tests/test_search_*.py`, `tests/test_relaxation.py` |
 | COORD | `fora/coordinator.py`, `fora/run.py`, `fora/track_lines.py` (a paired track's line schedule: primary line, protected search windows, shares), `docs/ARCHITECTURE.md`, `README.md`, `tests/test_coord_*.py`, `tests/test_paired_lines.py` |
 | TRACKS | `fora/tracks.py` (two-track runs, cross step, model bindings), track resolution in `fora/config.py`, `fora.toml [tracks]`, `tests/test_tracks.py` |
+| COMBINED | `fora/combined.py`, `fora/tasks.py`, `fora/changes.py`, `fora/team_evidence.py`, `fora/team.py`, `fora/round.py`, `fora.toml [combined]`, `docs/COMBINED.md` (its contracts), `tests/test_combined*.py`, `tests/test_tasks.py`, `tests/test_changes.py`, `tests/test_team*.py`, `tests/test_round.py` |
 
 The stub of every module states its signatures and behaviour. Keep the signatures. You may add private
 helpers and optional keyword arguments.

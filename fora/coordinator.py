@@ -90,8 +90,9 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
 from pathlib import Path
 
-from fora import (config, coverage, docker_gate, engine, evidence, evolve_store, fallback as fallbacks, feasibility,
-                  instances, lessons, lineage, plateau, registry, selection, suites, tracks)
+from fora import (changes, combined, config, coverage, docker_gate, engine, evidence, evolve_store,
+                  fallback as fallbacks, feasibility, instances, lessons, lineage, plateau, registry, selection, suites,
+                  tracks)
 from fora import evidence as evidence_reuse  # the P2 evidence store, by a name no local `evidence` ranking dict shadows
 from fora import problem as problem_loader
 from fora import recompute
@@ -379,6 +380,7 @@ class _Run:
         self.required_record: dict = {}
         self.required_base: tuple | None = None  # a list resolved earlier (the paired comparison's): ids kept (issue 07)
         self.author_models: list[str] | None = None
+        self.accepted: changes.Coverage | None = None  # a combined run's finalist: its accepted changes (fora.changes)
         self.qualification: dict | None = None
         # plan task 8: the parent the approval must bind when another record names it (a paired nominee's state entry):
         # (True, parent) set by fora.paired.release_one; None: this run's own record of the candidate, else its file
@@ -1064,7 +1066,7 @@ class _Run:
         """A2's simple constraint-respecting feasible construction from the reviewed formulation (a2.construct)."""
         if self.reviewed is None:
             try:
-                formulation = self._retry("A1 formulate (rescue)", a1.formulate, self.p, self.ctx)
+                formulation = self._retry("A1 formulate (rescue)", self.formulate)
             except BudgetExceeded:
                 raise
             except Exception as error:  # noqa: BLE001
@@ -1073,8 +1075,9 @@ class _Run:
             self.set_reviewed(formulation, Review("C0", HOLD, f"formulation v{formulation.version}", findings=[Finding(
                 observation="Formulated during the guaranteed chain: not reviewed at C0.", owner="A5", confirmed=False)]))
         try:
-            cand = a2.construct(self.p, self.reviewed, self.ctx, report=self.visible(report) if report else None,
-                                previous=previous, gate=self.gate_cases())
+            cand = self.author("a2", lambda ctx, start: a2.construct(
+                self.p, self.reviewed, ctx, report=self.visible(report) if report else None, previous=start,
+                gate=self.gate_cases()), start=previous, purpose="fallback")
         except BudgetExceeded:
             raise
         except Exception as error:  # noqa: BLE001
@@ -1337,6 +1340,11 @@ class _Run:
         if not reviewer:
             return "no reviewer model answered: the independent review is missing"
         allowed = list(pair.values())
+        on = combined.enabled(self.ctx.settings)  # a configured third reviewer may approve; authors are never assumed
+        if on and (third := combined.policy(self.ctx.settings).third_reviewer):
+            allowed.append(third)
+        if on and not authors:
+            return "no author identity: the review names nobody who wrote it"
         # recovered authorship (bytes written before this experiment) may name any model; the reviewer may not
         judged = reviewer if binding.get("authorship") == "recovered" else reviewer + authors
         outside = sorted({m for m in judged if not any(m == a or m.startswith(a + "-") for a in allowed)})
@@ -1349,9 +1357,10 @@ class _Run:
         r_fam = {config.family(m) for m in reviewer}
         if r_fam & a_fam:
             return f"self-review: the reviewer ({reviewer}) shares the model family of the authors ({authors or configured})"
-        expected = {config.family(m) for m in self._models("a5")}
+        pinned = binding.get("reviewer_expected") or self._models("a5")  # a combined run's job names its reviewer
+        expected = {config.family(m) for m in pinned}
         if r_fam - expected:
-            return f"the reviewer answered with {reviewer}, not the track's pinned A5 model {self._models('a5')}"
+            return f"the reviewer answered with {reviewer}, not the track's pinned A5 model {pinned}"
         return None
 
     def register(self, cases: list[Case], role: str | None = None) -> None:
@@ -1365,12 +1374,12 @@ class _Run:
     # ----------------------------------------------------------------- kit, formulation, candidates
 
     def _load_kit(self) -> Kit | None:
-        path = self.ctx.run_dir / KIT
+        path = self.ctx.private_root / KIT
         return Kit.from_dict(json.loads(path.read_text())) if path.is_file() else None
 
     def set_kit(self, kit: Kit) -> None:
         self.kit = kit
-        self.ctx.save(KIT, kit.to_dict())
+        self.ctx.save(str(self.ctx.private_root / KIT), kit.to_dict())
         self.st["kit"] = {"path": KIT, "invariants": len(kit.invariants), "tiny": len(kit.tiny),
                           "stress": len(kit.stress), "regression": [c.name for c in kit.regression],
                           "notes": kit.notes[:500]}
@@ -1562,6 +1571,7 @@ class _Run:
         folder = self.ctx.run_dir / "reviews"
         before = set(self._records(folder, checkpoint))
         started = time.time()
+        job, made = changes.job_of(args, kw)  # a combined run's job: who answered is read by call id, not by time
         review = None
         for attempt in range(REVIEW_TRIES):
             try:
@@ -1581,6 +1591,8 @@ class _Run:
                 confirmed=False)])
         self._counter(checkpoint)
         written = [p for p in self._records(folder, checkpoint) if p not in before and p.stat().st_size > 0]
+        if job is not None:
+            written = changes.own_record(written, review)
         if written:  # A5's own record of this review
             record = max(written, key=lambda p: int(p.stem.rsplit("-", 1)[1]))
         else:
@@ -1605,6 +1617,8 @@ class _Run:
             r_side = binding["reviewer_models_used"] or a5_models[:1]
             binding |= {"same_model": bool(set(a_side) & set(r_side)),
                         "same_family": bool({tracks.family(m) for m in a_side} & {tracks.family(m) for m in r_side})}
+        if job is not None and not approval:  # names this change's writer, not every author of the bytes
+            binding |= changes.reviewer_facts(job, made, authors) | {"scope": changes.SCOPE}
         if artifact is not None:
             binding |= {"artifact_sha256": self.exact_sha(artifact), "parent": artifact.parent, "origin": artifact.origin}
         if approval:  # plan task 8: the exact expected parent (or explicit root), the protocol, a silent fallback
@@ -2065,6 +2079,11 @@ class _Run:
             self.end()
 
     def _baseline_body(self) -> None:
+        self.prepare_inputs()
+        self.build_baseline()
+
+    def prepare_inputs(self) -> None:
+        """Steps 1-2: the reviewed formulation, A5's kit and suites, A6's training cases."""
         ctx = self.ctx
         # 1. A1 formulates while A5 prepares its independent kit from the specification alone.
         formulation, kit = None, None
@@ -2075,7 +2094,7 @@ class _Run:
             self.merge_regressions()  # issue 18: a resumed run's kit takes the registry's regressions before C1
         if self.reviewed is None or self.kit is None or early or wanted:
             with ThreadPoolExecutor(max_workers=3 + len(wanted)) as pool:
-                f1 = pool.submit(self._retry, "A1 formulate", a1.formulate, self.p, ctx) if self.reviewed is None else None
+                f1 = pool.submit(self._retry, "A1 formulate", self.formulate) if self.reviewed is None else None
                 f5 = pool.submit(self._retry, "A5 prepare", a5.prepare, self.p, ctx) if self.kit is None else None
                 f6 = pool.submit(self._a6_datasets) if early else None
 
@@ -2117,9 +2136,11 @@ class _Run:
                        f"{len(formulation.methods)} methods")
             formulation, review = self.c0(formulation)
             self.set_reviewed(formulation, review)
-        # 3-6. Build, first run, baseline, release; next method on repeated failure. P1-a: a problem whose blocking
-        # cases keep defeating solvers starts with the feasibility-repair line (seeded from the strongest available
-        # solver) instead of fresh method cycling, and runs it again after a method that ends on those cases.
+
+    def build_baseline(self) -> None:
+        """Steps 3-6: build, first run, baseline, release; next method on repeated failure. P1-a: a problem whose
+        blocking cases keep defeating solvers starts with the feasibility-repair line (seeded from the strongest
+        available solver) instead of fresh method cycling, and runs it again after a method that ends on those cases."""
         self.fresh_build_boundary(before="A2")
         if self.try_feasibility_line("before the first build"):
             return
@@ -2148,6 +2169,19 @@ class _Run:
                 if attempt == 1:
                     raise
 
+    def author(self, role: str, work, *, start: Candidate | None = None, purpose: str = "build"):
+        """Every model-written change goes through here: `work(ctx, start)` is one author call of `role` from `start`.
+        `purpose`: "build", "integrate", "search", "model" or "fallback". A combined run's team decides here who writes
+        (fora.team); every other run has one author per role."""
+        return work(self.ctx, start)
+
+    def formulate(self) -> Formulation:
+        return self.author("a1", lambda ctx, _start: a1.formulate(self.p, ctx), purpose="model")
+
+    def revise(self, formulation: Formulation, review: Review) -> Formulation:
+        return self.author("a1", lambda ctx, _start: a1.revise(self.p, formulation, self.visible_review(review), ctx),
+                           purpose="model")
+
     def c0(self, formulation: Formulation) -> tuple[Formulation, Review]:
         """C0: A5 reviews the formulation; REVISE -> A1 revises, at most formulation_revisions times. HOLD, or
         REVISE after the last revision, proceeds with the reviewed model and carries the open points."""
@@ -2168,7 +2202,7 @@ class _Run:
                                "findings carried as untested assumptions")
                 return formulation, review
             try:
-                formulation = a1.revise(self.p, formulation, self.visible_review(review), self.ctx)
+                formulation = self.revise(formulation, review)
             except BudgetExceeded:
                 raise
             except Exception as error:
@@ -2199,7 +2233,8 @@ class _Run:
         ("build"; "rebuild" for a fresh build after a repeated failure; "revision" after A1 corrected the model). A2's
         prompt carries the failure history (fora.lessons, P1-c), so a fresh build keeps what earlier attempts learned."""
         try:
-            cand = a2.build(self.p, self.reviewed, method, self.ctx, gate=self.gate_cases())
+            cand = self.author("a2", lambda ctx, _start: a2.build(self.p, self.reviewed, method, ctx,
+                                                                  gate=self.gate_cases()))
         except BudgetExceeded:
             raise
         except Exception as error:
@@ -2212,8 +2247,9 @@ class _Run:
 
     def repair(self, cand: Candidate, review: Review, report: Report, *, how: str = "repair") -> Candidate | None:
         try:
-            new = a2.repair(self.p, self.reviewed, cand, self.visible_review(review), self.ctx, self.visible(report),
-                            gate=self.gate_cases())
+            new = self.author("a2", lambda ctx, start: a2.repair(
+                self.p, self.reviewed, start, self.visible_review(review), ctx, self.visible(report),
+                gate=self.gate_cases()), start=cand)
         except BudgetExceeded:
             raise
         except Exception as error:
@@ -2442,7 +2478,7 @@ class _Run:
                 if "A1" in owners and revisions < revision_limit and not frozen:
                     revisions += 1
                     try:
-                        revised = a1.revise(self.p, self.reviewed, self.visible_review(review), self.ctx)
+                        revised = self.revise(self.reviewed, review)
                     except BudgetExceeded:
                         raise
                     except Exception as error:
@@ -2945,9 +2981,9 @@ class _Run:
         shareable = self._shareable()
         shown = [index[n] for n in failing if n in index and n in shareable]
         try:
-            new = a2.repair_feasibility(self.p, self.reviewed, cand, self.ctx, self.visible(report), failing=shown,
-                                        gate=self.gate_cases(), seed=seed, attempts=list(attempts),
-                                        attribution=attribution)
+            new = self.author("a2", lambda ctx, start: a2.repair_feasibility(
+                self.p, self.reviewed, start, ctx, self.visible(report), failing=shown, gate=self.gate_cases(), seed=seed,
+                attempts=list(attempts), attribution=attribution), start=cand)
         except BudgetExceeded:
             raise
         except Exception as error:
@@ -3099,13 +3135,18 @@ class _Run:
 
     # ----------------------------------------------------------------- improve phase
 
+    @property
+    def improvable(self) -> bool:
+        """Whether the improve phase has a starting point."""
+        return bool(self.st.get("incumbent") or (self.paired_mode and self.pin.get("sha256")))
+
     def improve_phase(self) -> dict:
         self.begin("improve")
         if not self.protocol_gate():
             self.end()
             return self.st
         try:
-            if not self.st.get("incumbent") and not (self.paired_mode and self.pin.get("sha256")):
+            if not self.improvable:
                 self.unresolved("no verified baseline to improve")
                 if self.paired_mode:
                     self.close_track()
@@ -4166,7 +4207,8 @@ class _Run:
         if not record.get("admitted"):
             return None, "the decomposition proposal was not admitted"
         try:
-            cand = a2.integrate_hybrid(self.p, self.reviewed, body, final, self.ctx)
+            cand = self.author("a2", lambda ctx, start: a2.integrate_hybrid(self.p, self.reviewed, start, final, ctx),
+                               start=body, purpose="integrate")
         except BudgetExceeded as error:
             return None, f"no time or A2 call left to combine them: {error}"
         except Exception as error:  # noqa: BLE001 - no combination: the variant is skipped with the reason
@@ -4974,7 +5016,7 @@ class _Run:
         """Write coverage.json (features exercised per dataset, scale reached, witness rate, gaps). Advisory:
         a failure is logged, never fatal. Holds counts only, so sealed names stay out of it."""
         try:
-            run = self.ctx.run_dir
+            run, private = self.ctx.run_dir, self.ctx.private_root / "a5_private"
             spec_file, detector_file = run / "cases" / "a6" / "spec.json", run / "cases" / "a6" / "detector.py"
             spec = json.loads(spec_file.read_text()) if spec_file.is_file() else {}
             features = [f for f in spec.get("features", []) if f.get("source") == "statement"]
@@ -4987,13 +5029,13 @@ class _Run:
             if final is not None:
                 datasets["final_stress"] = list(final)
             records = {}
-            for folder in ("cases/train", "cases/holdout", "cases/adversarial", "a5_private/cases"):
-                records |= instances.records(run / folder)
-            for found in sorted((run / "a5_private" / "suites").glob("*/*/records.json")):
-                records |= instances.records(found.parent)
-            for folder in sorted((run / "a5_private" / "final").glob("*")) if (run / "a5_private" / "final").is_dir() else []:
+            for folder in (run / "cases/train", run / "cases/holdout", run / "cases/adversarial", private / "cases"):
                 records |= instances.records(folder)
-            rows_file = run / "a5_private" / "coverage-rows.json"  # measurements, keyed by (sealed) names
+            for found in sorted((private / "suites").glob("*/*/records.json")):
+                records |= instances.records(found.parent)
+            for folder in sorted((private / "final").glob("*")) if (private / "final").is_dir() else []:
+                records |= instances.records(folder)
+            rows_file = private / "coverage-rows.json"  # measurements, keyed by (sealed) names
             rows = json.loads(rows_file.read_text()) if rows_file.is_file() else {}
             report = coverage.report(self.p, self.ctx, datasets, features=features, detector=detector,
                                      records=records, rows=rows)
@@ -5125,8 +5167,8 @@ class _Run:
                     f4 = pool.submit(self.a4_paths, base, cases, refs, known, research_dir, iterations4, applicable,
                                      strategy)
                 else:
-                    f4 = pool.submit(a4.research, self.p, self.reviewed, base, cases, refs, known, ctx,
-                                     out_dir=research_dir, iterations=iterations4, **planned) if applicable else None
+                    f4 = pool.submit(self.a4_cuts, base, cases, refs, known, research_dir, iterations4,
+                                     **planned) if applicable else None
                 for name, future in (("A3", f3), ("A4", f4)):
                     if future is None:
                         continue
@@ -5170,8 +5212,9 @@ class _Run:
         (a4.propose_decomposition, charged to A4's share; the record goes to self.proposals), then the cut search when
         that path applies too. Returns the cut modules."""
         try:
-            record = a4.propose_decomposition(self.p, self.reviewed, base, self.ctx, strategy=strategy,
-                                              out_dir=Path(out_dir) / "decomposition")
+            record = self.author("a4", lambda ctx, start: a4.propose_decomposition(
+                self.p, self.reviewed, start, ctx, strategy=strategy, out_dir=Path(out_dir) / "decomposition"),
+                start=base, purpose="search")
         except BudgetExceeded:
             raise
         except Exception as error:  # noqa: BLE001 - a failed proposal leaves the cut search running
@@ -5184,8 +5227,14 @@ class _Run:
                        f"(proof status {record['proof']}) for {base.id}")
         if not cuts:
             return []
-        return list(a4.research(self.p, self.reviewed, base, cases, refs, known, self.ctx, out_dir=out_dir,
-                                iterations=iterations, strategy=strategy) or [])
+        return self.a4_cuts(base, cases, refs, known, out_dir, iterations, strategy=strategy)
+
+    def a4_cuts(self, base: Candidate, cases: list[Case], refs: dict, known: dict, out_dir: Path, iterations: int,
+                **planned) -> list:
+        """A4's cut search: its modules, best first."""
+        return list(self.author("a4", lambda ctx, start: a4.research(
+            self.p, self.reviewed, start, cases, refs, known, ctx, out_dir=out_dir, iterations=iterations, **planned),
+            start=base, purpose="search") or [])
 
     def decomposable(self, parent: Candidate | None) -> bool:
         """Plan task 12, for the budget plan: whether A4's decomposition path is expected for `parent` (its plan, or the
@@ -5296,7 +5345,8 @@ class _Run:
                                           "status": final["proof"], "conjecture": final["proof"] != "proved"})
             out.update(record=f"{name}.json", sha256=final["sha256"], proof=final["proof"], review=reviewed["review"])
             try:
-                cand = a2.integrate_decomposition(self.p, self.reviewed, base, final, self.ctx)
+                cand = self.author("a2", lambda ctx, start: a2.integrate_decomposition(
+                    self.p, self.reviewed, start, final, ctx), start=base, purpose="integrate")
             except BudgetExceeded:
                 raise
             except Exception as error:  # noqa: BLE001 - no integration: the variant is skipped with the reason
@@ -5348,8 +5398,9 @@ class _Run:
         ctx = self.ctx
         root = Path(folder) if folder is not None else ctx.run_dir / "evolution"
         planned = {"strategy": strategy} if strategy is not None else {}
-        found = list(a3.evolve(self.p, base, self.reviewed, cases, refs, ctx, out_dir=root,
-                               iterations=iterations, **planned) or [])
+        found = list(self.author("a3", lambda job, start: a3.evolve(
+            self.p, start, self.reviewed, cases, refs, job, out_dir=root, iterations=iterations, **planned),
+            start=base, purpose="search") or [])
         out, restarts, harder = root, 0, 0
         cases, refs = list(cases), dict(refs)
         while True:
@@ -5385,9 +5436,10 @@ class _Run:
                 cases, refs = cases + made, refs | more
             out = root / f"restart-{restarts}"
             try:
-                new = list(a3.evolve(self.p, seed, self.reviewed, cases, refs, ctx, out_dir=out,
-                                     iterations=int(decision["iterations"]), seed_offset=restarts,
-                                     start_level=decision.get("level"), **planned) or [])
+                new = list(self.author("a3", lambda job, start: a3.evolve(
+                    self.p, start, self.reviewed, cases, refs, job, out_dir=out, iterations=int(decision["iterations"]),
+                    seed_offset=restarts, start_level=decision.get("level"), **planned), start=seed, purpose="search")
+                    or [])
             except BudgetExceeded as error:
                 self.event("A3", "restart stopped", why=str(error))
                 return found
@@ -6083,6 +6135,9 @@ class _Run:
         replay = {"native": _sha_file(run / folder / "native.json"), "docker": _sha_file(run / folder / "docker.json"),
                   "docker_status": docker_info.get("status"), "final_suite": final_id,
                   "required_regressions": self.required_record.get("digest"), "checks_record": checks_record}
+        if self.accepted is not None:  # a combined run's finalist, perhaps written by both models
+            return changes.approve_mixed(self, cand, source, sha, checks, environment=environment, replay=replay,
+                                         checks_record=checks_record)
         try:
             review = self.review(a5.APPROVAL, a5.approve_release, self.p, kit, cand, checks, self.ctx, sha256=sha,
                                  source=source, parent=cand.parent, author_role=cand.origin,
@@ -6206,6 +6261,8 @@ class _Run:
         # an independently verified release, whatever the run mode
         approvals = [r for r in out["reviews"] if r.get("checkpoint") == a5.APPROVAL]
         out["review_status"] = (approvals[-1].get("review_status") if approvals else None) or UNVERIFIED
+        if self.accepted is not None:
+            out["changes"] = self.accepted.summary()
         return out
 
     def first_release(self, cand: Candidate, source: str, sha: str) -> dict:
@@ -6352,6 +6409,10 @@ class _Run:
                            "stress": record["stress"], "regression": record["regression"],
                            "docker": record["docker"], "review": record["review"]},
                 "provenance": self.provenance(cand)}
+        if self.accepted is not None:  # every accepted change travels with the bytes, verifiable on its own
+            evidence[changes.BUNDLE] = self.accepted.bundle
+            info["authorship"] = registry._authorship(list(self.accepted.models),
+                                                      [f"accepted changes ({changes.BUNDLE})"])
         h2h = None
         parent = self.parent_artifacts(cand)
         defects = [{"source": "repair", "failing": r.get("failing"), "owner": r.get("owner")}
@@ -7088,14 +7149,7 @@ def release_review_status(settings, key: dict, sha: str | None) -> str | None:
     publication record the registry names for them (registry.publication: identical bytes republished under a later
     approval carry that approval's status there), else the record's own provenance (released before publication
     records were kept). None: not recorded, e.g. released before issue 23."""
-    if not sha:
-        return None
-    pub = registry.publication(settings, key, sha) or {}
-    released = (pub.get("info") or {}).get("provenance") or {}
-    if "review_status" in released:
-        return released["review_status"]
-    info = (registry.record(settings, key, sha) or {}).get("info") or {}
-    return (info.get("provenance") or {}).get("review_status")
+    return registry.review_status(settings, key, sha)
 
 
 def recorded_authors(settings, key: dict, sha: str) -> dict:
@@ -7118,7 +7172,7 @@ def recorded_authors(settings, key: dict, sha: str) -> dict:
         except (OSError, ValueError):
             continue
         bound = binding.get("artifact_sha256")
-        if bound and bound != sha:
+        if (bound and bound != sha) or binding.get("scope") == changes.SCOPE:  # one change's writer, not every author
             continue
         if not bound and candidate and binding.get("subject") != candidate:
             continue
@@ -7375,7 +7429,11 @@ def historical_release(problem: Problem, settings, folder: Path, entry: dict, *,
         return {"passed": False, "outcome": "hold", "why": why_hold, "hold": [why_hold], "gate": [],
                 "sha256": entry["sha256"], "authorship": found}
     families = {config.family(m) for m in found["models"]}
-    if independent_required(settings) and all(config.family(m) in families for m in settings.models("a5")):
+    cover = changes.recorded(settings, key, entry["sha256"]) if combined.enabled(settings) else None
+    if cover is not None and not (cover.ok and cover.mixed and families <= set(cover.families)):
+        cover = None  # nothing verified shows how both models wrote it: only an outside family can approve it
+    if cover is None and independent_required(settings) and all(
+            config.family(m) in families for m in settings.models("a5")):
         why_hold = (f"issue 23: no A5 model of this context {settings.models('a5')} is of another family than the "
                     f"authors {found['models']} of {entry['sha256'][:12]}, and an independent release approval is "
                     "required (a paired run, or [release] independent_review = \"require\"): it holds before C5")
@@ -7414,6 +7472,7 @@ def historical_release(problem: Problem, settings, folder: Path, entry: dict, *,
         run.decision, run.winner_why = {"outcome": selection.PROMOTE}, why
     run.pinned_token = token
     run.author_models = list(found["models"])
+    run.accepted = cover
     run.qualification = decision
     meta = (registry.record(settings, key, sha) or {}).get("info") or {}
     run.origin = {"run": meta.get("run"), "provenance": meta.get("provenance") or {}}  # its own lineage, as recorded
@@ -7428,14 +7487,28 @@ def historical_release(problem: Problem, settings, folder: Path, entry: dict, *,
 # ---------------------------------------------------------------------------------------- public API
 
 
+def _is_team(settings) -> bool:
+    """Whether these settings are the team folder's of a combined run (docs/COMBINED.md)."""
+    return settings.track == combined.TEAM and combined.enabled(settings)
+
+
+def runner_of(problem: Problem, ctx: Context) -> _Run:
+    """The coordinator of a phase: fora.team.Team in a combined run's team folder, else _Run."""
+    if _is_team(ctx.settings):
+        from fora.team import Team
+
+        return Team(problem, ctx)
+    return _Run(problem, ctx)
+
+
 def baseline_phase(problem: Problem, ctx: Context) -> dict:
     """Steps 1-6. Returns the state dict (also saved)."""
-    return _Run(problem, ctx).baseline_phase()
+    return runner_of(problem, ctx).baseline_phase()
 
 
 def improve_phase(problem: Problem, ctx: Context) -> dict:
     """Steps 7-11, from the saved state of the baseline phase. Returns the state dict."""
-    return _Run(problem, ctx).improve_phase()
+    return runner_of(problem, ctx).improve_phase()
 
 
 def rescue_phase(problem: Problem, ctx: Context) -> dict:
@@ -7573,7 +7646,8 @@ def build_context(slug: str, phase: str, *, run_id: str | None = None, data: str
         memory = None
         log(f"research memory unavailable: {type(error).__name__}: {error}")
     ctx = Context(run_dir=run_dir, settings=settings, python=python, budget=budget, memory=memory, log=log,
-                  workers=int(settings.run.get("workers", 2)))
+                  workers=int(settings.run.get("workers", 2)),
+                  kit_runs=combined.kit_folders(run_dir.parent) if _is_team(settings) else ())
     return problem, ctx
 
 

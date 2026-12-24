@@ -20,6 +20,13 @@ ROLES = ("a1", "a2", "a3", "a4", "a5", "a6", "generator")
 AUTHOR_ROLES = ("a1", "a2", "a3", "a4", "a6", "generator", "literature")  # every role but the checker (a5)
 
 
+class Unassigned(KeyError):
+    """A role without a model was asked for one: a combined run's team outside a job (fora.combined.models)."""
+
+    def __str__(self) -> str:
+        return str(self.args[0])
+
+
 @dataclass
 class Settings:
     models_by_role: dict[str, list[str]]
@@ -31,7 +38,10 @@ class Settings:
     extra: dict = field(default_factory=dict)
 
     def models(self, role: str) -> list[str]:
-        return self.models_by_role[role.split(":")[0]]
+        found = self.models_by_role[role.split(":")[0]]
+        if not found and self.track:
+            raise Unassigned(f"role {role!r} has no model in {self.track!r} outside a job of its task queue")
+        return found
 
     @property
     def track(self) -> str | None:
@@ -273,7 +283,12 @@ def load(path: Path | None = None, overrides: dict | None = None, *, track: str 
     paired = dict(raw.get("paired") or {})
     track = track or (raw.get("run") or {}).get("track") or None
     if track and (raw.get("run") or {}).get("paired"):
-        models |= paired_models(paired, track)  # a paired run: the pinned pair, no fallback
+        if (raw.get("combined") or {}).get("enabled"):
+            from fora import combined
+
+            models |= combined.models(paired, track)  # a combined run's team or verifier folder
+        else:
+            models |= paired_models(paired, track)  # a paired run: the pinned pair, no fallback
     elif track:
         models |= track_models(tracks, track)
     models.setdefault("audit", list(models.get("a1") or []))  # the audit of A5's tests (paired runs)

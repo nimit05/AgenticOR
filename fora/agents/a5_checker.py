@@ -424,7 +424,7 @@ def _opt(value) -> str | None:
 
 
 def _private(ctx: Context) -> Path:
-    return ctx.run_dir / "a5_private"
+    return getattr(ctx, "private_root", ctx.run_dir) / "a5_private"  # fora.recompute passes a bare run_dir
 
 
 def _module_file(ctx: Context, source: str, stem: str) -> Path:
@@ -2450,13 +2450,15 @@ APPROVAL_ROLE = "a5:release"  # the one model call of the approval: no other cal
 
 def approve_release(problem: Problem, kit: Kit, candidate: Candidate, checks: Review, ctx: Context, *, sha256: str,
                     source: str, parent: str | None, author_role: str, author_models: list[str] | None = None,
-                    environment: dict | None = None, replay: dict | None = None) -> Review:
+                    environment: dict | None = None, replay: dict | None = None, task: str = RELEASE_TASK,
+                    code_chars: int = CODE_CHARS) -> Review:
     """C5, second step: the independent approval of the exact bytes, requested only after the deterministic
     checks (review_release, `checks`) passed. One model call, role a5:release, answered by this context's A5 (in a
     track or a paired run: the model opposite the authors). The reply must name the full SHA-256 of these bytes
     and their parent (issue 23: exactly the package's parent, or an explicit "parent": null for a root package): a
     missing, unparsable, other-bytes or other-parent reply is HOLD, never PASS. The
-    model's REVISE is recorded but cannot block alone (the deterministic checks passed): HOLD. A5 records what the
+    model's REVISE is recorded but cannot block alone (the deterministic checks passed): HOLD. `task`, `code_chars`: a
+    combined run's wording and its complete program (fora.changes). A5 records what the
     approval is bound to: hash, parent, author and author models, environment and replay evidence. Record:
     reviews/C5A-<n>.json."""
     _, path = _reserve(ctx, APPROVAL)
@@ -2489,7 +2491,7 @@ def approve_release(problem: Problem, kit: Kit, candidate: Candidate, checks: Re
                    "environment": environment or {}, "replay": replay or {}}, indent=1, default=str)
               + "\n\n# Deterministic release checks (PASSED)\n" + _clip(json.dumps(shown, indent=1, default=str), 12_000)
               + "\n\nUntested by the checks: " + "; ".join(checks.untested[:6])
-              + "\n\n# Package source\n```python\n" + _clip(source, CODE_CHARS) + "\n```\n\n" + RELEASE_TASK)
+              + "\n\n# Package source\n```python\n" + _clip(source, code_chars) + "\n```\n\n" + task)
 
     def parse(reply: str) -> dict:
         data = _json_of(reply)

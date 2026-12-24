@@ -52,23 +52,28 @@ verify
   designation (task 6: its digest over the whole designation, so the same hash redesignated with another warning is
   stale) and required regression digest unchanged since the snapshot, on evidence that is still verified or empty. A
   stale package is invalidated: rebuild.
-  Malformed data fails with its reason, never an exception.
+  Malformed data fails with its reason, never an exception. The archive's size, the solvers' imports and, with
+  --complete, a solver for every problem of the data folder are checked too (archive_problems).
 """
 
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import os
 import re
 import shutil
 import sys
+import zipfile
 from pathlib import Path
 
 from fora import fallback as fallbacks
-from fora import registry, selection
+from fora import problem as problem_loader
+from fora import registry, safety, selection
 
 TOML = "frontieror.toml"
+MAX_ARCHIVE_BYTES = 4 * 1024 * 1024  # the starter toolkit's limit (frontieror.constants.MAX_ARCHIVE_BYTES)
 
 
 class Refused(RuntimeError):
@@ -203,7 +208,11 @@ def provenance_of(settings, key: dict, sha: str) -> tuple[dict, list[str]]:
            "qualification": {k: qual.get(k) for k in ("qualified", "source", "counts", "scores")} if qual else None,
            "reviews": reviews, "publication": (pub or {}).get("id")}
     if "review_status" in prov:  # issue 23: only "independent" is an independently verified release
-        out["review_status"] = prov["review_status"]
+        out["review_status"] = registry.kept_status(settings, key, sha, prov["review_status"])
+    if out.get("review_status") == registry.CROSS_REVIEWED:  # its changes, verified again (fora.changes)
+        from fora import changes
+
+        out["changes"] = changes.recorded(settings, key, sha).summary()
     flags = []
     if not prov:
         flags.append(f"provenance unknown for {sha[:12]}: its record carries no generating commit, run mode, protocol "
@@ -218,9 +227,11 @@ def provenance_of(settings, key: dict, sha: str) -> tuple[dict, list[str]]:
             flags.append(f"qualification status of {sha[:12]} not recorded")
         elif qual.get("qualified") is False:
             flags.append(f"{sha[:12]} is NOT qualified: {str(qual.get('why') or qual.get('source'))[:200]}")
-        if prov.get("review_status") != "independent":  # issue 23: never presented as independently verified
+        if (out.get("changes") or {}).get("problems"):
+            flags.append(f"the accepted changes of {sha[:12]} cannot be verified: {out['changes']['problems'][:3]}")
+        if out.get("review_status") != "independent":  # issue 23: never presented as independently verified
             flags.append(f"{sha[:12]} is NOT independently verified: its release approval is "
-                         f"{prov.get('review_status') or 'of unrecorded independence (released before issue 23)'}")
+                         f"{out.get('review_status') or 'of unrecorded independence (released before issue 23)'}")
     return out, flags
 
 
@@ -584,7 +595,33 @@ def _full_sha(value) -> bool:
     return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
 
 
-def verify(settings, out: Path, *, data_dir: Path | None = None) -> dict:
+def archive_problems(out: Path, slugs: list[str]) -> list[str]:
+    """What the upload itself would refuse: an archive over the size limit (packed as the starter's toolkit packs it:
+    each problem's folder at the root), or a solver whose imports the official image cannot serve (a package outside
+    fora.safety.ALLOWED_PACKAGES, or highspy and ortools in one process)."""
+    problems = []
+    packed = io.BytesIO()
+    with zipfile.ZipFile(packed, "w", zipfile.ZIP_DEFLATED) as archive:
+        for slug in slugs:
+            code = (out / "algorithms" / slug / "solve.py").read_bytes()
+            archive.writestr(f"{slug}/solve.py", code)
+            try:
+                used = safety.imports(code.decode())
+            except (UnicodeDecodeError, safety.Unsafe) as error:
+                problems.append(f"{slug}: its solver cannot be parsed: {str(error)[:200]}")
+                continue
+            foreign = sorted(used - safety.ALLOWED_PACKAGES - set(sys.stdlib_module_names))
+            if foreign:
+                problems.append(f"{slug}: imports {foreign}, which the official image does not provide")
+            if {"highspy", "ortools"} <= used:
+                problems.append(f"{slug}: imports both highspy and ortools, which cannot load in one process")
+    size = len(packed.getvalue())
+    if size > MAX_ARCHIVE_BYTES:
+        problems.append(f"the archive has {size} bytes, over the limit of {MAX_ARCHIVE_BYTES}")
+    return problems
+
+
+def verify(settings, out: Path, *, data_dir: Path | None = None, complete: bool = False) -> dict:
     """Recheck a staged package before hand-off. Returns {"ok", "problems"}; malformed data is a failure with its
     reason, never an exception and never ok. Checks (issues 22 and 24):
       - files: exactly the manifest's files with their full SHA-256, in the starter layout only;
@@ -597,7 +634,9 @@ def verify(settings, out: Path, *, data_dir: Path | None = None) -> dict:
       - freshness: each problem's registry key (recomputed from the problem data, `data_dir`, else the manifest's),
         generation, incumbent, fallback designation and required regression digest are still the snapshot's; each
         solver's recorded failures and lineage are unchanged; an incumbent is still eligible. A stale package is
-        invalidated in the registry: rebuild it from a fresh snapshot."""
+        invalidated in the registry: rebuild it from a fresh snapshot;
+      - archive (archive_problems): the size limit and the solvers' imports; with `complete`, one solver for every
+        problem of the data folder."""
     out = Path(out).resolve()
     path = manifest_path(out)
     try:
@@ -606,6 +645,12 @@ def verify(settings, out: Path, *, data_dir: Path | None = None) -> dict:
         return {"ok": False, "problems": [f"no manifest at {path}"]}
     try:
         problems = _verify(settings, out, path, raw, data_dir)
+        staged = sorted(p.parent.name for p in out.glob("algorithms/*/solve.py"))
+        problems += archive_problems(out, staged)
+        if complete:
+            folder = Path(data_dir or json.loads(raw)["data"])
+            absent = sorted({p.slug for p in problem_loader.load_all(folder)} - set(staged))
+            problems += [f"no solver for {absent}: the archive is not complete"] if absent else []
     except Exception as error:  # noqa: BLE001 - malformed data fails verification with its reason, never raises
         problems = [f"malformed manifest or registry data: {type(error).__name__}: {error}"]
     return {"ok": not problems, "problems": problems}
@@ -874,6 +919,7 @@ def main(argv=None) -> None:
     p_verify = sub.add_parser("verify")
     p_verify.add_argument("out")
     p_verify.add_argument("--data", help="the problem data to recompute each key from (default: the manifest's)")
+    p_verify.add_argument("--complete", action="store_true", help="also require a solver for every problem of the data")
     args = parser.parse_args(argv)
     settings = config.load()
     data_dir = Path(args.data).resolve() if getattr(args, "data", None) else settings.data_dir
@@ -889,7 +935,7 @@ def main(argv=None) -> None:
                   toml=Path(args.toml) if args.toml else None)
             print("Upload is a separate action you authorize; this tool never uploads.")
         elif args.command == "verify":
-            result = verify(settings, Path(args.out), data_dir=given_data)
+            result = verify(settings, Path(args.out), data_dir=given_data, complete=args.complete)
             print(json.dumps(result, indent=2))
             if not result["ok"]:
                 sys.exit(1)

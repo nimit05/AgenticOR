@@ -46,7 +46,7 @@ class ForaLLM(LLMInterface):
         # whole: a reply is a code edit, so one cut at the output cap is asked again or rejected, never applied
         reply, _model = llm.chat(job["role"], full, models=list(job["models"]), record=Path(job["calls_file"]),
                                  reasoning=job.get("reasoning"), timeout=float(job.get("llm_timeout", 900)),
-                                 whole=True)
+                                 whole=True, tags=job.get("tags"))
         return reply
 
 
