@@ -104,7 +104,7 @@ import sys
 import time
 from pathlib import Path
 
-from fora import combined, config, engine, failures, registry, selection, suites, track_lines
+from fora import combined, config, engine, failures, registry, selection, suites, tasks, track_lines
 from fora import release as releases
 from fora import required as required_list
 from fora import round as rounds
@@ -1608,9 +1608,8 @@ def declare_budget(settings, problem, pin: dict, run_dir: Path, *, started: floa
                       "at finalize from spare time (the admission rule), else taken first next run")
                 for sha in historical if sha not in batch}
     share = float(cfg.get("calls_per_track", 1.0))
-    calls = {role: int(round(share * int(n))) for role, n in (settings.budget.get("calls") or {}).items()}
-    if team:
-        calls = {role: len(config.SIDES) * n for role, n in calls.items()} | {"a2": team.a2_calls}
+    calls = tasks.ceilings(settings) if team else {
+        role: int(round(share * int(n))) for role, n in (settings.budget.get("calls") or {}).items()}
     contenders = used["nominees"] + used["control"] + len(batch)
     budget = {"declared": _now(), "problem": problem.slug, "experiment": pin["experiment"]["id"],
               "compute_minutes": total / 60.0, "deadline": round(started + total, 3),
@@ -2301,6 +2300,7 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
              root: Path | None = None) -> dict:
     """The common comparison of a paired run (module docstring, step 4). Returns the record (also paired.json)."""
     from fora import coordinator, tracks
+    from fora.agents import a5_checker as a5
 
     run_dir = Path(run_dir)
     # The launch metadata first (issues 13 and 14): what the run declared at launch decides what finalize may open.
@@ -2390,7 +2390,8 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
                          for phase, r in (phases.items() if isinstance(phases, dict) else []) if isinstance(r, dict)}}
     for n, source in sources.items():
         kit_file = source / coordinator.KIT
-        kits[n] = Kit.from_dict(json.loads(kit_file.read_text())) if kit_file.is_file() else None
+        kits[n] = Kit.from_dict(json.loads(kit_file.read_text())) if kit_file.is_file() else \
+            None if n in names else a5.load_kit(source)  # a verifier folder has no coordinator: A5's own record
         if n not in names:  # a combined run's verifier folder
             states[n] = found if isinstance(found := _read(source / coordinator.STATE), dict) else {}
             record.setdefault("verifiers", {})[n] = {
@@ -2460,6 +2461,8 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
     apart: dict[str, dict] = {}
     if combined.enabled(base):
         apart = set_apart(base, key, candidates, pin["sha256"] if control else None)
+        for label in apart:  # never a contender: measured after the comparison, with the time left (5c)
+            candidates.pop(label)
         extra = sorted(candidates, key=lambda label: development_rank(candidates[label]), reverse=True)[
             combined.policy(base).nominees:]
         beyond = "beyond the portfolio's nominee limit ([combined] nominees), by development evidence"
@@ -2556,8 +2559,6 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
         texts[label] = engine.compose(cand.solver, cand.strengthening)
         entry["_cand"] = cand
         entry["dev_seconds"] = _dev_seconds(run_dir / entry["track"], entry["candidate"])
-    for label in apart:  # never a contender: measured after the comparison, with the time left (5c)
-        candidates.pop(label)
     if control is not None:
         texts[CONTROL] = control["text"]
     for name, entry in historical.items():

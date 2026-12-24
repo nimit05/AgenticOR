@@ -648,7 +648,7 @@ def _main(argv=None) -> None:
     parser = argparse.ArgumentParser(prog="python -m fora.run", description="Run the five-agent workflow over problems.")
     parser.add_argument("slugs", nargs="*", help="problems to run (default: every problem in the data folder)")
     parser.add_argument("--phase", choices=("baseline", "improve", "all"), default="all")
-    parser.add_argument("--concurrency", type=int, help="coordinators at once: problems, or (problem, track) jobs with --tracks/--paired, where a problem starts when all its tracks can (default: fora.toml [run] concurrency)")
+    parser.add_argument("--concurrency", type=int, help="coordinators at once: problems, or (problem, track) jobs with --tracks/--paired, where a problem starts when all its tracks can, or problems with --combined (default: fora.toml [run] concurrency)")
     parser.add_argument("--data", help="data folder holding problems/<slug>/ (default: data/)")
     parser.add_argument("--no-docker", action="store_true", help="skip the Docker replay at C5")
     parser.add_argument("--python", help="the algorithm environment's interpreter (default: build or reuse .envs/)")

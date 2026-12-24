@@ -1,0 +1,390 @@
+"""A combined run from launch to its released solver (docs/COMBINED.md, "Launch, final step and round scheduling"),
+offline: the paired harness with one team folder and two verifier folders. The team is the ordinary coordinator with
+the opus side's models, standing in for fora.team; fora.changes.displaces is faked."""
+
+import json
+import sys
+import types
+import unittest
+from dataclasses import replace
+from pathlib import Path
+from unittest import mock
+
+from fora import combined, config, coordinator, paired, preflight, recompute, registry, submission, tasks, tracks
+from fora import round as rounds
+from fora.types import ADV_VALIDATION, PASS, VALIDATION
+from tests.support import algo_python, toy_problem
+from tests.test_paired import ASTRA, NAMES, OPUS, Paired
+
+TEAM, (VO, VG) = combined.TEAM, combined.VERIFIERS.values()
+
+
+class Combined(Paired):
+    """Paired in the combined mode. `held` names the candidates (TAG prefix) that may not displace the incumbent."""
+
+    def __init__(self, test, *, sets=None):
+        super().__init__(test, sets=["combined.enabled=true", *(sets or [])])
+        self.held: str | None = None
+        changes = types.ModuleType("fora.changes")
+        changes.displaces = self.displaces
+        for patcher in (mock.patch.dict(sys.modules, {"fora.changes": changes}),
+                        mock.patch("fora.changes", changes, create=True)):
+            patcher.start()
+            test.addCleanup(patcher.stop)
+        self.asked: list = []
+
+    def displaces(self, settings, key, status, incumbent):
+        self.asked.append((status, incumbent))
+        return "reviewed by its own family only" if self.held and status in self.held_shas() else None
+
+    def held_shas(self) -> set:
+        nominees = (self.state(TEAM).get("paired") or {}).get("nominees") or []
+        return {n["sha256"] for n in nominees if n["line"] == self.held}
+
+    def team_ctx(self):
+        """A worker context of the team whose every call belongs to a job of the opus side."""
+        ctx = self.ctx(TEAM)
+        ctx.settings.models_by_role = {**ctx.settings.models_by_role,
+                                       **config.paired_models(ctx.settings.paired, "opus-author")}
+        return ctx
+
+    def verifier(self, name: str, audit: dict | None) -> None:
+        """What a verifier session leaves: its kit, its frozen suites and the audit of its tests."""
+        ctx = self.ctx(name)
+        run = coordinator._Run(self.problem, ctx)
+        ctx.save("a5_private/kit.json", self.kit.to_dict())
+        for kind in (VALIDATION, ADV_VALIDATION):
+            cases, info = self.draw_suite(self.problem, self.kit, ctx, kind, draw=0)
+            run.freeze_suite(kind, cases, info, purpose="frozen before search")
+        run.st["paired"] = {"audit": audit}
+        run.save()
+
+    def prepare_run(self) -> None:
+        self.pin, self.budget = paired.prepare(self.base, self.problem, self.run_dir, python=algo_python(),
+                                               log=lambda m: None)
+
+    def run(self, *, audits=None, improve=True, edit=None) -> dict:
+        self.prepare_run()
+        for name in (VO, VG):
+            self.verifier(name, (audits or {}).get(name, {"decision": PASS, "confirmed": 0}))
+        coordinator._Run(self.problem, self.team_ctx()).baseline_phase()
+        if improve:
+            coordinator._Run(self.problem, self.team_ctx()).improve_phase()
+        if edit:
+            state = self.state(TEAM)
+            edit(state)
+            coordinator.save_state(self.run_dir / TEAM, state)
+        return self.finalize()
+
+    def finalize(self) -> dict:
+        return paired.finalize(self.problem, self.run_dir, python=algo_python(), sets=self.sets, log=lambda m: None,
+                               root=self.tmp)
+
+    def view(self) -> dict:
+        return registry.view(self.base, registry.key_of(self.problem, self.base))
+
+
+def on(**values):
+    return config.load(overrides={"combined": {"enabled": True}, **values})
+
+
+class LaunchTests(unittest.TestCase):
+    def test_one_team_and_its_verifiers_take_the_place_of_the_tracks(self):
+        self.assertEqual(paired.track_names(on()), [TEAM])
+        self.assertEqual(paired.track_names(config.load()), list(NAMES))
+        self.assertEqual(list(paired.kit_sources(Path("/r"), on())), [VO, VG])
+        self.assertEqual(paired.kit_sources(Path("/r"), config.load()), {n: Path("/r") / n for n in NAMES})
+
+    def test_the_judge_without_a_checker_needs_both_verifiers(self):
+        run = Path("/r")
+        both = (run / VO, run / VG)
+        self.assertEqual(paired.kit_runs(run, [TEAM]), both)
+        self.assertEqual(paired.kit_runs(run, {VO: None, VG: None}), both)  # a missing kit is still required
+        self.assertEqual(paired.kit_runs(run, NAMES), tuple(run / n for n in NAMES))
+        h = Combined(self)
+        h.prepare_run()
+        judge = recompute.checker_for(replace(h.problem, checker=None),
+                                      replace(h.ctx(TEAM), kit_runs=paired.kit_runs(h.run_dir, [TEAM])))
+        self.assertEqual(judge.required, 2)
+        h.verifier(VO, None)
+        h.verifier(VG, None)  # the same verifier twice is one opinion
+        solution = h.tmp / "s.json"
+        solution.write_text("{}")
+        found = judge(h.problem.public[0].path, solution, 1.0)
+        self.assertEqual(found["status"], "checker_error")
+        self.assertIn("1 of 2", found["message"])
+
+    def test_the_final_step_and_the_team_worker_judge_with_the_verifier_folders(self):
+        h = Combined(self)
+        h.seed_incumbent("inc")
+        seen = []
+        init = coordinator._Run.__init__
+        with mock.patch.object(coordinator._Run, "__init__", autospec=True,
+                               side_effect=lambda run, p, ctx, *a, **k: seen.append(ctx) or init(run, p, ctx, *a, **k)):
+            h.run()
+        final = [c for c in seen if c.run_dir.name == paired.FINAL]
+        self.assertTrue(final)
+        for ctx in final:
+            self.assertEqual(ctx.kit_runs, combined.kit_folders(h.run_dir))
+        sets = [*h.sets, *paired.track_sets(TEAM, h.run_dir, h.budget)]
+        with mock.patch.object(config.Settings, "runs_dir", h.tmp / "runs"), \
+                mock.patch.object(coordinator.problem_loader, "load", return_value=h.problem), \
+                mock.patch.object(coordinator, "problem_dir", return_value=h.tmp):
+            _, ctx = coordinator.build_context("toyknap", "baseline", run_id=f"R1/{TEAM}", python=algo_python(),
+                                               sets=sets)
+        self.assertEqual(ctx.kit_runs, combined.kit_folders(h.run_dir))
+
+    def test_no_role_of_the_team_has_a_model_outside_a_job(self):
+        h = Combined(self)
+        h.prepare_run()
+        team = h.ctx(TEAM).settings
+        for role in (*config.AUTHOR_ROLES, "a5", "audit"):
+            with self.assertRaises(config.Unassigned):
+                team.models(role)
+        for name, a5, auditor in ((VO, OPUS, ASTRA), (VG, ASTRA, OPUS)):
+            found = h.ctx(name).settings
+            self.assertEqual((found.models("a5"), found.models("audit")), ([a5], [auditor]))
+            with self.assertRaises(config.Unassigned):
+                found.models("a2")
+
+    def test_the_team_module_runs_the_phases_of_the_team_folder_only(self):
+        h = Combined(self)
+        h.prepare_run()
+        team = types.ModuleType("fora.team")
+        team.Team = type("Team", (coordinator._Run,), {})
+        with mock.patch.dict(sys.modules, {"fora.team": team}), mock.patch("fora.team", team, create=True):
+            self.assertIsInstance(coordinator.runner_of(h.problem, h.ctx(TEAM)), team.Team)
+            self.assertNotIsInstance(coordinator.runner_of(h.problem, h.ctx(VO)), team.Team)
+
+    def test_the_two_modes_declare_the_same_calls_and_minutes(self):
+        for share in (1.0, 0.75, 0.35):
+            with self.subTest(calls_per_track=share):
+                budgets = {}
+                for kind in (Paired, Combined):
+                    h = kind(self, sets=[f"paired.calls_per_track={share}"])
+                    h.pin, h.budget = paired.prepare(h.base, h.problem, h.run_dir, python=algo_python(),
+                                                     log=lambda m: None)
+                    budgets[kind] = h.budget
+                    if kind is Combined:  # the worker already holds the scaled numbers: never scaled twice
+                        self.assertEqual(h.ctx(TEAM).settings.budget["calls"], tasks.ceilings(h.base))
+                totals = [{role: sum(t["calls"][role] for t in b["tracks"].values()) for role in
+                           next(iter(b["tracks"].values()))["calls"]} for b in budgets.values()]
+                a2 = [t.pop("a2") for t in totals]
+                self.assertEqual(totals[0], totals[1])
+                self.assertEqual(a2[1], combined.policy(on()).a2_calls)
+                self.assertEqual(budgets[Paired]["compute_minutes"], budgets[Combined]["compute_minutes"])
+
+    def test_the_protocols_of_the_two_modes_differ_only_by_the_mode(self):
+        def flat(value, path=""):
+            if not isinstance(value, dict):
+                return {path: value}
+            return {k: v for key, item in value.items() for k, v in flat(item, f"{path}.{key}".strip(".")).items()}
+
+        found = [flat(paired.resolved_protocol(s, toy_problem(), code={})) for s in (config.load(), on())]
+        self.assertEqual({k for k in {**found[0], **found[1]} if found[0].get(k, "-") != found[1].get(k, "-")},
+                         {"configuration.combined.enabled", "review.experiment",
+                          "review.tracks.opus-author", "review.tracks.gpt-author"})
+
+
+class FinalStepTests(unittest.TestCase):
+    def test_the_best_of_one_portfolio_is_released_on_both_verifiers_suites(self):
+        h = Combined(self)
+        inc = h.seed_incumbent("inc")
+        h.values = {"inc-h": 11.0, "team-m1-h": 12.0}
+        record = h.run()
+        self.assertEqual(record["experiment"]["mode"], "combined")
+        self.assertEqual(sorted(s["name"] for s in record["shortlist"]), ["T/fresh", "T/incumbent"])
+        self.assertEqual({(s["track"], s["kind"], s["source"]) for s in record["evidence"]["suites"]},
+                         {(n, k, "frozen before search") for n in (VO, VG) for k in (VALIDATION, ADV_VALIDATION)})
+        self.assertEqual(record["decision"]["released"], "T/fresh")
+        self.assertEqual(h.view()["incumbent"], record["decision"]["sha256"])
+        self.assertEqual([i for _, i in h.asked], [inc, inc])
+        approval = json.loads(next((h.run_dir / "final" / "reviews").glob("C5A-*.binding.json")).read_text())
+        self.assertEqual((approval["author_models_used"], approval["reviewer_models_used"]), ([OPUS], [ASTRA]))
+        store = coordinator._Run(h.problem, h.ctx(VO)).suite_store
+        for name in (VO, VG):  # one comparison per suite
+            self.assertIsNone(store.available(VALIDATION, run=f"toyknap/R1/{name}", track=name))
+
+    def test_an_inconclusive_result_keeps_the_incumbent(self):
+        h = Combined(self)
+        inc = h.seed_incumbent("inc")
+        record = h.run()  # every solver scores the same
+        self.assertEqual((record["decision"]["released"], record["decision"]["outcome"]), (None, "keep"))
+        self.assertEqual(h.view()["incumbent"], inc)
+
+    def test_without_an_incumbent_the_strongest_passing_solver_is_adopted_without_a_gain(self):
+        h = Combined(self)
+        h.values = {"team-m1-h": 12.0}
+        record = h.run()
+        self.assertEqual((record["decision"]["released"], record["outcome"]["outcome"]), ("T/fresh", "first"))
+        self.assertEqual(h.asked, [])  # nothing to displace
+
+    def test_a_c5_failure_never_promotes_the_second_best(self):
+        h = Combined(self)
+        inc = h.seed_incumbent("inc")
+        h.values = {"inc-h": 11.0, "team-m1-h": 12.0}
+        h.blocked = {"team-m1-h": {f"final{a}-k0" for a in range(5)}}
+        record = h.run()
+        self.assertEqual(record["outcome"]["winner"], "T/fresh")
+        self.assertIsNone(record["decision"]["released"])
+        self.assertEqual(h.view()["incumbent"], inc)
+
+    def test_a_candidate_that_may_not_displace_the_incumbent_is_measured_but_never_wins(self):
+        h = Combined(self)
+        h.seed_incumbent("inc")
+        h.values = {"inc-h": 11.0, "team-m1-h": 12.0}
+        h.held = "fresh"
+        record = h.run()
+        self.assertEqual([s["name"] for s in record["shortlist"]], ["T/incumbent"])
+        self.assertNotIn("T/fresh", record["contenders"])
+        apart, = record["apart"]
+        self.assertEqual((apart["name"], apart["apart"]), ("T/fresh", "reviewed by its own family only"))
+        self.assertFalse(apart["measured"]["competing"])
+        self.assertGreater(apart["measured"]["against_incumbent"]["gain"]["V"], 0)
+        self.assertEqual(record["decision"]["released"], "T/incumbent")
+
+    def test_a_status_that_cannot_be_judged_does_not_compete(self):
+        h = Combined(self)
+        inc = h.seed_incumbent("inc")
+        h.values = {"inc-h": 11.0, "team-m1-h": 12.0}
+        h.displaces = mock.Mock(side_effect=RuntimeError("ledger damaged"))
+        sys.modules["fora.changes"].displaces = h.displaces
+        record = h.run()
+        self.assertEqual(record["shortlist"], [])
+        self.assertTrue(all("ledger damaged" in a["apart"] for a in record["apart"]))
+        self.assertEqual(h.view()["incumbent"], inc)
+
+    def test_the_portfolio_is_capped_and_each_solver_enters_once(self):
+        h = Combined(self, sets=["combined.nominees=1"])
+        h.seed_incumbent("inc")
+        h.values = {"inc-h": 11.0, "team-m1-h": 12.0}
+
+        def twice(state):
+            state["paired"]["nominees"] *= 2
+        record = h.run(edit=twice)
+        self.assertEqual(len(record["shortlist"]), 1)
+        self.assertEqual(len(record["duplicates"]), 2)
+        self.assertTrue(any("nominee limit" in why for x in record["held"] for why in x["why"]))
+
+    def test_every_nominee_answers_to_both_verifiers_audits(self):
+        revise = {"decision": "REVISE", "confirmed": 2, "correction": {"why": "a wrong bound"}}
+        for audits, text in (({VG: revise}, "confirmed 2 defect"), ({VO: None}, "is missing")):
+            with self.subTest(text):
+                h = Combined(self)
+                h.seed_incumbent("inc")
+                h.values = {"inc-h": 11.0, "team-m1-h": 12.0}
+                record = h.run(audits=audits)
+                self.assertEqual(record["shortlist"], [])
+                self.assertEqual(len(record["held"]), 2)
+                self.assertTrue(all(any(text in why for why in x["why"]) for x in record["held"]))
+
+    def test_the_accounting_names_the_verifiers_and_the_clock(self):
+        h = Combined(self)
+        h.seed_incumbent("inc")
+        budget = h.run()["budget"]
+        self.assertEqual(set(budget["verifiers"]), {VO, VG})
+        self.assertEqual(budget["clock"]["paused_s"], 0.0)
+
+
+class CutShortTests(unittest.TestCase):
+    """The round ended after the baseline wave: the team never closed."""
+
+    def test_the_problem_still_gets_the_team_baseline_as_its_fallback(self):
+        h = Combined(self)
+        record = h.run(improve=False)
+        self.assertEqual(record["outcome"]["outcome"], "hold")
+        self.assertIsNone(record["decision"]["released"])
+        self.assertTrue(record["fallback"]["team_pool"])
+        self.assertTrue(record["fallback"]["sha256"])
+        self.assertEqual(h.view()["fallback"], record["fallback"]["sha256"])
+        self.assertIsNone(h.view()["incumbent"])
+
+    def test_an_eligible_incumbent_stays(self):
+        h = Combined(self)
+        inc = h.seed_incumbent("inc")
+        record = h.run(improve=False)
+        self.assertIsNone(record["fallback"])
+        self.assertEqual(h.view()["incumbent"], inc)
+
+    def test_a_baseline_of_another_protocol_is_not_trusted(self):
+        h = Combined(self)
+
+        def foreign(state):
+            state["protocol"]["baseline"]["digest"] = "0" * 64
+        with mock.patch.object(coordinator, "rescue_phase", return_value={"fallback": {"tier": "best"}}) as rescue:
+            record = h.run(improve=False, edit=foreign)
+        rescue.assert_called_once()
+        self.assertFalse(record["fallback"]["team_pool"])
+
+    def test_a_paired_run_that_never_closed_gets_no_fallback_of_this_mode(self):
+        h = Paired(self)
+        h.pin, h.budget = paired.prepare(h.base, h.problem, h.run_dir, python=algo_python(), log=lambda m: None)
+        record = paired.finalize(h.problem, h.run_dir, python=algo_python(), sets=h.sets, log=lambda m: None,
+                                 root=h.tmp)
+        self.assertNotIn("fallback", record)
+
+
+class ArchiveTests(unittest.TestCase):
+    def package(self, code: str, slug: str = "p1") -> Path:
+        out = Path(self.enterContext(__import__("tempfile").TemporaryDirectory()))
+        folder = out / "algorithms" / slug
+        folder.mkdir(parents=True)
+        (folder / "solve.py").write_text(code)
+        return out
+
+    def test_the_upload_limits_are_checked(self):
+        self.assertEqual(submission.archive_problems(self.package("import json\nimport numpy\n"), ["p1"]), [])
+        for code, text in (("import torch\n", "torch"), ("import highspy\nimport ortools\n", "both highspy"),
+                           ("def (", "cannot be parsed")):
+            self.assertIn(text, submission.archive_problems(self.package(code), ["p1"])[0])
+        with mock.patch.object(submission, "MAX_ARCHIVE_BYTES", 10):
+            self.assertIn("over the limit", submission.archive_problems(self.package("x = 1\n"), ["p1"])[0])
+
+    def test_a_complete_archive_needs_every_problem(self):
+        out = self.package("x = 1\n", "toyknap")
+        submission.manifest_path(out).write_text(json.dumps({"data": "/nowhere"}))
+        self.addCleanup(submission.manifest_path(out).unlink)
+        problems = [toy_problem(), replace(toy_problem(), slug="other")]
+        with mock.patch.object(submission, "_verify", return_value=[]), \
+                mock.patch.object(submission.problem_loader, "load_all", return_value=problems):
+            self.assertTrue(submission.verify(None, out)["ok"])
+            found = submission.verify(None, out, complete=True)
+        self.assertEqual(found["problems"], ["no solver for ['other']: the archive is not complete"])
+
+
+class ColdStartTests(unittest.TestCase):
+    @unittest.skipUnless(algo_python() and config.load().evolve_python.is_file(), "needs the algorithm environments")
+    def test_problems_without_history_are_scheduled_baseline_first(self):
+        team = types.ModuleType("fora.team")
+        team.Team = coordinator._Run
+        with mock.patch.dict(sys.modules, {"fora.team": team}), mock.patch("fora.team", team, create=True), \
+                mock.patch.object(preflight, "COLD", 3):
+            found = preflight.check(team=True, cold=True)
+        self.assertEqual([p["slug"] for p in found["problems"]], ["cold-01", "cold-02", "cold-03"])
+        self.assertTrue(found["schedule"]["baselines_first"])
+        self.assertTrue(all(p["control"] is None and p["designation"] is None for p in found["problems"]))
+        self.assertEqual({r for p in found["problems"] for r in p["author_review"].values()},
+                         {(OPUS, ASTRA), (ASTRA, OPUS)})
+
+    def test_the_launch_profile_sets_every_advanced_strategy(self):
+        chosen = preflight.profile(540, team=True)
+        for name in ("alns", "relaxation", "hybrid"):
+            self.assertIn(f"strategy.{name}=true", chosen)
+        self.assertIn("combined.enabled=true", chosen)
+        self.assertNotIn("combined.enabled=true", preflight.profile(540))
+
+
+class HostTests(unittest.TestCase):
+    def test_one_team_and_its_verifiers_start_no_more_solver_runs_than_two_tracks(self):
+        load = rounds.host_load(on())
+        self.assertLessEqual(load["team"]["peak"], load["two_tracks"]["peak"])
+
+    def test_the_verifier_settings_load_as_finalize_loads_them(self):
+        h = Combined(self)
+        h.prepare_run()
+        pinned = coordinator.parse_sets([*h.sets, f"run.paired={h.run_dir / paired.PIN}"])
+        self.assertEqual(tracks._load(pinned, VG, h.tmp).models("a5"), [ASTRA])
+
+
+if __name__ == "__main__":
+    unittest.main()
