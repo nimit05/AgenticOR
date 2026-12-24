@@ -98,6 +98,7 @@ from fora import problem as problem_loader
 from fora import recompute
 from fora import release as releases
 from fora import required as required_list
+from fora import round as rounds
 from fora import ablation as ablations
 from fora import alns
 from fora import hybrid as hybrids
@@ -780,9 +781,11 @@ class _Run:
         return sorted(missing)
 
     def chain(self, pool: list[dict], why: str, *, ranked: list[dict] | None = None,
-              notes: dict[str, str] | None = None, validation=None, ledger: dict | None = None) -> dict:
+              notes: dict[str, str] | None = None, validation=None, ledger: dict | None = None,
+              construct: bool = False) -> dict:
         """The guaranteed chain of a step without development (cross step, paired finalize): rank `pool` and designate
-        the best. Constructions belong to the tracks' own chains.
+        the best. Constructions belong to the tracks' own chains; a combined run's team has none, so its final step
+        asks for them here (`construct`: rescue() on this pool, unless the reused ranking has a solver that passes).
 
         Every solver the designation compares is measured under IDENTICAL conditions, never rows from different
         places mixed in one ranking. `ranked`, a decision's fallback ranking (every row measured in that one
@@ -818,6 +821,8 @@ class _Run:
             else:
                 reuse["why"] = "reused: the decision measured every pool member together, completely"
                 ranked = self.docker_public(ranked, texts, skip=set())
+        if construct and not (ranked and ranked[0]["tier"] == fallbacks.FALLBACK):
+            return self.rescue(why, pool=pool, notes=notes, validation=validation, ledger=ledger)
         if not ranked:
             ranked = self.rank_pool(pool, scored=validation is not None, validation=validation) if pool else []
         return self.designate(ranked, texts, cands, why, notes=notes, ledger=ledger or PoolLedger.of(pool),
@@ -1087,7 +1092,8 @@ class _Run:
         self.note_candidate(cand, "construction")
         return cand
 
-    def rescue(self, why: str) -> dict:
+    def rescue(self, why: str, *, pool: list[dict] | None = None, notes: dict[str, str] | None = None, validation=None,
+               ledger: dict | None = None) -> dict:
         """The guaranteed chain (decision 3, fora.fallback). 1. An earlier eligible release, rechecked (shared runs).
         2. The best available solver by the fallback criteria. 3. While none passes every public case: A2's feasible
         construction, repaired with the failing public cases, until the deadline (at least the [fallback] reserve
@@ -1100,9 +1106,10 @@ class _Run:
         limits and retries; fallback_measure) with the same Docker replay of the leaders, and it is closed once over
         every row (fallback_ranking: one decision, its suites retired). A construction is never ranked from a cheaper
         measurement beside pool rows that also carry validation failures and Q. With an empty pool the constructions'
-        own ranking uses the public and regression cases."""
+        own ranking uses the public and regression cases. `pool` (with chain()'s `notes`, `validation` and `ledger`):
+        the caller's own pool in place of steps 1 and 2's."""
         settings = self.ctx.settings
-        if self.shared and self.fallback(f"guaranteed chain: {why}") is not None:
+        if pool is None and self.shared and self.fallback(f"guaranteed chain: {why}") is not None:
             self.st["fallback"] = {"tier": None, "why": "an earlier eligible release was rechecked and rolled back",
                                    "time": _now()}
             self.save()
@@ -1111,7 +1118,7 @@ class _Run:
         self.designation_seen = registry.view(settings, self.key) if self.shared else None
         saved_deadline = self.ctx.budget.deadline
         if self.full is not None:
-            self.ctx.budget.deadline = max(self.full, time.time() + self.rescue_reserve)
+            self.ctx.budget.deadline = self.within_round(max(self.full, time.time() + self.rescue_reserve))
         extra = max(0, int(self.fallback_settings.get("calls", 6) or 0))
         if extra:
             self.ctx.budget.calls["a2"] = max(int(self.ctx.budget.calls.get("a2", 0)),
@@ -1121,13 +1128,13 @@ class _Run:
         texts: dict[str, str] = {}
         cands: dict[str, Candidate] = {}
         evidence = None  # the one open fallback ranking (fallback_evidence)
-        ledger: dict = {}  # plan task 5: every hash the chain considered (pool, PoolLedger)
+        ledger = {} if ledger is None else ledger  # plan task 5: every hash the chain considered (pool, PoolLedger)
         try:
-            pool = self.pool(ledger)
+            pool = self.pool(ledger) if pool is None else pool
             texts = {c["name"]: c["text"] for c in pool}
             cands = {c["name"]: c["_cand"] for c in pool if c.get("_cand") is not None}
             if pool:
-                evidence = self.fallback_evidence(pool)
+                evidence = self.fallback_evidence(pool, validation=validation)
                 ranked = self.fallback_docker(evidence)
             previous, report, attempts = None, None, 0
             while (not ranked or ranked[0]["tier"] != fallbacks.FALLBACK) and self.ctx.budget.remaining_s() > 0 \
@@ -1161,7 +1168,7 @@ class _Run:
             self.ctx.budget.deadline = saved_deadline
         if evidence is not None:  # closed once, over every row it measured: one decision, identical conditions
             ranked = self.fallback_ranking(evidence)
-        return self.designate(ranked, texts, cands, why, ledger=ledger or None)
+        return self.designate(ranked, texts, cands, why, notes=notes, ledger=ledger or None)
 
     def designate(self, ranked: list[dict], texts: dict[str, str], cands: dict[str, Candidate], why: str, *,
                   notes: dict[str, str] | None = None, ledger: dict | None = None, reuse: dict | None = None) -> dict:
@@ -1473,9 +1480,14 @@ class _Run:
             spare = 0.0 if self.st.get("incumbent") or self.incumbent_primary_expected() else self.rescue_reserve
             self.ctx.budget.deadline = self.full - self.reserve - spare
 
+    def within_round(self, at: float) -> float:
+        """`at`, never past the end of a combined run's round (fora.round.capped)."""
+        return rounds.capped(rounds.declared(self.ctx.settings), at)
+
     def release_deadline(self, *, grace: bool) -> None:
         if self.full is not None:
-            self.ctx.budget.deadline = max(self.full, time.time() + self.reserve) if grace else self.full
+            self.ctx.budget.deadline = self.within_round(max(self.full, time.time() + self.reserve)) if grace else \
+                self.full
 
     def estimate(self, cases: list[Case]) -> float:
         return sum(c.time_limit + 5 for c in cases) / max(1, self.ctx.workers) + 15
@@ -7449,7 +7461,8 @@ def historical_release(problem: Problem, settings, folder: Path, entry: dict, *,
     if formulation is not None and Path(formulation).is_file():
         (folder / FORMULATION).write_text(Path(formulation).read_text())
     ctx = Context(run_dir=folder, settings=settings, python=python, workers=workers, log=log,
-                  budget=Budget({"a5": int(a5_calls)}, max(deadline or 0.0, time.time() + 600)), kit_runs=kit_runs)
+                  budget=Budget({"a5": int(a5_calls)}, rounds.capped(
+                      rounds.declared(settings), max(deadline or 0.0, time.time() + 600))), kit_runs=kit_runs)
     state = load_state(folder) or new_state(problem.slug, folder.name)
     state["phase"] = "historical"
     run = _Run(problem, ctx, state)
@@ -7516,7 +7529,7 @@ def rescue_phase(problem: Problem, ctx: Context) -> dict:
     """The guaranteed chain alone (decision 3), e.g. after the watchdog killed a hung phase: within [fallback]
     reserve_minutes from now, make sure the problem has a solver to submit. Returns the state."""
     run = _Run(problem, ctx)
-    ctx.budget.deadline = time.time() + run.rescue_reserve
+    ctx.budget.deadline = run.within_round(time.time() + run.rescue_reserve)
     run.full = ctx.budget.deadline
     run.begin("rescue")
     try:

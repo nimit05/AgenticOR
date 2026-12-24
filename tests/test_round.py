@@ -271,6 +271,16 @@ class RunAllTests(unittest.TestCase):
         self.launch(f"combined.round_ends_at={time.time() - 5:.0f}")
         self.assertEqual(self.order(), [("finalize", s) for s in self.SLUGS])
 
+    def test_a_resume_decides_a_settled_problem_only_once(self):
+        self.launch(slugs=["p1", "p2"])
+        for slug, record in (("p1", {"seconds": 1.0, "head_to_head": [{"sha256": "a", "Q": 1.0}]}),
+                             ("p2", {"head_to_head": [{"sha256": "a", "Q": 1.0}]})):  # p2 was killed in its final step
+            (self.folder(slug) / "final").mkdir(parents=True, exist_ok=True)
+            (self.folder(slug) / "final" / "paired.json").write_text(json.dumps(record))
+        self.events.clear()
+        self.launch(slugs=["p1", "p2"], resume=True)
+        self.assertEqual([s for k, s in self.order() if k == "finalize"], ["p2"])
+
     def test_a_run_is_resumed_in_its_own_mode_only(self):
         self.launch(slugs=["p1"])
         self.events.clear()
@@ -306,6 +316,20 @@ class LaunchOptionTests(unittest.TestCase):
     def test_round_minutes_needs_the_combined_mode(self):
         with self.assertRaises(SystemExit):
             run._main(["--paired", "--round-minutes", "60"])
+
+    def test_a_named_run_gets_its_round_end_and_a_resume_keeps_it(self):
+        def asked(*args):
+            with mock.patch.object(paired, "run_all") as run_all, \
+                    mock.patch.object(run.problem_loader, "load_all", return_value=[mock.Mock(slug="p1")]):
+                run._main(["p1", "--combined", "--python", "py", "--run-id", "R1", *args])
+            return run_all.call_args.kwargs["settings"]
+
+        first, later = asked("--round-minutes", "60"), asked("--round-minutes", "600")
+        ends = combined.policy(first).round_ends_at
+        self.assertAlmostEqual(ends, time.time() + 3600, delta=60)
+        frozen = {"configuration": config.configuration(first.extra["sections"])}
+        for resumed in (later, asked()):  # the frozen protocol decides, whatever the resume asks
+            self.assertEqual(combined.policy(paired._launch_settings(resumed, frozen)).round_ends_at, ends)
 
     def test_a_schedule_with_an_early_improve_phase_is_refused(self):
         self.assertTrue(preflight.schedule(["a", "b"], 540, 1)["baselines_first"])

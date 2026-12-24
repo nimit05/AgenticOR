@@ -1064,6 +1064,22 @@ class FlowTests(Base):
         pools = [json.loads(line) for line in (h.run_dir / combined.TEAM / "pools.jsonl").read_text().splitlines()]
         self.assertTrue(any(row.get("purpose") == "alternative" or row.get("pool") == "alternative" for row in pools))
 
+    def test_a_solver_that_cannot_win_takes_no_place_of_one_that_can(self):
+        h = self.team(sets=["combined.nominees=1", 'release.independent_review="require"'])
+        h.values = {"gpt-m1": 10.0, "gpt-m1-h(opus)": 11.0}  # the better one is written by both
+        h.launch()
+        h.phases()
+        self.assertEqual([n["review_status"] for n in h.nominees.values()], [registry.INDEPENDENT], h.nominees)
+        self.assertEqual(h.st["paired"]["required_digest"], h.coordinator().required_list.digest)
+
+    def test_the_fallback_reserve_is_taken_out_of_development_once(self):
+        h = self.team()
+        h.launch()  # no incumbent: the budget plan keeps the chain's reserve outside the team's window
+        self.assertGreater(h.budget["plan"]["fallback_reserve_s"], 0)
+        run = h.coordinator()
+        run.dev_deadline()
+        self.assertEqual(run.ctx.budget.deadline, h.budget["tracks_deadline"])
+
     def test_the_shortlist_is_capped_distinct_and_complete(self):
         h = self.team(sets=["combined.nominees=1"])
         h.values = {"gpt-m1": 10.0, "gpt-m1-h(opus)": 11.0, "gpt-m1-h(opus)-h(gpt)": 12.0}

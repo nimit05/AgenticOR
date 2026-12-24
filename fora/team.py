@@ -688,6 +688,12 @@ class Team(coordinator._Run):
         """No fallback here: the final step's guaranteed chain ranks the team's programs on its own fresh suites and
         reserve. The next phase still builds a missing baseline."""
 
+    def dev_deadline(self) -> None:
+        """The team's whole window is development: the budget plan reserved the final step's chain outside it, and the
+        team runs none."""
+        if self.full is not None:
+            self.ctx.budget.deadline = self.full - self.reserve
+
     # Recorded seeds
 
     def rooted(self, sha: str, cand: Candidate) -> bool:
@@ -1104,6 +1110,7 @@ class Team(coordinator._Run):
                                          "required_version": self.required_list.version})
         self.record_lines(self.lines)
         rec.update(nominees=nominees, left_out=left_out, closed=coordinator._now(),
+                   required_digest=self.required_list.digest,  # the final step holds on any other list
                    calls_used=dict(self.ctx.budget.used), calls_declared=dict(self.ctx.budget.calls),
                    pools=self.cast.pools.summary(), accounting=tasks.accounting(self.ctx.run_dir, self.ctx.settings))
         self.event("paired", "track closed", why=f"{len(nominees)} nominee(s): " + ", ".join(

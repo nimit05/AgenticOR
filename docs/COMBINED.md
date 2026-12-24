@@ -298,23 +298,31 @@ launch profile of `fora.preflight`, not a default. At a 300 s time limit the ful
 eligible solver first. The clock rule: a problem's clock stops only while it waits between the waves. `pause.json` and
 `resume.json` are written once, bound to `dispatch.json` and to each other, and `round.clock` alone derives both
 deadlines from them. An interrupt during a phase stops no clock. A damaged record moves no deadline and holds the run.
-`--round-minutes N` ends the round: no deadline passes it.
+`--round-minutes N` ends the round: no deadline passes it, C5's and the fallback chain's extra time included
+(`round.capped`), and no C5 or construction starts after it. A problem still without a solver then only gets a
+designation of what exists, on the public and required cases, within the watchdog's 15 minutes. A run that launched keeps
+the end its frozen protocol names.
+
+**Resume.** A problem whose comparison was measured and whose final step finished is not compared again
+(`paired.settled`). `python -m fora.paired finalize SLUG --run-id ID` does compare again.
 
 **Final step** (`paired.finalize`).
 
 - Kits and sealed suites come from both verifier folders. A defective verifier (`team_evidence.defects`) loses its kit;
-  when `team_evidence.holds` is not empty, every nominee is held.
+  when `team_evidence.holds` is not empty, or the required list is not the one the shortlist closed on, the whole
+  decision is held before any suite opens: an eligible incumbent stays, else the guaranteed chain runs.
 - Without a published checker, both verifiers must agree (`paired.kit_runs`).
 - The team's required list joins the kits' and the registry's (`team_evidence.required_kit`): the comparison and C5 run all
-  of it. When it is damaged, every nominee is held.
-- A candidate that `changes.displaces` refuses against an eligible incumbent leaves the shortlist. It is measured with the
-  time C5 does not need and recorded under `apart`; it never wins.
+  of it.
+- A candidate that `changes.displaces` refuses (against an eligible incumbent, or under a strict review rule without one)
+  leaves the shortlist. It is measured with the time C5 does not need and recorded under `apart`; it never wins. A
+  recorded solver whose release would hold for the same reason is skipped (`paired.recorded_bar`).
 - C5 uses the model opposite the winner's authors, if there is one, with that verifier's kit unless it is defective.
 
 **A round cut short.** If the team never closed, nothing is released. An eligible incumbent stays. Otherwise the guaranteed
-chain ranks the team's own solvers with the registry's, or constructs one when there are none. The team's solvers count
-only if its baseline phase ran under the protocol frozen at launch. A run whose protocol fails authentication gets
-nothing new.
+chain ranks the team's own solvers with the registry's, and constructs one while none passes every public case. The same
+holds after a finished comparison without an eligible solver. The team's solvers count only if its baseline phase ran
+under the protocol frozen at launch. A run whose protocol fails authentication gets nothing new.
 
 **Host.** Per problem at most 12 solver runs at once (8 of search, 4 of the verifiers) against 16 for two tracks, each under
 the engine's memory cap. `--concurrency` counts problems here and tracks in a paired run, so 2 matches a paired 4.

@@ -671,8 +671,8 @@ def _main(argv=None) -> None:
     if args.round_minutes is not None:
         if not args.combined or args.round_minutes <= 0:
             raise SystemExit("--round-minutes takes a positive number of minutes and needs --combined")
-        if not args.run_id:
-            args.set.append(f"combined.round_ends_at={time.time() + 60.0 * args.round_minutes:.0f}")
+        # a run that already launched keeps the end its frozen protocol names, whatever is asked now
+        args.set.append(f"combined.round_ends_at={time.time() + 60.0 * args.round_minutes:.0f}")
 
     sets = list(args.set) + (["run.docker=false"] if args.no_docker else [])
     settings = config.load(overrides=parse_sets(sets))

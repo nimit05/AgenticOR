@@ -109,7 +109,7 @@ from fora import release as releases
 from fora import required as required_list
 from fora import round as rounds
 from fora.types import (ADV_VALIDATION, PASS, REGRESSION, VALIDATION, Budget, BudgetExceeded,
-                        Candidate, Case, Context, Kit)
+                        Candidate, Case, Context, Formulation, Kit)
 
 PIN = "pin.json"
 BUDGET = "budget.json"
@@ -2084,13 +2084,13 @@ def noncompeting(name: str, cases: list[Case], measure, *, cutoff: float, **prof
     return found, interrupted
 
 
-def unclosed_fallback(problem, settings, run_dir: Path, kits: dict, by_name: dict, states: dict, why: str, *,
+def held_fallback(problem, settings, run_dir: Path, kits: dict, by_name: dict, states: dict, why: str, *,
                       python: str, deadline: float, digest: str | None, log=print) -> dict | None:
-    """A combined run whose team never closed its shortlist (a round cut short after the baseline wave, a killed
-    phase): nothing is compared or released, but the problem still gets a solver. None: the eligible incumbent stays.
-    Else the guaranteed chain ranks the team's own solvers (its baseline first of all) with the registry's records; with
-    none at all the rescue phase constructs one. The team's folder counts only when its baseline phase ran under the
-    protocol frozen at launch."""
+    """A combined run whose comparison never opened (the team did not close its shortlist: a round cut short after the
+    baseline wave, a killed phase; or missing evidence holds the decision): nothing is compared or released, but the
+    problem still gets a solver. None: the eligible incumbent stays. Else the guaranteed chain ranks the team's own
+    solvers (its baseline first of all) with the registry's records, and constructs one while none passes. The team's
+    folder counts only when its baseline phase ran under the protocol frozen at launch."""
     from fora import coordinator, team_evidence
 
     if registry.view(settings, registry.key_of(problem, settings))["incumbent"]:
@@ -2108,16 +2108,30 @@ def unclosed_fallback(problem, settings, run_dir: Path, kits: dict, by_name: dic
     trusted = isinstance(baseline, dict) and baseline.get("held") is False and baseline.get("digest") == digest
     ledger: dict = {}
     pool = run.external_pool([run_dir / combined.TEAM] if trusted else [], ledger=ledger)
-    if pool:
-        ctx.budget.deadline = max(deadline, time.time() + run.rescue_reserve)
-        chosen = run.chain(pool, why[:600], ledger=ledger, validation=lambda: fallback_suites(
-            problem, run, kits, list(kits), run_dir, by_name, states, python=python, deadline=ctx.budget.deadline,
-            workers=ctx.workers, log=log))
-        run.save()
-    else:
-        chosen = (coordinator.rescue_phase(problem, ctx) or {}).get("fallback") or {}
+    if trusted:
+        run.reviewed = team_formulation(run_dir)
+    run.full = ctx.budget.deadline = run.within_round(max(deadline, time.time() + run.rescue_reserve))
+    chosen = run.chain(pool, why[:600], ledger=ledger, construct=True, validation=lambda: fallback_suites(
+        problem, run, kits, list(kits), run_dir, by_name, states, python=python, deadline=run.full,
+        workers=ctx.workers, log=log))
+    run.save()
     return {k: chosen.get(k) for k in ("tier", "sha256", "name", "source", "candidate", "unresolved", "ranking", "why",
                                        "pool_ledger", "designated", "not_designated")} | {"team_pool": trusted}
+
+
+def team_formulation(run_dir: Path) -> Formulation | None:
+    """The team's formulation, which a construction of the final step starts from (None: A1 writes one)."""
+    from fora import coordinator
+
+    data = _read(Path(run_dir) / combined.TEAM / coordinator.FORMULATION)
+    return Formulation.from_dict(data) if isinstance(data, dict) else None
+
+
+def settled(run_dir: Path) -> bool:
+    """Whether the run's comparison was measured and its record finished: a resumed launch never decides again on other
+    suites. A hold that measured nothing, or a final step that was killed, is not settled."""
+    record = _read(Path(run_dir) / FINAL / RECORD, {}) or {}
+    return "seconds" in record and any(row.get("Q") is not None for row in record.get("head_to_head") or [])
 
 
 def held_budget(problem, run_dir: Path, pin: dict, budget: dict, *, overrides: dict, python: str, log=print,
@@ -2408,6 +2422,12 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
         from fora import team_evidence
 
         defects = {combined.VERIFIERS[side]: why for side, why in team_evidence.defects(run_dir).items()}
+        # missing evidence holds the whole decision, a historical solver's included: nothing is opened
+        missing = team_evidence.holds(run_dir, problem)
+        closed_on = (states[combined.TEAM].get("paired") or {}).get("required_digest")
+        if not missing and closed_on and team_evidence.Required(run_dir / combined.TEAM).digest != closed_on:
+            missing = [f"the shared required list of {combined.TEAM} is not the one its shortlist closed on"]
+        incomplete += missing
     else:
         defects = {}
     for n, source in sources.items():
@@ -2426,8 +2446,8 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
         record["outcome"] = {"outcome": selection.HOLD, "winner": None, "ranking": [], "why": why, "suspend": None}
         record["decision"] = {"released": None, "outcome": selection.HOLD, "kept": None, "why": why}
         if combined.enabled(base):
-            record["fallback"] = unclosed_fallback(problem, base, run_dir, kits, settings, states, why, python=python,
-                                                   deadline=deadline, digest=(saved or {}).get("digest"), log=log)
+            record["fallback"] = held_fallback(problem, base, run_dir, kits, settings, states, why, python=python,
+                                               deadline=deadline, digest=(saved or {}).get("digest"), log=log)
         record["seconds"] = round(time.time() - started, 1)
         save()
         log(f"paired: {why}")
@@ -2526,6 +2546,9 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
         if sha in taken:
             record["historical"].append({"sha256": sha, "duplicate": True, "same_as": same.get(sha)})
             continue
+        if combined.enabled(base) and (bar := recorded_bar(base, key, sha, pin["sha256"] if control else None)):
+            record["historical"].append({"sha256": sha, "name": f"hist/{sha[:12]}", "skipped": bar})
+            continue
         if planned is not None and sha not in planned:
             unplanned[sha] = DEFER_UNPLANNED
             record["historical"].append({"sha256": sha, "name": f"hist/{sha[:12]}", "deferred": DEFER_UNPLANNED})
@@ -2546,9 +2569,6 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
 
     def join_archived(entry: dict) -> dict:
         """An archived candidate awaiting qualification joins the comparison (planned, or admitted at the time check):
-        if combined.enabled(base) and (bar := recorded_bar(base, key, sha, pin["sha256"] if control else None)):
-            record["historical"].append({"sha256": sha, "name": f"hist/{sha[:12]}", "skipped": bar})
-            continue
         measured under the same gates, settled afterwards (_Run.settle_archived), blocked when its authorship is
         unknown. Returns its paired.json "historical" row."""
         taken.add(entry["sha256"])
@@ -2562,6 +2582,10 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
     for entry in coordinator.archived_versions(base, key, taken, prefix="arch/"):
         if entry.get("excluded"):
             record["archived"].append({k: entry.get(k) for k in ("name", "sha256", "label", "excluded")})
+            continue
+        if combined.enabled(base) and (entry.get("authors") or {}).get("models") and (
+                bar := recorded_bar(base, key, entry["sha256"], pin["sha256"] if control else None)):
+            record["archived"].append({k: entry.get(k) for k in ("name", "sha256", "label")} | {"excluded": bar})
             continue
         if planned is not None and entry["sha256"] not in planned:  # issue 13: deferred, still awaiting qualification
             unplanned[entry["sha256"]] = DEFER_UNPLANNED
@@ -2583,10 +2607,6 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
     for label, entry in (candidates | apart).items():
         cand = Candidate.from_dict(json.loads((run_dir / entry["track"] / "solutions" / entry["candidate"] /
                                                "candidate.json").read_text()))
-        if combined.enabled(base) and (entry.get("authors") or {}).get("models") and (
-                bar := recorded_bar(base, key, entry["sha256"], pin["sha256"] if control else None)):
-            record["archived"].append({k: entry.get(k) for k in ("name", "sha256", "label")} | {"excluded": bar})
-            continue
         texts[label] = engine.compose(cand.solver, cand.strengthening)
         entry["_cand"] = cand
         entry["dev_seconds"] = _dev_seconds(run_dir / entry["track"], entry["candidate"])
@@ -2921,6 +2941,8 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
     for label in sorted(apart, key=lambda name: development_rank(apart[name]), reverse=True):
         apart[label]["measured"] = {"competing": False, "skipped": "the comparison measured nothing"}
         if CONTROL not in (decision.get("profiles") or {}):
+            if decision.get("profiles"):
+                apart[label]["measured"]["skipped"] = "no eligible incumbent was measured to set it against"
             continue
         cost = reference_cost(base, problem, measured=apart[label]["dev_seconds"], scored=len(plan["scored"]),
                               repeat_cases=len(plan["repeat"]), regressions=len(required[0]), policy=policy,
@@ -2941,8 +2963,6 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
             "against_incumbent": selection.against_reference(found["profile"], decision["profiles"][CONTROL], policy,
                                                              sealed)}
     if apart:
-            if decision.get("profiles"):
-                apart[label]["measured"]["skipped"] = "no eligible incumbent was measured to set it against"
         record["apart"] = [{k: v for k, v in entry.items() if k != "_cand"} for entry in apart.values()]
     record["rotation"] = rotate_after(base, key, f"{problem.slug}/{run_dir.name}", historical, contenders,
                                       ran=bool(contenders) and not held, reductions=record["reductions"],
@@ -3054,6 +3074,11 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
                                              "comparison's gates nor C5's required list: the winner cannot face them "
                                              f"before release ({'; '.join(coverage['problems'])[:300]})"}
                 winner = None
+    now = time.time()
+    if winner is not None and run.within_round(now) < now:
+        record["decision"] = {"released": None, "outcome": "hold", "winner": winner,
+                              "why": f"the round ended before C5 of the winner {winner}: nothing is released after it"}
+        winner = None
     note = notes.get(shas[winner]) if winner is not None else None  # 5b: a quality regression, flagged, never blocked
     if winner is not None and winner in historical:  # an earlier eligible version won: re-published (rechecked)
         record["decision"] = _republish(problem, base, key, historical[winner], decision, pin, kits, python=python,
@@ -3128,7 +3153,9 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
         pool = run.external_pool([run_dir / n for n in names], extra=extra, ledger=ledger)
         why = f"paired run {run_dir.name}: no eligible solver after the common comparison ({record['decision'].get('why')})"
         ranked = decision.get("fallback") if decision.get("outcome") == selection.FALLBACK else None
-        chosen = run.chain(pool, why[:600], ranked=ranked, notes=notes, ledger=ledger,
+        if combined.enabled(base):
+            run.reviewed = team_formulation(run_dir)
+        chosen = run.chain(pool, why[:600], ranked=ranked, notes=notes, ledger=ledger, construct=combined.enabled(base),
                            validation=lambda: fallback_suites(problem, run, kits, list(sources), run_dir, settings,
                                                               states, python=python, deadline=deadline, workers=workers,
                                                               log=log))
@@ -3311,7 +3338,8 @@ def _c5(problem, run_dir: Path, folder: Path, entry: dict, decision: dict, pin: 
     rsettings.extra = dict(rsettings.extra, track=None)  # the coordinator's final step: the shared registry
     calls = int(rsettings.tracks.get("cross_calls", 6)) * (2 if combined.enabled(rsettings) else 1)  # one per approver
     rctx = Context(run_dir=folder, settings=rsettings, python=python, workers=int(rsettings.run.get("workers", 2)),
-                   log=log, budget=Budget({"a5": calls}, max(deadline, time.time() + 600)),
+                   log=log, budget=Budget({"a5": calls}, rounds.capped(rounds.declared(rsettings),
+                                                                       max(deadline, time.time() + 600))),
                    kit_runs=kit_runs(run_dir, kits))
     state = coordinator.load_state(folder) or coordinator.new_state(problem.slug, FINAL)
     state["phase"] = FINAL
@@ -3532,7 +3560,14 @@ def run_all(slugs: list[str], *, root: Path, settings, python: str, data: str | 
     def finish(slug) -> int:
         budget = budgets[slug]
         folder = runs_dir / slug / run_ids[slug]
-        timeout = max(600.0, rounds.clock(folder, budget)["deadline"] - time.time()) + runner.WATCHDOG_SLACK_S
+        if mode == "combined" and settled(folder):
+            runner._say(f"[{slug}] the final step decided before this resume: its record stands "
+                        f"(python -m fora.paired finalize {slug} --run-id {run_ids[slug]} compares again)")
+            exits[slug]["finalize"] = "settled"
+            return 0
+        now = time.time()
+        end = rounds.capped(budget.get("round"), max(now + 600.0, rounds.clock(folder, budget)["deadline"]))
+        timeout = max(0.0, end - now) + runner.WATCHDOG_SLACK_S  # the slack records and designates what exists
         try:
             exits[slug]["finalize"] = _run_finalize_process(slug, run_ids[slug], root=root, python=python, data=data,
                                                             sets=sets, out=folder / FINAL / "finalize.out",
