@@ -1,0 +1,83 @@
+# The matched pilot
+
+`fora/pilot.py` compares the paired runner (control) with the combined mode on the same problems, budget and fresh
+evidence. It never launches a run, submits or publishes: a person starts the runs with the commands it prints. It has
+never been run live; only the offline tests (`tests/test_pilot.py`, scripted models and solver runs) have exercised it.
+
+```
+P=starter/.venv/bin/python
+$P -m fora.pilot prepare SLUG ... --out DIR --history ../AgenticOR-five   # offline; --write-generators calls models
+$P -m fora.pilot launch-command DIR          # prints: control, combined, evaluate; run them in this order
+$P -m fora.pilot report DIR [--earlier DIR]  # the verdict and a summary; --json for everything
+```
+
+`decide` prints the verdict alone, as JSON. `prepare` uses the launch profile of `fora.preflight` (`--minutes`, 540 by
+default; every advanced strategy on) and then `--set`, for both arms alike.
+
+**Cost.** Per problem and arm, up to 540 minutes, its own final step included, and up to 292 model calls before that
+step (the default ceilings): up to 18 hours a problem for both arms, at one problem at a time. On top come one
+evaluation of both shortlists and, with `--approve` (which the printed command contains), at most one C5A per arm: one
+reviewing model, or both for a solver both wrote.
+
+## What prepare guarantees
+
+- **One snapshot.** `DIR/control`, `DIR/combined` and `DIR/evaluator` each hold a copy of the code, `state/`,
+  `algorithms/` and the problems' failure histories under `AgenticOR/`, beside their own `registry/`. Everything a run
+  writes derives from that root, so an arm's own finalize publishes into its own registry only. Package manifest paths
+  are redirected. The usage ledger starts empty. Data and environments are plain links to the live folders: shared, and
+  not write-protected.
+- **Matched conditions.** Both arms run this code; the control is the paired runner with the mode off. Each arm's whole
+  protocol is resolved and compared. Only what the mode itself causes may differ: `combined.enabled`, the experiment id
+  and the two author tracks it does not have. The total calls per role must be equal. `evaluate` checks that each arm
+  froze exactly the prepared protocol. The printed commands run the same number of problems at once in both arms.
+- **A neutral suite.** Per problem, ordinary and adversarial cases from each family's A5 generator, on fresh seeds.
+  Generators come from an earlier paired run, so they predate both arms. Without a published checker, that run's two
+  verifiers must agree on each witness. A problem without them needs `--write-generators`: both families write theirs
+  in the evaluator's folder (model calls). The suite is checked against both arms' exposure records before the start and
+  again before use. The evaluator's `runs/` and `state/` have no permissions until `evaluate`; a process of the same
+  user could restore them, but nothing in an arm names the path.
+
+## What evaluate does
+
+1. Reads both closed runs (`read_run`): `final/paired.json`, the launch files, and the track folders or the team and
+   verifier folders. Every nominee is checked again with the functions of `fora.paired.finalize`. Missing or changed
+   evidence leaves the suite sealed, and the problem can be evaluated again.
+2. Measures the union of both shortlists once: exact bytes once, on the public cases, the union of both arms' required
+   cases (their kits', the team's list, both registries') and the suite. A case either arm has seen is dropped for both.
+3. **One judge for both arms.** The published checker, when there is one. Otherwise all four verifiers, two per arm:
+   every one must accept an answer with the same objective, or every one must reject it. No arm's verifiers can settle
+   an answer alone or outvote the other's. If a verifier is missing or defective, or the four disagree on any answer
+   after the retries, neither arm gets a decision on that problem.
+4. Decides per arm with the unchanged rule (`selection.head_to_head`) by replaying those measurements. A combined
+   nominee whose review status may not displace the incumbent is measured and reported, and never wins.
+5. Puts each selected challenger through its own arm's release step (`paired._c5`, or `_republish` for a historical
+   version): C5 with a fresh final suite and the arm's own verifiers, then C5A. A solver of one author family is
+   approved by the opposite model, one of both by both models (`changes.approve_mixed`). This happens in a disposable
+   copy of the arm's registry, against a token no registry has. Bytes may be recorded in that copy; nothing is
+   published, designated or submitted there, and the arms' and live registries are not touched.
+6. Retires the suite, whatever happened. An interrupted problem has no result and is never measured again.
+
+## Decision
+
+`decide` is pure. Its verdicts:
+
+| Verdict | When |
+| --- | --- |
+| `stop` | The combined arm loses an eligible problem, fails a required check, exceeds the budget, or shows no benefit |
+| `inconclusive` | Evidence is missing, the control broke a rule, or something unresolved could change the answer |
+| `repeat` | More problems end eligible, or cost or time falls with no quality loss beyond measured noise |
+| `advance` | Every pilot passes with the same benefit, unchanged code and evaluation cases never used before |
+
+The report counts eligible, fallback, none and unresolved problems apart, and gives quality, time, tokens and review
+status. "Eligible" needs a kept control, or a challenger that passed C5 and C5A; an approval that was not run is
+unresolved. A `cross-reviewed` solver counts as eligible and is named so. Cost is tokens from the call records, never
+the number of calls. Models have different prices, so without `--prices FILE` (`{"model": [input, output]}`) cost falls
+only when no model's input or output tokens rise.
+
+## Limits
+
+- Requiring four verifiers makes a problem without a checker easier to hold than in either arm's own final step.
+- Elapsed time runs from the declared budget to the arm's final record, without a combined problem's wait between the
+  waves. Run nothing else on the host meanwhile.
+- The A5 kits' tiny cases are not in the union: they belong to one arm's own verification.
+- An arm's suspension of the shared incumbent removes it as that arm's control only.
