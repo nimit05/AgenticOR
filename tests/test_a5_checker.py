@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from fora import engine, instances, llm
+from fora import engine, instances, llm, recompute
 from fora.agents import a5_checker as a5
 from fora.types import (CRASH, HOLD, OK, PASS, REGRESSION, REVISE, STRESS, TINY, Candidate, Case, Formulation, Kit,
                         Finding, Method, Report, Requirement, RunResult)
@@ -196,7 +196,8 @@ class A5Base(unittest.TestCase):
 
     def run_candidate(self, solver, cases, ctx):
         return engine.evaluate(engine.compose(solver), cases, slug=self.problem.slug, python=ctx.python,
-                               checker=self.problem.checker, workers=2, keep=self.tmp / "keep" / str(len(list(self.tmp.glob("keep/*")))))
+                               checker=recompute.checker_for(self.problem, ctx), workers=2,
+                               keep=self.tmp / "keep" / str(len(list(self.tmp.glob("keep/*")))))
 
     def review_file(self, ctx, name):
         return json.loads((ctx.run_dir / "reviews" / name).read_text())
@@ -583,7 +584,7 @@ class TestReviews(A5Base):
         # held-out witnesses were checked by A5's own verifier (passed lazily to instances.make)
         self.assertTrue(kit.stress and all(c.expected and c.expected["feasible"] for c in kit.stress))
         report = self.run_candidate(OVERFILL, [self.problem.public[0], *kit.tiny], ctx)
-        self.assertTrue(all(r.status == OK and not r.checked for r in report.results))
+        self.assertFalse(any(r.ok or r.checked for r in report.results))  # judged by A5's verifier (fora.recompute)
         llm.set_responder(Script({"a5:minimize": [as_json({"instances": [{"name": "x", "instance": {"capacity": 1, "items": [
             {"id": 0, "weight": 2, "value": 1}]}}]})], "a5:c1": [critique("PASS")]}))
         review = a5.review_first_run(self.problem, kit, formulation(), Candidate(OVERFILL, "A2"), report, ctx)
