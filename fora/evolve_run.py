@@ -70,6 +70,9 @@ def run_job(job: dict, ctx: Context, *, timeout: float) -> dict:
 
         job["screen"] = Policy.from_settings(ctx.settings).screen_config()
     timeout = max(5.0, float(timeout))
+    tags = getattr(ctx, "tags", None)  # a combined run's job (fora.tasks.JobContext): its calls name task and side
+    if tags:
+        job["tags"] = tags
     margin = min(120.0, max(3.0, 0.1 * timeout))
     job.setdefault("deadline", time.time() + timeout - margin)
     job_path = out / "job.json"
@@ -100,6 +103,8 @@ def run_job(job: dict, ctx: Context, *, timeout: float) -> dict:
                 process.wait()
     calls = evolve_store.calls_made(out)
     charge(ctx.budget, job["role"], calls)
+    if tags:
+        ctx.settle(job["role"], since=start)  # refunds (bounded) what the provider never answered
     result = evolve_store.read_json(out / "result.json")
     if timed_out or not isinstance(result, dict) or result.get("status") == "running":
         phases = result.get("phases", []) if isinstance(result, dict) else []

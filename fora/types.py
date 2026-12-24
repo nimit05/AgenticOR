@@ -497,6 +497,12 @@ class Budget:
         with self._lock:
             self.used[base] = self.used.get(base, 0) + max(0, int(n))
 
+    def refund(self, role: str) -> None:
+        """Give back one charged call (a request the provider never answered: fora.tasks decides and records it)."""
+        base = role.split(":")[0]
+        with self._lock:
+            self.used[base] = max(0, self.used.get(base, 0) - 1)
+
     def left(self, role: str) -> int:
         base = role.split(":")[0]
         limit = self.calls.get(base)
