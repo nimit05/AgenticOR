@@ -290,9 +290,12 @@ or C4 and at each handoff. `freeze` refuses a baseline that is not accepted.
 No role of the team has a default model: outside a job `settings.models(role)` raises `config.Unassigned`. A verifier
 folder's A5 is its side's pinned model, audited by the opposite one (`combined.models`).
 
-**Budget.** `paired.declare_budget` plans as for two tracks (reserves first, the same work levels and shortfalls). Its call
-ceilings are `tasks.ceilings`, its nominee slots `[combined] nominees`, and it reserves two approvals. 540 minutes is the
-launch profile of `fora.preflight`, not a default. At a 300 s time limit the full work level does not fit it.
+**Budget.** `paired.declare_budget` plans as for two tracks (reserves first, the same work levels and shortfalls). Its
+call ceilings are `tasks.ceilings`, its nominee slots `[combined] nominees`, and it reserves two approvals. 540 minutes
+is the launch profile of `fora.preflight`, not a default. So are the advanced strategies: a plain `fora.run --combined`
+has no ALNS, relaxation or hybrid (no variant R or HR) and says so when it starts; `fora.preflight --combined` prints
+the full command, and the pilot uses the same profile. The frozen protocol binds what was launched. At a 300 s time
+limit the full work level does not fit it.
 
 **Coverage first** (`fora/round.py`). Every baseline phase is dispatched before any improve phase, problems without an
 eligible solver first. The clock rule: a problem's clock stops only while it waits between the waves. `pause.json` and
@@ -316,8 +319,9 @@ chain ranks the team's own solvers with the registry's, or constructs one when t
 only if its baseline phase ran under the protocol frozen at launch. A run whose protocol fails authentication gets
 nothing new.
 
-**Host.** Per problem at most 12 solver runs at once (8 of search, 4 of the verifiers) against 16 for two tracks, each under
-the engine's memory cap. `--concurrency` counts problems here and tracks in a paired run, so 2 matches a paired 4.
+**Host.** Per problem at most 12 solver runs at once (8 of search, 4 of the verifiers) against 16 for two tracks, each
+under the engine's memory cap. `--concurrency` counts problems here and tracks in a paired run, so 2 matches a paired 4
+and the default is half of `[run] concurrency`.
 
 **Report.** The summary gives each problem's state (eligible, fallback, unresolved), its review status and an equal-problem
 mean of Q: a local estimate, in which an unresolved problem counts 0.
