@@ -251,7 +251,9 @@ sides of the phase and is not handed over: when that side is out, the phase ends
 
 **Who reviews** (`review`). Always the side opposite the writer, in a context of its own. While that provider is out the
 draft is held (`state["pending"]`) and other work goes on. When the provider is back it is reviewed first, for the purpose
-it was written for: as the baseline, as a repair or as a different method. The formulation's C0 is asked again too.
+it was written for: as the baseline, as a repair or as a different method. The formulation's C0 is asked again too. A
+nominee's C3 or C4 is asked again on its recorded comparison (`<run>/evaluator/a5_private/waiting/`), after a restart as
+well; one of a phase that was killed is dropped, because the phase starts again.
 
 **Outages.** No short outage ends a phase: the inputs, a seed's review and a baseline's review wait for the provider, up
 to the development deadline. A search is not handed over; it ends with what it found.

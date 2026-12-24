@@ -18,6 +18,7 @@ Nothing here compares on validation, releases or publishes: that is the final st
 
 from __future__ import annotations
 
+import json
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -26,6 +27,7 @@ from pathlib import Path
 
 from fora import changes, combined, config, coordinator, llm, registry, tasks, team_evidence
 from fora.agents import a1_formulation as a1
+from fora.agents import a5_checker as a5
 from fora.types import (HOLD, PASS, PUBLIC, REVISE, TRAIN, BudgetExceeded, Candidate, Case, Context, Finding, Report,
                         Review)
 
@@ -89,7 +91,6 @@ class Team(coordinator._Run):
         self.reviewing: Candidate | None = None  # the program of the last C1 or C2
         self.failure: tuple | None = None  # (candidate, review, report) of the last C1 or C2
         self.line_reports: dict[str, Report] = {}
-        self.waiting: dict[str, tuple] = {}  # nominees whose C3/C4 waits for a reviewer: how to ask again
         self.resumed = False
         self._ledger: changes.Ledger | None = None
 
@@ -464,10 +465,27 @@ class Team(coordinator._Run):
             return review
         if review.decision == PASS:
             review = self.accept_change(review, artifact, checkpoint)
-        if subject in self.pending:
-            self.waiting[subject] = (checkpoint, fn, args, {"subject": subject, "author": author, "artifact": artifact}
-                                     | kw)
+        if subject in self.pending:  # nominate()'s question: (problem, kit, parent, candidate, evidence, context)
+            self.keep_question(subject, args[2], args[4], kw.get("bind"))
         return review
+
+    def question(self, subject: str) -> Path:
+        """Where a waiting nominee's comparison is kept: it names sealed cases, so with the evaluator's material."""
+        return self.ctx.private_root / "a5_private" / "waiting" / f"{subject}.json"
+
+    def keep_question(self, subject: str, parent: Candidate, evidence: dict, bind: dict | None) -> None:
+        """What a C3 or C4 that waits for its reviewer is asked with, for this process or a later one."""
+        self.ctx.save(str(self.question(subject)), {"parent": parent.id, "evidence": evidence, "bind": bind})
+
+    def ask_again(self, subject: str, checkpoint: str) -> None:
+        """The waiting C3 or C4 of a nominee. A PASS counts only after accept_change ran the present checks."""
+        asked, cand = json.loads(self.question(subject).read_text()), self.solution(subject)
+        review = self.review(checkpoint, a5.review_candidate, self.p, self.kit, self.solution(asked["parent"]), cand,
+                             asked["evidence"], self.ctx, checkpoint=checkpoint, formulation=self.reviewed,
+                             cases=self.dev_cases(), subject=subject, author=cand.origin, artifact=cand,
+                             **({"bind": asked["bind"]} if asked["bind"] else {}))
+        if review.decision == PASS:
+            self.add_nominee(cand, self.last_record, "its review was obtained later")
 
     def reuse_review(self, checkpoint: str, previous: dict | None, report: Report, cand: Candidate, **kw):
         self.reviewing = cand
@@ -500,18 +518,17 @@ class Team(coordinator._Run):
                 self.pause(f"the review of {subject}")
             if not self.cast.available(row["reviewer"]):
                 continue
-            again, purpose = self.waiting.pop(subject, None), row.get("purpose")
+            purpose = row.get("purpose")
             if row["checkpoint"] == "C0":
                 if subject == f"formulation v{self.reviewed.version}":
                     self.set_reviewed(*self.c0(self.reviewed))
                 else:
                     self.withdraw(subject, "a later version took its place")
-            elif again is not None:
-                checkpoint, fn, args, kw = again
-                if self.review(checkpoint, fn, *args, **kw).decision == PASS:
-                    self.add_nominee(kw["artifact"], self.last_record, "its review was obtained later")
             elif row["checkpoint"] not in ("C1", "C2"):
-                self.withdraw(subject, "it is not asked again")
+                if self.line_of(subject) and self.question(subject).is_file():
+                    self.ask_again(subject, row["checkpoint"])
+                else:  # no nominee, or one of a phase that was killed: it starts again
+                    self.withdraw(subject, "it is not asked again")
             elif purpose == "alternative":
                 cand = self.solution(subject)
                 self.alternative(self.line_method(cand), start=cand)
@@ -1028,10 +1045,14 @@ class Team(coordinator._Run):
             self.defend()
             self.measure_portfolio()
 
+    def line_of(self, candidate_id: str) -> str | None:
+        """The line whose comparison measured this candidate."""
+        return next((t for t, line in self.lines.items() for v in line.get("variants") or []
+                     if v.get("candidate") == candidate_id), None)
+
     def add_nominee(self, cand: Candidate, record: str, why: str) -> None:
         """A candidate whose review came after its phase had closed."""
-        tag = next((t for t, line in self.lines.items() for v in line.get("variants") or []
-                    if v.get("candidate") == cand.id), None)
+        tag = self.line_of(cand.id)
         if tag is None or (self.lines[tag].get("nominee") or {}).get("variant") not in (None, "B"):
             return
         variant = next(v["variant"] for v in self.lines[tag]["variants"] if v.get("candidate") == cand.id)

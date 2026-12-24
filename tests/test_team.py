@@ -1071,6 +1071,42 @@ class RuleTests(Base):
         self.assertIn("gpt-m1-h(opus)", h.nominees)
         self.assertEqual(h.nominees["gpt-m1-h(opus)"]["why"], "its review was obtained later")
 
+    def test_a_nominee_still_waits_for_its_review_after_a_restart(self):
+        h = self.team(sets=["combined.search_phases=1"])
+        h.values = {"gpt-m1": 10.0, "gpt-m1-h(opus)": 11.0}
+        h.launch()
+        h.coordinator().baseline_phase()
+
+        def provider(role, side):
+            if role == "a3":
+                h.gone = {"gpt"}
+
+        h.on_call = provider
+        with mock.patch.object(team.Team, "pause", side_effect=KeyboardInterrupt), \
+                self.assertRaises(KeyboardInterrupt):  # killed while it waits
+            h.coordinator().improve_phase()
+        subject, = (s for s, row in h.st["pending"].items() if row["checkpoint"] == "C3")
+        h.on_call, h.gone = (lambda role, side: None), set()
+        h.coordinator().cast.answered("gpt")
+        with mock.patch.object(tasks, "_PROCESS", "the next process"):
+            h.coordinator().improve_phase()
+        self.assertEqual(h.errors(), [])
+        self.assertEqual(h.nominees["gpt-m1-h(opus)"]["id"], subject)
+        self.assertEqual(h.nominees["gpt-m1-h(opus)"]["why"], "its review was obtained later")
+        self.assertEqual(h.st["pending"], {})
+        self.assertEqual(len([w for w in h.wrote if w[0] == "evolve"]), 1)
+        named = [p.name for p in (h.run_dir / combined.TEAM).rglob("*") if p.is_file() and "waiting" in str(p)]
+        self.assertEqual(named, [])  # the comparison holds sealed cases: evaluator's material
+
+    def test_a_nominee_of_an_unfinished_phase_is_not_reviewed_apart_from_it(self):
+        h, run = self.ready()
+        cand = self.draft(h, run, "gpt-m1-x")
+        run.set_pending(cand.id, "C3", "gpt")
+        run.keep_question(cand.id, cand, {}, None)
+        before = len(h.model.asked)
+        run.reviewers_back()
+        self.assertEqual((run.pending, len(h.model.asked)), ({}, before))
+
 
 class FlowTests(Base):
     def test_a_phase_that_brings_nothing_opens_a_different_method_once(self):
