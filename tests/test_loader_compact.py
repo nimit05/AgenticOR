@@ -355,6 +355,10 @@ class LiveLegacyHashesTests(unittest.TestCase):
                 self.assertIn(info.get("recomposed_from"), TEN_LEGACY, path)
                 cand = Candidate.from_dict(json.loads((path.parent / "parent" / "candidate.json").read_text()))
                 self.assertEqual(engine.compose(cand.solver, cand.strengthening).encode(), data, path)
+                original = (path.parent.parent / info["recomposed_from"] / "solve.py").read_text()
+                kept = original.removesuffix(wrappers.STARTER_DATA_LOADER)
+                self.assertNotEqual(kept, original)
+                self.assertEqual(data.decode(), engine.DEFAULT_HOOKS + kept.rstrip() + "\n" + engine.LOADER, path)
                 continue
             self.assertEqual(rec["outcome"], "recognized", f"{path}: {rec['why']}")
             if rec["format"] == "legacy-generate-cuts-1":
