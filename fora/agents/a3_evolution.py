@@ -19,7 +19,7 @@ program exactly, edits outside the EVOLVE-BLOCKs are reverted):
 
 from pathlib import Path
 
-from fora import alns, dossier, evolve_run, evolve_store, hybrid, safety
+from fora import alns, dossier, evolve_run, evolve_store, hybrid, recompute, safety
 from fora import strategy as strategies
 from fora.types import Candidate, Case, Context, Formulation, Problem
 
@@ -153,7 +153,7 @@ def build_job(problem: Problem, baseline: Candidate, formulation: Formulation, t
     rules += hybrid.a3_section(strategy, baseline.solver)  # plan task 13: "" unless a hybrid parent carries prices
     job = {
         "mode": "solver", "role": "a3", "slug": problem.slug, "direction": problem.direction,
-        "python": ctx.python, "checker": problem.checker,
+        "python": ctx.python, "checker": problem.checker, **recompute.job_entry(problem, ctx),
         "cases": [c.to_dict() for c in cases], "references": dict(references),
         "workers": workers, "parallel": max(1, int(budget.get("evolve_parallel", 2))),
         "seed_program": baseline.solver, "fixed_strengthening": baseline.strengthening,

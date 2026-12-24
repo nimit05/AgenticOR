@@ -534,7 +534,20 @@ def check_measured(python: str, checker: str, instance: str, solution: Path, *, 
     return out | {"status": OK, "message": "feasible", "objective": float(value)}
 
 
-def run_case(program: Path, case: Case, *, slug: str, python: str, checker: str | None,
+def judge(python: str, checker, instance: str, solution: Path, claimed: float | None, *,
+          deadline: float | None = None) -> dict:
+    """The verdict on one answer, in check_measured's shape. `checker`: the published checker's path, or (none
+    published) a callable(instance, solution, claimed, deadline=) that recomputes the objective from the decisions
+    (fora.recompute.Judge). None: nobody can judge, so the claimed objective is evidence of nothing."""
+    if not checker:
+        return {"status": CHECKER_ERROR, "objective": None, "seconds": None, "peak_mb": None,
+                "message": "No published checker and no independent verifier: the reported objective is unchecked."}
+    if callable(checker):
+        return checker(instance, solution, claimed, deadline=deadline)
+    return check_measured(python, checker, instance, solution, deadline=deadline)
+
+
+def run_case(program: Path, case: Case, *, slug: str, python: str, checker,
              keep: Path | None = None, deadline: float | None = None) -> RunResult:
     """Run one case. `program` is a composed solve.py on disk. A run during which the host slept is repeated
     (HOST_SLEEP_RERUNS times at most); after that the row is HOST_SLEPT (not measured)."""
@@ -558,7 +571,7 @@ def run_case(program: Path, case: Case, *, slug: str, python: str, checker: str 
                              first_feasible_s=result.first_feasible_s)
 
 
-def _attempt(program: Path, case: Case, *, slug: str, python: str, checker: str | None,
+def _attempt(program: Path, case: Case, *, slug: str, python: str, checker,
              keep: Path | None = None, deadline: float | None = None) -> RunResult:
     with tempfile.TemporaryDirectory(prefix="fora-run-") as scratch:
         root = Path(scratch)
@@ -618,16 +631,16 @@ def _attempt(program: Path, case: Case, *, slug: str, python: str, checker: str 
         if isinstance(claimed, bool) or not isinstance(claimed, (int, float)) or not math.isfinite(claimed):
             return result(INVALID_JSON, "No numeric objective_value")
         claimed = float(claimed)
-        if not checker:
-            return result(OK, "no published checker: objective as reported", claimed, claimed)
-        judged = check_measured(python, checker, case.path, output, deadline=deadline)
-        return result(judged["status"], judged["message"], judged["objective"], claimed, checked=True,
+        judged = judge(python, checker, case.path, output, claimed, deadline=deadline)
+        return result(judged["status"], judged["message"], judged["objective"], claimed,
+                      checked=isinstance(checker, (str, Path)),
                       checker_seconds=judged["seconds"], checker_mb=judged["peak_mb"])
 
 
-def evaluate(source: str, cases: Sequence[Case], *, slug: str, python: str, checker: str | None,
+def evaluate(source: str, cases: Sequence[Case], *, slug: str, python: str, checker,
              workers: int = 2, keep: Path | None = None, deadline: float | None = None) -> Report:
-    """Evaluate in case order. An optional absolute wall-clock deadline aborts the batch, including queued cases."""
+    """Evaluate in case order; `checker` as in judge(). An optional absolute wall-clock deadline aborts the batch,
+    including queued cases."""
     with tempfile.TemporaryDirectory(prefix="fora-prog-") as scratch:
         program = Path(scratch) / "solve.py"
         program.write_text(source)

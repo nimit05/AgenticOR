@@ -268,7 +268,7 @@ def replay(settings, problem, shas: list[str], out: Path, *, python: str, public
            log=print) -> dict:
     """Run the exact recorded bytes of `shas` natively on the problem's public cases (with `public`) and the key's
     regression suite with the published checker; write everything under `out` (never to the registry)."""
-    from fora import engine, registry, selection
+    from fora import engine, recompute, registry, selection
 
     out = Path(out).resolve()
     if registry.location(settings).resolve() in (out, *out.parents):
@@ -291,8 +291,9 @@ def replay(settings, problem, shas: list[str], out: Path, *, python: str, public
         folder.mkdir(parents=True, exist_ok=True)
         (folder / "solve.sha256").write_text(sha + "\n")
         started = time.time()
-        report = engine.evaluate(text, cases, slug=problem.slug, python=python, checker=problem.checker,
-                                 workers=workers, keep=folder / "outputs")
+        report = engine.evaluate(text, cases, slug=problem.slug, python=python,
+                                 checker=recompute.latest(settings, problem, python), workers=workers,
+                                 keep=folder / "outputs")
         failing = sorted(set(selection.feasibility_failures([report], cases, known_feasible=required,
                                                             direction=problem.direction))
                          | {r.case for r in report.results if r.measured and not r.ok and r.case in required})

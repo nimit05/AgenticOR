@@ -316,7 +316,7 @@ def cross(problem, run_dir: Path, *, python: str, sets: list[str] | None = None,
                                                "public": release.get("public"), "why": inc.get("why")}
     save()
     ctx = Context(run_dir=folder, settings=base, python=python, budget=Budget({"a5": 0}, deadline), log=log,
-                  workers=workers)
+                  workers=workers, kit_runs=tuple(Path(run_dir) / n for n in names))
     run = coordinator._Run(problem, ctx, state=coordinator.load_state(folder) or coordinator.new_state(problem.slug, CROSS))
     if not finalists:
         record["decision"] = {"released": None, "why": "no track has a verified finalist with an in-track release"}
@@ -378,7 +378,7 @@ def cross(problem, run_dir: Path, *, python: str, sets: list[str] | None = None,
 
     policy = selection.Policy.from_settings(base)
     sealed = {c.name for c in shared}
-    common = dict(slug=problem.slug, python=python, checker=problem.checker, workers=workers)
+    common = dict(slug=problem.slug, python=python, checker=run.checker, workers=workers)
     published = releases.current(base, problem.slug, problem=problem)
     key = registry.key_of(problem, base)
     # issue 08: the registry token this comparison saw before any contender ran, advanced only by its own suspension
@@ -467,7 +467,7 @@ def cross(problem, run_dir: Path, *, python: str, sets: list[str] | None = None,
             (rdir / "a5_private" / "tiny.py").write_text(tiny.read_text())
         rsettings = settings[model_track]
         rctx = Context(run_dir=rdir, settings=rsettings, python=python, workers=workers, log=log,
-                       budget=Budget({"a5": int(cfg.get("cross_calls", 6))}, deadline))
+                       budget=Budget({"a5": int(cfg.get("cross_calls", 6))}, deadline), kit_runs=ctx.kit_runs)
         others = [m for m in finalists if m != n]
         theirs = {r.case: r for r in reports[others[0]].results} if others else {}
 
@@ -603,7 +603,7 @@ def cross(problem, run_dir: Path, *, python: str, sets: list[str] | None = None,
         rsettings = _load(overrides, n, root)
         rsettings.extra = dict(rsettings.extra, track=None)
         rctx = Context(run_dir=folder, settings=rsettings, python=python, workers=workers, log=log,
-                       budget=Budget({"a5": int(cfg.get("cross_calls", 6))}, deadline))
+                       budget=Budget({"a5": int(cfg.get("cross_calls", 6))}, deadline), kit_runs=ctx.kit_runs)
         state = coordinator.load_state(folder) or coordinator.new_state(problem.slug, CROSS)
         state["phase"] = CROSS
         why = (f"track {n}: {decision['outcome']} under the comparison rule (Q {row['quality']:.6f} on "

@@ -1944,6 +1944,11 @@ def _draw(problem, kit: Kit, tctx: Context, kind: str, state: dict, *, offset: i
         return [], {"error": f"{type(error).__name__}: {error}"}
 
 
+def kit_runs(run_dir: Path, names) -> tuple:
+    """Whose A5 kits judge in the final step when no checker is published: every track's (fora.recompute)."""
+    return tuple(Path(run_dir) / n for n in names)
+
+
 def answered_models(folder: Path) -> dict[str, dict[str, int]]:
     """Requested model -> {model that answered: calls}, from every calls*.jsonl below a folder."""
     out: dict[str, dict[str, int]] = {}
@@ -2146,7 +2151,7 @@ def fallback_suites(problem, run, kits: dict, names: list[str], run_dir: Path, s
         if kits.get(n) is None:
             continue
         tctx = Context(run_dir=Path(run_dir) / n, settings=settings[n], python=python, log=log, workers=workers,
-                       budget=Budget({"a5": 0}, deadline))
+                       budget=Budget({"a5": 0}, deadline), kit_runs=kit_runs(run_dir, names))
         for kind in suites.SCORED_KINDS:
             drawn, info = _draw(problem, kits[n], tctx, kind, states.get(n) or {}, offset=FALLBACK_DRAW)
             members = run.freeze_suite(kind, drawn, info, purpose="the paired run's fallback ranking (decision 3)") \
@@ -2412,7 +2417,7 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
 
     # 4. The scored suites both tracks' A5 froze before search, opened now; a missing or used one is drawn fresh.
     ctx = Context(run_dir=folder, settings=base, python=python, budget=Budget({"a5": 0}, deadline), log=log,
-                  workers=workers)
+                  workers=workers, kit_runs=kit_runs(run_dir, names))
     run = coordinator._Run(problem, ctx, state=coordinator.load_state(folder) or coordinator.new_state(problem.slug, FINAL))
     store = run.suite_store
     scored: list[Case] = []
@@ -2425,7 +2430,7 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
             source = "frozen before search"
             if found is None and kits.get(n) is not None:
                 tctx = Context(run_dir=run_dir / n, settings=settings[n], python=python, budget=Budget({"a5": 0}, deadline),
-                               log=log, workers=workers)
+                               log=log, workers=workers, kit_runs=kit_runs(run_dir, names))
                 drawn, info = _draw(problem, kits[n], tctx, kind, states[n])
                 members = run.freeze_suite(kind, drawn, info, purpose="the paired run's common comparison") if drawn else []
                 found = (store.suite(members[0].expected["suite_id"]), members) if members else None
@@ -2625,7 +2630,7 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
     # 5. ONE comparison under fora.selection (the control is the incumbent; without one, the no-incumbent rule).
     def measure(name: str, batch: list[Case], label: str, seed: int | None, *, cutoff: float | None = None):
         text = engine.seeded(texts[name], seed) if seed is not None else texts[name]
-        report = engine.evaluate(text, batch, slug=problem.slug, python=python, checker=problem.checker, workers=workers,
+        report = engine.evaluate(text, batch, slug=problem.slug, python=python, checker=run.checker, workers=workers,
                                  keep=folder / "runs" / name.replace("/", "-") / label,
                                  **({"deadline": cutoff} if cutoff is not None else {}))
         run.exposed(batch, report, label=f"paired-{name}-{label}", candidate=(candidates.get(name) or {}).get("candidate")
@@ -3006,7 +3011,7 @@ def _republish(problem, base, key: dict, entry: dict, decision: dict, pin: dict,
         anchor=pin["sha256"] if control is not None and decision.get("outcome") == selection.PROMOTE else None,
         why=why, a5_calls=int(rsettings.tracks.get("cross_calls", 6)),
         regression_kits=[(m, kits[m]) for m in names if m != n], decision=decision_record, authors=found["models"],
-        required_base=required)
+        required_base=required, kit_runs=kit_runs(folder.parent, kits))
     out = {"historical": True, "sha256": entry["sha256"], "reviewer_track": n, "authorship": found,
            "c5": {k: result.get(k) for k in ("passed", "outcome", "review", "approval", "gate", "hold", "docker",
                                              "final_stress", "public", "required_regressions", "qualification")}}
@@ -3086,7 +3091,8 @@ def _c5(problem, run_dir: Path, folder: Path, entry: dict, decision: dict, pin: 
     rsettings.extra = dict(rsettings.extra, track=None)  # the coordinator's final step: the shared registry
     cfg = rsettings.tracks
     rctx = Context(run_dir=folder, settings=rsettings, python=python, workers=int(rsettings.run.get("workers", 2)),
-                   log=log, budget=Budget({"a5": int(cfg.get("cross_calls", 6))}, max(deadline, time.time() + 600)))
+                   log=log, budget=Budget({"a5": int(cfg.get("cross_calls", 6))}, max(deadline, time.time() + 600)),
+                   kit_runs=kit_runs(run_dir, kits))
     state = coordinator.load_state(folder) or coordinator.new_state(problem.slug, FINAL)
     state["phase"] = FINAL
     why = f"{entry['name']}: {decision['outcome']} under the comparison rule: {decision.get('why')}" \

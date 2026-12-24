@@ -43,7 +43,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from fora import coverage, engine, feasibility, instances, llm, safety
+from fora import coverage, engine, feasibility, instances, llm, recompute, safety
 from fora.types import (CRASH, INFEASIBLE, INVALID_JSON, MEMORY, NO_OUTPUT, OK, TIMEOUT, TOO_LARGE, TRAIN,
                         BudgetExceeded, Case, Context, Problem, digest, score)
 
@@ -1109,8 +1109,9 @@ def challenge(problem: Problem, ctx: Context, spec: Spec, code: str, incumbent: 
             notes.append(f"round {round_index} generation: {problems[:3]}")
         records = instances.records(folder)
         wall, mono = time.time(), time.monotonic()
-        report = engine.evaluate(incumbent, made, slug=problem.slug, python=ctx.python, checker=problem.checker,
-                                 workers=ctx.workers, keep=folder / "runs") if made else None
+        report = engine.evaluate(incumbent, made, slug=problem.slug, python=ctx.python,
+                                 checker=recompute.checker_for(problem, ctx), workers=ctx.workers,
+                                 keep=folder / "runs") if made else None
         slept = _slept(wall, mono)
         measured = coverage.measure(problem, ctx, made, schema=[]) if made else {}
         for case, result in zip(made, report.results if report else []):

@@ -32,7 +32,8 @@ import tempfile
 import time
 from pathlib import Path
 
-from fora import dossier, engine, evolve_eval, evolve_run, evolve_store, hybrid, llm, relaxation, safety, tracks
+from fora import dossier, engine, evolve_eval, evolve_run, evolve_store, hybrid, llm, recompute, relaxation, safety, \
+    tracks
 from fora import strategy as strategies
 from fora.types import (BudgetExceeded, Candidate, Case, Context, Formulation, Problem, Strengthening,
                         cut_check_gaps, cut_run_inconclusive)
@@ -114,7 +115,8 @@ def _baseline_known(problem: Problem, baseline: Candidate, cases: list[Case], ct
         return {}
     keep = ctx.run_dir / "research" / "seed_known"
     report = engine.evaluate(engine.compose(baseline.solver, baseline.strengthening), small, slug=problem.slug,
-                             python=ctx.python, checker=problem.checker, workers=ctx.workers, keep=keep)
+                             python=ctx.python, checker=recompute.checker_for(problem, ctx), workers=ctx.workers,
+                             keep=keep)
     return {r.case: [r.solution] for r in report.results if r.ok and r.solution}
 
 
@@ -349,7 +351,7 @@ def research(problem: Problem, formulation: Formulation, baseline: Candidate, tr
     validator_seconds = float(budget.get("validator_seconds", 60))
     job = {
         "mode": "strengthening", "role": "a4", "slug": problem.slug, "direction": problem.direction,
-        "python": ctx.python, "checker": problem.checker,
+        "python": ctx.python, "checker": problem.checker, **recompute.job_entry(problem, ctx),
         "cases": [c.to_dict() for c in cases], "references": dict(references),
         "workers": workers, "parallel": max(1, int(budget.get("evolve_parallel", 2))),
         "seed_program": seed.code, "fixed_solver": baseline.solver, "families": list(seed.families),

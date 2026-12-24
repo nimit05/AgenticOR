@@ -94,6 +94,7 @@ from fora import (config, coverage, docker_gate, engine, evidence, evolve_store,
                   instances, lessons, lineage, plateau, registry, selection, suites, tracks)
 from fora import evidence as evidence_reuse  # the P2 evidence store, by a name no local `evidence` ranking dict shadows
 from fora import problem as problem_loader
+from fora import recompute
 from fora import release as releases
 from fora import required as required_list
 from fora import ablation as ablations
@@ -436,6 +437,11 @@ class _Run:
         return counters[name]
 
     # ----------------------------------------------------------------- registry (amendment section 5)
+
+    @property
+    def checker(self) -> "str | recompute.Judge":
+        """Who judges an answer: the published checker's path, else A5's verifiers (fora.recompute)."""
+        return recompute.checker_for(self.p, self.ctx)
 
     @property
     def shared(self) -> bool:
@@ -925,7 +931,7 @@ class _Run:
 
             def run(todo: list[Case]) -> Report:
                 return engine.evaluate(texts[name], todo, slug=self.p.slug, python=self.ctx.python,
-                                       checker=self.p.checker, workers=self.ctx.workers, keep=keep)
+                                       checker=self.checker, workers=self.ctx.workers, keep=keep)
 
             store = self.evidence_store()
             stale = len(store.stale) if store is not None else 0
@@ -1044,7 +1050,7 @@ class _Run:
             try:
                 report = docker_gate.replay(self.p, texts[row["name"]], list(self.p.public), root=self.ctx.settings.root,
                                             keep=self.ctx.run_dir / "fallback" / row["name"] / "docker", log=self.ctx.log)
-                report = docker_gate.recheck(report, list(self.p.public), python=self.ctx.python, checker=self.p.checker)
+                report = docker_gate.recheck(report, list(self.p.public), python=self.ctx.python, checker=self.checker)
                 status, _problems, _ = docker_gate.verdict(report)
                 row["public_docker"] = True if status == "pass" else False if status == "fail" else None
                 row["docker_note"] = (None if status in ("pass", "fail")
@@ -1500,7 +1506,7 @@ class _Run:
         keep = self.ctx.run_dir / "solutions" / cand.id / label
 
         def run(batch: list[Case]) -> Report:
-            return engine.evaluate(source, batch, slug=self.p.slug, python=self.ctx.python, checker=self.p.checker,
+            return engine.evaluate(source, batch, slug=self.p.slug, python=self.ctx.python, checker=self.checker,
                                    workers=self.ctx.workers, keep=keep)
 
         store = self.evidence_store() if reuse else None
@@ -1799,7 +1805,7 @@ class _Run:
             return None
         if self._evidence is None:
             self._evidence = evidence.Store(evidence.folder_of(self.ctx.settings, self.p.slug), python=self.ctx.python,
-                                            checker=self.p.checker, slug=self.p.slug, workers=self.ctx.workers)
+                                            checker=self.checker, slug=self.p.slug, workers=self.ctx.workers)
         return self._evidence
 
     def refreshed(self, store: evidence.Store | None, before: int, label: str, candidate: str) -> None:
@@ -3705,7 +3711,7 @@ class _Run:
         if not cases or pinned is None:
             return
         self.need("incumbent check", self.estimate(cases))
-        report = engine.evaluate(pinned, cases, slug=self.p.slug, python=self.ctx.python, checker=self.p.checker,
+        report = engine.evaluate(pinned, cases, slug=self.p.slug, python=self.ctx.python, checker=self.checker,
                                  workers=self.ctx.workers, keep=self.ctx.run_dir / "pinned" / "check")
         failing = self.blocking_failures(report)
         line["control_check"] = {"cases": len(cases), "failing": failing}
@@ -4221,7 +4227,7 @@ class _Run:
         if record["reserved"] and plan.get("s"):
             deadline = min(deadline, started + float(plan["s"]))
         try:
-            result = ablations.five(variants, cases, slug=self.p.slug, python=self.ctx.python, checker=self.p.checker,
+            result = ablations.five(variants, cases, slug=self.p.slug, python=self.ctx.python, checker=self.checker,
                                     direction=self.p.direction, seeds=seeds, workers=self.ctx.workers,
                                     keep=self.ctx.run_dir / "development" / tag / "ablation",
                                     margin=float(self.policy.min_gain), missing=missing, deadline=deadline,
@@ -5880,7 +5886,7 @@ class _Run:
         if self.final_problem:
             hold.append(self.final_problem)
         native = engine.evaluate(source, [*p.public, *final, *required], slug=p.slug, python=ctx.python,
-                                 checker=p.checker, workers=ctx.workers, keep=ctx.run_dir / folder / "native")
+                                 checker=self.checker, workers=ctx.workers, keep=ctx.run_dir / folder / "native")
         ctx.save(str(folder / "native.json"), native.to_dict())
         self.exposed(final, native, label=f"C5-{attempt}-native", candidate=cand.id)
         public_failed = [r for r in native.of(PUBLIC) if not r.ok and r.measured and r.status != CHECKER_ERROR]
@@ -5911,7 +5917,7 @@ class _Run:
                                                     features=self.feature_counts())
                     docker = docker_gate.replay(p, source, replayed, root=ctx.settings.root,
                                                 keep=ctx.run_dir / folder / "docker", log=ctx.log)
-                    docker = docker_gate.recheck(docker, replayed, python=ctx.python, checker=p.checker)
+                    docker = docker_gate.recheck(docker, replayed, python=ctx.python, checker=self.checker)
                     self.exposed(final, docker, label=f"C5-{attempt}-docker", candidate=cand.id)
                     status, problems, stress = docker_gate.verdict(docker)
                     docker_info = {"status": status, "summary": self.visible(docker).summary()[:2000], "stress": stress,
@@ -6281,7 +6287,7 @@ class _Run:
 
         def measure(name: str, batch: list[Case], label: str, seed: int | None) -> Report:
             text = engine.seeded(source, seed) if seed is not None else source
-            report = engine.evaluate(text, batch, slug=self.p.slug, python=self.ctx.python, checker=self.p.checker,
+            report = engine.evaluate(text, batch, slug=self.p.slug, python=self.ctx.python, checker=self.checker,
                                      workers=self.ctx.workers, keep=self.ctx.run_dir / "qualification" / sha[:12] / label)
             self.exposed(batch, report, label=f"qualification-{label}", candidate=sha[:12])
             return report
@@ -6644,7 +6650,7 @@ class _Run:
         result = historical_release(self.p, self.ctx.settings, self.ctx.run_dir / "historical" / entry["sha256"][:12],
                                     entry, kit=kit, formulation=self.ctx.run_dir / FORMULATION, python=self.ctx.python,
                                     log=self.ctx.log, workers=self.ctx.workers, deadline=self.full, token=token,
-                                    anchor=anchor, why=why, decision=decision)
+                                    anchor=anchor, why=why, decision=decision, kit_runs=self.ctx.kit_runs)
         done = bool(result.get("passed") and result.get("published"))
         self.event("release", "historical version re-published" if done else "historical version not re-published",
                    why=f"{entry['name']}: " + (f"C5 PASS, {result.get('version')}" if done else
@@ -6697,7 +6703,7 @@ class _Run:
             return base | {"why": f"no time for the head-to-head ({error}); the published version stays"}
         texts = {"published": releases.source(self.ctx.settings, self.p.slug, published["version"], problem=self.p,
                                               sha=published["sha256"]), "new": source}
-        common = dict(slug=self.p.slug, python=self.ctx.python, checker=self.p.checker, workers=self.ctx.workers)
+        common = dict(slug=self.p.slug, python=self.ctx.python, checker=self.checker, workers=self.ctx.workers)
 
         ids = {"published": published.get("candidate") or published["sha256"][:12], "new": cand.id}
         # amendment section 1: every eligible historical version joins the same comparison (deduplicated by hash)
@@ -7346,7 +7352,8 @@ def historical_release(problem: Problem, settings, folder: Path, entry: dict, *,
                        python: str, log, workers: int, deadline: float | None, token: str | None, anchor: str | None,
                        why: str, extra_regression: list[Case] = (), a5_calls: int = 6,
                        regression_kits: list[tuple[str, Kit]] = (), decision: dict | None = None,
-                       authors: list[str] | None = None, required_base: tuple | None = None) -> dict:
+                       authors: list[str] | None = None, required_base: tuple | None = None,
+                       kit_runs: tuple = ()) -> dict:
     """C5 of a historical winner's EXACT bytes (amendment section 5: a winner like any other), in its own folder:
     all public cases, the ONE required regression list (required_regressions: the registry's suite, `kit`'s,
     `regression_kits`' and `extra_regression`, deduplicated by content) and a fresh final suite bound to these bytes,
@@ -7354,8 +7361,8 @@ def historical_release(problem: Problem, settings, folder: Path, entry: dict, *,
     opposite the bytes' authors, recovered from the registry's record: recorded_authors, or `authors`; authorship that
     cannot be established HOLDS before C5), then publication through the registry against `token` (the token the
     comparison saw; any change means a new comparison). `anchor`: the published version the comparison was won against
-    (no second contest). `decision`: the comparison's decision record (qualifies a first release). Returns the C5
-    record (no objects)."""
+    (no second contest). `decision`: the comparison's decision record (qualifies a first release). `kit_runs`:
+    Context.kit_runs of this step. Returns the C5 record (no objects)."""
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
     key = registry.key_of(problem, settings)
@@ -7383,7 +7390,7 @@ def historical_release(problem: Problem, settings, folder: Path, entry: dict, *,
     if formulation is not None and Path(formulation).is_file():
         (folder / FORMULATION).write_text(Path(formulation).read_text())
     ctx = Context(run_dir=folder, settings=settings, python=python, workers=workers, log=log,
-                  budget=Budget({"a5": int(a5_calls)}, max(deadline or 0.0, time.time() + 600)))
+                  budget=Budget({"a5": int(a5_calls)}, max(deadline or 0.0, time.time() + 600)), kit_runs=kit_runs)
     state = load_state(folder) or new_state(problem.slug, folder.name)
     state["phase"] = "historical"
     run = _Run(problem, ctx, state)

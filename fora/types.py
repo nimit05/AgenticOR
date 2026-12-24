@@ -92,7 +92,7 @@ class RunResult:
     kind: str
     status: str
     message: str
-    objective: float | None  # checker-recomputed (or claimed, when no checker is published)
+    objective: float | None  # recomputed by the published checker, else by A5's verifiers (fora.recompute)
     claimed: float | None  # objective_value the solution reported
     seconds: float
     limit: int
@@ -517,6 +517,7 @@ class Context:
     memory: Any = None  # fora.memory.Memory
     log: Callable[[str], None] = print
     workers: int = 2  # concurrent case runs
+    kit_runs: tuple = ()  # run folders whose A5 kits judge without a published checker (fora.recompute); () = own
 
     @property
     def record(self) -> Path:
