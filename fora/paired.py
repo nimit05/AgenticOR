@@ -2032,11 +2032,12 @@ def development_rank(entry: dict) -> tuple[float, float]:
 
 
 def set_apart(settings, key: dict, candidates: dict[str, dict], incumbent: str | None) -> dict[str, dict]:
-    """The combined run's nominees whose review status may not displace the eligible incumbent
-    (fora.changes.displaces), each with the reason "apart": taken off the shortlist before anything is measured. A
-    status that cannot be judged sets its candidate apart too."""
+    """The combined run's nominees that may not become the incumbent (fora.changes.displaces: it
+    may not displace the eligible one, or [release] independent_review = "require" rules it out even without one), each
+    with the reason "apart": taken off the shortlist before anything is measured. A status that cannot be judged sets
+    its candidate apart too."""
     out = {}
-    for label, entry in candidates.items() if incumbent else ():
+    for label, entry in candidates.items():
         try:
             why = changes.displaces(settings, key, entry.get("review_status") or entry["sha256"], incumbent)
         except Exception as error:  # noqa: BLE001 - never approved by a failed check
@@ -2044,6 +2045,22 @@ def set_apart(settings, key: dict, candidates: dict[str, dict], incumbent: str |
         if why:
             out[label] = entry | {"apart": str(why)}
     return out
+
+
+def recorded_bar(settings, key: dict, sha: str, incumbent: str | None) -> str | None:
+    """set_apart's rule for a recorded solver of a combined run: why its release would hold even if it won (None: it may
+    win). One author family can still be approved independently by the other model; code of both only through its
+    recorded changes."""
+    from fora import coordinator
+
+    authors = coordinator.recorded_authors(settings, key, sha)["models"]
+    if not authors:
+        return coordinator.UNKNOWN_AUTHORS
+    status = registry.INDEPENDENT if len({config.family(m) for m in authors}) == 1 else \
+        changes.attainable(settings, changes.recorded(settings, key, sha))
+    if status is None:
+        return "both models wrote it and its recorded changes do not show how: no final approval can cover it"
+    return changes.displaces(settings, key, status, incumbent)
 
 
 def noncompeting(name: str, cases: list[Case], measure, *, cutoff: float, **profile) -> tuple[dict, bool]:
@@ -2529,6 +2546,9 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
 
     def join_archived(entry: dict) -> dict:
         """An archived candidate awaiting qualification joins the comparison (planned, or admitted at the time check):
+        if combined.enabled(base) and (bar := recorded_bar(base, key, sha, pin["sha256"] if control else None)):
+            record["historical"].append({"sha256": sha, "name": f"hist/{sha[:12]}", "skipped": bar})
+            continue
         measured under the same gates, settled afterwards (_Run.settle_archived), blocked when its authorship is
         unknown. Returns its paired.json "historical" row."""
         taken.add(entry["sha256"])
@@ -2563,6 +2583,10 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
     for label, entry in (candidates | apart).items():
         cand = Candidate.from_dict(json.loads((run_dir / entry["track"] / "solutions" / entry["candidate"] /
                                                "candidate.json").read_text()))
+        if combined.enabled(base) and (entry.get("authors") or {}).get("models") and (
+                bar := recorded_bar(base, key, entry["sha256"], pin["sha256"] if control else None)):
+            record["archived"].append({k: entry.get(k) for k in ("name", "sha256", "label")} | {"excluded": bar})
+            continue
         texts[label] = engine.compose(cand.solver, cand.strengthening)
         entry["_cand"] = cand
         entry["dev_seconds"] = _dev_seconds(run_dir / entry["track"], entry["candidate"])
@@ -2917,6 +2941,8 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
             "against_incumbent": selection.against_reference(found["profile"], decision["profiles"][CONTROL], policy,
                                                              sealed)}
     if apart:
+            if decision.get("profiles"):
+                apart[label]["measured"]["skipped"] = "no eligible incumbent was measured to set it against"
         record["apart"] = [{k: v for k, v in entry.items() if k != "_cand"} for entry in apart.values()]
     record["rotation"] = rotate_after(base, key, f"{problem.slug}/{run_dir.name}", historical, contenders,
                                       ran=bool(contenders) and not held, reductions=record["reductions"],

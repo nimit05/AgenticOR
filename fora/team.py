@@ -1082,9 +1082,15 @@ class Team(coordinator._Run):
                                                        "baseline", "B", base, self.st["baseline"]["review_record"],
                                                        development=None, why="the working baseline")})
         nominees, left_out = [], []
-        for entry in sorted(self.entries(), key=lambda e: (not self.required_list.complete(e["sha256"]),
+        settings, control = self.ctx.settings, self.pin.get("sha256") if self.pin_eligible() else None
+        covers = {e["sha256"]: self.ledger.coverage(e["sha256"]) for e in self.entries()}
+        # one that no approval can make the incumbent never takes the place of one that can win
+        barred = {sha for sha, c in covers.items()
+                  if changes.displaces(settings, self.key, changes.attainable(settings, c), control)}
+        for entry in sorted(self.entries(), key=lambda e: (e["sha256"] in barred,
+                                                           not self.required_list.complete(e["sha256"]),
                                                            -((e.get("development") or {}).get("gain") or 0.0))):
-            cover = self.ledger.coverage(entry["sha256"])
+            cover = covers[entry["sha256"]]
             if entry["sha256"] == self.pin.get("sha256"):
                 continue
             if len(nominees) >= self.policy_.nominees:
