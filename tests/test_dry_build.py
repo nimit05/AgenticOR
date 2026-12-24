@@ -21,7 +21,7 @@ from pathlib import Path
 from unittest import mock
 
 from fora import config, registry, submission
-from tests.support import ROOT
+from tests.support import ROOT, registry_as_of
 
 LIVE_REGISTRY = ROOT.parent / "registry"
 LIVE_PACKAGE = ROOT.parent / "AgenticOR-five" / "submissions" / "20261222-paired"
@@ -216,12 +216,19 @@ class DryBuild(unittest.TestCase):
         self.assertTrue(any(p.startswith(f"{slug}: {sha[:12]} is suspended") for p in problems), problems)
         self.assertTrue(any(p.startswith(f"{slug}: stale: the incumbent moved") for p in problems), problems)
 
+    def test_a_file_the_manifest_does_not_name_fails_verify(self):
+        _tmp, settings, out, _manifest = self.build()
+        (out / "submit.log").write_text("left by the submission tool")
+        self.assertIn("unexpected files in the package: ['submit.log']", self.failed(settings, out))
+
     @unittest.skipUnless(submission.manifest_path(LIVE_PACKAGE).is_file(), "the package of 22 December is not here")
     def test_the_package_of_22_december_must_be_rebuilt_not_verified(self):
-        """The saved package predates task 6's binding of designations: on a COPY of it and of the registry (its
-        registration pointed at the copied manifest), verify fails and invalidates that registration. Run on the live
-        package, it would invalidate the live registration; rebuild from a fresh snapshot instead."""
+        """The saved package predates task 6's binding of designations: on a COPY of it and of the registry as it was
+        before the later designations (its registration pointed at the copied manifest), verify fails and invalidates
+        that registration. Run on the live package, it would invalidate the live registration; rebuild from a fresh
+        snapshot instead."""
         tmp = disposable_copy(self)
+        registry_as_of(tmp / "registry")
         package = tmp / LIVE_PACKAGE.name
         shutil.copytree(LIVE_PACKAGE, package, symlinks=True)
         shutil.copyfile(submission.manifest_path(LIVE_PACKAGE), submission.manifest_path(package))

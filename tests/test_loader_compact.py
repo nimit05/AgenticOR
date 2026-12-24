@@ -30,7 +30,7 @@ from fora import config, coordinator, engine, registry, wrappers
 from fora import release as releases
 from fora.agents import a5_checker as a5
 from fora.types import PASS, REGRESSION, TOO_LARGE, Candidate, Case
-from tests.support import FIXTURES, ROOT, algo_python, toy_problem
+from tests.support import FIXTURES, ROOT, algo_python, registry_as_of, toy_problem
 from tests.test_coord_flow import formulation
 from tests.test_dispositions import tree
 from tests.test_paired import ASTRA, OPUS, Paired, tagged
@@ -341,13 +341,21 @@ class LegacyWrapperTests(unittest.TestCase):
 @unittest.skipUnless(all((LIVE_REGISTRY / slug).is_dir() for slug in set(TEN_LEGACY.values())),
                      "the live registry snapshot is not beside this worktree")
 class LiveLegacyHashesTests(unittest.TestCase):
-    """Read only: every legacy-format record of the live registry is one of the ten, and each reproduces exactly."""
+    """Read only: every legacy-format record of the live registry is one of the ten, and each reproduces exactly. Any
+    other record is recognized too, or is a recomposition (fora's loader around a legacy file, header and all), whose
+    recorded candidate reproduces its bytes."""
 
     def test_the_ten_legacy_hashes_reproduce_exactly(self):
         found = {}
         for path in sorted(LIVE_REGISTRY.glob("*/*/records/*/solve.py")):
             data = path.read_bytes()
             rec = wrappers.recognize(data, sha256=path.parent.name)
+            if rec["outcome"] == "double-wrapped":
+                info = json.loads((path.parent / "record.json").read_text())["info"]
+                self.assertIn(info.get("recomposed_from"), TEN_LEGACY, path)
+                cand = Candidate.from_dict(json.loads((path.parent / "parent" / "candidate.json").read_text()))
+                self.assertEqual(engine.compose(cand.solver, cand.strengthening).encode(), data, path)
+                continue
             self.assertEqual(rec["outcome"], "recognized", f"{path}: {rec['why']}")
             if rec["format"] == "legacy-generate-cuts-1":
                 found[path.parent.name] = path.parts[-5]
@@ -402,6 +410,7 @@ class LiveStockSimRecomposition(unittest.TestCase):
 
     def test_both_archives_recompose_exactly_and_the_originals_stay_as_they_were(self):
         copy = copy_key(self, "stocksim2026")
+        registry_as_of(copy)  # the live key holds both recompositions since
         with mock.patch.dict(os.environ, {registry.ENV_VAR: str(copy)}):
             settings = config.load()
             self.assertEqual(registry.location(settings), copy)
@@ -432,6 +441,8 @@ class LiveStockSimRecomposition(unittest.TestCase):
                 after = tree(registry.record_dir(settings, key, old))
                 self.assertEqual({k: v for k, v in after.items() if not k.startswith("attachments")},
                                  {k: v for k, v in originals[old].items() if not k.startswith("attachments")})
+            again = {r["sha256"]: r for r in registry.requalify_loader(settings, key, actor="test")}
+            self.assertEqual({again[old]["outcome"] for old in STOCKSIM_RECOMPOSED}, {"already recorded"})
             view = registry.view(settings, key)
             self.assertEqual(view["suspended"], view0["suspended"])  # never un-suspended
             self.assertEqual((view["generation"], view["token"], view["eligible"], view["incumbent"]),
