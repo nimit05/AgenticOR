@@ -82,7 +82,7 @@ are of the composed solver (`_Run.sha_of`).
 
 - `private_context(ctx) -> Context`: the team's context (`evaluator`, `kit_runs`); build the coordinator on it.
 - `prepare(run) -> Kit`: both isolated A5 sessions, each audited by the opposite family; the merged development kit.
-- `verifiers(run_dir) -> tuple of folders`: always both, as `Context.kit_runs` takes them (fora/recompute.py judges).
+- `combined.kit_folders(run_dir) -> tuple of folders`: always both verifiers, as `Context.kit_runs` takes them (fora/recompute.py judges).
 - `defects(run_dir) -> {side: why}`, `holds(run_dir, problem) -> [why]`: verifier defects that hold decisions.
 - `training_cases(run) -> [Case]`, `coverage_plan(run)`, `probe(run, solvers, required=, until=)`: both models' A6
   generators on one coverage plan.
