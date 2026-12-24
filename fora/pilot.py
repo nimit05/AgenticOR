@@ -622,7 +622,8 @@ def budget_check(found: Shortlist, control: Shortlist) -> dict:
     declared by the control (both tracks together), no role above its total, development and the final step ended by
     their deadlines. What the coordinator grants is no overspending, in either arm: A3 may use the calls A4 left
     (searches: A4 does not apply), and a guaranteed chain has A2 calls of its own (rescue). So is the time C5, and
-    the final step's guaranteed chain, get from their start, when that was before the deadline. A combined team's calls include its verifier sessions'.
+    the final step's guaranteed chain, get from their start, when that was before the deadline. A combined team's calls
+    include its verifier sessions'.
     {"respected": True, False or None (unknown), "why"}."""
     mine, theirs = found.budget, control.budget
     totals = theirs.get("calls_total")
