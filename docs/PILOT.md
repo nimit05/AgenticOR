@@ -1,48 +1,61 @@
 # The matched pilot
 
 `fora/pilot.py` compares the paired runner (control) with the combined mode on the same problems, budget and fresh
-evidence. It never launches a run, submits, or publishes. A person starts the runs with the commands it prints.
+evidence. It never launches a run, submits or publishes: a person starts the runs with the commands it prints. It has
+never been run live; only the offline tests (`tests/test_pilot.py`, scripted models and solver runs) have exercised it.
 
 ```
 P=starter/.venv/bin/python
-$P -m fora.pilot prepare SLUG ... --out DIR --history ../AgenticOR-five --set paired.compute_minutes=540
-$P -m fora.pilot launch-command DIR          # control, combined, evaluate: run them in this order
+$P -m fora.pilot prepare SLUG ... --out DIR --history ../AgenticOR-five   # offline; --write-generators calls models
+$P -m fora.pilot launch-command DIR          # prints: control, combined, evaluate; run them in this order
 $P -m fora.pilot report DIR [--earlier DIR]  # the verdict and a summary; --json for everything
 ```
 
-`decide` prints the verdict alone, as JSON. The problems are arguments. The arms are data (`ARMS`: name, `fora.run`
-flag, settings, folder layout, protocol paths that may differ).
+`decide` prints the verdict alone, as JSON. `prepare` uses the launch profile of `fora.preflight` (`--minutes`, 540 by
+default; every advanced strategy on) and then `--set`, for both arms alike.
+
+**Cost.** Per problem and arm, up to 540 minutes, its own final step included, and up to 292 model calls before that
+step (the default ceilings): up to 18 hours a problem for both arms, at one problem at a time. On top come one
+evaluation of both shortlists and, with `--approve` (which the printed command contains), at most one C5A per arm: one
+reviewing model, or both for a solver both wrote.
 
 ## What prepare guarantees
 
 - **One snapshot.** `DIR/control`, `DIR/combined` and `DIR/evaluator` each hold a copy of the code, `state/`,
   `algorithms/` and the problems' failure histories under `AgenticOR/`, beside their own `registry/`. Everything a run
   writes derives from that root, so an arm's own finalize publishes into its own registry only. Package manifest paths
-  are redirected. The usage ledger starts empty. The literature cache is copied, not shared. Data and environments are
-  plain links to the live folders: shared, and not write-protected.
-- **Matched conditions.** Each arm's whole protocol (models, budgets, limits, seed blocks, code, registry key) is
-  resolved and compared; a difference outside the mode's own settings refuses the pilot. `evaluate` checks that each
-  arm froze exactly the prepared protocol. Seed blocks and rules match; the seeds A5 and A6 derive from a run's own
-  folder and time do not.
-- **A neutral suite.** Per problem, four ordinary and three adversarial cases from each family's A5 generator, on
-  fresh seeds. Generators come from the newest earlier paired run, so they predate both arms, and both families
-  contribute. A problem without them needs `--write-generators`: both families write one in the evaluator's folder
-  (model calls). The suite is checked against both arms' exposure records before the start and again before use. The
-  evaluator's `runs/` and `state/` have no permissions until `evaluate`. A process of the same user could restore
-  them; nothing in an arm names the path.
+  are redirected. The usage ledger starts empty. Data and environments are plain links to the live folders: shared, and
+  not write-protected.
+- **Matched conditions.** Both arms run this code; the control is the paired runner with the mode off. Each arm's whole
+  protocol is resolved and compared. Only what the mode itself causes may differ: `combined.enabled`, the experiment id
+  and the two author tracks it does not have. The total calls per role must be equal. `evaluate` checks that each arm
+  froze exactly the prepared protocol. The printed commands run the same number of problems at once in both arms.
+- **A neutral suite.** Per problem, ordinary and adversarial cases from each family's A5 generator, on fresh seeds.
+  Generators come from an earlier paired run, so they predate both arms. Without a published checker, that run's two
+  verifiers must agree on each witness. A problem without them needs `--write-generators`: both families write theirs
+  in the evaluator's folder (model calls). The suite is checked against both arms' exposure records before the start and
+  again before use. The evaluator's `runs/` and `state/` have no permissions until `evaluate`; a process of the same
+  user could restore them, but nothing in an arm names the path.
 
 ## What evaluate does
 
-1. Reads both closed runs through one adapter per layout (`read_paired`, `read_combined`). Missing or changed evidence
-   leaves the suite sealed, and the problem can be evaluated again.
+1. Reads both closed runs (`read_run`): `final/paired.json`, the launch files, and the track folders or the team and
+   verifier folders. Every nominee is checked again with the functions of `fora.paired.finalize`. Missing or changed
+   evidence leaves the suite sealed, and the problem can be evaluated again.
 2. Measures the union of both shortlists once: exact bytes once, on the public cases, the union of both arms' required
-   cases and the suite. A case either arm has seen is dropped for both.
-3. Decides per arm with the unchanged rule (`selection.head_to_head`) by replaying those measurements. A
-   `cross-reviewed` solver cannot displace an independently approved incumbent; it is still measured and reported.
-4. Runs a dry C5 for each selected challenger with a fresh final suite bound to it, in a disposable copy of the arm's
-   registry and against a token no registry has. `--approve` adds C5A (model calls). Kept controls are reported as
-   kept.
-5. Retires the suite, whatever happened. An interrupted problem has no result and is never measured again.
+   cases (their kits', the team's list, both registries') and the suite. A case either arm has seen is dropped for both.
+3. **One judge for both arms.** The published checker, when there is one. Otherwise all four verifiers, two per arm:
+   every one must accept an answer with the same objective, or every one must reject it. No arm's verifiers can settle
+   an answer alone or outvote the other's. If a verifier is missing or defective, or the four disagree on any answer
+   after the retries, neither arm gets a decision on that problem.
+4. Decides per arm with the unchanged rule (`selection.head_to_head`) by replaying those measurements. A combined
+   nominee whose review status may not displace the incumbent is measured and reported, and never wins.
+5. Puts each selected challenger through its own arm's release step (`paired._c5`, or `_republish` for a historical
+   version): C5 with a fresh final suite and the arm's own verifiers, then C5A. A solver of one author family is
+   approved by the opposite model, one of both by both models (`changes.approve_mixed`). This happens in a disposable
+   copy of the arm's registry, against a token no registry has. Bytes may be recorded in that copy; nothing is
+   published, designated or submitted there, and the arms' and live registries are not touched.
+6. Retires the suite, whatever happened. An interrupted problem has no result and is never measured again.
 
 ## Decision
 
@@ -55,17 +68,16 @@ flag, settings, folder layout, protocol paths that may differ).
 | `repeat` | More problems end eligible, or cost or time falls with no quality loss beyond measured noise |
 | `advance` | Every pilot passes with the same benefit, unchanged code and evaluation cases never used before |
 
-Eligible, fallback, none and unresolved are counted apart. "Eligible" needs a kept control, or a challenger that
-passed C5 and C5A; an approval that was not run is unresolved. The budget is per problem: both tracks' calls together
-against the combined pool. Cost is tokens from the call records, never the number of calls. Models have different
-prices, so without `--prices FILE` (`{"model": [input, output]}`) cost falls only when no model's input or output
-tokens rise.
+The report counts eligible, fallback, none and unresolved problems apart, and gives quality, time, tokens and review
+status. "Eligible" needs a kept control, or a challenger that passed C5 and C5A; an approval that was not run is
+unresolved. A `cross-reviewed` solver counts as eligible and is named so. Cost is tokens from the call records, never
+the number of calls. Models have different prices, so without `--prices FILE` (`{"model": [input, output]}`) cost falls
+only when no model's input or output tokens rise.
 
 ## Limits
 
-- `final/combined.json` is assumed to have the paired record's keys, plus `authors` and `review_status` per shortlist
-  row and `budget.calls_used`, `budget.tracks_unused_s`; candidates under `solutions/`, and the paired launch files.
-- The combined mode's own C5A (lineage coverage, a critique by both families) is not called. A solver by both families
-  gets the deterministic C5 and "C5A not run", so it cannot count as eligible until that step is connected.
-- Elapsed time runs from the declared budget to the arm's final record. Run nothing else on the host meanwhile.
+- Requiring four verifiers makes a problem without a checker easier to hold than in either arm's own final step.
+- Elapsed time runs from the declared budget to the arm's final record, without a combined problem's wait between the
+  waves. Run nothing else on the host meanwhile.
 - The A5 kits' tiny cases are not in the union: they belong to one arm's own verification.
+- An arm's suspension of the shared incumbent removes it as that arm's control only.
