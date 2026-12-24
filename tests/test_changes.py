@@ -606,6 +606,26 @@ class ReleaseTests(unittest.TestCase):
             roles = {m for r, m, _ in self.t.model.asked[asked:] if r == a5.APPROVAL_ROLE}
             self.assertEqual(roles, {OPUS, GPT})
 
+    def test_an_older_solver_is_approved_whole_or_not_at_all(self):
+        """A recorded solver without a bundle gets the outside review: of the whole program, never of a clipped one."""
+        settings = replace(self.t.base, models_by_role=dict(self.t.base.models_by_role) | {"a5": [GPT]})
+        half = "# filler\n" * (a5.CODE_CHARS // 9)
+        for name, padding, whole in (("large", half, True), ("huge", "# filler\n" * (changes.FINAL_CHARS // 9), False)):
+            text = tagged(name) + half + "# THE MIDDLE\n" + padding
+            info = {"origin": "A2", "candidate": name, "run": "old/run",
+                    "authorship": {"models": [OPUS], "families": ["claude"], "status": "known", "sources": ["test"]}}
+            sha = registry.save_record(settings, self.t.key, text.encode(), info=info)["sha256"]
+            registry.add_eligible(settings, self.t.key, sha, why="test")
+            asked = len(self.t.model.asked)
+            result = coordinator.historical_release(
+                self.t.problem, settings, self.t.run_dir / "final" / name, {"sha256": sha, "text": text, "name": name},
+                kit=self.t.kit, formulation=None, python=algo_python(), log=lambda m: None, workers=1, deadline=None,
+                token=self.t.view()["token"], anchor=None, why="recheck", decision={"qualified": True})
+            prompts = [text for role, _, text in self.t.model.asked[asked:] if role == a5.APPROVAL_ROLE]
+            self.assertEqual([("# THE MIDDLE" in p, "characters omitted" in p) for p in prompts],
+                             [(True, False)] if whole else [])
+            self.assertEqual(result["approval"]["decision"], PASS if whole else HOLD, result["why"])
+
 
 class ProtectionTests(unittest.TestCase):
     """A cross-reviewed solver never takes the place of an independently approved one; identical bytes keep the

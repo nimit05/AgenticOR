@@ -174,7 +174,9 @@ every row that gives the same bytes, so code of both models never becomes one mo
 written by both gets a separate critique of the whole program by each model: both must PASS, about these bytes and their
 parent, each answered by the model asked. The approval is then "cross-reviewed". It is "independent" only when
 `[combined] third_reviewer` also approves the whole program; that reviewer cannot overrule a veto. With `[release]
-independent_review = "require"` and no third reviewer, a mixed solver holds.
+independent_review = "require"` and no third reviewer, a mixed solver holds. A recorded solver without verified changes
+of both families gets the outside review alone. Every approval shows the whole program; one over 240,000 characters
+holds.
 
 **Protection.** A cross-reviewed solver never displaces an independently approved incumbent: `displaces()` says so before
 shortlisting (a missing or unknown status displaces no incumbent either), and `registry.publish` and `registry.rollback`
