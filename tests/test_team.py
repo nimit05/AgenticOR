@@ -401,13 +401,48 @@ class ApprovalTests(Base):
             with self.subTest(decision):
                 h = self.team()
                 h.reviews["review_formulation"] = [decision] * 30
-                record = h.run()
+                built = Candidate(solver=tagged("built"), origin="A2 (construction)", method="simple")
+                with mock.patch.object(a2, "construct", return_value=built):
+                    record = h.run()
                 self.assertEqual(h.errors(), [])
                 self.assertEqual(h.wrote, [])
                 self.assertEqual(h.ledger().rows(), [])
                 self.assertIsNone(record["decision"]["released"])
                 self.assertIsNone(h.view()["incumbent"])
                 self.assertTrue(any("C0" in why for why in h.st["unresolved"]), h.st["unresolved"])
+                chosen = h.view()["fallback"]  # the final step constructs one, flagged
+                self.assertTrue(chosen)
+                self.assertEqual((record["fallback"]["sha256"], record["fallback"]["source"]), (chosen, "construction"))
+
+    def c0(self, *found):
+        """A run whose C0 answers `found` in turn, then PASS: (run, formulation versions it was asked about)."""
+        h, asked, left = self.team(), [], list(found)
+
+        def review(problem, kit, f, ctx):
+            asked.append(f.version)
+            ctx.ask("a5:critique", [{"role": "user", "content": "C0"}])
+            return left.pop(0) if left else Review("C0", PASS, "x")
+
+        with mock.patch.object(a5, "review_formulation", side_effect=review):
+            h.launch()
+            h.coordinator().baseline_phase()
+        self.assertEqual(h.errors(), [])
+        return h, asked
+
+    def test_a_hold_on_a1s_open_points_asks_a1_for_a_revision(self):
+        def hold(owner="A1", critique="ok"):
+            return Review("C0", HOLD, "x", findings=[Finding("R2 is not argued", owner)],
+                          evidence={"critique": critique})
+
+        h, asked = self.c0(hold())
+        self.assertEqual(([v - asked[0] for v in asked], h.st["formulation"]["c0"]), ([0, 1], PASS))
+        self.assertTrue(h.st["baseline"])
+        limit = int(config.load().budget.get("formulation_revisions", 2))
+        h, asked = self.c0(*[hold()] * 30)
+        self.assertEqual((len(asked), h.wrote), (limit + 1, []))
+        for other in (hold(owner="A5"), hold(critique="unavailable: x")):  # nothing A1 can act on
+            h, asked = self.c0(*[other] * 30)
+            self.assertEqual((len(asked), h.st["formulation"]["c0"], h.wrote), (1, HOLD, []))
 
     def test_the_next_phase_asks_c0_again(self):
         h = self.team(sets=["combined.search_phases=1"])
@@ -1458,9 +1493,10 @@ class RuleTests(Base):
         named = [p.name for p in (h.run_dir / combined.TEAM).rglob("*") if p.is_file() and "waiting" in str(p)]
         self.assertEqual(named, [])  # the comparison holds sealed cases: evaluator's material
 
-    def late_cuts(self):
-        """(run, HC's id) in a new process: a finished phase left GPT's cuts on Opus's draft H waiting for C4, and Opus
-        is back. H passed its own C3 first and is accepted; HC is not."""
+    def late_cuts(self, at: str = "C4", side: str = "opus"):
+        """(run, HC's id) in a new process: a finished phase left GPT's cuts on Opus's draft H waiting for C4, because
+        `side` went out at the review `at`, and it is back. By default H passed its own C3 first and is accepted, HC
+        is not; with GPT out at C3 neither is."""
         h = self.team(cuts=True, sets=["combined.search_phases=1"])
         h.values = {"gpt-m1": 10.0, "gpt-m1-h(opus)": 10.0}  # H alone gains nothing: not nominated
         evaluate = h.evaluate
@@ -1479,9 +1515,9 @@ class RuleTests(Base):
         review = a5.review_candidate
 
         def out(*args, checkpoint="C3", **kw):
-            if checkpoint == "C4":
-                h.gone = {"opus"}
-                args[5].ask("a5:critique", [{"role": "user", "content": "C4"}])
+            if checkpoint == at:
+                h.gone = {side}
+                args[5].ask("a5:critique", [{"role": "user", "content": at}])
             return review(*args, checkpoint=checkpoint, **kw)
 
         with mock.patch.object(a5, "review_candidate", side_effect=out), \
@@ -1490,7 +1526,7 @@ class RuleTests(Base):
             h.coordinator().improve_phase()
         subject, = (s for s, row in h.st["pending"].items() if row["checkpoint"] == "C4")
         h.gone = set()
-        h.coordinator().cast.answered("opus")
+        h.coordinator().cast.answered(side)
         patcher = mock.patch.object(tasks, "_PROCESS", "the next process")
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -1523,6 +1559,29 @@ class RuleTests(Base):
             h.coordinator().improve_phase()
         self.assertEqual((h.errors(), h.st["pending"]), ([], {}))
         self.assertNotIn(subject, [n["id"] for n in h.st["paired"]["nominees"]])
+
+    def test_cuts_wait_with_the_part_whose_reviewer_is_out(self):
+        for decision in (PASS, REVISE):
+            with self.subTest(decision):
+                h, subject = self.late_cuts("C3", "gpt")
+                waits = {s: r["checkpoint"] for s, r in h.st["pending"].items() if r["checkpoint"] in ("C3", "C4")}
+                self.assertEqual(waits, {subject: "C4"})  # H alone gained nothing: it does not wait itself
+                h.reviews["review_candidate"] = [decision]  # H's own C3, asked first
+                h.coordinator().improve_phase()
+                self.assertEqual((h.errors(), h.st["pending"]), ([], {}))
+                nominated = [n["id"] for n in h.st["paired"]["nominees"]]
+                (self.assertIn if decision == PASS else self.assertNotIn)(subject, nominated)
+
+    def test_a_nominee_is_not_reviewed_a_second_time(self):
+        h, run = self.ready()
+        entry = self.nominee(h, run, "opus-h")
+        run.lines["opus-h"]["variants"] = [{"variant": "H", "candidate": entry["id"]}]
+        run.set_pending(entry["id"], "C3", "opus")  # its reviewer went out at the hand-off and came back
+        run.keep_question(entry["id"], run.candidate(run.st["baseline"]), {}, None)
+        h.reviews["review_candidate"] = [REVISE]
+        before = len(h.model.asked)
+        run.reviewers_back()
+        self.assertEqual((run.pending, len(h.model.asked), run.st.get("vetoes", {})), ({}, before, {}))
 
     def test_an_unreadable_question_costs_its_nominee_only(self):
         h, subject = self.late_cuts()

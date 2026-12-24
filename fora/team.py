@@ -261,6 +261,7 @@ class Team(coordinator._Run):
         before, after = (known.get(c.id) or team_evidence.measured(self, c, dev, "hand-off") for c in (parent, cand))
         refs, names = before.objectives(), {c.name for c in dev if c.kind in (PUBLIC, TRAIN)}
         scores = {c.id: self.dev_score(r, refs, names) for c, r in ((parent, before), (cand, after))}
+        waited = cand.id in self.pending
         review = self.review(
             "C3", a5.review_candidate, self.p, self.kit, parent, cand,
             {"candidate": after.to_dict(), "incumbent": before.to_dict(), "incumbent_id": parent.id,
@@ -268,6 +269,9 @@ class Team(coordinator._Run):
              "outcome": "development comparison (no validation case)", "judgement": f"development scores {scores}"},
             self.ctx, checkpoint="C3", formulation=self.reviewed, cases=dev, subject=cand.id, author=cand.origin,
             artifact=cand)
+        if not waited:  # only what contains it waits: by itself it was not proposed
+            with self.lock:
+                self.pending.pop(cand.id, None)
         return None if review.decision == PASS else review
 
     def parent_held(self, cand: Candidate) -> str | None:
@@ -278,6 +282,11 @@ class Team(coordinator._Run):
         found = self.hand_off(self.solution(draft["start"]))
         return found and f"its parent {draft['start']} was not accepted: " + "; ".join(
             f.observation for f in found.findings)[:300]
+
+    def parent_waits(self, cand: Candidate) -> str | None:
+        """The writer of the draft `cand` starts from while that writer's reviewer is out."""
+        writer = self.drafts.get(self.drafts[cand.id]["start"], {}).get("writer")
+        return writer if writer and not self.cast.available(combined.opposite(writer)) else None
 
     def component_blockers(self, rows: list[dict]) -> None:
         """HC, A4's cuts on A3's improvement, must beat both parts, not only their common parent."""
@@ -547,6 +556,10 @@ class Team(coordinator._Run):
             sha, vetoes = self.base_sha(artifact), self.st.setdefault("vetoes", {})
             held = f"{vetoes[sha]} asked for changes to these bytes" if sha in vetoes else self.parent_held(artifact)
             if held:
+                away = None if sha in vetoes else self.parent_waits(artifact)
+                if away:  # asked again, its parent first, when the parent's reviewer is back
+                    self.set_pending(subject, checkpoint, away)
+                    self.keep_question(subject, args[2], args[4], kw.get("bind"))
                 return _hold(checkpoint, subject, held)
         self.reviewing = artifact
         writer = self.writer_of(author, artifact)
@@ -566,6 +579,10 @@ class Team(coordinator._Run):
             self.close_review(started, review, subject, checkpoint)
         else:
             self.set_pending(subject, checkpoint, writer)
+        if checkpoint == "C0" and review.decision == HOLD and review.evidence.get("critique") == "ok" and any(
+                f.owner in ("A1", author) for f in review.findings):  # an answer A1 can act on, not an outage
+            self.event("C0", "hold", why=f"{subject}: its open points are A1's: a revision is asked for")
+            return replace(review, decision=REVISE)
         if artifact is None or checkpoint not in ("C3", "C4"):
             return review
         if review.decision == PASS:
@@ -645,7 +662,10 @@ class Team(coordinator._Run):
             if self.refused_formulation():
                 self.withdraw(subject, self.refused_formulation())
             elif row["checkpoint"] not in ("C1", "C2"):
-                if self.line_of(subject) and self.question(subject).is_file():
+                line = self.lines.get(self.line_of(subject)) or {}
+                if (line.get("nominee") or {}).get("variant") not in (None, "B"):  # add_nominee() takes no second one
+                    self.withdraw(subject, "its line has its nominee")
+                elif line and self.question(subject).is_file():
                     self.ask_again(subject, row["checkpoint"])
                 else:  # no nominee, or one of a phase that was killed: it starts again
                     self.withdraw(subject, "it is not asked again")

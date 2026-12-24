@@ -270,12 +270,13 @@ formulation's C0 comes before any draft. A nominee's C3 or C4 is asked again on 
 (`<run>/evaluator/a5_private/waiting/`), after a restart as well; one of a phase that was killed is dropped, because the
 phase starts again.
 
-**The formulation** (`refused_formulation`, `formulation_held`). A1's answers must come from the writer's pinned model, so
-that C0 is the opposite one's. Without a C0 PASS nothing is built. The one exception is a C0 that waits for a provider:
-drafts may be written meanwhile, and none is accepted before C0 passed. When C0 ends as REVISE after the last revision, or
-as HOLD, the phase ends unresolved; the next phase asks once more, and after that the final step's chain gives the problem
-its flagged fallback. A refused revision leaves the last approved version (`a1/approved.json`) in force. Programs accepted
-under an earlier approved version stay accepted.
+**The formulation** (`refused_formulation`, `formulation_held`). A1's answers must come from the writer's pinned model,
+so that C0 is the opposite one's. Without a C0 PASS nothing is built. The one exception is a C0 that waits for a
+provider: drafts may be written meanwhile, and none is accepted before C0 passed. A HOLD whose open points are A1's asks
+A1 for a revision, like a REVISE. When C0 ends as REVISE after the last revision, or as HOLD, the phase ends unresolved;
+the next phase asks once more, and after that the final step's chain gives the problem its flagged fallback. A refused
+revision leaves the last approved version (`a1/approved.json`) in force. Programs accepted under an earlier approved
+version stay accepted.
 
 **C1.** A new build goes on to C2 only with C1's PASS; a HOLD ends its method, as a HOLD at C2 does. A repair of an accepted
 or recorded solver starts at C2, whose cases include C1's.
@@ -286,7 +287,8 @@ to the development deadline. A search is not handed over; it ends with what it f
 **What counts** (`settle`). A draft becomes a program that others may build on when, in this order: it passes the public,
 tiny and gate cases and the present required list; its parent is accepted; the opposite family passes its complete net
 change; the ledger accepts it. If the required list moved meanwhile, the checks run again. This happens at a PASS of C2, C3
-or C4. A draft that becomes part of another program (H in HC or HR) passes its own C3 first (`hand_off`). A REVISE at C3 or
+or C4. A draft that becomes part of another program (H in HC or HR) passes its own C3 first (`hand_off`); while
+that review's provider is out, HC waits with it. A REVISE at C3 or
 C4 stays with those bytes: they are not asked about again and nothing is built from them. `freeze` refuses a baseline that
 is not accepted.
 
