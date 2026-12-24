@@ -11,6 +11,7 @@ from unittest import mock
 
 from fora import combined, config, coordinator, paired, preflight, registry, run
 from fora import round as rounds
+from tests.support import FIXTURES
 from tests.test_run_sched import Occupancy, data_with, fake_pin, paired_settings, temp_root
 
 TEAM = combined.TEAM
@@ -306,6 +307,25 @@ class LaunchOptionTests(unittest.TestCase):
     def test_round_minutes_needs_the_combined_mode(self):
         with self.assertRaises(SystemExit):
             run._main(["--paired", "--round-minutes", "60"])
+
+    def launch(self, *argv) -> tuple[dict, str]:
+        """What fora.run hands to the runner, and what it said."""
+        said = []
+        with mock.patch.object(paired, "run_all") as run_all, mock.patch.object(run, "_say", said.append):
+            run._main(["toyknap", "--python", "py", "--data", str(FIXTURES), *argv])
+        return run_all.call_args.kwargs, " ".join(said)
+
+    def test_the_rehearsed_launch_is_the_launch(self):
+        found, said = self.launch("--combined", *preflight._options(540))
+        self.assertEqual(found["sets"], preflight.profile(540, team=True))
+        self.assertIn("540 min per problem, 2 problem(s) at once, advanced strategies on", said)
+        for mode, jobs in preflight.CONCURRENCY.items():  # two problems at once in either mode
+            self.assertEqual(self.launch(f"--{mode}")[0]["concurrency"], jobs)
+        self.assertEqual(self.launch("--combined", "--concurrency", "5")[0]["concurrency"], 5)
+
+    def test_a_combined_launch_names_the_strategies_it_leaves_out(self):
+        self.assertIn("OFF: alns, relaxation, hybrid", self.launch("--combined")[1])
+        self.assertEqual(self.launch("--paired")[1], "")
 
     def test_a_schedule_with_an_early_improve_phase_is_refused(self):
         self.assertTrue(preflight.schedule(["a", "b"], 540, 1)["baselines_first"])

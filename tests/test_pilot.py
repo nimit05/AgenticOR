@@ -195,6 +195,19 @@ class PrepareTests(unittest.TestCase):
                 self.assertIn(part, command)
         self.assertIn(f"cd {w.place('evaluator').root}", rows[2][1])
 
+    def test_a_repeat_starts_from_the_same_problems_settings_and_records(self):
+        w, seen = World(self), []
+        for k, change in enumerate((None, None, "settings", "concurrency", "history", "registry")):
+            w.out = w.live / f"pilot-{k}"
+            if change == "history":
+                (w.history / "runs" / SLUG / "old" / NAMES[0] / "failure-history.json").write_text('{"entries": [1]}')
+            elif change == "registry":
+                w.seed_incumbent("another")
+            sets = [*SETS, "selection.min_gain=0.02"] if change == "settings" else SETS
+            seen.append(w.prepare_pilot(sets=sets, concurrency=1 + (change == "concurrency"))["matched"]["conditions"])
+        self.assertEqual(seen[0], seen[1])
+        self.assertEqual(len(set(seen)), 5)
+
     def test_only_the_mode_may_differ(self):
         def protocol(**sections) -> dict:
             return paired.resolved_protocol(config.load(overrides=sections), toy_problem(), code={})
@@ -292,8 +305,8 @@ class EvaluateTests(unittest.TestCase):
             self.assertEqual(w.evaluate_pilot()["cases"], row["cases"])
         evaluation = json.loads((w.out / pilot.EVALUATION).read_text())
         text = pilot.report([evaluation], pilot.decide([evaluation]))
-        for part in ("1 eligible, 0 fallback", "dry C5 pass, C5A pass (cross-reviewed)", "tokens unknown",
-                     "ordinary +0.2"):
+        for part in ("1 eligible, 0 fallback", "the control is this revision", "dry C5 pass, C5A pass (cross-reviewed)",
+                     "tokens unknown", "ordinary +0.2"):
             self.assertIn(part, text)
 
     def test_the_reading_is_what_each_run_wrote(self):
@@ -432,6 +445,8 @@ class EvaluateTests(unittest.TestCase):
                 [Case("seen", case.path, 5, "train")], run="x")
         row = w.evaluate_pilot()
         self.assertEqual((row["overlap"], row["opened"]), (1, True))
+        self.assertNotIn(suites.hashes(case.path)[0], row["cases"])  # fresh evidence is what was scored
+        self.assertEqual(len(row["cases"]) + 1, sum(len(r["cases"]) for r in w.manifest["suites"][SLUG]))
 
     def test_the_required_union_holds_both_arms_cases(self):
         w = World(self)
@@ -576,7 +591,7 @@ class UsageTests(unittest.TestCase):
         w = Paired(self)
         (w.tmp / "sub").mkdir()
         (w.tmp / "sub" / "calls.jsonl").write_text("\n".join(json.dumps(r) if isinstance(r, dict) else r for r in rows))
-        return pilot.usage(w.tmp, ["/evaluator"])
+        return pilot.usage(w.tmp, ["/evaluator"], {})
 
     def test_requests_replies_tokens_wait_and_leaks(self):
         ok = {"model": "m", "reply": "x", "usage": TOKENS, "seconds": 2}
@@ -588,6 +603,64 @@ class UsageTests(unittest.TestCase):
         self.assertIsNone(self.rows(ok, "{broken")["tokens"])
         self.assertEqual(self.rows(ok | {"messages": "see /evaluator/x"})["leaks"], 1)
 
+    def test_a_missing_empty_or_cut_call_record_is_an_unknown_cost(self):
+        w = Paired(self)
+        for folder, roles in (("team", ("a2:build", "a3")), ("verify-opus", ("a5:verifier",)),
+                              ("final", ("a5:release",))):
+            (w.tmp / folder).mkdir()
+            (w.tmp / folder / "calls.jsonl").write_text("\n".join(json.dumps(
+                {"role": role, "model": "m", "reply": "x", "usage": TOKENS}) for role in roles))
+        for calls, known in (({"a2": 1, "a3": 1, "a5": 1}, True), ({"a3": 3}, True),  # requests a search left in flight
+                             ({"a2": 2}, False), ({"a4": 1}, False), ({"a5": 2}, False)):  # the final step's is apart
+            with self.subTest(calls):
+                self.assertEqual(pilot.usage(w.tmp, [], calls)["tokens"] is not None, known)
+        (w.tmp / "verify-opus" / "calls.jsonl").write_text("")
+        self.assertIsNone(pilot.usage(w.tmp, [], {"a5": 1})["tokens"])
+
+
+class BudgetTests(unittest.TestCase):
+    def check(self, calls=None, *, chain=0, c5_s=None, **final) -> dict:
+        budget = {"compute_minutes": 540, "calls_total": {"a2": 32, "a3": 80, "a4": 60}}
+        found = pilot.Shortlist(Path("/r"), budget=budget, calls=calls or {"a3": 80}, chain_calls=chain,
+                                c5_grant_s=900.0, record={
+            "budget": {"tracks_unused_s": 100.0, "unused_s": 50.0} | final, paired.TIMING: {"c5_s": c5_s}})
+        return pilot.budget_check(found, found)
+
+    def test_the_final_step_counts_and_a_missing_time_is_unknown(self):
+        self.assertTrue(self.check()["respected"])
+        self.assertTrue(self.check(unused_s=-200.0)["respected"])  # a replay in flight at the deadline
+        late = self.check(unused_s=-900.0)
+        self.assertEqual((late["respected"], late["why"]), (False, ["the final step ended 900 s after its deadline"]))
+        for key in ("tracks_unused_s", "unused_s"):
+            self.assertIsNone(self.check(**{key: None})["respected"])
+
+    def test_c5_may_use_what_it_is_granted_from_its_start(self):
+        for c5_s, unused, respected in ((850.0, -800.0, True),  # started 50 s before the deadline
+                                        (3000.0, -800.0, False),  # started with more than its grant left
+                                        (850.0, -1300.0, False),  # the comparison before it ended too late
+                                        (None, -800.0, False)):  # no C5 ran
+            with self.subTest(c5_s=c5_s, unused=unused):
+                self.assertIs(self.check(c5_s=c5_s, unused_s=unused)["respected"], respected)
+
+    def test_a_granted_call_is_no_overspending(self):
+        for calls, chain, respected in (
+                ({"a3": 140, "a4": 0}, 0, True), ({"a3": 90, "a4": 50}, 0, True),  # A3 used what A4 left
+                ({"a3": 91, "a4": 50}, 0, False), ({"a3": 80, "a4": 61}, 0, False),
+                ({"a2": 38}, 0, False), ({"a2": 38}, 6, True), ({"a2": 39}, 6, False)):  # a guaranteed chain's own
+            with self.subTest(calls=calls, chain=chain):
+                self.assertIs(self.check(calls, chain=chain)["respected"], respected)
+
+    def test_a_tracks_guaranteed_chain_is_read_from_its_history(self):
+        w = World(self, incumbent=None)
+        w.manifest = w.prepare_pilot()
+        w.blocked = {"control-": {w.problem.public[0].name}}
+        for name in ("review_first_run", "review_baseline"):
+            w.reviews[name] = ["HOLD"] * 100
+        w.run_arm(pilot.CONTROL)
+        found = w.read(pilot.CONTROL)
+        self.assertEqual(found.evidence, [])
+        self.assertEqual(found.chain_calls, 2 * w.base.extra["sections"]["fallback"]["calls"])  # one in each track
+
 
 def arm(status="eligible", **over) -> dict:
     return {"standing": {"status": status, "sha": "s" if status == "eligible" else None, "kept": False},
@@ -596,9 +669,10 @@ def arm(status="eligible", **over) -> dict:
             "selection": {"outcome": "first"}, "release": None, "candidates": []} | over
 
 
-def evaluation(control=None, combined=None, *, loss=False, cases=("a",), name="p1", code="c", **row) -> dict:
+def evaluation(control=None, combined=None, *, loss=False, cases=("a",), name="p1", code="c", conditions="k",
+               **row) -> dict:
     control, combined = control or arm(), combined or arm()
-    return {"pilot": name, "slugs": ["x"], "code": code, "problems": {"x": {
+    return {"pilot": name, "slugs": ["x"], "code": code, "conditions": conditions, "problems": {"x": {
         "slug": "x", "opened": True, "evidence": [], "cases": list(cases), "arms": {"control": control,
                                                                                   "combined": combined},
         "quality": {"evidence": "complete", "loss": loss, "gain": {"V": 0.0, "Q": 0.0},
@@ -658,12 +732,35 @@ class DecisionTests(unittest.TestCase):
             ("cases not recorded", evaluation(arm("none"), arm(), cases=[], name="p2"), "repeat"),
             ("another benefit", evaluation(combined=arm(usage=CHEAP), cases=["b"], name="p2"), "repeat"),
             ("other code", evaluation(arm("none"), arm(), cases=["b"], name="p2", code="d"), "repeat"),
+            ("other conditions", evaluation(arm("none"), arm(), cases=["b"], name="p2", conditions="l"), "repeat"),
             ("not repeated", evaluation(cases=["b"], name="p2"), "stop"),
             ("unreadable repeat", {}, "inconclusive"),
         ]
         for name, second, verdict in table:
             with self.subTest(name):
                 self.assertEqual(pilot.decide([first, second])["verdict"], verdict)
+
+    def test_a_saving_is_measured_where_both_arms_are_eligible(self):
+        def two(control, combined, first=None) -> dict:
+            """x: eligible in both arms, the experiment as `first`; y: the arms given."""
+            found = evaluation(combined=first)
+            found["slugs"].append("y")
+            found["problems"]["y"] = evaluation(control, combined)["problems"]["x"] | {"slug": "y"}
+            return found
+
+        quick, slow = {"usage": CHEAP, "seconds": 5.0}, {"seconds": 900.0}
+        table = [
+            ("only on a problem neither solved", two(arm("none"), arm("none", **quick)), "stop"),
+            ("only on a problem both left unresolved", two(arm("unresolved"), arm("unresolved", **quick)),
+             "inconclusive"),
+            ("a control's unresolved solver may be lost", two(arm("unresolved"), arm("none"), arm(**quick)),
+             "inconclusive"),
+            ("on the solved problem", two(arm("none"), arm("none"), arm(**quick)), "repeat"),
+            ("lost again on the other problem", two(arm("none"), arm("none", **slow), arm(seconds=90.0)), "stop"),
+        ]
+        for name, found, verdict in table:
+            with self.subTest(name):
+                self.assertEqual(pilot.decide([found])["verdict"], verdict)
 
     def test_unresolved_and_fallback_are_counted_apart(self):
         found = pilot.judge(evaluation(arm("fallback"), arm("unresolved")))["counts"]

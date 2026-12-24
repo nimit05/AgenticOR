@@ -267,6 +267,10 @@ starter/.venv/bin/python -m fora.run --combined hoffman1993               # one 
 starter/.venv/bin/python -m fora.preflight --combined                     # its offline rehearsal
 ```
 
+A plain `--combined` leaves the advanced strategies off. Switch them on explicitly with `--set strategy.alns=true --set
+strategy.relaxation=true --set strategy.hybrid=true`; the rehearsal prints the full command
+([docs/COMBINED.md](docs/COMBINED.md), "Launch, final step and round scheduling").
+
 A6's datasets for one problem on their own (analysis, generator, TRAIN, coverage report; with
 `--incumbent`, the adversarial loop against that solver, which is run but never shown to A6):
 
