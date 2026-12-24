@@ -490,18 +490,25 @@ class Cast:
         self.pools = Pools(team_dir, self.policy)
 
     def resume(self, budget: Budget) -> list[Task]:
-        """Once at a phase's start, before any job: the re-opened tasks. `budget` counts at least the A2 calls the
-        ledger holds (state.json is saved less often). A journal that lost what the call record names (it was emptied or
-        removed between phases) is Damaged."""
+        """Once at a phase's start, before any job: the re-opened tasks. `budget` counts at least the calls on record
+        (state.json is saved less often): the team's own and its two A5 sessions', A2's as charged before they were
+        sent, less the refunds; and what A3 used above its limit was moved from A4's (_Run.searches). A journal that
+        lost what the call record names (it was emptied or removed between phases) is Damaged."""
         with self.pools._open() as (ledger, _append):
-            charged, known = sum(ledger.charged.values()), set(ledger.calls)
+            known, refunded = set(ledger.calls), ledger.refunded
         entries = self.queue.board().entries
         for row in _rows(self.team_dir / "calls.jsonl")[0]:
             if row.get("task") and row["task"] not in entries:
                 raise Damaged(f"{self.queue.journal.path}: {row['task']} made calls and is not in it")
             if row.get("pool") and row.get("call") not in known:
                 raise Damaged(f"{self.pools.journal.path}: call {row.get('call')} was made and is not in it")
-        budget.used["a2"] = max(budget.used.get("a2", 0), charged)
+        made = calls_made(self.team_dir, *(self.team_dir.parent / name for name in combined.VERIFIERS.values()))
+        made["a2"] = made.get("a2", set()) | known
+        for role, ids in made.items():
+            budget.used[role] = max(budget.used.get(role, 0), len(ids) - refunded.get(role, 0))
+        moved = budget.used.get("a3", 0) - budget.calls.get("a3", float("inf"))
+        if moved > 0 and "a4" in budget.calls:
+            budget.calls |= {"a3": budget.used["a3"], "a4": max(0, budget.calls["a4"] - moved)}
         return self.queue.recover()
 
     # Sides
@@ -742,6 +749,18 @@ def _rows(path: Path) -> tuple[list[dict], int]:
         else:
             unreadable += 1
     return rows, unreadable
+
+
+def calls_made(*folders: Path) -> dict[str, set]:
+    """Base role -> the ids of the calls in the folders' call records. Of a row without an id (an earlier version's)
+    only an answer is surely a call of its own."""
+    made: dict[str, set] = {}
+    for folder in folders:
+        for number, row in enumerate(_rows(Path(folder) / "calls.jsonl")[0]):
+            call = row.get("call") or (None if "error" in row else (folder, number))
+            if call:
+                made.setdefault(str(row.get("role") or "?").split(":")[0], set()).add(call)
+    return made
 
 
 def answers(run_dir: Path, calls: Iterable[str]) -> dict[str, dict]:

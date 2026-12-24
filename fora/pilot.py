@@ -48,7 +48,7 @@ SOURCE = "AgenticOR"  # the code copy of a place; its registry is the sibling fo
 LINKS = ("starter", ".envs", ".venv-evolve")  # read-only environments shared by every place
 SEALED = ("runs", "state")  # the evaluator's folders no process can read between prepare and evaluate
 DRAW, DRAWS = 900, 3  # the evaluation's draw numbers, apart from every draw a run makes (0, 100, 200); tries per suite
-DEADLINE_SLACK_S = 300.0  # a case run or review in flight at the development deadline may still finish
+DEADLINE_SLACK_S = 300.0  # a case run or review in flight at a deadline may still finish
 RECORD_KEYS = ("shortlist", "held", "control", "contenders", "outcome", "decision", "budget")
 PINNED_MODELS = "run.paired=evaluator"  # with a track, [run] paired selects the pinned pair (fora.config.load)
 DRY_TOKEN = "dry-run"  # no registry ever has this token, so a passing C5 can never publish
@@ -200,6 +200,15 @@ def total_calls(settings) -> dict[str, int]:
     share = float(settings.paired.get("calls_per_track", 1.0))
     return {role: len(paired.track_names(settings)) * int(round(share * int(n)))
             for role, n in settings.budget["calls"].items()}
+
+
+def conditions(matched: dict, start: dict, concurrency: int) -> str:
+    """What two pilots must share for one to repeat the other: each arm's whole protocol per problem, what the problem
+    starts from (`start`: its registry records and failure histories, digested as copied), and the load and kind of the
+    host, on which every time depends."""
+    digests = {arm: {slug: config.protocol_digest(p) for slug, p in found.items()}
+               for arm, found in matched["protocols"].items()}
+    return _sha(json.dumps([digests, start, int(concurrency), matched["host"]], sort_keys=True))
 
 
 def match_arms(arms: dict[str, Place], problems: dict, sets: list[str]) -> dict:
@@ -368,11 +377,14 @@ def prepare(slugs: list[str], out: Path, *, sets=(), source: Path = config.ROOT,
         snapshot(evaluator, source=source, history=history, data=data, live=live, slugs=slugs)
         (evaluator.root / "state").mkdir(exist_ok=True)
         (evaluator.root / "runs").mkdir(exist_ok=True)
+        start = {slug: [tree_digest(folder / slug) for folder in (evaluator.registry, evaluator.root / "runs")]
+                 for slug in slugs}  # before the migrations, which record when they ran
         migrate(evaluator, history, slugs, sets)
         for place in arms.values():  # copies of the one snapshot, taken before the evaluator draws anything
             shutil.copytree(evaluator.root, place.root, symlinks=True)
             preflight.isolated_registry(evaluator.registry, place.folder)
         matched = match_arms(arms, problems, sets)
+        matched["conditions"] = conditions(matched, start, concurrency)
         frozen = {}
         for slug, problem in problems.items():
             with evaluator.active():
@@ -435,6 +447,8 @@ class Shortlist:
     required: Kit | None = None  # the team's required list
     fallback: bool = False
     calls: dict = field(default_factory=dict)  # role -> calls charged for the whole problem before its final step
+    chain_calls: int = 0  # A2 calls [fallback] grants on top, once per guaranteed chain that ran in a track
+    c5_grant_s: float = 0.0  # what C5 gets from its start, even past the deadline (coordinator.release_deadline)
     evidence: list[str] = field(default_factory=list)  # what is missing or unreadable: no decision without it
     reviews: list[str] = field(default_factory=list)  # required reviews that do not hold
 
@@ -462,6 +476,7 @@ def read_run(place: Place, run_dir: Path, problem) -> Shortlist:
         key = registry.key_of(problem, settings)
         view = registry.view(settings, key)
         out.fallback = bool(view["fallback"])
+        out.c5_grant_s = 60.0 * float(settings.budget.get("final_testing_minutes", 0))
         _read_registry(out, settings, key, view["suspended"])
         _read_kits(out, settings)
         _read_nominees(out, settings, key, view["suspended"], problem, place.root)
@@ -518,6 +533,8 @@ def _read_nominees(out: Shortlist, settings, key: dict, suspended, problem, root
             continue
         for role, n in track["calls_used"].items():
             out.calls[role] = out.calls.get(role, 0) + int(n)
+        chains = sum((e.get("stage"), e.get("event")) == ("fallback", "start") for e in state.get("history") or [])
+        out.chain_calls += chains * int(selection.section(settings, "fallback").get("calls", 6) or 0)
         if team:
             track = track | {"audit": paired.portfolio_audit(out.run_dir, problem)}
         nominees = {(n.get("id"), n.get("line")): n for n in track.get("nominees") or []}
@@ -555,12 +572,14 @@ def _read_nominees(out: Shortlist, settings, key: dict, suspended, problem, root
 # ------------------------------------------------------------------------------------------- cost, budget, isolation
 
 
-def usage(run_dir: Path, forbidden: list[str]) -> dict:
+def usage(run_dir: Path, forbidden: list[str], calls: dict[str, int]) -> dict:
     """An arm's model use on one problem from its call records (calls*.jsonl anywhere below the run): attempted
     requests, replies, time spent waiting for them, and tokens per model. A reply without a token count makes "tokens"
-    None: an unknown cost is never a low one. "leaks": how many records mention a path of `forbidden`."""
+    None, and so do fewer records than `calls` (role -> calls charged before the final step): an unknown cost is never a
+    low one. A search worker is stopped with requests in flight, which are charged and leave no record, so of A3 and A4
+    only a record of some call is asked. "leaks": how many records mention a path of `forbidden`."""
     out: dict = {"attempted": 0, "replies": 0, "wait_s": 0.0, "tokens": {}, "leaks": 0, "unreadable": 0}
-    complete = True
+    complete, recorded = True, dict.fromkeys(calls, 0)
     for path in sorted(Path(run_dir).rglob("calls*.jsonl")):
         with path.open(errors="replace") as handle:
             for line in filter(str.strip, handle):
@@ -572,6 +591,9 @@ def usage(run_dir: Path, forbidden: list[str]) -> dict:
                     out["unreadable"] += 1
                     continue
                 out["attempted"] += 1
+                role = str(row.get("role")).split(":")[0]
+                if role in recorded and path.relative_to(run_dir).parts[0] != paired.FINAL:
+                    recorded[role] += 1
                 out["replies"] += "error" not in row
                 out["wait_s"] += float(row.get("seconds") or 0.0)
                 spent = row.get("usage") or {}
@@ -582,6 +604,7 @@ def usage(run_dir: Path, forbidden: list[str]) -> dict:
                 elif "error" not in row or "rejected" in row:
                     complete = False
     out["wait_s"] = round(out["wait_s"], 1)
+    complete &= all(recorded[role] >= (min(n, 1) if role in ("a3", "a4") else n) for role, n in calls.items())
     if not complete or out["unreadable"] or not out["attempted"]:
         out["tokens"] = None
     return out
@@ -589,22 +612,32 @@ def usage(run_dir: Path, forbidden: list[str]) -> dict:
 
 def budget_check(found: Shortlist, control: Shortlist) -> dict:
     """Whether an arm kept the matched budget of the problem: the same wall clock and the same total calls per role as
-    declared by the control (both tracks together), no role above its total, development ended by its deadline.
-    A combined team's calls include its verifier sessions'. {"respected": True, False or None (unknown), "why"}."""
+    declared by the control (both tracks together), no role above its total, development and the final step ended by
+    their deadlines. What the coordinator grants is no overspending, in either arm: A3 may use the calls A4 left
+    (searches: A4 does not apply), and a guaranteed chain has A2 calls of its own (rescue). So is the time C5 gets from
+    its start, when that was before the deadline. A combined team's calls include its verifier sessions'.
+    {"respected": True, False or None (unknown), "why"}."""
     mine, theirs = found.budget, control.budget
     totals = theirs.get("calls_total")
     if not totals or not found.calls or not isinstance(mine.get("calls_total"), dict):
         return {"respected": None, "why": ["declared or charged calls are not recorded"]}
     why = [f"{key} is {mine.get(key)}, the control's {theirs.get(key)}" for key in ("compute_minutes", "calls_total")
            if mine.get(key) != theirs.get(key)]
-    why += [f"{found.calls[role]} {role} calls charged, {totals.get(role, 0)} declared"
-            for role in sorted(found.calls) if found.calls[role] > int(totals.get(role, 0))]
-    unused = (found.record.get("budget") or {}).get("tracks_unused_s")
-    if not isinstance(unused, (int, float)):
-        return {"respected": None if not why else False, "why": why or ["when development ended is not recorded"]}
-    if unused < -DEADLINE_SLACK_S:
-        why.append(f"development ended {-unused:.0f} s after its deadline")
-    return {"respected": not why, "why": why}
+    granted = {"a2": found.chain_calls, "a3": max(0, int(totals.get("a4", 0)) - found.calls.get("a4", 0))}
+    why += [f"{n} {role} calls charged, {totals.get(role, 0)} declared" for role, n in sorted(found.calls.items())
+            if n > int(totals.get(role, 0)) + granted.get(role, 0)]
+    account, c5_s = found.record.get("budget") or {}, (found.record.get(paired.TIMING) or {}).get("c5_s")
+    late = {"tracks_unused_s": 0.0, "unused_s": 0.0}  # how long after its deadline each may end
+    if isinstance(c5_s, (int, float)) and isinstance(account.get("unused_s"), (int, float)):
+        late["unused_s"] = max(0.0, found.c5_grant_s - max(0.0, account["unused_s"] + c5_s))
+    unknown = []
+    for what, key in (("development", "tracks_unused_s"), ("the final step", "unused_s")):
+        unused = account.get(key)
+        if not isinstance(unused, (int, float)):
+            unknown.append(f"when {what} ended is not recorded")
+        elif unused < -DEADLINE_SLACK_S - late[key]:
+            why.append(f"{what} ended {-unused:.0f} s after its deadline")
+    return {"respected": False if why else None if unknown else True, "why": why or unknown}
 
 
 def elapsed(found: Shortlist) -> float | None:
@@ -785,7 +818,7 @@ def evaluate_problem(out: Path, manifest: dict, problem, *, python: str, approve
     for arm in ARMS:
         place, found = arms[arm.name]
         others = [str(place_of(out, name).folder) for name in ("evaluator", *arms) if name != arm.name]
-        used = usage(found.run_dir, others)
+        used = usage(found.run_dir, others, found.calls)
         crossed = isolation(place, found.run_dir, used)
         prepared = manifest["matched"]["protocols"][arm.name][slug]
         changed = [d["path"] for d in config.protocol_differences(prepared, found.protocol)]
@@ -827,7 +860,7 @@ def evaluate_problem(out: Path, manifest: dict, problem, *, python: str, approve
         with evaluator.active():
             for sid in ids:
                 store.retire(sid, by=manifest["pilot"], why="the pilot's one evaluation")
-    row["cases"] = sorted({digest for r in manifest["suites"][slug] for digest in r["cases"]})
+    row["cases"] = sorted(suites.hashes(case.path)[0] for case in scored)  # what was scored, not what was drawn
     return row
 
 
@@ -919,7 +952,7 @@ def evaluate(out: Path, slugs: list[str] | None = None, *, python: str | None = 
     path = out / EVALUATION
     result = _read(path) if path.is_file() else {
         "version": VERSION, "pilot": manifest["pilot"], "slugs": manifest["slugs"], "code": manifest["matched"]["code"],
-        "problems": {}}
+        "conditions": manifest["matched"].get("conditions"), "problems": {}}
     if not isinstance(result, dict):
         raise Refused(f"{path} is unreadable: its suites may have been used")
     _seal(evaluator, closed=False)
@@ -975,6 +1008,13 @@ def _faster(rows: list[dict]) -> bool | None:
     return sum(times[EXPERIMENT]) < sum(times[CONTROL])
 
 
+def _saving(rows: list[dict], both: list[dict], less) -> bool | None:
+    """Whether the experiment used less over all problems and also over those eligible in both arms: a problem that one
+    arm did not solve shows no saving at equal quality."""
+    found = [less(part) for part in (rows, both) if part]
+    return False if False in found else True if found and None not in found else None
+
+
 def judge(evaluation: dict, prices: dict | None = None) -> dict:
     """One pilot against the advance rule: {"verdict": repeat | stop | inconclusive, "benefits", "why", "counts"}."""
     unknown, failed = [], []
@@ -1012,15 +1052,15 @@ def judge(evaluation: dict, prices: dict | None = None) -> dict:
         mine, theirs = status[slug][EXPERIMENT], status[slug][CONTROL]
         if theirs == ELIGIBLE and mine in (FALLBACK, NONE):
             failed.append(f"{slug}: eligible in the control, {mine} in the experiment")
-        elif theirs == ELIGIBLE and mine == UNRESOLVED:
-            unknown.append(f"{slug}: eligible in the control, unresolved in the experiment")
+        elif mine != ELIGIBLE and theirs in (ELIGIBLE, UNRESOLVED):
+            unknown.append(f"{slug}: {theirs} in the control, {mine} in the experiment: coverage may be lost")
     gained = [s for s, v in status.items() if v[EXPERIMENT] == ELIGIBLE and v[CONTROL] in (FALLBACK, NONE)]
     both = [row for row in rows if set(status[row["slug"]].values()) == {ELIGIBLE}]
     losses = {row["slug"]: (row.get("quality") or {}).get("loss") for row in both}
     counts = {name: {s: sum(v[name] == s for v in status.values()) for s in (ELIGIBLE, FALLBACK, NONE, UNRESOLVED)}
               | {"unknown": len(slugs) - len(rows)} for name in (CONTROL, EXPERIMENT)}
     out = {"counts": counts, "gained": gained, "quality_loss": [s for s, loss in losses.items() if loss],
-           "cheaper": _cheaper(rows, prices) if rows else None, "faster": _faster(rows) if rows else None}
+           "cheaper": _saving(rows, both, lambda r: _cheaper(r, prices)), "faster": _saving(rows, both, _faster)}
     benefits = ["coverage"] if gained else []
     saving = {"cost": out["cheaper"], "time": out["faster"]}
     if both and not any(loss is not False for loss in losses.values()):
@@ -1046,7 +1086,8 @@ def judge(evaluation: dict, prices: dict | None = None) -> dict:
 
 def decide(evaluations: list[dict], prices: dict | None = None) -> dict:
     """The advance rule over the pilots so far, oldest first. Pure. One pilot can at most ask for a repeat; "advance"
-    needs every pilot to pass, the same benefit each time, unchanged code, and evaluation cases never used before."""
+    needs every pilot to pass, the same benefit each time, unchanged code and conditions (prepare: the problems, their
+    protocols and starting records), and evaluation cases never used before."""
     judged = [judge(e, prices) for e in evaluations]
     out = {"pilots": [{"pilot": e.get("pilot")} | j for e, j in zip(evaluations, judged)]}
     for verdict in (STOP, INCONCLUSIVE):
@@ -1067,6 +1108,9 @@ def decide(evaluations: list[dict], prices: dict | None = None) -> dict:
         used |= fresh
     if len({e.get("code") for e in evaluations}) != 1 or not evaluations[0].get("code"):
         return out | {"verdict": REPEAT, "why": ["the code changed between the pilots: this is not a repeat"]}
+    if len({e.get("conditions") for e in evaluations}) != 1 or not evaluations[0].get("conditions"):
+        return out | {"verdict": REPEAT, "why": ["the pilots do not share their problems, settings and starting "
+                                                 "records: this is not a repeat"]}
     shared = set.intersection(*(set(j["benefits"]) for j in judged))
     if not shared:
         return out | {"verdict": REPEAT, "why": ["the pilots show different benefits: none repeated"]}
@@ -1080,7 +1124,9 @@ def report(evaluations: list[dict], decision: dict) -> str:
     """The readable summary; decide's JSON and evaluation.json hold everything."""
     lines = [f"Verdict: {decision['verdict'].upper()}", *(f"  - {why}" for why in decision["why"])]
     for evaluation, judged in zip(evaluations, decision["pilots"]):
-        lines += ["", f"Pilot {evaluation.get('pilot')}"]
+        lines += ["", f"Pilot {evaluation.get('pilot')}",
+                  f"  the control is this revision (code {str(evaluation.get('code'))[:12]}) with the combined mode "
+                  "off, not an earlier one"]
         for name in (CONTROL, EXPERIMENT):
             counts = judged["counts"][name]
             lines.append(f"  {name}: " + ", ".join(f"{n} {status}" for status, n in counts.items()))

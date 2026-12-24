@@ -5,6 +5,7 @@ C5 and C5A; the models, the solvers' runs and A6's loops are scripted. Every aut
 the fake transport, so who wrote and who reviewed is read from real call records."""
 
 import json
+import threading
 import time
 import unittest
 import urllib.error
@@ -24,9 +25,10 @@ from tests.support import algo_python
 from tests.test_changes import Model, sha_of
 from tests.test_combined_run import VG, VO, Combined
 from tests.test_coord_flow import formulation
-from tests.test_paired import ASTRA, OPUS, Paired, tag_of, tagged
+from tests.test_paired import ASTRA, OPUS, Paired, approval, tag_of, tagged
 
 SIDE = {OPUS: "opus", ASTRA: "gpt"}
+FORMULATE = a1.formulate  # the harness replaces it
 CUTS = "def separate(instance, point, round_index):\n    return []\n"
 
 
@@ -232,6 +234,36 @@ class MixedAuthorTests(Base):
         approvals = {model for role, model, _ in h.model.asked if role == a5.APPROVAL_ROLE}
         self.assertEqual(approvals, {OPUS, ASTRA})
 
+    def test_a_mixed_solver_whose_critique_is_missing_is_not_settled_and_a_veto_is(self):
+        def out(messages):
+            raise urllib.error.HTTPError("http://proxy", 503, "unavailable", {}, None)
+
+        def other(messages):  # another model answered in its place
+            return approval(messages), {"answered_model": "some-other-model"}
+
+        for replies, settled in (({OPUS: out}, False), ({OPUS: other}, False),
+                                 ({OPUS: lambda m: approval(m, decision="REVISE")}, True),
+                                 ({OPUS: out, ASTRA: lambda m: approval(m, decision="REVISE")}, True)):
+            with self.subTest(replies=list(replies), settled=settled):
+                h = self.team(sets=["combined.search_phases=1"])
+                h.values = {"gpt-m1": 10.0, "gpt-m1-h(opus)": 11.0}
+                h.model.release = lambda messages, model, r=replies: r.get(model, approval)(messages)
+                record = h.run()
+                self.assertEqual(record["release"]["outcome"], "hold")
+                self.assertEqual(record["fallback"]["tier"], "fallback")
+                self.assertEqual(paired.settled(h.base, h.problem, h.run_dir), settled)
+
+    def test_a_critique_that_fails_before_any_answer_is_no_verdict(self):
+        for values in ({"gpt-m1": 10.0, "gpt-m1-h(opus)": 11.0}, {"gpt-m1": 12.0, "gpt-m1-h(opus)": 11.0}):
+            with self.subTest(values=values):  # both critiques of a mixed solver; the one of a single family's
+                h = self.team(sets=["combined.search_phases=1"])
+                h.values = values
+                with mock.patch.object(a5, "approve_release", side_effect=BudgetExceeded("no budget left")):
+                    record = h.run()
+                self.assertEqual(record["release"]["outcome"], "hold")
+                self.assertTrue(record["release"]["approval"]["requested"])
+                self.assertFalse(paired.settled(h.base, h.problem, h.run_dir))
+
     def test_two_proposals_make_one_formulation_reviewed_by_the_other_side(self):
         h = self.team()
         h.run()
@@ -242,6 +274,29 @@ class MixedAuthorTests(Base):
         binding = json.loads(next((h.run_dir / combined.TEAM / "reviews").glob("C0-*.binding.json")).read_text())
         writer = h.st["formulator"]
         self.assertEqual(binding["reviewer_models_used"], [ASTRA if writer == "opus" else OPUS])
+
+    def test_parallel_proposals_keep_their_own_files_and_start_no_second_literature_stage(self):
+        h = self.team()
+        h.launch()
+        run = h.coordinator()
+        run.ctx.memory = None
+        run.ctx.settings.run = run.ctx.settings.run | {"literature": True}
+        together = threading.Barrier(2)
+
+        def ask(ctx, role, messages, parse):  # each writes its files only when both have answered
+            ctx.ask(role, messages)
+            found = replace(formulation(1), notes=f"by {h.side(ctx)}")
+            together.wait(10)
+            return found
+
+        with mock.patch.object(a1, "formulate", FORMULATE), mock.patch.object(a1, "_ask_json", side_effect=ask), \
+                mock.patch.object(a1.literature_stage, "review", return_value=None) as stage:
+            run.propose()
+        self.assertEqual(stage.call_count, 1)  # it failed once: the proposals go on without a dossier
+        for side in config.SIDES:
+            folder = h.run_dir / combined.TEAM / "a1" / side
+            self.assertEqual(json.loads((folder / "formulation-v1.json").read_text())["notes"], f"by {side}")
+            self.assertTrue((folder / "literature.json").is_file())
 
     def test_every_review_was_answered_by_the_side_opposite_the_writer(self):
         h = self.team(cuts=True)
@@ -1376,6 +1431,117 @@ class RuleTests(Base):
         self.assertIn("gpt-m1-h(opus)", h.nominees)
         self.assertEqual(h.nominees["gpt-m1-h(opus)"]["why"], "its review was obtained later")
 
+    def test_a_nominee_still_waits_for_its_review_after_a_restart(self):
+        h = self.team(sets=["combined.search_phases=1"])
+        h.values = {"gpt-m1": 10.0, "gpt-m1-h(opus)": 11.0}
+        h.launch()
+        h.coordinator().baseline_phase()
+
+        def provider(role, side):
+            if role == "a3":
+                h.gone = {"gpt"}
+
+        h.on_call = provider
+        with mock.patch.object(team.Team, "pause", side_effect=KeyboardInterrupt), \
+                self.assertRaises(KeyboardInterrupt):  # killed while it waits
+            h.coordinator().improve_phase()
+        subject, = (s for s, row in h.st["pending"].items() if row["checkpoint"] == "C3")
+        h.on_call, h.gone = (lambda role, side: None), set()
+        h.coordinator().cast.answered("gpt")
+        with mock.patch.object(tasks, "_PROCESS", "the next process"):
+            h.coordinator().improve_phase()
+        self.assertEqual(h.errors(), [])
+        self.assertEqual(h.nominees["gpt-m1-h(opus)"]["id"], subject)
+        self.assertEqual(h.nominees["gpt-m1-h(opus)"]["why"], "its review was obtained later")
+        self.assertEqual(h.st["pending"], {})
+        self.assertEqual(len([w for w in h.wrote if w[0] == "evolve"]), 1)
+        named = [p.name for p in (h.run_dir / combined.TEAM).rglob("*") if p.is_file() and "waiting" in str(p)]
+        self.assertEqual(named, [])  # the comparison holds sealed cases: evaluator's material
+
+    def late_cuts(self):
+        """(run, HC's id) in a new process: a finished phase left GPT's cuts on Opus's draft H waiting for C4, and Opus
+        is back. H passed its own C3 first and is accepted; HC is not."""
+        h = self.team(cuts=True, sets=["combined.search_phases=1"])
+        h.values = {"gpt-m1": 10.0, "gpt-m1-h(opus)": 10.0}  # H alone gains nothing: not nominated
+        evaluate = h.evaluate
+
+        def with_cuts(source, cases, **kw):
+            report = evaluate(source, cases, **kw)
+            if "# cuts by" in source and "-h(opus)" in tag_of(source):
+                report.results = [replace(r, objective=13.0, claimed=13.0) if r.ok else r for r in report.results]
+            return report
+
+        patcher = mock.patch.object(engine, "evaluate", side_effect=with_cuts)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        h.launch()
+        h.coordinator().baseline_phase()
+        review = a5.review_candidate
+
+        def out(*args, checkpoint="C3", **kw):
+            if checkpoint == "C4":
+                h.gone = {"opus"}
+                args[5].ask("a5:critique", [{"role": "user", "content": "C4"}])
+            return review(*args, checkpoint=checkpoint, **kw)
+
+        with mock.patch.object(a5, "review_candidate", side_effect=out), \
+                mock.patch.object(team.Team, "pause", side_effect=KeyboardInterrupt), \
+                self.assertRaises(KeyboardInterrupt):
+            h.coordinator().improve_phase()
+        subject, = (s for s, row in h.st["pending"].items() if row["checkpoint"] == "C4")
+        h.gone = set()
+        h.coordinator().cast.answered("opus")
+        patcher = mock.patch.object(tasks, "_PROCESS", "the next process")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return h, subject
+
+    def test_a_kill_during_the_change_review_after_a_late_pass_does_not_lose_the_nominee(self):
+        h, subject = self.late_cuts()
+        change, reviewed = changes.review_change, []
+
+        def killed(run, parent, cand, **kw):
+            reviewed.append(cand.id)
+            if cand.id == subject:
+                raise KeyboardInterrupt
+            return change(run, parent, cand, **kw)
+
+        with mock.patch.object(changes, "review_change", side_effect=killed), self.assertRaises(KeyboardInterrupt):
+            h.coordinator().improve_phase()
+        self.assertEqual(reviewed, [subject])  # H was accepted in the phase itself
+        self.assertEqual(h.st["pending"][subject]["checkpoint"], "C4")
+        with mock.patch.object(tasks, "_PROCESS", "a third process"):
+            h.coordinator().improve_phase()
+        self.assertEqual(h.errors(), [])
+        self.assertIn(subject, [n["id"] for n in h.st["paired"]["nominees"]])
+        self.assertEqual(h.st["pending"], {})
+
+    def test_a_late_pass_whose_change_is_rejected_waits_no_longer(self):
+        h, subject = self.late_cuts()
+        with mock.patch.object(changes, "review_change", side_effect=lambda run, parent, cand, **kw: Review(
+                "CR", REVISE, cand.id, findings=[Finding("no", "A2", severity="critical")])):
+            h.coordinator().improve_phase()
+        self.assertEqual((h.errors(), h.st["pending"]), ([], {}))
+        self.assertNotIn(subject, [n["id"] for n in h.st["paired"]["nominees"]])
+
+    def test_an_unreadable_question_costs_its_nominee_only(self):
+        h, subject = self.late_cuts()
+        path = h.coordinator().question(subject)
+        path.write_text(path.read_text()[:40])
+        h.coordinator().improve_phase()
+        self.assertEqual((h.errors(), h.st["pending"]), ([], {}))
+        self.assertTrue(h.st["paired"]["closed"])
+        self.assertTrue(any(subject in e.get("why", "") and "cannot be read" in e["why"] for e in h.st["history"]))
+
+    def test_a_nominee_of_an_unfinished_phase_is_not_reviewed_apart_from_it(self):
+        h, run = self.ready()
+        cand = self.draft(h, run, "gpt-m1-x")
+        run.set_pending(cand.id, "C3", "gpt")
+        run.keep_question(cand.id, cand, {}, None)
+        before = len(h.model.asked)
+        run.reviewers_back()
+        self.assertEqual((run.pending, len(h.model.asked)), ({}, before))
+
 
 class FlowTests(Base):
     def test_a_phase_that_brings_nothing_opens_a_different_method_once(self):
@@ -1393,6 +1559,22 @@ class FlowTests(Base):
         self.assertEqual(tag_of(h.text(h.st["baseline"])), "gpt-m1")  # the working baseline stayed
         pools = [json.loads(line) for line in (h.run_dir / combined.TEAM / "pools.jsonl").read_text().splitlines()]
         self.assertTrue(any(row.get("purpose") == "alternative" or row.get("pool") == "alternative" for row in pools))
+
+    def test_a_solver_that_cannot_win_takes_no_place_of_one_that_can(self):
+        h = self.team(sets=["combined.nominees=1", 'release.independent_review="require"'])
+        h.values = {"gpt-m1": 10.0, "gpt-m1-h(opus)": 11.0}  # the better one is written by both
+        h.launch()
+        h.phases()
+        self.assertEqual([n["review_status"] for n in h.nominees.values()], [registry.INDEPENDENT], h.nominees)
+        self.assertEqual(h.st["paired"]["required_digest"], h.coordinator().required_list.digest)
+
+    def test_the_fallback_reserve_is_taken_out_of_development_once(self):
+        h = self.team()
+        h.launch()  # no incumbent: the budget plan keeps the chain's reserve outside the team's window
+        self.assertGreater(h.budget["plan"]["fallback_reserve_s"], 0)
+        run = h.coordinator()
+        run.dev_deadline()
+        self.assertEqual(run.ctx.budget.deadline, h.budget["tracks_deadline"])
 
     def test_the_shortlist_is_capped_distinct_and_complete(self):
         h = self.team(sets=["combined.nominees=1"])

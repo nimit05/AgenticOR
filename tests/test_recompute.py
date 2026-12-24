@@ -202,6 +202,16 @@ class JudgeTests(Judged):
             self.run_on(HONEST, judge, *(self.case(f"c{k}", TWO | {"capacity": 2 + k}) for k in range(4)))
         self.assertEqual((examined.call_count, diagnosed.call_count), (2, 2))
 
+    def test_a_changed_example_under_the_same_name_and_value_is_examined_again(self):
+        run = self.kit("opus", VERIFIER, (TWO,))
+        first = recompute.Verifier(run, a5_checker.load_kit(run))
+        before = first.digest
+        self.assertEqual(recompute.examine(self.python, first), "")
+        self.write("opus/tiny/0.solution.json", {"objective_value": 7.0, "chosen": [0]})  # worth 3
+        again = recompute.Verifier(run, a5_checker.load_kit(run))
+        self.assertNotEqual(again.digest, before)
+        self.assertIn("enumerated optimum", recompute.examine(self.python, again))
+
     def test_a_deadline_interrupts_the_verification_and_scores_nothing(self):
         answer = Path(self.write("answer.json", {"objective_value": 7.0, "chosen": [0, 1]}))
         with self.assertRaises(BudgetExceeded):

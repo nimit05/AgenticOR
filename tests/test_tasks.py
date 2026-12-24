@@ -399,6 +399,37 @@ class CastTest(Folder):
         self.assertEqual([t.id for t in self.cast().resume(budget)], ["t0001"])
         self.assertEqual(budget.used["a2"], 3)
 
+    def test_a_restart_counts_every_recorded_call_of_every_role_once(self):
+        """state.json is saved less often than calls are made: a kill in between must not grant them again."""
+        ctx = make_ctx(lambda *_: "yes", tmp=self.dir / combined.TEAM)
+        cast = Cast(ctx.settings, ctx.run_dir)
+        job = cast.context(ctx, "opus")
+        for role in ("a1", "a3", "a3", "a5:c2"):
+            job.ask(role, [])
+        llm.chat("a3", [], models=[OPUS], record=ctx.record, tags=job.tags)  # a search worker's, not settled yet
+        llm.set_responder(limited)
+        with self.assertRaises(llm.LLMError):
+            job.ask("a3", [])  # refunded: the ledger says so
+        llm.set_responder(lambda *_: "yes")
+        session = self.dir / combined.VERIFIERS["opus"] / "calls.jsonl"
+        llm.chat("a5:verifier", [], models=[OPUS], tags={}, record=session)
+        cast.pools.charge("build")  # on disk before the request was sent
+        for saved in ({}, {"a3": 1}):
+            with self.subTest(saved=saved):
+                budget = make_ctx(tmp=self.dir / "x", calls={"a3": 3}).budget
+                budget.used = dict(saved)
+                for _ in range(2):
+                    Cast(ctx.settings, ctx.run_dir).resume(budget)
+                    self.assertEqual(budget.used, {"a1": 1, "a2": 1, "a3": 3, "a5": 2})
+                self.assertEqual(budget.left("a3"), 0)
+
+    def test_a_restart_keeps_the_calls_that_a3_took_over_from_a4(self):
+        budget = make_ctx(tmp=self.dir, calls={"a3": 4, "a4": 4}).budget
+        budget.used = {"a3": 6}
+        for _ in range(2):
+            self.cast().resume(budget)
+            self.assertEqual((budget.calls, budget.left("a3"), budget.left("a4")), ({"a3": 6, "a4": 2}, 0, 2))
+
     def test_a_journal_emptied_between_phases_is_refused(self):
         ctx = make_ctx(lambda *_: "x = 1", tmp=self.dir)
         cast = self.cast()

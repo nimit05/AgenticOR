@@ -75,6 +75,7 @@ are of the composed solver (`_Run.sha_of`).
 - `STATUS_CROSS = "cross-reviewed"`; `approve_mixed(...)`: C5A, called by `_Run.approve` when `_Run.accepted` is set.
 - `displaces(settings, key, status_or_sha, incumbent) -> str | None`: why a candidate may not replace the incumbent; ask
   it about `attainable(settings, coverage)` before shortlisting.
+- `unverified(settings, key, sha) -> str | None`: why a released solver's approval no longer stands on its changes.
 
 ### `fora/team_evidence.py`: verifiers, cases, required list
 
@@ -119,7 +120,10 @@ is out. For a review the context is still the change's writer's: its "a5" is the
   row and `reissue(task, why, parents=..., required_version=...)` declares the work again, naming what it replaces.
 - **Kill.** `recover()` re-opens what an earlier process left running, with a `reopen` row; the second time the task
   fails as "interrupted". The earlier process can no longer commit it. One process per phase is assumed: a second one
-  calling `recover()` would take the first one's tasks (and the first would get `Stale`).
+  calling `recover()` would take the first one's tasks (and the first would get `Stale`). `resume()` also counts, for
+  every role, the calls on record (the team's and both A5 sessions' `calls.jsonl`, by call id, less the refunds) where
+  `state.json` was saved before them, and keeps A4's calls that A3 took over. Only a request in flight at the kill
+  leaves no trace, except A2's, which are charged before they are sent.
 - **Pools** (`pool_order`). Without a verified feasible baseline, build may take build, flexible, alternative, integrate
   in that order and optional work only its own pool. With one, build takes build and flexible; optional work takes its
   own, then unused build, then flexible. A job with a pool is limited by the pools and only counted in the budget.
@@ -174,17 +178,24 @@ every row that gives the same bytes, so code of both models never becomes one mo
 written by both gets a separate critique of the whole program by each model: both must PASS, about these bytes and their
 parent, each answered by the model asked. The approval is then "cross-reviewed". It is "independent" only when
 `[combined] third_reviewer` also approves the whole program; that reviewer cannot overrule a veto. With `[release]
-independent_review = "require"` and no third reviewer, a mixed solver holds.
+independent_review = "require"` and no third reviewer, a mixed solver holds. A recorded solver without verified changes
+of both families gets the outside review alone. Every approval shows the whole program; one over 240,000 characters
+holds.
 
 **Protection.** A cross-reviewed solver never displaces an independently approved incumbent: `displaces()` says so before
 shortlisting (a missing or unknown status displaces no incumbent either), and `registry.publish` and `registry.rollback`
-refuse it (`registry.displaced`). Identical bytes keep their stronger approval (`registry.kept_status`);
-only a new independent approval raises a status.
+refuse it (`registry.displaced`), without any incumbent too under `independent_review = "require"`. A solver released
+before statuses were recorded can still return by a rechecked rollback. Identical bytes keep their stronger approval
+(`registry.kept_status`); only a new independent approval raises a status.
 
 **Recorded.** `<team>/changes/`: `ledger.jsonl` (hash-chained, fsynced), `head.json`, `programs/`, `objects/` (diffs and
 review packages). `reviews/CR-<n>.json` with a binding of `"scope": "change"`: it names one change's writer and is never
 read as the authorship of the whole program. The chain travels with released bytes as `evidence/changes.json` and is
-verified again at a historical recheck, for a submission manifest (`changes`, and a flag when it fails) and as a root.
+verified again at a historical recheck, a rollback, a submission's build and verification, and as a root. An incumbent
+released with changes that no longer verify (`changes.unverified`) is refused by the package builder: suspend it,
+and the fallback chain fills the entry, flagged. It never returns by rollback. Releases that name no changes (older,
+paired) are not affected. A stored program is matched against every version of the fixed loader (`engine.LOADERS`);
+`DEFAULT_HOOKS` and `FAMILY_GUARD` have no earlier versions, so changing either would break this check.
 A fallback designation names missing independence among its unresolved points; a designation is no approval.
 
 Limits:
@@ -204,7 +215,9 @@ Limits:
 files, no research memory, "a5" on that side's pinned model and "audit" on the opposite one. It gets the specification
 only. A session may use a third of the team's A5 calls; every call is also charged to the shared pool. `test_audit`
 (with its one correction) audits each kit. The verifier is then tested on both kits' enumerated tiny cases
-(`a5_private/self-test.json`, bound to the code tested).
+(`a5_private/self-test.json`, bound to its code and its own kit's cases). Without a published checker, a kit
+with no settled tiny case draws new ones once per preparation (a resume tries again, within the session's calls); a
+verifier still without one is examined on the other kit's, and one that no case tested is defective.
 
 **A verifier defect holds, and is never a solver's failure.** `defects` names a missing verifier, an audit that is
 missing or still reproduces a finding, a failed or outdated self-test, an unexpected model. `holds` is not empty when
@@ -221,16 +234,19 @@ record. The four validation suites (two per session) are frozen after that. Just
 and `_Run.labelled` (`suites.honest`) check them against the record again.
 
 **The required list** (`team/required.json`; sealed, locked, replaced atomically) has one entry per canonical input. A
-case enters only with a witness the judge accepted under the active specification. A new input or stricter limit advances
-the version; `recheck` runs each candidate and the control on what it has not passed. A confirmed feasibility failure
-of the same bytes stays. A checker error, host sleep or missing row is run again once, then waits as `unmeasured`. A
-damaged or lost list, input or witness raises `Damaged`. A quality gap is training evidence.
+case enters only with a witness the judge accepted under the active specification. A new input or stricter limit
+advances the version; an answer the published checker, or without one both verifiers, accepted is a pass; `recheck` runs
+each candidate and the control on what it has not passed. A confirmed feasibility failure of the same bytes stays. A
+checker error, host sleep or missing row is run again once, then waits as `unmeasured`. A damaged or lost list, input or
+witness raises `Damaged`. A quality gap is training evidence.
 
 **One coverage plan** (`team/cases/coverage-plan.json`): both ends of size, density and tightness, optional fields and
 constraint families, symmetry, misleading choices. The first side's generator writes to `cases/`, the second's to
 `cases/<side>/` after being told, by feature, what is uncovered. `probe` runs both adversarial loops against each solver
-once per SHA-256, within the deadline; a loop that measured nothing is `incomplete`. Calls stay within the team's A6
-ceiling.
+once per SHA-256, within the deadline; a loop that measured nothing is `incomplete`. Each round's inputs are on the
+exposure record before the solver runs on them. Every feasibility failure of a loop is required, whatever sample
+(`[data.adversary] keep`) joins the training cases; a lost measurement is taken again once; still lost, it is
+reported and counted as `held`, and neither blocks a solver nor is tried again. Calls stay within the team's A6 ceiling.
 
 **Limits.** Symmetry and misleading choices are covered on the generators' own reported measures, not verified. An A6
 side without a generator leaves its cells uncovered: reported, not a hold.
@@ -250,7 +266,9 @@ sides of the phase and is not handed over: when that side is out, the phase ends
 **Who reviews** (`review`). Always the side opposite the writer, in a context of its own. While that provider is out the
 draft is held (`state["pending"]`) and other work goes on. When the provider is back it is reviewed first, for the purpose
 it was written for (as the baseline, as a repair or as a different method), from the checkpoint it waited for. The
-formulation's C0 comes before any draft.
+formulation's C0 comes before any draft. A nominee's C3 or C4 is asked again on its recorded comparison
+(`<run>/evaluator/a5_private/waiting/`), after a restart as well; one of a phase that was killed is dropped, because the
+phase starts again.
 
 **The formulation** (`refused_formulation`, `formulation_held`). A1's answers must come from the writer's pinned model, so
 that C0 is the opposite one's. Without a C0 PASS nothing is built. The one exception is a C0 that waits for a provider:
@@ -299,7 +317,8 @@ win its ablation, as in a paired run.
 - The phases run one after the other; only A3 and A4, the two proposals and the evidence sessions run in parallel.
 - A pinned incumbent without editable source is a control only: the team does not migrate it.
 - A recorded seed that is known to fail can be refused by its review, and the team then builds afresh.
-- One side writes the literature dossier; both read it.
+- One side writes the literature dossier; both read it, or both go on without one when that stage fails. Each proposal
+  has its own files (`a1/<side>/`).
 - Two methods of one family under different names count as different: the plans' texts are not compared.
 - A handoff's checks leave out the private stress cases; C2 and the final step run them.
 - The team runs no fallback chain. The final step does, on its own suites and reserve.
@@ -310,34 +329,54 @@ win its ablation, as in a paired run.
 No role of the team has a default model: outside a job `settings.models(role)` raises `config.Unassigned`. A verifier
 folder's A5 is its side's pinned model, audited by the opposite one (`combined.models`).
 
-**Budget.** `paired.declare_budget` plans as for two tracks (reserves first, the same work levels and shortfalls). Its call
-ceilings are `tasks.ceilings`, its nominee slots `[combined] nominees`, and it reserves two approvals. 540 minutes is the
-launch profile of `fora.preflight`, not a default. At a 300 s time limit the full work level does not fit it.
+**Budget.** `paired.declare_budget` plans as for two tracks (reserves first, the same work levels and shortfalls). Its
+call ceilings are `tasks.ceilings`, its nominee slots `[combined] nominees`, and it reserves two approvals. 540 minutes
+is the launch profile of `fora.preflight`, not a default. So are the advanced strategies: a plain `fora.run --combined`
+has no ALNS, relaxation or hybrid (no variant R or HR) and says so when it starts; `fora.preflight --combined` prints
+the full command, and the pilot uses the same profile. The frozen protocol binds what was launched. At a 300 s time
+limit the full work level does not fit it.
 
 **Coverage first** (`fora/round.py`). Every baseline phase is dispatched before any improve phase, problems without an
 eligible solver first. The clock rule: a problem's clock stops only while it waits between the waves. `pause.json` and
 `resume.json` are written once, bound to `dispatch.json` and to each other, and `round.clock` alone derives both
 deadlines from them. An interrupt during a phase stops no clock. A damaged record moves no deadline and holds the run.
-`--round-minutes N` ends the round: no deadline passes it.
+`--round-minutes N` ends the round: no deadline passes it, C5's and the fallback chain's extra time included
+(`round.capped`), and no C5 or construction starts after it. A problem still without a solver then only gets a
+designation of what exists, on the public and required cases, within the watchdog's 15 minutes. A run that launched keeps
+the end its frozen protocol names.
+
+**Resume.** A final step that finished is not repeated when its comparison was decided and the problem has an eligible
+solver, or a designated one that passes every public case (`paired.settled`). It is repeated when nothing or only a last
+resort is in place, when the comparison was held, or when nobody judged the winner: C5 could not be completed or the
+approval could not be obtained. A veto is a verdict and stays. `python -m fora.paired finalize SLUG --run-id ID` always
+compares again.
 
 **Final step** (`paired.finalize`).
 
 - Kits and sealed suites come from both verifier folders. A defective verifier (`team_evidence.defects`) loses its kit;
-  when `team_evidence.holds` is not empty, every nominee is held.
-- Without a published checker, both verifiers must agree (`paired.kit_runs`).
+  when `team_evidence.holds` is not empty, or the required list is not the one the shortlist closed on, the whole
+  decision is held before any suite opens: an eligible incumbent stays, else the guaranteed chain runs.
+- Without a published checker, both verifiers must agree (`paired.kit_runs`). A replay outside the run
+  (`recompute.latest`) takes the newest run with a complete, sound pair; a later partial run never lowers the count.
+  While no run has one, nothing is measured, so no rollback passes.
 - The team's required list joins the kits' and the registry's (`team_evidence.required_kit`): the comparison and C5 run all
-  of it. When it is damaged, every nominee is held.
-- A candidate that `changes.displaces` refuses against an eligible incumbent leaves the shortlist. It is measured with the
-  time C5 does not need and recorded under `apart`; it never wins.
+  of it.
+- A candidate that `changes.displaces` refuses (against an eligible incumbent, or under a strict review rule without one)
+  leaves the shortlist. It is measured with the time C5 does not need and recorded under `apart`; it never wins. A
+  recorded solver whose release would hold for the same reason is skipped and gets no reserved slot
+  (`paired.recorded_bar`).
 - C5 uses the model opposite the winner's authors, if there is one, with that verifier's kit unless it is defective.
 
 **A round cut short.** If the team never closed, nothing is released. An eligible incumbent stays. Otherwise the guaranteed
-chain ranks the team's own solvers with the registry's, or constructs one when there are none. The team's solvers count
-only if its baseline phase ran under the protocol frozen at launch. A run whose protocol fails authentication gets
-nothing new.
+chain ranks the team's own solvers with the registry's, and constructs one while none passes every public case. The same
+holds after a finished comparison without an eligible solver. Without an active designation, the best solver known
+is designated before any construction and replaced by a better one, so a final step that is killed leaves a solver in
+place. The team's solvers count only if its baseline phase ran under the protocol frozen at launch. A run whose protocol
+fails authentication gets nothing new.
 
-**Host.** Per problem at most 12 solver runs at once (8 of search, 4 of the verifiers) against 16 for two tracks, each under
-the engine's memory cap. `--concurrency` counts problems here and tracks in a paired run, so 2 matches a paired 4.
+**Host.** Per problem at most 12 solver runs at once (8 of search, 4 of the verifiers) against 16 for two tracks, each
+under the engine's memory cap. `--concurrency` counts problems here and tracks in a paired run, so 2 matches a paired 4
+and the default is half of `[run] concurrency`.
 
 **Report.** The summary gives each problem's state (eligible, fallback, unresolved), its review status and an equal-problem
 mean of Q: a local estimate, in which an unresolved problem counts 0.

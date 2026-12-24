@@ -4,6 +4,7 @@
 """
 
 import json
+import shutil
 import tempfile
 from pathlib import Path
 
@@ -41,6 +42,57 @@ def make_ctx(responder=None, *, calls=None, tmp: Path | None = None, overrides: 
     llm.set_responder(responder)
     budget = Budget(calls if calls is not None else {r: 100 for r in config.ROLES})
     return Context(run_dir=run_dir, settings=settings, python=algo_python(), budget=budget, log=lambda m: None)
+
+
+# 23 December 2026, 22:55 (local): just before the live registry was migrated (lineage and authorship backfill,
+# StockSim's recompositions) and the first run after it moved Hoffman's designation. Several tests state what held
+# until then.
+BEFORE_MIGRATION = 1798046700.0
+
+
+def registry_as_of(copy: Path, moment: float = BEFORE_MIGRATION) -> None:
+    """Take a writable COPY of the live registry's keys back to `moment` (epoch seconds): records are immutable and
+    everything added is dated, so what came later is removed: records, attachments, index entries, suspensions, history
+    rows and package invalidations; and the designation in force then is restored from its record's own attachment."""
+    def load(path: Path):
+        return json.loads(path.read_text()) if path.is_file() else None
+
+    for folder in sorted(p.parent for p in Path(copy).glob("*/*/key.json")):
+        late = set()
+        for record in (folder / "records").iterdir():
+            if load(record / "record.json")["time"] > moment:
+                late.add(record.name)
+                shutil.rmtree(record)
+                continue
+            for path in (record / "attachments").glob("*.json"):  # <milliseconds>-<process>-<kind>.json
+                if int(path.name.split("-")[0]) > moment * 1000:
+                    path.unlink()
+        for name in ("candidates.json", "provenance.json", "deferred.json", "eligibility.json"):
+            data = load(folder / name)
+            if data is None:
+                continue
+            for part in (data, data.get("eligible"), data.get("suspended")):
+                for sha in [s for s, row in (part or {}).items() if s in late or (
+                        isinstance(row, dict) and (row.get("time") or row.get("since") or 0) > moment)]:
+                    del part[sha]
+            if "deferred" in data:
+                data["deferred"] = [e for e in data["deferred"] if e["sha256"] not in late]
+            (folder / name).write_text(json.dumps(data))
+        rows = [json.loads(line) for line in (folder / "history.jsonl").read_text().splitlines()]
+        rows = [r for r in rows if r["time"] <= moment]
+        (folder / "history.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+        now, then = load(folder / "fallback.json"), next((r for r in rows[::-1] if r["action"] == "fallback"), None)
+        if now and then and now["time"] > moment:
+            stored = max((folder / "records" / then["sha"] / "attachments").glob("*-fallback.json"))
+            (folder / "fallback.json").write_text(json.dumps(load(stored) | {
+                "sha256": then["sha"], "time": then["time"], "replaces": then["replaces"], "active": True}
+                | {k: then[k] for k in ("serial",) if k in then}))
+    packages = load(Path(copy) / "packages.json")
+    for row in packages or []:
+        if (row.get("invalidated") or {}).get("time", 0) > moment:
+            row |= {"valid": True, "invalidated": None}
+    if packages is not None:
+        (Path(copy) / "packages.json").write_text(json.dumps(packages))
 
 
 class Script:

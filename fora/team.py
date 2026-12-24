@@ -25,7 +25,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 
-from fora import changes, combined, config, coordinator, llm, registry, tasks, team_evidence
+from fora import changes, combined, config, coordinator, evolve_store, llm, registry, tasks, team_evidence
 from fora.agents import a1_formulation as a1
 from fora.agents import a5_checker as a5
 from fora.types import (HOLD, PASS, PUBLIC, REVISE, TRAIN, BudgetExceeded, Candidate, Case, Context, Finding,
@@ -99,7 +99,6 @@ class Team(coordinator._Run):
         self.reviewing: Candidate | None = None  # the program of the last C1 or C2
         self.failure: tuple | None = None  # (candidate, review, report) of the last C1 or C2
         self.line_reports: dict[str, Report] = {}
-        self.waiting: dict[str, tuple] = {}  # nominees whose C3/C4 waits for a reviewer: how to ask again
         self.resumed = False
         self._ledger: changes.Ledger | None = None
 
@@ -526,7 +525,9 @@ class Team(coordinator._Run):
                 "repair" if self.repairing else "baseline"}
 
     def close_review(self, task: tasks.Task, review: Review, subject: str, checkpoint: str) -> None:
-        """Commit a review, or give it back when its provider gave no answer."""
+        """Commit a review, or give it back when its provider gave no answer. A nominee that waited for its C3 or C4
+        still waits after a PASS, its change review's included: until ask_again() has nominated it, or
+        reviewers_back() withdraws it."""
         if review.decision == HOLD and not self.cast.available(task.reviewer):
             self.cast.queue.release(task, "the reviewer's provider is out")
             self.set_pending(subject, checkpoint, task.writer)
@@ -534,7 +535,8 @@ class Team(coordinator._Run):
         self.cast.queue.commit(task, result={"decision": review.decision}, parents=task.parents,
                                required_version=task.required_version)
         with self.lock:
-            self.pending.pop(subject, None)
+            if review.decision != PASS or self.pending.get(subject, {}).get("checkpoint") not in ("C3", "C4"):
+                self.pending.pop(subject, None)
 
     def review(self, checkpoint: str, fn, /, *args, subject: str, author: str, artifact: Candidate | None = None,
                **kw) -> Review:
@@ -570,10 +572,33 @@ class Team(coordinator._Run):
             review = self.accept_change(review, artifact, checkpoint)
         if review.decision == REVISE:
             vetoes[sha] = self.last_record
-        if subject in self.pending:
-            self.waiting[subject] = (checkpoint, fn, args, {"subject": subject, "author": author, "artifact": artifact}
-                                     | kw)
+        if subject in self.pending:  # nominate()'s question: (problem, kit, parent, candidate, evidence, context)
+            self.keep_question(subject, args[2], args[4], kw.get("bind"))
         return review
+
+    def question(self, subject: str) -> Path:
+        """Where a waiting nominee's comparison is kept: it names sealed cases, so with the evaluator's material."""
+        return self.ctx.private_root / "a5_private" / "waiting" / f"{subject}.json"
+
+    def keep_question(self, subject: str, parent: Candidate, evidence: dict, bind: dict | None) -> None:
+        """What a C3 or C4 that waits for its reviewer is asked with, for this process or a later one."""
+        evolve_store.write_json(self.question(subject), {"parent": parent.id, "evidence": evidence, "bind": bind})
+
+    def ask_again(self, subject: str, checkpoint: str) -> None:
+        """The waiting C3 or C4 of a nominee. A PASS counts only after accept_change ran the present checks."""
+        try:
+            asked, cand = json.loads(self.question(subject).read_text()), self.solution(subject)
+            parent, evidence, bind = self.solution(asked["parent"]), asked["evidence"], asked["bind"]
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            return self.withdraw(subject, f"its comparison cannot be read ({type(error).__name__}: {error})")
+        review = self.review(checkpoint, a5.review_candidate, self.p, self.kit, parent, cand, evidence, self.ctx,
+                             checkpoint=checkpoint, formulation=self.reviewed, cases=self.dev_cases(),
+                             subject=subject, author=cand.origin, artifact=cand, **({"bind": bind} if bind else {}))
+        if review.decision == PASS:
+            self.add_nominee(cand, self.last_record, "its review was obtained later")
+            with self.lock:
+                self.pending.pop(subject, None)
+            self.save()
 
     def reuse_review(self, checkpoint: str, previous: dict | None, report: Report, cand: Candidate, **kw):
         self.reviewing = cand
@@ -616,16 +641,14 @@ class Team(coordinator._Run):
                 continue
             if self.c0_waits:
                 return False
-            again, purpose = self.waiting.pop(subject, None), row.get("purpose")
+            purpose = row.get("purpose")
             if self.refused_formulation():
                 self.withdraw(subject, self.refused_formulation())
-            elif again is not None:
-                checkpoint, fn, args, kw = again
-                kw["formulation"] = self.reviewed
-                if self.review(checkpoint, fn, *args, **kw).decision == PASS:
-                    self.add_nominee(kw["artifact"], self.last_record, "its review was obtained later")
             elif row["checkpoint"] not in ("C1", "C2"):
-                self.withdraw(subject, "it is not asked again")
+                if self.line_of(subject) and self.question(subject).is_file():
+                    self.ask_again(subject, row["checkpoint"])
+                else:  # no nominee, or one of a phase that was killed: it starts again
+                    self.withdraw(subject, "it is not asked again")
             elif purpose == "alternative":
                 cand = self.solution(subject)
                 self.alternative(self.line_method(cand), start=cand, stage=row["checkpoint"])
@@ -692,13 +715,18 @@ class Team(coordinator._Run):
     def propose(self):
         """Two formulations written without sight of each other on one dossier, then one: a designated writer answers
         the other's proposal (C0 by the opposite side follows)."""
+        dossier = None
         if self.ctx.settings.run.get("literature", False):
-            self.write("literature", lambda job, _start: a1._dossier(self.p, job), side=self.choose("literature"),
-                       start=None, purpose="model", fixed=False)
+            dossier = self.write("literature", lambda job, _start: a1._dossier(self.p, job),
+                                 side=self.choose("literature"), start=None, purpose="model", fixed=False)[0]
+
+        def formulate(job, _start):
+            if dossier is None:  # that stage gave none: not once more by each side, into one file
+                job.settings.run = job.settings.run | {"literature": False}
+            return a1.formulate(self.p, job)
 
         def one(side: str):
-            return self.write("a1", lambda job, _start: a1.formulate(self.p, job), side=side, start=None,
-                              purpose="model", fixed=True)[0]
+            return self.write("a1", formulate, side=side, start=None, purpose="model", fixed=True)[0]
 
         found, errors = {}, []
         with ThreadPoolExecutor(max_workers=len(config.SIDES)) as pool:
@@ -819,6 +847,12 @@ class Team(coordinator._Run):
     def ensure_solver(self) -> None:
         """No fallback here: the final step's guaranteed chain ranks the team's programs on its own fresh suites and
         reserve. The next phase still builds a missing baseline."""
+
+    def dev_deadline(self) -> None:
+        """The team's whole window is development: the budget plan reserved the final step's chain outside it, and the
+        team runs none."""
+        if self.full is not None:
+            self.ctx.budget.deadline = self.full - self.reserve
 
     # Recorded seeds
 
@@ -1174,10 +1208,14 @@ class Team(coordinator._Run):
             self.defend()
             self.measure_portfolio()
 
+    def line_of(self, candidate_id: str) -> str | None:
+        """The line whose comparison measured this candidate."""
+        return next((t for t, line in self.lines.items() for v in line.get("variants") or []
+                     if v.get("candidate") == candidate_id), None)
+
     def add_nominee(self, cand: Candidate, record: str, why: str) -> None:
         """A candidate whose review came after its phase had closed."""
-        tag = next((t for t, line in self.lines.items() for v in line.get("variants") or []
-                    if v.get("candidate") == cand.id), None)
+        tag = self.line_of(cand.id)
         if tag is None or (self.lines[tag].get("nominee") or {}).get("variant") not in (None, "B"):
             return
         variant = next(v["variant"] for v in self.lines[tag]["variants"] if v.get("candidate") == cand.id)
@@ -1233,9 +1271,15 @@ class Team(coordinator._Run):
                                                        "baseline", "B", base, self.st["baseline"]["review_record"],
                                                        development=None, why="the working baseline")})
         nominees, left_out = [], []
-        for entry in sorted(self.entries(), key=lambda e: (not self.required_list.complete(e["sha256"]),
+        settings, control = self.ctx.settings, self.pin.get("sha256") if self.pin_eligible() else None
+        covers = {e["sha256"]: self.ledger.coverage(e["sha256"]) for e in self.entries()}
+        # one that no approval can make the incumbent never takes the place of one that can win
+        barred = {sha for sha, c in covers.items()
+                  if changes.displaces(settings, self.key, changes.attainable(settings, c), control)}
+        for entry in sorted(self.entries(), key=lambda e: (e["sha256"] in barred,
+                                                           not self.required_list.complete(e["sha256"]),
                                                            -((e.get("development") or {}).get("gain") or 0.0))):
-            cover = self.ledger.coverage(entry["sha256"])
+            cover = covers[entry["sha256"]]
             if entry["sha256"] == self.pin.get("sha256"):
                 continue
             if len(nominees) >= self.policy_.nominees:
@@ -1249,6 +1293,7 @@ class Team(coordinator._Run):
                                          "required_version": self.required_list.version})
         self.record_lines(self.lines)
         rec.update(nominees=nominees, left_out=left_out, closed=coordinator._now(),
+                   required_digest=self.required_list.digest,  # the final step holds on any other list
                    calls_used=dict(self.ctx.budget.used), calls_declared=dict(self.ctx.budget.calls),
                    pools=self.cast.pools.summary(), accounting=tasks.accounting(self.ctx.run_dir, self.ctx.settings))
         self.event("paired", "track closed", why=f"{len(nominees)} nominee(s): " + ", ".join(

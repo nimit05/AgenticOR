@@ -29,7 +29,7 @@ import threading
 import time
 from pathlib import Path
 
-from fora import config
+from fora import combined, config
 from fora import problem as problem_loader
 from fora.coordinator import STATE, algorithm_python, latest_run, parse_sets
 
@@ -627,6 +627,19 @@ def table(summary: dict) -> str:
 # ----------------------------------------------------------------------------------------------- CLI
 
 
+def launch_line(settings, concurrency: int) -> str:
+    """What a combined launch switches on. The advanced strategies are opt-in: without them the team has no ALNS,
+    relaxation or hybrid, so a launch that leaves them out says so."""
+    from fora import strategy
+
+    found = strategy.settings(settings)
+    off = [name for name in ("alns", "relaxation", "hybrid") if not found[name]]
+    return (f"This command: {float(settings.paired.get('compute_minutes', 0)):.0f} min per problem, {concurrency} "
+            f"problem(s) at once, advanced strategies " + (
+                f"OFF: {', '.join(off)} (python -m fora.preflight --combined prints the full launch)" if off else "on")
+            + "; a resumed run keeps the settings it froze at launch")
+
+
 def _terminated(signum, frame) -> None:
     raise KeyboardInterrupt  # SIGTERM stops fora.run as Ctrl+C does (its children are in their own sessions)
 
@@ -648,7 +661,7 @@ def _main(argv=None) -> None:
     parser = argparse.ArgumentParser(prog="python -m fora.run", description="Run the five-agent workflow over problems.")
     parser.add_argument("slugs", nargs="*", help="problems to run (default: every problem in the data folder)")
     parser.add_argument("--phase", choices=("baseline", "improve", "all"), default="all")
-    parser.add_argument("--concurrency", type=int, help="coordinators at once: problems, or (problem, track) jobs with --tracks/--paired, where a problem starts when all its tracks can, or problems with --combined (default: fora.toml [run] concurrency)")
+    parser.add_argument("--concurrency", type=int, help="coordinators at once: problems, or (problem, track) jobs with --tracks/--paired, where a problem starts when all its tracks can, or problems with --combined (default: fora.toml [run] concurrency, half of it with --combined)")
     parser.add_argument("--data", help="data folder holding problems/<slug>/ (default: data/)")
     parser.add_argument("--no-docker", action="store_true", help="skip the Docker replay at C5")
     parser.add_argument("--python", help="the algorithm environment's interpreter (default: build or reuse .envs/)")
@@ -671,8 +684,8 @@ def _main(argv=None) -> None:
     if args.round_minutes is not None:
         if not args.combined or args.round_minutes <= 0:
             raise SystemExit("--round-minutes takes a positive number of minutes and needs --combined")
-        if not args.run_id:
-            args.set.append(f"combined.round_ends_at={time.time() + 60.0 * args.round_minutes:.0f}")
+        # a run that already launched keeps the end its frozen protocol names, whatever is asked now
+        args.set.append(f"combined.round_ends_at={time.time() + 60.0 * args.round_minutes:.0f}")
 
     sets = list(args.set) + (["run.docker=false"] if args.no_docker else [])
     settings = config.load(overrides=parse_sets(sets))
@@ -695,9 +708,12 @@ def _main(argv=None) -> None:
 
         if phases != ["baseline", "improve"]:
             raise SystemExit("--paired runs both phases of both tracks, then the common comparison (no --phase)")
+        jobs = int(settings.run.get("concurrency", 4))
+        if combined.enabled(settings):  # one job is a whole problem: two jobs of a paired run
+            jobs = max(1, jobs // 2)
+            _say(launch_line(settings, args.concurrency or jobs))
         paired.run_all(slugs, root=root, settings=settings, python=python, data=args.data, sets=sets,
-                       concurrency=args.concurrency or int(settings.run.get("concurrency", 4)), stamp=stamp,
-                       run_id=args.run_id)
+                       concurrency=args.concurrency or jobs, stamp=stamp, run_id=args.run_id)
         return
     if args.tracks or settings.tracks.get("enabled"):
         from fora import tracks

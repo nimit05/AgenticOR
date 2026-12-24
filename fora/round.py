@@ -65,6 +65,13 @@ def grant_s(settings, minutes: float, started: float) -> float:
     return total if not rule.get("ends_at") else max(0.0, min(total, rule["ends_at"] - started))
 
 
+def capped(rule: dict | None, at: float) -> float:
+    """`at`, never past the end of the round that `rule` (declared(), budget.json "round") names: what every step that
+    may outlive its problem's own deadline asks for. A paired run and a round without an end change nothing."""
+    ends = (rule or {}).get("ends_at")
+    return min(at, float(ends)) if ends else at
+
+
 # ------------------------------------------------------------------------------------------- the clock
 
 

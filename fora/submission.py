@@ -70,7 +70,7 @@ from pathlib import Path
 
 from fora import fallback as fallbacks
 from fora import problem as problem_loader
-from fora import registry, safety, selection
+from fora import changes, registry, safety, selection
 
 TOML = "frontieror.toml"
 MAX_ARCHIVE_BYTES = 4 * 1024 * 1024  # the starter toolkit's limit (frontieror.constants.MAX_ARCHIVE_BYTES)
@@ -145,8 +145,9 @@ def authorization_of(settings, key: dict, sha: str, status: str, designated: dic
 
 
 def check_entry(settings, slug: str, key: dict, sha: str | None) -> tuple[dict, list[str]]:
-    """(manifest row, reasons for refusal) of one problem's incumbent: refusals are missing or tampered bytes only;
-    incomplete evidence is listed in the row's "flags"."""
+    """(manifest row, reasons for refusal) of one problem's incumbent: refusals are missing or tampered bytes, and
+    accepted changes that no longer support its approval (a combined release); incomplete evidence is listed in the
+    row's "flags"."""
     if not sha:
         return {}, [f"{slug}: no eligible incumbent"]
     row, refusals = _row(settings, slug, key, sha)
@@ -155,6 +156,10 @@ def check_entry(settings, slug: str, key: dict, sha: str | None) -> tuple[dict, 
     view = registry.view(settings, key)
     if view["incumbent"] != sha or sha not in view["eligible"]:
         return row, [f"{slug}: {sha[:12]} is not the eligible incumbent (now {(view['incumbent'] or '-')[:12]})"]
+    broken = changes.unverified(settings, key, sha)
+    if broken:
+        return row, [f"{slug}: {broken}: its release approval does not stand; suspend it (fora.registry "
+                     "suspend), and the fallback chain fills the entry, flagged"]
     row["status"] = "incumbent"
     row["quality_regression"] = quality_regression((row.get("publication") or {}).get("why"))
     row["authorization"] = authorization_of(settings, key, sha, "incumbent")
@@ -210,8 +215,6 @@ def provenance_of(settings, key: dict, sha: str) -> tuple[dict, list[str]]:
     if "review_status" in prov:  # issue 23: only "independent" is an independently verified release
         out["review_status"] = registry.kept_status(settings, key, sha, prov["review_status"])
     if out.get("review_status") == registry.CROSS_REVIEWED:  # its changes, verified again (fora.changes)
-        from fora import changes
-
         out["changes"] = changes.recorded(settings, key, sha).summary()
     flags = []
     if not prov:
@@ -227,8 +230,9 @@ def provenance_of(settings, key: dict, sha: str) -> tuple[dict, list[str]]:
             flags.append(f"qualification status of {sha[:12]} not recorded")
         elif qual.get("qualified") is False:
             flags.append(f"{sha[:12]} is NOT qualified: {str(qual.get('why') or qual.get('source'))[:200]}")
-        if (out.get("changes") or {}).get("problems"):
-            flags.append(f"the accepted changes of {sha[:12]} cannot be verified: {out['changes']['problems'][:3]}")
+        broken = changes.unverified(settings, key, sha)
+        if broken:
+            flags.append(broken)
         if out.get("review_status") != "independent":  # issue 23: never presented as independently verified
             flags.append(f"{sha[:12]} is NOT independently verified: its release approval is "
                          f"{out.get('review_status') or 'of unrecorded independence (released before issue 23)'}")
@@ -798,6 +802,9 @@ def _verify(settings, out: Path, path: Path, raw: bytes, data_dir: Path | None) 
             differ = sorted(k for k in set(lineage) | set(row.get("provenance") or {})
                             if (row.get("provenance") or {}).get(k) != json.loads(json.dumps(lineage.get(k), default=str)))
             problems.append(f"{slug}: the manifest's lineage of {sha[:12]} differs from its registry record ({differ})")
+        broken = changes.unverified(settings, key, sha) if status == "incumbent" else None
+        if broken:
+            problems.append(f"{slug}: {broken}")
         auth = row.get("authorization")
         if isinstance(auth, dict) and auth.get("id") and not auth.get("legacy"):  # task 6 (older rows carry none)
             kinds = registry.APPLICABLE["incumbent" if status == "incumbent" else "fallback"]
