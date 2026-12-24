@@ -24,7 +24,7 @@ from fora.agents import a1_formulation as a1
 from fora.agents import a2_programmer as a2
 from fora.types import (CHECKER_ERROR, CRASH, HOLD, INFEASIBLE, OK, REGRESSION, Candidate, Case, Report,
                         RunResult)
-from tests.support import ROOT, Script, make_ctx, toy_problem
+from tests.support import ROOT, Script, make_ctx, registry_as_of, toy_problem
 from tests.test_a1a2_samples import GREEDY, GREEDY_V2, a2_reply, formulation_json
 from tests.test_coord_flow import Harness, review, tagged
 from tests.test_paired import ASTRA, OPUS
@@ -558,6 +558,7 @@ class LiveExamplesTest(unittest.TestCase):
             shutil.copytree(LIVE_REGISTRY / slug, copy / slug, ignore=shutil.ignore_patterns("regression", "exposure*"))
         for path in copy.rglob("*"):
             path.chmod(path.stat().st_mode | 0o200)
+        registry_as_of(copy)  # the live keys have their authors since, and Hoffman another designation
 
         def run_of(track: str, key: dict) -> coordinator._Run:
             ctx = make_ctx(None, tmp=tmp / "runs" / "x" / f"{key['problem']}-{track}", overrides={"run": {"track": track}})

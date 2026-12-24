@@ -424,7 +424,8 @@ def formulate(problem: Problem, ctx: Context) -> Formulation:
     specialized improvement method when the problem supports them; rank 1 = can give A2 a feasible
     solution early; each citing the dossier ids it follows), known valid inequality families, variant
     differences, literature list (the dossier entries the methods cite, with their verification status).
-    Saves a1/formulation-v1.json and a1/literature.json; stores literature/mathematics records in memory."""
+    Saves a1/formulation-v1.json and a1/literature.json (a combined run's proposals: a1/<side>/); stores
+    literature/mathematics records in memory."""
     hint = paper_hint(problem.slug)
     dossier = _dossier(problem, ctx)
     known = dossiers.ids(dossier) if dossier else None
@@ -447,12 +448,14 @@ def formulate(problem: Problem, ctx: Context) -> Formulation:
     if dossier:
         cited_ids = [(dossier.get("source") or {}).get("id")] + [s for m in formulation.methods for s in m.sources]
         formulation.literature = dossiers.cited(dossier, list(dict.fromkeys(i for i in cited_ids if i)))
-    ctx.save("a1/literature.json", {"paper_hint": hint, "plan": plan,
-                                    "dossier": dossiers.summary(dossier) if dossier else None,
-                                    "dossier_path": str(dossiers.path(ctx.run_dir)) if dossier else None,
-                                    "methods": _traceability(formulation, dossier),
-                                    "cited": formulation.literature, "memory": recalled})
-    ctx.save("a1/formulation-v1.json", formulation.to_dict())
+    side = getattr(ctx, "side", "")  # a combined run's job (fora.tasks.JobContext): two write at once in one run folder
+    folder = f"a1/{side}" if side else "a1"
+    ctx.save(f"{folder}/literature.json", {"paper_hint": hint, "plan": plan,
+                                           "dossier": dossiers.summary(dossier) if dossier else None,
+                                           "dossier_path": str(dossiers.path(ctx.run_dir)) if dossier else None,
+                                           "methods": _traceability(formulation, dossier),
+                                           "cited": formulation.literature, "memory": recalled})
+    ctx.save(f"{folder}/formulation-v1.json", formulation.to_dict())
     _remember(problem, formulation, ctx, {"hint": hint, "queries": [], "dossier": bool(dossier)})
     ctx.log(f"A1: formulation v1 ({formulation.model_kind}, {len(formulation.requirements)} requirements, "
             f"methods {[m.name for m in formulation.methods]})")

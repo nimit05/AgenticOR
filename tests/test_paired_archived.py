@@ -21,7 +21,7 @@ from fora import coordinator, engine, registry
 from fora import release as releases
 from fora.agents import a5_checker as a5
 from fora.types import HOLD, OK, PASS, REGRESSION, REVISE, Candidate, Case, Report, RunResult
-from tests.support import ROOT, make_ctx
+from tests.support import ROOT, make_ctx, registry_as_of
 from tests.test_coord_flow import Harness
 from tests.test_paired import ASTRA, OPUS, Paired, tagged
 from tests.test_release_path import bindings
@@ -325,6 +325,7 @@ class LiveDesignationBackfill(unittest.TestCase):
             shutil.copytree(LIVE_REGISTRY / slug, copy / slug, ignore=shutil.ignore_patterns("regression", "exposure*"))
         for path in copy.rglob("*"):  # records are made read-only; the copy must be writable to attach
             path.chmod(path.stat().st_mode | 0o200)
+        registry_as_of(copy)  # the live keys have their authors since, and Hoffman another designation
         with mock.patch.dict(os.environ, {registry.ENV_VAR: str(copy)}):
             settings = config.load()
             self.assertEqual(registry.location(settings), copy)
@@ -353,6 +354,11 @@ class LiveDesignationBackfill(unittest.TestCase):
                                  (views[slug]["generation"], views[slug]["token"], views[slug]["eligible"],
                                   views[slug]["incumbent"]))
                 self.assertNotIn(sha, view["eligible"])  # a REVISE / C2-only verdict upgraded nothing
+            sha, key = DESIGNATED["hoffman1993"][0], registry.keys(settings, "hoffman1993")[0]
+            other = next(s for s in registry.records(settings, key) if s != sha)
+            registry.set_fallback(settings, key, other, tier="fallback", why="another solver ranked first")
+            row = {r["sha256"]: r for r in lineage.backfill(settings, ["hoffman1993"])}[sha]
+            self.assertEqual((row["designated"], row["outcome"]), (False, "already recorded"))  # it moved: they stay
 
 
 if __name__ == "__main__":

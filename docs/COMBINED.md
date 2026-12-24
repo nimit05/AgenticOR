@@ -120,7 +120,10 @@ is out. For a review the context is still the change's writer's: its "a5" is the
   row and `reissue(task, why, parents=..., required_version=...)` declares the work again, naming what it replaces.
 - **Kill.** `recover()` re-opens what an earlier process left running, with a `reopen` row; the second time the task
   fails as "interrupted". The earlier process can no longer commit it. One process per phase is assumed: a second one
-  calling `recover()` would take the first one's tasks (and the first would get `Stale`).
+  calling `recover()` would take the first one's tasks (and the first would get `Stale`). `resume()` also counts, for
+  every role, the calls on record (the team's and both A5 sessions' `calls.jsonl`, by call id, less the refunds) where
+  `state.json` was saved before them, and keeps A4's calls that A3 took over. Only a request in flight at the kill
+  leaves no trace, except A2's, which are charged before they are sent.
 - **Pools** (`pool_order`). Without a verified feasible baseline, build may take build, flexible, alternative, integrate
   in that order and optional work only its own pool. With one, build takes build and flexible; optional work takes its
   own, then unused build, then flexible. A job with a pool is limited by the pools and only counted in the budget.
@@ -256,7 +259,9 @@ sides of the phase and is not handed over: when that side is out, the phase ends
 
 **Who reviews** (`review`). Always the side opposite the writer, in a context of its own. While that provider is out the
 draft is held (`state["pending"]`) and other work goes on. When the provider is back it is reviewed first, for the purpose
-it was written for: as the baseline, as a repair or as a different method. The formulation's C0 is asked again too.
+it was written for: as the baseline, as a repair or as a different method. The formulation's C0 is asked again too. A
+nominee's C3 or C4 is asked again on its recorded comparison (`<run>/evaluator/a5_private/waiting/`), after a restart as
+well; one of a phase that was killed is dropped, because the phase starts again.
 
 **Outages.** No short outage ends a phase: the inputs, a seed's review and a baseline's review wait for the provider, up
 to the development deadline. A search is not handed over; it ends with what it found.
@@ -288,7 +293,8 @@ or C4 and at each handoff. `freeze` refuses a baseline that is not accepted.
 - The phases run one after the other; only A3 and A4, the two proposals and the evidence sessions run in parallel.
 - A pinned incumbent without editable source is a control only: the team does not migrate it.
 - A recorded seed that is known to fail can be refused by its review, and the team then builds afresh.
-- One side writes the literature dossier; both read it.
+- One side writes the literature dossier; both read it, or both go on without one when that stage fails. Each proposal
+  has its own files (`a1/<side>/`).
 - A handoff's checks leave out the private stress cases; C2 and the final step run them.
 - The team runs no fallback chain. The final step does, on its own suites and reserve.
 

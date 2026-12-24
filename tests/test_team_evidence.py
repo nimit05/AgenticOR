@@ -15,7 +15,7 @@ from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
-from fora import combined, config, coordinator, llm, recompute, suites
+from fora import combined, config, coordinator, llm, recompute, suites, tasks
 from fora import team_evidence as te
 from fora.agents import a5_checker as a5
 from fora.types import (CHECKER_ERROR, CRASH, INFEASIBLE, OK, PASS, REGRESSION, STRESS, TRAIN, Candidate, Case, Kit,
@@ -194,6 +194,22 @@ class PrepareTests(Base):
         run.p = replace(run.p, checker=None)  # both are needed: the next start asks again
         te.prepare(run)
         self.assertEqual(run.st["verifiers"]["out"], [])
+
+    def test_a_restart_counts_the_calls_of_the_sessions_and_of_a6(self):
+        """Both sessions and A6 ran, but no state.json saved their calls (a kill)."""
+        run = self.team()
+        te.prepare(run)
+        te.training_cases(run)
+        used = dict(run.ctx.budget.used)
+        self.assertGreater(min(used["a5"], used["audit"], used["a6"]), 0)
+        again = self.team()
+        for name in combined.VERIFIERS.values():
+            state = again.ctx.run_dir.parent / name / coordinator.STATE
+            state.write_text(json.dumps(json.loads(state.read_text()) | {"calls_used": {}}))
+        tasks.Cast(again.ctx.settings, again.ctx.run_dir).resume(again.ctx.budget)
+        self.assertEqual(again.ctx.budget.used, used | {"a2": 0})
+        sessions = [te._session(again, side).ctx.budget.used for side in config.SIDES]
+        self.assertEqual(sum(s["a5"] for s in sessions), used["a5"])
 
     def test_without_an_evaluator_folder_private_files_stay_in_the_run_folder(self):
         ctx = make_ctx(self.respond, tmp=self.tmp / "track")
