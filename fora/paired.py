@@ -104,7 +104,7 @@ import sys
 import time
 from pathlib import Path
 
-from fora import combined, config, engine, failures, registry, selection, suites, tasks, track_lines
+from fora import changes, combined, config, engine, failures, registry, selection, suites, tasks, track_lines
 from fora import release as releases
 from fora import required as required_list
 from fora import round as rounds
@@ -1764,6 +1764,8 @@ def _independence(binding: dict, pair: dict, author_family: str | None) -> str |
         return f"model(s) {outside} outside the pinned pair answered (a separate experiment)"
     r_fam = {config.family(m) for m in reviewer}
     a_fam = {config.family(m) for m in authors} or ({author_family} if author_family else set())
+    if not a_fam:
+        return "the review names no author model"
     if r_fam & a_fam:
         return f"self-review: reviewer {reviewer} shares the authors' model family"
     return None
@@ -1836,6 +1838,8 @@ def check_nominee(track_dir: Path, nominee: dict, *, pin: dict, settings, track_
         why = _independence(binding, pin["experiment"]["pair"], author_family(settings))
         if why:
             reasons.append(why)
+    if combined.enabled(settings):  # every change back to an approved root, whoever wrote it (fora.changes)
+        reasons += changes.nominee_reasons(Path(track_dir), nominee, sha, pin)
     mode = str(settings.paired.get("audit", AUDIT_DEFAULT)).lower()
     audit = track_rec.get("audit") or {}
     if mode in ("hold", "hold-missing") and audit.get("decision") not in (PASS, "REVISE"):
@@ -2031,8 +2035,6 @@ def set_apart(settings, key: dict, candidates: dict[str, dict], incumbent: str |
     """The combined run's nominees whose review status may not displace the eligible incumbent
     (fora.changes.displaces), each with the reason "apart": taken off the shortlist before anything is measured. A
     status that cannot be judged sets its candidate apart too."""
-    from fora import changes
-
     out = {}
     for label, entry in candidates.items() if incumbent else ():
         try:
@@ -3158,8 +3160,11 @@ def _republish(problem, base, key: dict, entry: dict, decision: dict, pin: dict,
                        "record: no independent reviewer can be chosen; the incumbent stays"}
     families = {tracks.family(m) for m in found["models"]}
     final_overrides = {**overrides, "run": {**overrides.get("run", {}), "paired_final": True}}
-    chosen = None
-    for n in names:
+    chosen, tester = None, None
+    if combined.enabled(base):  # whoever wrote it: both models approve what both wrote (coordinator.historical_release)
+        approver, tester = final_reviewer(kits, found["models"], pin["experiment"]["pair"])
+        chosen = (approver, tracks._load(final_overrides, approver, root))
+    for n in names if chosen is None else ():
         rsettings = tracks._load(final_overrides, n, root)
         if not ({tracks.family(m) for m in rsettings.models("a5")} & families):
             chosen = (n, rsettings)
@@ -3169,15 +3174,16 @@ def _republish(problem, base, key: dict, entry: dict, decision: dict, pin: dict,
                 "why": f"no track's A5 is opposite the authors {found['models']} of the historical winner {entry['name']}: "
                        "no independent release review is possible in this pair; the incumbent stays"}
     n, rsettings = chosen
+    tester = tester or n
     rsettings.extra = dict(rsettings.extra, track=None)  # the coordinator's final step: the shared registry
     why = f"{entry['name']}: {decision['outcome']} under the comparison rule: {decision.get('why')}" \
         + (f"; {note}" if note else "")
     result = coordinator.historical_release(
-        problem, rsettings, folder / "historical" / entry["sha256"][:12], entry, kit=kits[n], formulation=None,
+        problem, rsettings, folder / "historical" / entry["sha256"][:12], entry, kit=kits[tester], formulation=None,
         python=python, log=log, workers=workers, deadline=deadline, token=token,
         anchor=pin["sha256"] if control is not None and decision.get("outcome") == selection.PROMOTE else None,
-        why=why, a5_calls=int(rsettings.tracks.get("cross_calls", 6)),
-        regression_kits=[(m, kits[m]) for m in names if m != n], decision=decision_record, authors=found["models"],
+        why=why, a5_calls=int(rsettings.tracks.get("cross_calls", 6)) * (2 if combined.enabled(base) else 1),
+        regression_kits=[(m, kits[m]) for m in names if m != tester], decision=decision_record, authors=found["models"],
         required_base=required, kit_runs=kit_runs(folder.parent, kits))
     out = {"historical": True, "sha256": entry["sha256"], "reviewer_track": n, "authorship": found,
            "c5": {k: result.get(k) for k in ("passed", "outcome", "review", "approval", "gate", "hold", "docker",
@@ -3295,6 +3301,9 @@ def _c5(problem, run_dir: Path, folder: Path, entry: dict, decision: dict, pin: 
     rrun.regression_kits = [(m, kits[m]) for m in kits if m != tester and kits[m] is not None]
     rrun.required_base = required  # the comparison's required list, ids resolved once (issue 07)
     rrun.author_models = authors or None
+    if combined.enabled(rsettings):
+        rrun.accepted = changes.team_coverage(run_dir / n, entry["sha256"], pin)
+        rrun.author_models = list(rrun.accepted.models) or None
     if "parent" in entry:  # plan task 8: the approval must bind the parent the nomination recorded
         rrun.parent_expected = (True, entry["parent"])
     rrun.qualification = decision_record

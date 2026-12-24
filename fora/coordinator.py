@@ -90,8 +90,9 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
 from pathlib import Path
 
-from fora import (combined, config, coverage, docker_gate, engine, evidence, evolve_store, fallback as fallbacks,
-                  feasibility, instances, lessons, lineage, plateau, registry, selection, suites, tracks)
+from fora import (changes, combined, config, coverage, docker_gate, engine, evidence, evolve_store,
+                  fallback as fallbacks, feasibility, instances, lessons, lineage, plateau, registry, selection, suites,
+                  tracks)
 from fora import evidence as evidence_reuse  # the P2 evidence store, by a name no local `evidence` ranking dict shadows
 from fora import problem as problem_loader
 from fora import recompute
@@ -379,6 +380,7 @@ class _Run:
         self.required_record: dict = {}
         self.required_base: tuple | None = None  # a list resolved earlier (the paired comparison's): ids kept (issue 07)
         self.author_models: list[str] | None = None
+        self.accepted: changes.Coverage | None = None  # a combined run's finalist: its accepted changes (fora.changes)
         self.qualification: dict | None = None
         # plan task 8: the parent the approval must bind when another record names it (a paired nominee's state entry):
         # (True, parent) set by fora.paired.release_one; None: this run's own record of the candidate, else its file
@@ -1337,6 +1339,11 @@ class _Run:
         if not reviewer:
             return "no reviewer model answered: the independent review is missing"
         allowed = list(pair.values())
+        on = combined.enabled(self.ctx.settings)  # a configured third reviewer may approve; authors are never assumed
+        if on and (third := combined.policy(self.ctx.settings).third_reviewer):
+            allowed.append(third)
+        if on and not authors:
+            return "no author identity: the review names nobody who wrote it"
         # recovered authorship (bytes written before this experiment) may name any model; the reviewer may not
         judged = reviewer if binding.get("authorship") == "recovered" else reviewer + authors
         outside = sorted({m for m in judged if not any(m == a or m.startswith(a + "-") for a in allowed)})
@@ -1349,9 +1356,10 @@ class _Run:
         r_fam = {config.family(m) for m in reviewer}
         if r_fam & a_fam:
             return f"self-review: the reviewer ({reviewer}) shares the model family of the authors ({authors or configured})"
-        expected = {config.family(m) for m in self._models("a5")}
+        pinned = binding.get("reviewer_expected") or self._models("a5")  # a combined run's job names its reviewer
+        expected = {config.family(m) for m in pinned}
         if r_fam - expected:
-            return f"the reviewer answered with {reviewer}, not the track's pinned A5 model {self._models('a5')}"
+            return f"the reviewer answered with {reviewer}, not the track's pinned A5 model {pinned}"
         return None
 
     def register(self, cases: list[Case], role: str | None = None) -> None:
@@ -1562,6 +1570,7 @@ class _Run:
         folder = self.ctx.run_dir / "reviews"
         before = set(self._records(folder, checkpoint))
         started = time.time()
+        job, made = changes.job_of(args, kw)  # a combined run's job: who answered is read by call id, not by time
         review = None
         for attempt in range(REVIEW_TRIES):
             try:
@@ -1581,6 +1590,8 @@ class _Run:
                 confirmed=False)])
         self._counter(checkpoint)
         written = [p for p in self._records(folder, checkpoint) if p not in before and p.stat().st_size > 0]
+        if job is not None:
+            written = changes.own_record(written, review)
         if written:  # A5's own record of this review
             record = max(written, key=lambda p: int(p.stem.rsplit("-", 1)[1]))
         else:
@@ -1605,6 +1616,8 @@ class _Run:
             r_side = binding["reviewer_models_used"] or a5_models[:1]
             binding |= {"same_model": bool(set(a_side) & set(r_side)),
                         "same_family": bool({tracks.family(m) for m in a_side} & {tracks.family(m) for m in r_side})}
+        if job is not None and not approval:  # names this change's writer, not every author of the bytes
+            binding |= changes.reviewer_facts(job, made, authors) | {"scope": changes.SCOPE}
         if artifact is not None:
             binding |= {"artifact_sha256": self.exact_sha(artifact), "parent": artifact.parent, "origin": artifact.origin}
         if approval:  # plan task 8: the exact expected parent (or explicit root), the protocol, a silent fallback
@@ -6083,6 +6096,9 @@ class _Run:
         replay = {"native": _sha_file(run / folder / "native.json"), "docker": _sha_file(run / folder / "docker.json"),
                   "docker_status": docker_info.get("status"), "final_suite": final_id,
                   "required_regressions": self.required_record.get("digest"), "checks_record": checks_record}
+        if self.accepted is not None:  # a combined run's finalist, perhaps written by both models
+            return changes.approve_mixed(self, cand, source, sha, checks, environment=environment, replay=replay,
+                                         checks_record=checks_record)
         try:
             review = self.review(a5.APPROVAL, a5.approve_release, self.p, kit, cand, checks, self.ctx, sha256=sha,
                                  source=source, parent=cand.parent, author_role=cand.origin,
@@ -6206,6 +6222,8 @@ class _Run:
         # an independently verified release, whatever the run mode
         approvals = [r for r in out["reviews"] if r.get("checkpoint") == a5.APPROVAL]
         out["review_status"] = (approvals[-1].get("review_status") if approvals else None) or UNVERIFIED
+        if self.accepted is not None:
+            out["changes"] = self.accepted.summary()
         return out
 
     def first_release(self, cand: Candidate, source: str, sha: str) -> dict:
@@ -6352,6 +6370,10 @@ class _Run:
                            "stress": record["stress"], "regression": record["regression"],
                            "docker": record["docker"], "review": record["review"]},
                 "provenance": self.provenance(cand)}
+        if self.accepted is not None:  # every accepted change travels with the bytes, verifiable on its own
+            evidence[changes.BUNDLE] = self.accepted.bundle
+            info["authorship"] = registry._authorship(list(self.accepted.models),
+                                                      [f"accepted changes ({changes.BUNDLE})"])
         h2h = None
         parent = self.parent_artifacts(cand)
         defects = [{"source": "repair", "failing": r.get("failing"), "owner": r.get("owner")}
@@ -7088,14 +7110,7 @@ def release_review_status(settings, key: dict, sha: str | None) -> str | None:
     publication record the registry names for them (registry.publication: identical bytes republished under a later
     approval carry that approval's status there), else the record's own provenance (released before publication
     records were kept). None: not recorded, e.g. released before issue 23."""
-    if not sha:
-        return None
-    pub = registry.publication(settings, key, sha) or {}
-    released = (pub.get("info") or {}).get("provenance") or {}
-    if "review_status" in released:
-        return released["review_status"]
-    info = (registry.record(settings, key, sha) or {}).get("info") or {}
-    return (info.get("provenance") or {}).get("review_status")
+    return registry.review_status(settings, key, sha)
 
 
 def recorded_authors(settings, key: dict, sha: str) -> dict:
@@ -7118,7 +7133,7 @@ def recorded_authors(settings, key: dict, sha: str) -> dict:
         except (OSError, ValueError):
             continue
         bound = binding.get("artifact_sha256")
-        if bound and bound != sha:
+        if (bound and bound != sha) or binding.get("scope") == changes.SCOPE:  # one change's writer, not every author
             continue
         if not bound and candidate and binding.get("subject") != candidate:
             continue
@@ -7375,7 +7390,11 @@ def historical_release(problem: Problem, settings, folder: Path, entry: dict, *,
         return {"passed": False, "outcome": "hold", "why": why_hold, "hold": [why_hold], "gate": [],
                 "sha256": entry["sha256"], "authorship": found}
     families = {config.family(m) for m in found["models"]}
-    if independent_required(settings) and all(config.family(m) in families for m in settings.models("a5")):
+    cover = changes.recorded(settings, key, entry["sha256"]) if combined.enabled(settings) else None
+    if cover is not None and not (cover.ok and cover.mixed and families <= set(cover.families)):
+        cover = None  # nothing verified shows how both models wrote it: only an outside family can approve it
+    if cover is None and independent_required(settings) and all(
+            config.family(m) in families for m in settings.models("a5")):
         why_hold = (f"issue 23: no A5 model of this context {settings.models('a5')} is of another family than the "
                     f"authors {found['models']} of {entry['sha256'][:12]}, and an independent release approval is "
                     "required (a paired run, or [release] independent_review = \"require\"): it holds before C5")
@@ -7414,6 +7433,7 @@ def historical_release(problem: Problem, settings, folder: Path, entry: dict, *,
         run.decision, run.winner_why = {"outcome": selection.PROMOTE}, why
     run.pinned_token = token
     run.author_models = list(found["models"])
+    run.accepted = cover
     run.qualification = decision
     meta = (registry.record(settings, key, sha) or {}).get("info") or {}
     run.origin = {"run": meta.get("run"), "provenance": meta.get("provenance") or {}}  # its own lineage, as recorded
