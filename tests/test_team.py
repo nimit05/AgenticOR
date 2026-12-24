@@ -856,8 +856,8 @@ class RuleTests(Base):
         ids = [n["id"] for n in run.st["paired"]["nominees"]]
         self.assertIn(good["id"], ids)
         self.assertNotIn(bad["id"], ids)
-        self.assertNotIn(lost["id"], ids)
-        self.assertTrue(any(lost["id"] in why for why in run.st["paired"]["left_out"]))
+        self.assertEqual(ids[-1], lost["id"])  # not measured, not failed: last, and the final step decides
+        self.assertEqual([n["unmeasured"] for n in run.st["paired"]["nominees"]], [[], [], [found.name]])
 
     # handoffs
     def test_the_other_writer_gets_the_accepted_program_never_the_draft(self):
@@ -893,6 +893,67 @@ class RuleTests(Base):
         self.assertEqual(cand.parent, mine.id)
         run.author("a2", lambda job, start: None, start=mine, purpose="integrate")
         self.assertTrue(run.covered(run.sha_of(mine)))  # accepted before the integrating writer reads it
+
+    def test_an_outage_during_integration_costs_that_variant_only(self):
+        h, run = self.ready()
+
+        def out(job, start):
+            run.cast.outage("gpt", time.time() + 60)
+            raise llm.LLMError("no answer")
+
+        for _ in range(2):  # it goes out during the first; the second finds it out
+            with self.assertRaises(llm.LLMError):  # the search's end would be a BudgetExceeded
+                run.author("a2", out, start=run.candidate(run.st["baseline"]), purpose="integrate")
+
+    # waiting for a reviewer
+    def test_a_formulation_that_was_replaced_is_not_reviewed_again(self):
+        h, run = self.ready()
+        run.set_pending("formulation v0", "C0", "opus")
+        before = len(h.model.asked)
+        self.assertFalse(run.reviewers_back())
+        self.assertEqual(len(h.model.asked), before)
+        self.assertEqual(run.pending, {})
+
+    def test_a_waiting_alternative_is_asked_for_until_its_reviewer_answers(self):
+        h = self.team(sets=["combined.search_phases=1"])
+        h.values = {"gpt-m1": 10.0, "gpt-m2": 12.0, "opus-m2": 12.0, "gpt-m1-h": 9.0}
+        h.launch()
+        h.coordinator().baseline_phase()
+        waits = []
+
+        def provider(role, side):
+            if role == "a2:build":
+                h.gone = {combined.opposite(side)}
+
+        def back(run, what, longest=None):  # the first two times the outage only seems over
+            waits.append(what)
+            if len(waits) > 2:
+                h.gone = set()
+            for side in config.SIDES:
+                run.cast.answered(side)
+
+        h.on_call = provider
+        with mock.patch.object(team.Team, "pause", autospec=True, side_effect=back):
+            h.coordinator().improve_phase()
+        self.assertEqual(h.errors(), [])
+        self.assertGreater(len(waits), 2)
+        self.assertIn("fresh", [n["line"] for n in h.st["paired"]["nominees"]])
+
+    def test_an_outage_of_one_verifier_is_waited_for_when_both_are_needed(self):
+        h = self.team()
+        h.launch()
+        run = h.coordinator()
+        run.st["verifiers"] = {"out": ["gpt"]}
+        held = ["defect", None, None]
+
+        def back(what, longest=None):
+            run.st["verifiers"] = {"out": []}
+
+        with mock.patch.object(run, "held_verifiers", side_effect=lambda: held[0] and held.pop(0)), \
+                mock.patch.object(run, "pause", side_effect=back) as waited:
+            run.prepare_inputs()
+        self.assertEqual(waited.call_count, 1)
+        self.assertIsNotNone(run.reviewed)
 
     # seeds, repairs and stalls
     def test_an_incumbent_that_fails_a_current_check_is_no_baseline_as_it_is(self):

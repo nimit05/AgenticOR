@@ -10,6 +10,7 @@ import shutil
 import tempfile
 import threading
 import unittest
+import urllib.error
 from dataclasses import replace
 from pathlib import Path
 from unittest import mock
@@ -175,6 +176,24 @@ class PrepareTests(Base):
         self.down = set()
         te.prepare(self.team())
         self.assertEqual(te.holds(root, self.problem), [])
+
+    def test_an_outage_of_a_session_is_told_apart_from_a_verifier_defect(self):
+        run, respond = self.team(), self.respond
+
+        def silent(role, messages, model):
+            if SIDE[model] == "gpt" and role.startswith("a5"):
+                raise urllib.error.HTTPError("http://proxy", 503, "unavailable", {}, None)
+            return respond(role, messages, model)
+
+        llm.set_responder(silent)
+        with mock.patch.object(llm.time, "sleep"):
+            te.prepare(run)
+        self.assertEqual(run.st["verifiers"]["out"], ["gpt"])
+        llm.set_responder(respond)
+        run = self.team()
+        run.p = replace(run.p, checker=None)  # both are needed: the next start asks again
+        te.prepare(run)
+        self.assertEqual(run.st["verifiers"]["out"], [])
 
     def test_without_an_evaluator_folder_private_files_stay_in_the_run_folder(self):
         ctx = make_ctx(self.respond, tmp=self.tmp / "track")

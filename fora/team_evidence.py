@@ -30,11 +30,11 @@ import json
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from fora import (combined, config, coordinator, coverage, engine, feasibility, instances, recompute, registry, suites,
-                  tracks)
+from fora import (combined, config, coordinator, coverage, engine, feasibility, instances, llm, recompute, registry,
+                  suites, tracks)
 from fora.agents import a5_audit
 from fora.agents import a5_checker as a5
 from fora.agents import a6_adversary as a6
@@ -82,6 +82,24 @@ class Share(Budget):
         return min(super().remaining_s(), self.parent.remaining_s())
 
 
+@dataclass
+class SessionContext(Context):
+    """An A5 session's Context. `silent` is not empty while its provider answers nothing: the session itself reads an
+    outage as a missing kit or audit, which would pass for a verifier defect."""
+
+    silent: list[str] = field(default_factory=list)
+
+    def ask(self, role: str, messages: list[dict], **kw) -> str:
+        try:
+            reply = super().ask(role, messages, **kw)
+        except llm.LLMError as error:
+            if error.outage:
+                self.silent.append(role)
+            raise
+        self.silent.clear()
+        return reply
+
+
 def _part(budget: Budget, role: str, parts: int) -> dict[str, int]:
     total = budget.calls.get(role)
     return {} if total is None else {role: -(-total // parts)}
@@ -105,7 +123,7 @@ def _session(run, side: str) -> coordinator._Run:
             file.write(f"{time.strftime('%H:%M:%S')} {message}\n")
 
     calls = _part(run.ctx.budget, "a5", SESSION_SHARE) | _part(run.ctx.budget, "audit", len(config.SIDES))
-    ctx = Context(run_dir=folder, settings=settings, python=run.ctx.python, budget=Share(run.ctx.budget, calls),
+    ctx = SessionContext(run_dir=folder, settings=settings, python=run.ctx.python, budget=Share(run.ctx.budget, calls),
                   memory=None, log=log, workers=max(1, run.ctx.workers // len(config.SIDES)))
     session = coordinator._Run(run.p, ctx)
     ctx.budget.used = {k: int(v) for k, v in (session.st.get("calls_used") or {}).items()}
@@ -301,7 +319,8 @@ def prepare(run) -> Kit:
     run.set_kit(kit)
     run.merge_regressions()
     record |= {"suites": {side: _freeze(run, s, drawn[side]) for side, s in sessions.items()},
-               "defects": {side: why for side, why in found.items() if why}, "holds": holds(root, run.p)}
+               "defects": {side: why for side, why in found.items() if why}, "holds": holds(root, run.p),
+               "out": [side for side, s in sessions.items() if s.ctx.silent]}
     run.ctx.save(str(run.ctx.evaluator / MERGE), record)
     run.st["verifiers"] = record
     run.event("A5", "two verifiers prepared", why=f"{len(kit.tiny)} tiny, {len(kit.stress)} private stress case(s); "

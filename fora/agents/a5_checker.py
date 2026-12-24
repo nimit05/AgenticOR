@@ -1916,7 +1916,9 @@ def _reproduce(problem: Problem, kit: Kit, candidate: Candidate, critique: dict 
                 defects[0].finding.observation.split(": ", 1)[-1][:300]
             regression = replace(case, kind=REGRESSION, expected={
                 "feasible": (case.expected or {}).get("feasible"), "objective": (case.expected or {}).get("objective"),
-                "why": f"reproduced counterexample of review {label}: {finding.observation[:200]}"})
+                "why": f"reproduced counterexample of review {label}: {finding.observation[:200]}"}
+                | ({"witness": case.expected["solution"]} if ctx.evaluator is not None  # a team requires it of everyone
+                   and (case.expected or {}).get("feasible") and case.expected.get("solution") else {}))
             records.append(record | {"reproduced": True, "run": outcome, "case": regression.to_dict()})
         else:
             unreproduced(finding, f"on {case.name} the candidate returned {r.status}"

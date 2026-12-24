@@ -271,9 +271,9 @@ or C4 and at each handoff. `freeze` refuses a baseline that is not accepted.
    one side, A4 on the other, swapped at the next phase. A phase that was killed starts again.
 5. *A different method*, once, when a phase brings nothing better or nothing passes (pool `alternative`). The working
    baseline stays unless it is defeated.
-6. *Shortlist* (`close_track`): at most `[combined] nominees` distinct programs, each accepted and complete on the present
-   list, with its review status and changes. The list is brought up to date once more. What was left out is recorded with
-   the reason, and so is a side whose probe never finished (`unprobed`).
+6. *Shortlist* (`close_track`): at most `[combined] nominees` distinct programs, each accepted and none failing the present
+   list, which is brought up to date once more, with its review status and changes. A case that came too late to be
+   measured (`unmeasured`) is a gate of the final comparison. A side whose probe never finished is named (`unprobed`).
 
 **Limits.**
 

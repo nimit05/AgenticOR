@@ -309,6 +309,7 @@ class Team(coordinator._Run):
         """(what `work` returned, the job that did it). `fixed`: the work belongs to `side` and is never handed over."""
         base = self.draft_of(start)
         parent = base["base"] if base else self.base_sha(start) if start else None
+        stop = llm.LLMError if purpose == "integrate" else SideOut  # a failed integration costs its variant only
         pool = {"build": self.pool_name, "integrate": "integrate"}.get(purpose) if role == "a2" else None
         avoid = (combined.opposite(side),) if fixed else self.avoid
         task = self.cast.queue.add(
@@ -317,7 +318,7 @@ class Team(coordinator._Run):
             inputs=INPUTS.get(role, ()), expected="a formulation" if role in ("a1", "literature") else "drafts")
         while True:
             if fixed and not self.cast.available(side):
-                raise SideOut(f"{side}'s provider is out: its {purpose} waits for a later phase")
+                raise stop(f"{side}'s provider is out: its {purpose} waits for a later phase")
             task = self.begun(task)
             if task.writer != side:
                 side = task.writer
@@ -335,7 +336,7 @@ class Team(coordinator._Run):
                     continue
                 self.cast.queue.fail(task, str(error)[:300], type(error).__name__)
                 if fixed and not isinstance(error, BudgetExceeded) and not self.cast.available(side):
-                    raise SideOut(f"{side}'s provider went out during its {purpose}: {str(error)[:200]}") from error
+                    raise stop(f"{side}'s provider went out during its {purpose}: {str(error)[:200]}") from error
                 raise
             break
         self.finish(task, _candidates(out))
@@ -501,7 +502,10 @@ class Team(coordinator._Run):
                 continue
             again, purpose = self.waiting.pop(subject, None), row.get("purpose")
             if row["checkpoint"] == "C0":
-                self.set_reviewed(*self.c0(self.reviewed))
+                if subject == f"formulation v{self.reviewed.version}":
+                    self.set_reviewed(*self.c0(self.reviewed))
+                else:
+                    self.withdraw(subject, "a later version took its place")
             elif again is not None:
                 checkpoint, fn, args, kw = again
                 if self.review(checkpoint, fn, *args, **kw).decision == PASS:
@@ -518,6 +522,8 @@ class Team(coordinator._Run):
                 if self.develop(self.line_method(cand), start=cand,
                                 repair="its review was obtained later" if purpose == "repair" else None):
                     return True
+            if self.pending.get(subject) is row:  # asked, and not waiting anew
+                self.withdraw(subject, "its turn ended without a review")
         return False
 
     def withdraw(self, subject: str, why: str) -> None:
@@ -539,6 +545,9 @@ class Team(coordinator._Run):
                     try:
                         team_evidence.prepare(self)
                         team_evidence.training_cases(self)
+                        out = (self.st.get("verifiers") or {}).get("out")
+                        if out and self.held_verifiers():
+                            raise SideOut(f"no sound verifier yet from {out}")
                     finally:  # what one half finished is not asked for again
                         formulation = model.result() if model else formulation
                 break
@@ -594,8 +603,8 @@ class Team(coordinator._Run):
             self.event("A1", "one proposal", why=f"{type(errors[0]).__name__}: {str(errors[0])[:200]}")
             return mine
         ask = ("Another model formulated the same problem independently (below). Reconcile the two against the "
-               "statement and the tiny examples: variables, constraints, objective direction, tolerances, decision encoding, "
-               "recovery and the ranked methods. Take what is right in each and resolve every disagreement.")
+               "statement and the tiny examples: variables, constraints, objective direction, tolerances, decision "
+               "encoding, recovery and the ranked methods. Take what is right in each and resolve every disagreement.")
         review = Review("C0", REVISE, f"formulation v{mine.version}",
                         findings=[Finding(observation=ask, owner="A1", severity="major")],
                         feedback={"A1": f"{ask}\n\n# The other proposal\n{other.text()}"})
@@ -637,7 +646,8 @@ class Team(coordinator._Run):
 
     def adopt_incumbent(self) -> bool:
         """The pinned incumbent's editable copy as the baseline. Its approval stands, so a copy that passes every
-        current check needs no new review; any other goes through C2 and its repairs. The pinned bytes stay the control."""
+        current check needs no new review; any other goes through C2 and its repairs. The pinned bytes stay the
+        control."""
         sha = self.pin.get("sha256")
         if not sha or not self.pin.get("editable") or not self.pin_eligible():
             return False
@@ -832,7 +842,8 @@ class Team(coordinator._Run):
             if not improved:
                 self.different_method()
         if self.pending:
-            self.reviewers_back(wait=True)
+            while self.pending and not self.out_of_time():
+                self.reviewers_back(wait=True)
             self.defend()
         self.measure_portfolio()
 
@@ -1050,8 +1061,9 @@ class Team(coordinator._Run):
         self.record_lines(self.lines)
 
     def close_track(self) -> None:
-        """The frozen shortlist: at most [combined] nominees distinct programs, each accepted change by change and
-        complete on the present required list, with its review status and its changes. The unchanged control is the
+        """The frozen shortlist: at most [combined] nominees distinct programs, each accepted change by change and none
+        failing the present required list. A case that came too late to be measured here is named ("unmeasured"): it is
+        a gate of the final comparison. Each has its review status and its changes. The unchanged control is the
         final step's own."""
         rec = self.st.setdefault("paired", {})
         self.lines = self.lines or self.load_lines()
@@ -1060,7 +1072,7 @@ class Team(coordinator._Run):
                 self.sync_required()
                 team_evidence.recheck(self, self.required_list,
                                       {"B": self.candidate(self.st["baseline"])} | self.nominees())
-            except BudgetExceeded as error:  # what was not measured is left out below
+            except BudgetExceeded as error:
                 self.event("required", "last recheck stopped", why=str(error)[:300])
         if self.st.get("baseline") and self.st["baseline"].get("review_record"):
             base = self.candidate(self.st["baseline"])
@@ -1070,19 +1082,20 @@ class Team(coordinator._Run):
                                                        "baseline", "B", base, self.st["baseline"]["review_record"],
                                                        development=None, why="the working baseline")})
         nominees, left_out = [], []
-        for entry in sorted(self.entries(), key=lambda e: -((e.get("development") or {}).get("gain") or 0.0)):
+        for entry in sorted(self.entries(), key=lambda e: (not self.required_list.complete(e["sha256"]),
+                                                           -((e.get("development") or {}).get("gain") or 0.0))):
             cover = self.ledger.coverage(entry["sha256"])
             if entry["sha256"] == self.pin.get("sha256"):
                 continue
-            if not self.required_list.complete(entry["sha256"]):
-                left_out.append(f"{entry['id']}: not measured on every required case")
-            elif len(nominees) >= self.policy_.nominees:
+            if len(nominees) >= self.policy_.nominees:
                 left_out.append(f"{entry['id']}: beyond the {self.policy_.nominees} nominees")
             else:
                 done = self.st.get("probes") or {}
                 nominees.append(entry | {"unprobed": [s for s in config.SIDES if f"{entry['sha256']}:{s}" not in done],
                                          "review_status": changes.attainable(self.ctx.settings, cover),
-                                         "changes": cover.summary(), "required_version": self.required_list.version})
+                                         "changes": cover.summary(),
+                                         "unmeasured": [c.name for c in self.required_list.missing(entry["sha256"])],
+                                         "required_version": self.required_list.version})
         self.record_lines(self.lines)
         rec.update(nominees=nominees, left_out=left_out, closed=coordinator._now(),
                    calls_used=dict(self.ctx.budget.used), calls_declared=dict(self.ctx.budget.calls),

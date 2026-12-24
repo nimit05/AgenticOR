@@ -418,6 +418,23 @@ class TestReviews(A5Base):
         self.assertTrue(claim.confirmed)
         self.assertEqual(claim.witness, case.path)
 
+    def test_a_team_gets_the_witness_of_a_reproduced_counterexample(self):
+        five = {"capacity": 6, "items": [{"id": i, "weight": 2, "value": i + 1} for i in range(5)]}
+        for team in (True, False):
+            with self.subTest(team=team):
+                kit, ctx = self.kit()
+                ctx.evaluator = ctx.run_dir if team else None  # only a combined run's team has an evaluator folder
+                crashy = GREEDY.replace("LIMIT", "4")
+                report = self.run_candidate(crashy, [self.problem.public[0], *kit.tiny], ctx)
+                llm.set_responder(Script({"a5:c1": [critique("PASS", feedback={"A1": "No change.", "A2": "Size guard."}, findings=[
+                    {"owner": "A2", "observation": "solve raises on five items", "severity": "critical",
+                     "confirmed": True, "retest": "five items", "instance": five}])]}))
+                review = a5.review_first_run(self.problem, kit, formulation(), Candidate(crashy, "A2"), report, ctx)
+                expected = review.evidence["regression_cases"][0]["expected"]
+                self.assertEqual("witness" in expected, team)
+                if team:
+                    self.assertEqual(json.loads(Path(expected["witness"]).read_text())["objective_value"], 12.0)
+
     def test_c1_unestablished_objection_to_an_accepted_solution_does_not_block(self):
         kit, ctx = self.kit(STRICT_VERIFIER)
         report = self.run_candidate(FEASIBLE, [self.problem.public[0], *kit.tiny], ctx)
