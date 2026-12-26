@@ -151,7 +151,8 @@ class A2GateTest(unittest.TestCase):
         self.assertEqual([r[0] for r in fake.requests], ["a2:build", "a2:fix"])
         fix = fake.requests[1][1][-1]["content"]
         self.assertIn("EMPTY OR NEAR-EMPTY DECISIONS", fix)
-        self.assertIn("a feasible solution with objective 10 exists", fix)
+        self.assertIn("known feasible solution", fix)
+        self.assertNotIn("objective 10", fix)
         self.assertEqual(candidate.solver, GREEDY)
         self.assertEqual(candidate.metrics["gate"]["failed"], [])
         self.assertEqual([h["gate_failures"] for h in candidate.metrics["history"]], [1, 0])

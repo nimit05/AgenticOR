@@ -134,7 +134,8 @@ class RoutingTests(unittest.TestCase):
         case = Case("reg-1", rows[1].solution, 60, REGRESSION, expected={"feasible": True, "witness_objective": 2.0})
         text = a2_prompts.gate_message(rows[0], [(case, rows[1], {"class": INFEASIBLE})], [])
         self.assertIn("details: reg-1 [regression]: infeasible; solver exited (exit code 0)", text)
-        self.assertIn("a feasible solution is known (objective 2)", text)
+        self.assertIn("a feasible solution is known", text)
+        self.assertNotIn("objective 2", text)
 
     def test_a1_revision_prompt_carries_the_failing_runs_of_the_review(self):
         rows = [{"case": r.case, "kind": r.kind, "status": r.status, "message": r.message, "seconds": r.seconds,

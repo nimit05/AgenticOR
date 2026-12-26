@@ -20,7 +20,7 @@ from pathlib import Path
 
 from fora import config
 
-VERSION = 2  # part of the experiment id: raise it when the mode's rules change
+VERSION = 5  # matched comparisons, bounded recovery and iterative search
 TEAM = "team"  # <run>/team/: the one development folder (the place of a paired run's track folder)
 VERIFIERS = {side: f"verify-{side}" for side in config.SIDES}  # <run>/verify-opus/, <run>/verify-gpt/
 A2_POOLS = {"build": 12, "alternative": 8, "integrate": 8, "flexible": 4}  # A2's development calls by purpose
@@ -44,14 +44,22 @@ class Policy:
     stall_repeats: int = 2
     pending_reviews: int = 2
     coverage_first: bool = True
+    independent: bool = True
+    continuity: bool = True
+    iterative_search: bool = True
+    baseline_fraction: float = 0.55
+    recovery_trials: int = 6
+    implementation_review: bool = True
     round_ends_at: float = 0.0
     third_reviewer: str = ""
 
     def __post_init__(self):
-        for name in ("enabled", "coverage_first"):
+        for name in ("enabled", "coverage_first", "independent", "continuity", "implementation_review", "iterative_search"):
             if not isinstance(getattr(self, name), bool):
                 raise ValueError(f"[combined] {name} must be true or false")
-        for name in ("nominees", "search_phases", "stall_repeats", "pending_reviews"):
+        if type(self.baseline_fraction) not in (int, float) or not 0 < self.baseline_fraction <= 1:
+            raise ValueError("[combined] baseline_fraction must be in (0, 1]")
+        for name in ("nominees", "search_phases", "stall_repeats", "pending_reviews", "recovery_trials"):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value < 1:
                 raise ValueError(f"[combined] {name} must be an integer of at least 1")
@@ -85,6 +93,19 @@ def policy(settings) -> Policy:
 
 def enabled(settings) -> bool:
     return policy(settings).enabled
+
+
+def author_policy(settings) -> Policy | None:
+    """Author prompts are also used by standalone workers without a combined section."""
+    if not ((getattr(settings, "extra", None) or {}).get("sections") or {}).get("combined"):
+        return None
+    found = policy(settings)
+    return found if found.enabled else None
+
+
+def discovery(settings) -> bool:
+    found = author_policy(settings)
+    return bool(found and found.independent)
 
 
 def models(paired: dict, name: str) -> dict[str, list[str]]:

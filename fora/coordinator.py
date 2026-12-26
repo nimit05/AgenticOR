@@ -893,7 +893,7 @@ class _Run:
         except BudgetExceeded:
             scored = False
         cases, sealed = self.fallback_cases(scored=scored, validation=validation)
-        policy = replace(self.policy, min_ordinary=0, min_adversarial=0)
+        policy = replace(self.policy, min_ordinary=0, min_adversarial=0, matched=combined.enabled(self.ctx.settings))
         try:
             protocol = protocol_digest(self.ctx.settings)
         except Exception:  # noqa: BLE001 - the policy record below still identifies the rule
@@ -973,6 +973,13 @@ class _Run:
                                "evidence_signature": evidence.get("signature")})
         evidence["entries"] += new
         evidence["rows"] += rows
+        if policy.matched:
+            from fora import transfer
+            # Appending a rescue candidate can strengthen a reference. Recompute every row together.
+            transfer.attach(evidence["profiles"], self.p.direction)
+            for row in evidence["rows"]:
+                if not row.get("quality_withheld"):
+                    row["matched_mean"] = evidence["profiles"][row["name"]]["matched_mean"]
         return rows
 
     def fallback_docker(self, evidence: dict) -> list[dict]:
@@ -997,6 +1004,9 @@ class _Run:
         decision = {"outcome": selection.FALLBACK, "winner": ranked[0]["name"] if ranked else None, "runs": runs,
                     "plan": evidence["plan"], "profiles": evidence["profiles"], "why": "fallback ranking (decision 3)",
                     "settings": evidence["policy"].record()}
+        if evidence["policy"].matched:
+            from fora import transfer
+            decision["report"] = {"local_signal": transfer.signal(evidence["profiles"], evidence["policy"].min_gain)}
         self.record_decision(decision, kind="fallback", contenders={e["name"]: e["sha256"] for e in evidence["entries"]},
                              incumbent=None, cases=cases, extra={
                                  "ranking": [r["name"] for r in ranked], "signature": evidence.get("signature"),
@@ -1217,7 +1227,7 @@ class _Run:
                   "why": f"{why}; {note}" if note else why, "time": _now(),
                   "ranking": [{k: r.get(k) for k in ("name", "sha256", "tier", "public_native", "public_docker",
                                                     "docker_note", "public_failed", "blocking_count", "unknown",
-                                                    "incomplete", "Q", "quality_withheld", "source")}
+                                                    "incomplete", "Q", "matched_mean", "quality_withheld", "source")}
                               for r in ranked[:8]]}
         if ledger is not None:
             record["pool_ledger"] = ledger
@@ -2743,7 +2753,8 @@ class _Run:
         index = {c.name: c for c in cases}
         shareable = self._shareable()
         rows = {r.case: r for r in self.visible(report).results}
-        return [details.compact(details.detail(rows[n], index.get(n))) for n in self.line_failures(report, cases)
+        return [details.compact(details.detail(rows[n], index.get(n)), show_target=False)
+                for n in self.line_failures(report, cases)
                 if n in rows and n in shareable][:8]
 
     def line_attribution(self, cand: Candidate, report: Report, cases: list[Case]) -> dict:
@@ -3943,7 +3954,7 @@ class _Run:
                     # what A3/A4 actually did (implementation plan task 1: verified from the worker calls, the
                     # iterations A3 was given and the elapsed time, never from the plan)
                     "search": {"ran": bool(done.get("ran")), "why": done.get("why"), "window_s": done.get("window_s"),
-                               **{k: done[k] for k in ("attempted", "failures", "a4_paths", "proposals",
+                               **{k: done[k] for k in ("attempted", "failures", "a3_mode", "a4_paths", "proposals",
                                                        "completed_iterations") if k in done},
                                "iterations": done.get("iterations"), "candidates": done.get("candidates"),
                                "calls": {r: calls.get(r, 0) for r in ("a3", "a4")}, "started": done.get("started"),
@@ -5185,6 +5196,13 @@ class _Run:
         whole = ctx.budget.remaining_s() - reserve
         window = whole if window is None else min(float(window), whole)
         minimum = SEARCH_MIN_S if floor is None else max(0.0, float(floor))
+        search = combined.author_policy(ctx.settings)
+        if search and search.iterative_search and iterations3 > 0:
+            # The phase has a hard call allocation and a wall clock. Avoid a smaller population-era cap.
+            available = ctx.budget.left("a3")
+            if available < 10**9:
+                iterations3 = available
+            self.search_record.update(a3_mode="iterative")
         self.search_record.update(window_s=round(max(window, 0.0), 1),
                                   iterations={"a3": iterations3, "a4": iterations4 if applicable else 0})
         if planned:
@@ -5445,6 +5463,11 @@ class _Run:
         ctx = self.ctx
         root = Path(folder) if folder is not None else ctx.run_dir / "evolution"
         planned = {"strategy": strategy} if strategy is not None else {}
+        search = combined.author_policy(ctx.settings)
+        if search and search.iterative_search:
+            from fora import iterative
+            cases = iterative.panel(cases)
+            refs = {case.name: refs[case.name] for case in cases if case.name in refs}
         found = list(self.author("a3", lambda job, start: a3.evolve(
             self.p, start, self.reviewed, cases, refs, job, out_dir=root, iterations=iterations, **planned),
             start=base, purpose="search") or [])
@@ -5522,6 +5545,9 @@ class _Run:
             self.event("A6", "harder cases failed", why="; ".join(problems[:3]) or f"dropped {dropped}")
             return [], {}
         self.need("references (harder cases)", self.estimate(made))
+        if combined.author_policy(self.ctx.settings):
+            from fora import team_evidence
+            team_evidence.register(self, made, generator=digest(code))
         report = self.evaluate(base, made, f"reference-hard{k}")
         refs = report.objectives()
         with self.lock:

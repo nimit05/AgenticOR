@@ -129,19 +129,25 @@ def rehearse(settings, p, folder, sets, python, *, full=True):
             track: (*worker.models("a2"), *worker.models("a5"))}
         ctx = Context(folder / track, worker, python, Budget(dict(worker.budget["calls"]), budget["tracks_deadline"]))
         run = coordinator.runner_of(p, ctx)
-        # a track repairs what the other family wrote; the team casts the writer per change, so either may
-        allows = track == combined.TEAM or (designated and run.seed_allowed(designated["sha256"]))
-        if designated and allows and run.registry_parent(designated["sha256"])["cand"]:
+        if designated and run.seed_allowed(designated["sha256"]) and run.registry_parent(designated["sha256"])["cand"]:
             allowed.append(track)
     pair = config.paired_pair(settings.paired)
     if len(roles) != 2 or set(roles.values()) != {(pair["opus"], pair["gpt"]), (pair["gpt"], pair["opus"])}:
         raise ValueError(f"Unexpected author/reviewer assignments {roles}")
-    if designated and len(allowed) != 1:
-        raise ValueError(f"{p.slug} designated parent usable by {allowed}")
+    if designated:
+        # A mixed-author record cannot seed either single-family paired track. Independent teams take no seeds.
+        authors = registry.authorship(settings, key, designated["sha256"])
+        mixed = authors.get("status") == "known" and len(set(authors.get("families") or [])) > 1
+        expected = 0 if combined.discovery(settings) or (mixed and not combined.enabled(settings)) else 1
+        if len(allowed) != expected:
+            raise ValueError(f"{p.slug} designated parent usable by {allowed}, expected {expected} track(s)")
+    notes = pin.get("experience") or {}
     return {"slug": p.slug, "tracks_minutes": round(budget["tracks_window_s"] / 60, 1),
             "work": budget["work"]["level"], "author_review": roles, "repair_tracks": allowed,
             "regressions": len(registry.regression_rows(settings, key)),
-            "control": pin.get("sha256"), "designation": (designated or {}).get("sha256")}
+            "control": pin.get("sha256"), "designation": (designated or {}).get("sha256"),
+            "independent": combined.discovery(settings), "informed": bool(notes.get("informed")),
+            "prior_runs": notes.get("runs", []), "unexplored": notes.get("unexplored", [])}
 
 
 def check(minutes: int = 540, *, team: bool = False, cold: bool = False, concurrency: int | None = None) -> dict:
@@ -245,6 +251,11 @@ def main(argv=None):
         return
     for row in result["problems"]:
         parent = ", ".join(row["repair_tracks"]) or ("incumbent" if row["control"] else "fresh")
+        if row["independent"]:
+            parent = "fresh, incumbent for comparison" if row["control"] else "fresh"
+        if row["informed"]:
+            count = len(row["prior_runs"])
+            parent += f", history from {count} run(s)" if count else ", registry method labels only"
         print(f"{row['slug']:16} {row['tracks_minutes']:6.1f} min per {'team' if args.combined else 'track'}   "
               f"{row['work']}   {parent}")
     if "schedule" in result:

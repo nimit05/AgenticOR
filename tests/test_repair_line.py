@@ -615,9 +615,10 @@ class PromptTest(unittest.TestCase):
         role, messages, _model = fake.requests[0]
         self.assertEqual(role, "a2:feasibility")
         prompt = messages[-1]["content"]
-        for needle in ("Task: feasibility repair", "### reg-x (regression", "objective 77 is known",
+        self.assertNotIn("objective 77", prompt)
+        for needle in ("Task: feasibility repair", "### reg-x (regression", "a feasible solution is known",
                        "Checker: Infeasible: item 3 twice", "the fallback", "Failure history of this problem",
-                       "an earlier method", "ONLY goal"):
+                       "an earlier method", "violated invariant", "unseen sizes"):
             self.assertIn(needle, prompt)
         self.assertEqual(new.parent, seed.id)
         self.assertEqual(new.origin, "A2")

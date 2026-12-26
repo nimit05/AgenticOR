@@ -76,6 +76,7 @@ def summary(dossier: dict | None) -> str:
     entries = dossier.get("entries") or []
     return (f"source paper {'found: ' + (source.get('doi') or source.get('title') or '') if found else source.get('status', 'not found')}; "
             f"{len(verified(dossier))}/{len(entries)} references verified; "
+            f"{sum(bool(e.get('abstract')) for e in entries if isinstance(e, dict))} abstracts available; "
             f"{len(dossier.get('methods') or [])} methods, {len(dossier.get('inequalities') or [])} inequality "
             f"families" + (f"; reused from {dossier['reused_from']}" if dossier.get("reused_from") else ""))
 
@@ -160,10 +161,33 @@ def _source_text(dossier: dict) -> str:
     return f"Source paper: {source.get('status') or 'not found'}" + (f" ({source['note']})" if source.get("note") else "")
 
 
+def implementation_text(dossier: dict | None, *, full: bool = False) -> str:
+    """Design ideas, never excerpts. Keep G references separate from the L citation namespace."""
+    report = (dossier or {}).get("implementations") or {}
+    if not report:
+        return ""
+    lines = []
+    if full:
+        lines.append("## Implementation review")
+        lines.append(f"Status: {report.get('status')}")
+        for key, row in report["sources"].items():
+            line = f"#L{row['line']}" if row.get("line") else ""
+            lines.append(f"- [{key} · {row['repository']} · {row['license']}]({row['url']}{line})")
+    if report["findings"]:
+        lines.append("Transfer hypotheses from source excerpts (G) and abstracts (L). Check assumptions, "
+                     "derive independently. G ids are not paper citations. Do not copy source or add dependencies.")
+    for row in report["findings"]:
+        lines.append(f"- {row['id']} · {row['mechanism']} Adaptation: {row['adaptation']} "
+                     f"Risk: {row['risk']} Test: {row['test']}")
+    text = "\n".join(lines)
+    return text if full else _clip(text, 1800)
+
+
 def for_a1(dossier: dict) -> str:
     """Everything, compact: one line per item with the fields A1 needs to choose and cite methods (the
     implementation notes go to A2, the abstracts stay in dossier.md)."""
-    return _clip("\n\n".join([LEGEND, _source_text(dossier)] + _a1_parts(dossier, compact=True)), CHARS["a1"])
+    return _clip("\n\n".join([LEGEND, _source_text(dossier), implementation_text(dossier)]
+                            + _a1_parts(dossier, compact=True)), CHARS["a1"])
 
 
 # Per part: the fields shown and their width; compact (A1's prompt) and full (dossier.md).
@@ -238,7 +262,7 @@ def for_a2(dossier: dict, method=None, *, top: int = 2) -> str:
             scored.append((overlap, shared, kind, -k, m))
     scored.sort(key=lambda s: s[:4], reverse=True)
     matched = [s[-1] for s in scored[:top]]
-    lines = []
+    lines = list(filter(None, [implementation_text(dossier)]))
     if srcs:
         lines.append("The method follows: " + "; ".join(
             f"{label(dossier, s)}: {_short(_cite(entry(dossier, s)), 160)}" for s in srcs if entry(dossier, s)))
@@ -261,7 +285,7 @@ def for_a2(dossier: dict, method=None, *, top: int = 2) -> str:
 
 def for_a3(dossier: dict) -> str:
     ideas = dossier.get("ideas") or {}
-    lines = []
+    lines = list(filter(None, [implementation_text(dossier)]))
     for key, title in (("construction", "Construction"), ("neighbourhoods", "Neighbourhoods and moves"),
                        ("repair", "Repair of infeasible or partial solutions")):
         if ideas.get(key):
@@ -277,7 +301,7 @@ def for_a3(dossier: dict) -> str:
 
 
 def for_a4(dossier: dict) -> str:
-    lines = []
+    lines = list(filter(None, [implementation_text(dossier)]))
     for key, title, fields in (("inequalities", "Valid inequality families",
                                 ("family", "statement", "validity", "separation")),
                                ("decompositions", "Decompositions and reformulations", ("name", "summary", "fit")),
@@ -304,6 +328,16 @@ def section(run_dir: Path | str, consumer: str, **kw) -> str:
         return ""
 
 
+def guidance(ctx, consumer: str, **kw) -> str:
+    """Developer prompts get the research and the frozen experiments even if one source is absent."""
+    from fora import experience
+
+    if consumer not in ("a2", "a3", "a4"):
+        return ""
+    return "\n\n".join(filter(None, (section(ctx.run_dir, consumer, **kw),
+                                     experience.brief(getattr(ctx, "experience", None), consumer=consumer))))
+
+
 def markdown(dossier: dict) -> str:
     source = dossier.get("source") or {}
     head = [f"# Literature dossier: {dossier.get('problem', '')} - {dossier.get('name', '')}", "",
@@ -313,6 +347,8 @@ def markdown(dossier: dict) -> str:
     if source.get("status") != "found" and source.get("candidates"):
         head += ["", "Closest records checked for the source paper: " + "; ".join(source["candidates"][:3])]
     full = "\n".join(head) + "\n\n" + "\n\n".join(_a1_parts(dossier, abstract=1200))
+    if dossier.get("implementations"):
+        full += "\n\n" + implementation_text(dossier, full=True)
     warnings = dossier.get("warnings") or []
     if warnings:
         full += "\n\n## Warnings\n" + "\n".join(f"- {w}" for w in warnings)

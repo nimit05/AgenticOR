@@ -101,6 +101,8 @@ def run_cases(job: dict, source: str) -> tuple[Report, int]:
     Returns the report and the number of cases (the denominator: unrun cases count as failures)."""
     cases = _cases(job)
     common = dict(slug=job["slug"], python=job["python"], checker=recompute.of_job(job))
+    if job.get("feasibility") or job.get("rebase"):
+        return engine.evaluate(source, cases, workers=int(job.get("workers", 2)), **common), len(cases)
     first = engine.evaluate(source, cases[:1], workers=1, **common)
     if len(cases) > 1 and all(r.ok or _slept(r) for r in first.results):
         rest = engine.evaluate(source, cases[1:], workers=int(job.get("workers", 2)), **common)
@@ -109,6 +111,8 @@ def run_cases(job: dict, source: str) -> tuple[Report, int]:
 
 
 def report_metrics(job: dict, report: Report, total: int) -> tuple[dict, dict, dict]:
+    unavailable = job.get("iterative") and (any(not r.measured for r in report.results)
+                                             or (job.get("feasibility") and len(report.results) != total))
     # a checker error is a failure IN THE SEARCH (score 0, full time share): Report leaves it out as unmeasured
     report = Report([dataclasses.replace(r, status=INFEASIBLE) if r.status == CHECKER_ERROR else r
                      for r in report.results])
@@ -118,12 +122,19 @@ def report_metrics(job: dict, report: Report, total: int) -> tuple[dict, dict, d
     total = max(1, total - slept)  # a run the host slept through is not a measurement
     run = len(report.results) - slept
     quality = report.quality(direction, refs) * run / total if run else 0.0
+    if job.get("feasibility"):
+        quality = report.feasible / total
     time_share = (report.time_share() * run + (total - run)) / total if run else 1.0
     failures = total - report.feasible
     metrics = {"combined_score": round(quality, 6), "feasible": round(report.feasible / total, 4),
                "time_share": round(time_share, 4), "failures": float(failures)}
     if slept:
         metrics["host_slept"] = float(slept)
+    if unavailable:
+        metrics["unmeasured"] = 1.0
+    if job.get("iterative") and (unavailable or (failures and not job.get("feasibility"))):
+        # Incomplete trials cannot dominate the search archive with a gain on a subset.
+        metrics["combined_score"] = 0.0
     lines, failed = [], []
     for r in report.results:
         if r.ok and r.objective is not None:
@@ -189,9 +200,11 @@ def screen_cases(job: dict) -> list[Case]:
     """The first (smallest) cases at reduced limits; [] when the screen would not save time."""
     cfg = SCREEN | dict(job.get("screen") or {})
     cases = _cases(job)
-    if not cfg.get("enabled") or len(cases) < 2 or int(cfg["cases"]) <= 0:
+    if job.get("feasibility") or not cfg.get("enabled") or len(cases) < 2 or int(cfg["cases"]) <= 0:
         return []
     chosen = cases[:max(1, min(int(cfg["cases"]), len(cases) - 1))]
+    if job.get("compact") and len(chosen) >= 2:
+        chosen = [cases[round(i * (len(cases) - 1) / (len(chosen) - 1))] for i in range(len(chosen))]
     reduced = [Case(c.name, c.path, int(min(c.time_limit, max(int(cfg["min_s"]), round(c.time_limit * float(cfg["share"]))))),
                     c.kind, c.reference, c.expected) for c in chosen]
     if sum(c.time_limit for c in reduced) >= 0.6 * sum(c.time_limit for c in cases):

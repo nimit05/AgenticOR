@@ -194,6 +194,9 @@ def _plan(job: dict) -> list[tuple[dict, int]]:
 
 
 def run(job: dict) -> dict:
+    if job.get("iterative"):
+        from fora import iterative
+        return iterative.run(job)
     out = Path(job["out"])
     out.mkdir(parents=True, exist_ok=True)
     shim = out / "evaluator.py"
@@ -241,6 +244,14 @@ def run(job: dict) -> dict:
         controller = None
         try:
             config = _config(job, phase, index, iterations, phase_dir, shim)
+            if job.get("compact"):
+                # Each phase has its own database. Size it to the evaluations still affordable.
+                size = max(2, min(config.database.population_size, iterations + 1,
+                                  1 + job["max_calls"] - evolve_store.calls_made(out)))
+                config.database.population_size = size
+                config.database.archive_size = max(1, size // 3)
+                config.database.num_islands = min(config.database.num_islands, max(1, size // 4))
+                record.update(population=size, islands=config.database.num_islands)
             controller = Controller(str(seed_file), str(shim), config, output_dir=str(phase_dir))
             controller.fora_patience = max(1, int(job.get("patience", 6)))
             controller.fora_threshold = threshold

@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from fora import config, preflight, registry
+from fora import config, preflight, problem, registry
 from tests.test_dry_build import LIVE_REGISTRY, live_available, live_state
 
 
@@ -54,8 +54,17 @@ class Preflight(unittest.TestCase):
         for row in result["problems"]:
             self.assertEqual(row["work"], "full")
             self.assertEqual(len(row["author_review"]), 2)
+            self.assertFalse(row["independent"])
             if row["designation"]:
-                self.assertEqual(len(row["repair_tracks"]), 1)
+                settings = config.load()
+                p = problem.load(settings.data_dir / "problems" / row["slug"])
+                authors = registry.authorship(settings, registry.key_of(p, settings), row["designation"])
+                self.assertEqual(len(row["repair_tracks"]), int(len(authors["families"]) == 1))
+        independent = preflight.check(team=True)
+        self.assertTrue(independent["verified"])
+        for row in independent["problems"]:
+            self.assertTrue(row["independent"])
+            self.assertEqual(row["repair_tracks"], [])
         with self.assertRaisesRegex(ValueError, "full work reservation"):
             preflight.check(minutes=10)
         self.assertEqual(live_state(), before)

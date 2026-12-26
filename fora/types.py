@@ -526,6 +526,7 @@ class Context:
     workers: int = 2  # concurrent case runs
     kit_runs: tuple = ()  # run folders whose A5 kits judge without a published checker (fora.recompute); () = own
     evaluator: Path | None = None  # the folder holding a5_private/ when run_dir must not (a combined run's team)
+    experience: dict | None = None  # combined authors only, frozen with the run's pin (fora.experience)
 
     @property
     def private_root(self) -> Path:

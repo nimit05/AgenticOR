@@ -25,8 +25,9 @@ from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 
-from fora import changes, combined, config, coordinator, evolve_store, llm, registry, tasks, team_evidence
+from fora import changes, combined, config, coordinator, evolve_store, experience, lessons, llm, registry, tasks, team_evidence
 from fora.agents import a1_formulation as a1
+from fora.agents import a3_evolution as a3
 from fora.agents import a5_checker as a5
 from fora.types import (HOLD, PASS, PUBLIC, REVISE, TRAIN, BudgetExceeded, Candidate, Case, Context, Finding,
                         Formulation, Report, Review)
@@ -85,6 +86,7 @@ class Team(coordinator._Run):
     def __init__(self, problem, ctx: Context, state: dict | None = None):
         super().__init__(problem, team_evidence.private_context(ctx), state)
         self.policy_ = combined.policy(ctx.settings)
+        self.ctx.experience = self.pin.get("experience") if self.policy_.continuity else None
         self.b = dict(self.b) | {"same_failure_limit": self.policy_.stall_repeats}
         self.cast = tasks.Cast(ctx.settings, ctx.run_dir)
         self.required_list = team_evidence.Required(ctx.run_dir)
@@ -772,7 +774,16 @@ class Team(coordinator._Run):
             return mine
         ask = ("Another model formulated the same problem independently (below). Reconcile the two against the "
                "statement and the tiny examples: variables, constraints, objective direction, tolerances, decision "
-               "encoding, recovery and the ranked methods. Take what is right in each and resolve every disagreement.")
+               "encoding, recovery and the ranked methods. Resolve every disagreement. Derive the key bottleneck "
+               "from the constraints. Preserve complementary mechanisms from both proposals in one scalable plan, "
+               "including an inexpensive complete construction and a quality improvement phase. Keep at least one "
+               "structurally different alternative. Give the invariant each relies on and an unseen regime that "
+               "could disprove it. Examples diagnose errors, never define the target distribution.")
+        if (self.ctx.experience or {}).get("informed"):
+            ask += (" Explain in the proposed methods' experiments which past successes to retain, which failed "
+                    "assumptions change and what previously untested mechanism to evaluate. Compare by mechanism.")
+            if self.policy_.independent:
+                ask += " Develop the implementation from scratch."
         review = Review("C0", REVISE, f"formulation v{mine.version}",
                         findings=[Finding(observation=ask, owner="A1", severity="major")],
                         feedback={"A1": f"{ask}\n\n# The other proposal\n{other.text()}"})
@@ -794,13 +805,24 @@ class Team(coordinator._Run):
         """Why nothing can be decided now: too few sound verifiers (A5's defect, never a solver's failure)."""
         return "; ".join(team_evidence.holds(Path(self.ctx.run_dir).parent, self.p)) or None
 
+    def history_start(self) -> None:
+        """In discovery the authors inherit experiment summaries only. Measurements stay local to the run."""
+        notes = self.ctx.experience or {}
+        self.st.setdefault("paired", {}).update(independent=self.policy_.independent,
+                                                informed=bool(notes.get("informed")), prior_runs=notes.get("runs", []))
+        if notes:
+            self.ctx.save("experience.json", notes)
+            text = experience.brief(notes, full=True) or "No prior experimental findings for this problem version."
+            (self.ctx.run_dir / "experience.md").write_text(text + "\n")
+        if not self.policy_.independent:
+            super().history_start()
+
     def build_baseline(self) -> None:
-        """The working baseline: the eligible incumbent's editable copy when it passes the current checks, else a repair
-        of it or of a recorded seed, else a new build. Drafts waiting for a reviewer come first."""
+        """Resume this team's work or build from C0. Only inheritance mode may adopt an older solver."""
         held = self.held_verifiers()
         if held:
             return self.unresolved(f"held: {held}")
-        if self.st.get("incumbent") or self.adopt_incumbent() or self.reviewers_back():
+        if self.st.get("incumbent") or (not self.policy_.independent and self.adopt_incumbent()) or self.reviewers_back():
             return
         if self.refused_formulation():
             return self.unresolved(f"held: {self.refused_formulation()}")
@@ -817,19 +839,30 @@ class Team(coordinator._Run):
         if self.refused_formulation():
             return None
         base = self.st.get("baseline")
+        notes = self.ctx.experience
         if base is None:
+            if not tried and self.reviewed and (notes or {}).get("informed"):
+                return min(self.reviewed.methods, key=lambda m: (experience.priority(notes, m, explore=False), m.rank),
+                           default=None)
+            if self.policy_.independent and tried and self.reviewed:
+                used = set().union(*(self.families(name) for name in tried))
+                left = [m for m in self.reviewed.methods if m.name not in tried]
+                return min(left, key=lambda m: (not (_parts(m.family) - used),
+                                                experience.priority(notes, m, explore=True), m.rank), default=None)
             return super().next_method(tried)
         known = self.families(base["method"])
         left = [m for m in self.reviewed.methods if m.name not in {*tried, base["method"]}]
-        return min(left, key=lambda m: (bool(_parts(m.family) & known), m.rank), default=None)
+        return min(left, key=lambda m: (bool(_parts(m.family) & known),
+                                        experience.priority(notes, m, explore=True), m.rank), default=None)
 
     def families(self, method: str) -> set[str]:
         """The strategy families of a method by name: of the formulation in force, else of the pinned incumbent's."""
         lists = [self.reviewed.methods]
-        try:
-            lists.append(Formulation.from_dict(json.loads(Path(self.pin["formulation"]).read_text())).methods)
-        except (OSError, ValueError, KeyError, TypeError):
-            pass  # not recorded
+        if not self.policy_.independent:
+            try:
+                lists.append(Formulation.from_dict(json.loads(Path(self.pin["formulation"]).read_text())).methods)
+            except (OSError, ValueError, KeyError, TypeError):
+                pass  # not recorded
         return next((_parts(m.family) for methods in lists for m in methods if m.name == method), set())
 
     def adopt_incumbent(self) -> bool:
@@ -875,10 +908,93 @@ class Team(coordinator._Run):
         reserve. The next phase still builds a missing baseline."""
 
     def dev_deadline(self) -> None:
-        """The team's whole window is development: the budget plan reserved the final step's chain outside it, and the
-        team runs none."""
+        """The absolute launch clock protects a second wave even when the first construction keeps failing."""
         if self.full is not None:
-            self.ctx.budget.deadline = self.full - self.reserve
+            end = self.full - self.reserve
+            if self.st.get("phase") == "baseline":
+                grant = evolve_store.read_json(self.ctx.run_dir.parent / "budget.json", {}) or {}
+                window = float(grant.get("tracks_window_s") or 0)
+                protected = window * (1.0 - self.policy_.baseline_fraction)
+                end -= protected
+                self.st.setdefault("paired", {}).update(baseline_deadline=end, improve_reserved_s=round(protected, 2))
+            self.ctx.budget.deadline = end
+
+    def generator_code(self) -> str | None:
+        first = super().generator_code()
+        if first:
+            return first
+        other = self.ctx.run_dir / "cases" / config.SIDES[1] / "train/generator.py"
+        return other.read_text() if other.is_file() else None
+
+    def repair_seed(self):
+        """A runnable current draft with disclosed failures, for its own writer only. Never an accepted parent."""
+        if self.pending or self.c0_waits or self.refused_formulation() or self.held_verifiers():
+            return None
+        by_name = {m.name: m for m in self.reviewed.methods}
+        candidates = []
+        for entry in lessons.entries(self.ctx.run_dir, earlier=False):
+            cid = entry.get("candidate")
+            draft = self.drafts.get(cid)
+            if (not draft or not self.cast.available(draft["writer"]) or entry.get("stage") not in ("C1", "C2")
+                    or entry.get("decision") != REVISE or not entry.get("failures") or type(entry.get("cases")) is not int
+                    or entry.get("method") not in by_name or entry.get("key_id") != registry.key_id(self.key)
+                    or entry.get("formulation", self.reviewed.version) != self.reviewed.version
+                    or type(entry.get("failed")) is not int or not 0 < entry["failed"] <= entry["cases"]):
+                continue
+            try:
+                cand = self.solution(cid)
+            except (OSError, ValueError, KeyError):
+                continue
+            if (cand.method != entry.get("method") or cand.formulation_version not in (None, 0, self.reviewed.version)
+                    or self.base_sha(cand) != entry.get("sha256")
+                    or "# EVOLVE-BLOCK-START" not in cand.solver or self.covered(entry["sha256"])):
+                continue
+            fraction = entry["failed"] / entry["cases"]
+            candidates.append(((fraction, -entry["cases"], -entry.get("time", 0)), cand, draft["writer"]))
+        if candidates:
+            _, cand, side = min(candidates, key=lambda row: row[0])
+            return cand, side, by_name[cand.method]
+
+    def repair_search(self) -> None:
+        """One bounded A3 feasibility search. The same writer retains its draft, followed by full C1 and C2."""
+        budget = self.ctx.budget
+        if not self.policy_.iterative_search or self.st.get("recovery_search") or not budget.left("a3"):
+            return
+        choice = self.repair_seed()
+        if not choice:
+            return
+        seed, side, method = choice
+        dev = [c for c in self.dev_cases() if (c.expected or {}).get("feasible") is not False]
+        if not dev:
+            return
+        remaining = budget.remaining_s()
+        # Leave two full checks and review time in the team window, apart from the separately reserved final step.
+        checks = 2 * self.estimate([*dev, *self.kit.stress]) + 120
+        seconds = min(0.45 * remaining, remaining - checks)
+        if seconds < coordinator.SEARCH_MIN_S:
+            return
+        seconds = min(seconds, 3600)
+        trials = min(self.policy_.recovery_trials, budget.left("a3"))
+        record = self.st["recovery_search"] = {"seed": seed.id, "writer": side, "trials": trials,
+                                              "window_s": round(seconds, 1), "result": "started"}
+        self.event("A3", "feasibility search", why=f"{seed.id} by {side}, up to {trials} trials")
+
+        def run(job, start):
+            job.budget.deadline = min(time.time() + seconds, job.budget.deadline or float("inf"))
+            return a3.evolve(self.p, start, self.reviewed, dev, {}, job, out_dir=self.ctx.run_dir / "evolution/recovery",
+                             iterations=trials, top=1, feasibility=True)
+
+        try:
+            found, _ = self.write("a3", run, side=side, start=seed, purpose="search", fixed=True)
+        except (BudgetExceeded, llm.LLMError) as error:
+            record["result"] = str(error)[:180]
+            return
+        if not found:
+            record["result"] = "no measured improvement"
+            return
+        record.update(candidate=found[0].id, result="recheck")
+        passed = self.develop(method, start=found[0], stage="C1")
+        record["result"] = "verified" if passed else "unverified"
 
     # Recorded seeds
 
@@ -952,6 +1068,8 @@ class Team(coordinator._Run):
 
     def seed_permission(self, sha: str) -> tuple[bool, str]:
         """Either family's recorded solver may seed the team, whose ledger names its authors; unknown ones never."""
+        if self.policy_.independent:
+            return False, "independent discovery uses earlier solvers only as controls"
         if sha in self.st.get("refused_seeds", []):
             return False, "its complete program was not approved as a root"
         try:
@@ -960,9 +1078,73 @@ class Team(coordinator._Run):
             return False, f"its authorship cannot be read ({type(error).__name__})"
         return (True, "") if known else (False, "its authorship is unknown: never a root of the team's work")
 
+    def seed_records(self, used: set[str]) -> tuple[list[dict], list[dict]]:
+        if self.policy_.independent:
+            return [], []
+        return super().seed_records(used)
+
+    def try_feasibility_line(self, when: str) -> bool:
+        """Give A1 one opportunity to rethink a shared design failure before spending more calls repairing it."""
+        if self.policy_.independent and not self.st.get("strategy_reconsidered") and not self.pending and \
+                self.reviewed and not self.st.get("incumbent"):
+            trigger = self.feasibility_trigger()
+            if trigger and trigger.get("shared_methods") and self.reconsider_strategy():
+                return False  # the baseline loop will pick from the newly approved strategy
+        return super().try_feasibility_line(when)
+
+    def reconsider_strategy(self) -> bool:
+        budget = self.ctx.budget
+        if budget.remaining_s() < 180 or budget.left("a1") < 2 or budget.left("a5") < 2 or budget.left("a2") < 1:
+            return False
+        before = self.reviewed
+        self.st["strategy_reconsidered"] = {"from": before.version, "accepted": False}
+        request = ("Different designs failed the same feasibility requirement. Revisit the literature and derive "
+                   "the shared structural cause. Keep the mathematical requirements fixed. Add a distinctly named, "
+                   "top-ranked method with a different representation, construction or decomposition that removes "
+                   "the cause. Explain why it scales, the recovery invariant, and how to test objective quality "
+                   "on unseen distributions. Changing thresholds or patching individual inputs is insufficient.")
+        review = Review("C0", REVISE, f"formulation v{before.version}",
+                        findings=[Finding(observation=request, owner="A1", severity="major")])
+        self.event("A1", "reconsider strategy", why="different methods share a blocking failure")
+        try:
+            revised = self.revise(before, review)
+        except BudgetExceeded:
+            if budget.remaining_s() <= 0:
+                raise
+            return False
+        except Exception as error:  # a failed optional revision leaves the last approved strategy in force
+            self.event("A1", "strategy revision failed", why=type(error).__name__)
+            return False
+        existing = {m.name for m in before.methods} | set(self.st["methods"]["tried"])
+        if not {m.name for m in revised.methods} - existing:
+            return False
+        checked, verdict = self.c0(revised)
+        self.set_reviewed(checked, verdict)
+        accepted = verdict.decision == PASS and self.reviewed.version > before.version and any(
+            m.name not in existing for m in self.reviewed.methods)
+        self.st["strategy_reconsidered"].update(accepted=accepted, version=self.reviewed.version)
+        return accepted
+
     def feasibility_trigger(self) -> dict | None:
-        """The coordinator's rule, or simply a recorded solver of a problem without an eligible incumbent: it is
-        repaired before anything is built from nothing."""
+        """Discovery can recover its own candidates after distinct designs fail, without consulting the registry."""
+        if self.policy_.independent:
+            if not self._flag("feasibility", True) or self.kit is None or self.reviewed is None or \
+                    len(self.st.get("feasibility_lines") or []) >= self._setting("lines", 2) or \
+                    len(self.st["methods"]["tried"]) < min(2, len(self.reviewed.methods)):
+                return None
+            failed = lessons.defeats(lessons.entries(self.ctx.run_dir, earlier=False))
+            threshold = max(1, self._setting("defeated_by", 2))
+            repeated = {}
+            shared = False
+            for case in self.kit.regression:
+                row = failed.get(self._input(case.path)[0])
+                if row and len(row["hashes"]) >= threshold:
+                    repeated[case.name] = len(row["hashes"])
+                    shared |= len(row["methods"]) >= 2
+            if not repeated:
+                return None
+            return {"cases": sorted(repeated), "defeated_by": repeated, "shared_methods": shared, "sources": ["current run"],
+                    "why": "repeated blocking failures during independent discovery"}
         found = super().feasibility_trigger()
         if found or self.kit is None or self.reviewed is None or self.st.get("feasibility_lines") \
                 or not self._flag("feasibility", True) or self.pool_name != "build":
@@ -1020,13 +1202,15 @@ class Team(coordinator._Run):
 
     def _paired_body(self) -> None:
         """Probe the baseline and clear its blockers, then the search phases, each from the strongest accepted solver;
-        a different method once when a phase brings nothing; the matched measurement of the portfolio last."""
+        try one alternative on a stall or to cover an unexplored family, then measure the portfolio."""
         rec = self.st.setdefault("paired", {})
         rec.update({"experiment": (self.pin.get("experiment") or {}).get("id"), "started": coordinator._now(),
                     "pin": {k: self.pin.get(k) for k in ("sha256", "editable", "loader", "qualified", "version")}})
         self.lines = self.load_lines()
         self.need("team development", 60)
         self.prepare_inputs()
+        if not self.st.get("incumbent"):
+            self.repair_search()
         if not self.st.get("incumbent"):
             self.build_baseline()
         if not self.st.get("incumbent"):
@@ -1041,6 +1225,13 @@ class Team(coordinator._Run):
             if self.strongest() is None:  # nothing passes: a different method before any search
                 self.different_method()
             parent = self.strongest()
+            if k and self.policy_.iterative_search:
+                # Rotate to an independently constructed and approved alternative after a stalled phase.
+                used = {e["parent"].id for e in self.lines.values() if e.get("parent")}
+                alternative = next((e for e in self.entries() if e.get("line") == "fresh"
+                                    and e["id"] not in used and self.required_list.complete(e["sha256"])), None)
+                if alternative and parent and parent.id in used:
+                    parent = self.candidate(alternative)
             if parent is None:
                 self.unresolved("no program passes the required list: no search starts")
                 break
@@ -1049,6 +1240,15 @@ class Team(coordinator._Run):
                 break
             if not improved:
                 self.different_method()
+        # A successful search can otherwise spend every run on the same idea. Use only the existing
+        # alternative allowance and leave the baseline, search phases and final comparison reserve intact.
+        notes = self.ctx.experience or {}
+        if (notes.get("runs") and notes.get("unexplored") and "fresh" not in self.lines and not self.pending
+                and not self.out_of_time() and self.cast.pools.left("alternative") > 0):
+            alternative = self.next_method(self.st["methods"]["tried"])
+            if (alternative and experience.unexplored(notes, alternative)
+                    and not _parts(alternative.family) & self.families(self.st["baseline"]["method"])):
+                self.different_method(reason="no prior build in this family")
         if self.pending:
             while self.pending and not self.out_of_time():
                 self.reviewers_back(wait=True)
@@ -1191,7 +1391,7 @@ class Team(coordinator._Run):
         return [] if self.covered(self.sha_of(cand)) else \
             coordinator._Run.decomposition_blockers(cand, decomposition)
 
-    def different_method(self) -> None:
+    def different_method(self, *, reason: str = "nothing better was found") -> None:
         """The next ranked method as one more member of the portfolio, once per run."""
         if "fresh" in self.lines:
             return
@@ -1201,8 +1401,7 @@ class Team(coordinator._Run):
             self.st["methods"]["tried"].append(method.name)
             used = self.st["baseline"]["method"]
             known = ", ".join(sorted(self.families(used))) or "family not recorded"
-            self.event("method", "alternative", why=f"{method.name} ({method.family}) beside {used} ({known}): nothing "
-                                                    "better was found")
+            self.event("method", "alternative", why=f"{method.name} ({method.family}) beside {used} ({known}): {reason}")
             self.alternative(method)
         self.record_lines(self.lines)
 

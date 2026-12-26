@@ -244,7 +244,7 @@ def seed_module(problem: Problem, formulation: Formulation, baseline: Candidate,
     seconds = float(ctx.settings.budget.get("validator_seconds", 60))
     messages = [{"role": "system", "content": SEED_SYSTEM},
                 {"role": "user", "content": _seed_prompt(problem, formulation, baseline,
-                                                         dossier.section(ctx.run_dir, "a4"),
+                                                         dossier.guidance(ctx, "a4"),
                                                          strategies.a4_section(strategy))}]
     folder = ctx.run_dir / "research" / "seed"
     for attempt in range(max(1, attempts)):
@@ -359,7 +359,7 @@ def research(problem: Problem, formulation: Formulation, baseline: Candidate, tr
         "validator_seconds": validator_seconds,
         "phases": [{"name": "separation", "share": 1.0, "when": "always",
                     "system": research_system(problem, formulation, baseline, seed,
-                                              dossier.section(ctx.run_dir, "a4"), strategies.a4_section(strategy))}],
+                                              dossier.guidance(ctx, "a4"), strategies.a4_section(strategy))}],
         "iterations": int(iterations), "patience": int(budget.get("patience", 6)),
         "threshold": float(budget.get("threshold", 0.0)),
         "models": ctx.settings.models("a4"), "reasoning": ctx.settings.reasoning,
@@ -620,7 +620,7 @@ def propose_decomposition(problem: Problem, formulation: Formulation, baseline: 
     kinds = {r.id: r.kind for r in formulation.requirements}
     messages = [{"role": "system", "content": DECOMPOSITION_SYSTEM},
                 {"role": "user", "content": _proposal_prompt(problem, formulation, baseline, strategy,
-                                                             dossier.section(ctx.run_dir, "a4"))}]
+                                                             dossier.guidance(ctx, "a4"))}]
     started = time.time()
     for attempt in range(max(1, attempts)):
         try:

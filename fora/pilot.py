@@ -35,7 +35,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from fora import (changes, combined, config, coordinator, engine, lessons, lineage, paired, preflight, recompute,
+from fora import (changes, combined, config, coordinator, engine, experience, lessons, lineage, paired, preflight, recompute,
                   registry, selection, suites, tasks, team_evidence, tracks)
 from fora import problem as problem_loader
 from fora import required as required_list
@@ -204,7 +204,7 @@ def total_calls(settings) -> dict[str, int]:
 
 def conditions(matched: dict, start: dict, concurrency: int) -> str:
     """What two pilots must share for one to repeat the other: each arm's whole protocol per problem, what the problem
-    starts from (`start`: its registry records and failure histories, digested as copied), and the load and kind of the
+    starts from (`start`: its registry, failure histories and prior experiments, digested as copied), and the load and kind of the
     host, on which every time depends."""
     digests = {arm: {slug: config.protocol_digest(p) for slug, p in found.items()}
                for arm, found in matched["protocols"].items()}
@@ -377,7 +377,13 @@ def prepare(slugs: list[str], out: Path, *, sets=(), source: Path = config.ROOT,
         snapshot(evaluator, source=source, history=history, data=data, live=live, slugs=slugs)
         (evaluator.root / "state").mkdir(exist_ok=True)
         (evaluator.root / "runs").mkdir(exist_ok=True)
-        start = {slug: [tree_digest(folder / slug) for folder in (evaluator.registry, evaluator.root / "runs")]
+        target = evaluator.settings(sets)
+        if combined.policy(target).continuity:
+            source_settings = tracks._load(coordinator.parse_sets(sets), None, history)
+            for problem in problems.values():
+                experience.copy_history(source_settings, target, problem, log=log)
+        roots = (evaluator.registry, evaluator.root / "runs", target.state_dir / "experience")
+        start = {slug: [tree_digest(folder / slug) for folder in roots]
                  for slug in slugs}  # before the migrations, which record when they ran
         migrate(evaluator, history, slugs, sets)
         for place in arms.values():  # copies of the one snapshot, taken before the evaluator draws anything
@@ -886,7 +892,7 @@ def measure_and_select(row: dict, arms: dict, evaluator: Place, problem, scored:
     names = {sha: paired.CONTROL if sha in controls else sha[:12] for sha in entries}
     texts = {names[sha]: entry["text"] for sha, entry in entries.items()}
     base = evaluator.settings(sets)
-    policy = selection.Policy.from_settings(base)
+    policy = paired.promotion_policy(base, matched_pilot=True)
     cases = [*problem.public, *(c for c in required[0] if (c.expected or {}).get("feasible") is not False), *scored]
     sealed = {c.name for c in scored}
     plan = selection.plan(cases, policy)

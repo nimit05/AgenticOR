@@ -23,7 +23,7 @@ import re
 from typing import Any, Callable
 
 from fora import dossier as dossiers
-from fora import lessons
+from fora import combined, experience, lessons
 from fora import strategy as strategies
 from fora.agents import a1_literature as literature_stage
 from fora.agents import a1_prompts as prompts
@@ -416,6 +416,12 @@ def _remember(problem: Problem, formulation: Formulation, ctx: Context, extra: d
 # --------------------------------------------------------------------------------------- entry points
 
 
+def _history(ctx: Context, *, include_legacy: bool = True) -> str:
+    current = lessons.patterns(ctx.run_dir) if combined.discovery(ctx.settings) else (
+        lessons.section(ctx.run_dir, "a1") if include_legacy else "")
+    return "\n\n".join(filter(None, (experience.brief(getattr(ctx, "experience", None)), current)))
+
+
 def formulate(problem: Problem, ctx: Context) -> Formulation:
     """Literature dossier (the literature stage, if ctx.settings.run["literature"]) + model knowledge +
     ctx.memory.digest(...) -> Formulation v1 (author "A1"): requirements R1.., sets, parameters, variables
@@ -441,7 +447,7 @@ def formulate(problem: Problem, ctx: Context) -> Formulation:
     messages = prompts.formulation_messages(
         problem, public_stats(problem), hint, plan, "", recalled, dossier=lit_text,
         strategy=strategies.a1_section(values, strategies.time_text(problem, ctx.settings)) if values else "",
-        history=lessons.section(ctx.run_dir, "a1") if values else "")
+        history=_history(ctx, include_legacy=bool(values)))
     formulation = _ask_json(ctx, "a1:formulate", messages,
                             lambda data: parse_formulation(data, version=1, author="A1", sources=known,
                                                            require_sources=bool(known), strategy=values))
@@ -498,8 +504,12 @@ def revise(problem: Problem, formulation: Formulation, review: Review, ctx: Cont
                 f"Responses to review {review.checkpoint} (v{formulation.version} -> v{version}):\n" + "\n".join(lines)
         return revised
 
+    fresh = combined.discovery(ctx.settings)
+    research = dossiers.for_a1(dossier) if fresh and dossier else dossiers.implementation_text(dossier)
+    if research:
+        feedback += "\n\n" + research + "\nKeep or reject each applicable mechanism with reasons in reproducible."
     messages = prompts.revision_messages(problem, formulation, review, findings, feedback,
-                                         history=lessons.section(ctx.run_dir, "a1"),
+                                         history=_history(ctx),
                                          strategy=strategies.a1_section(values, strategies.time_text(problem, ctx.settings))
                                          if values else "")
     revised = _ask_json(ctx, "a1:revise", messages, parse)

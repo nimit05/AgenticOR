@@ -1,0 +1,11 @@
+{
+  "wang2019_lmts": {
+    "key_id": "0531a37625928dca",
+    "cohort": "December 2026 testing, user-reported Wang comparison",
+    "records": [
+      {"label": "19 December", "sha256": "b4987960c8bdee896e40be919b0e3a7ccabd71da1f64b4c9cc7c5d8bcdcdae2b", "score": 0.9018},
+      {"label": "20 December", "sha256": "dee3511175bd37fdec72b55ae31052565261d9ded6fffb604fc2c18376507e6d", "score": 0.9579},
+      {"label": "24 December", "sha256": "b0aa846105ed9b4d95950da8be0e42e8d11e628ce7902e0cc029a642695287e2", "score": 0.9020}
+    ]
+  }
+}

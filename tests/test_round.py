@@ -299,6 +299,24 @@ class RunAllTests(unittest.TestCase):
                            concurrency=2, stamp="S2", run_id="S1")
         self.assertEqual(self.events, [])
 
+    def test_discovery_matches_accepted_nominees_to_clean_references_only(self):
+        folder = self.folder("p1")
+        (folder / "team").mkdir(parents=True, exist_ok=True)
+        data = {"baseline": {"id": "a"}, "paired": {"nominees": [{"sha256": "a"}, {"sha256": "b"}]}}
+        path = folder / "team/state.json"
+        path.write_text(json.dumps(data))
+        self.assertIsNone(rounds.discovery(folder, {}))  # historical runs have no independence claim
+        data["paired"]["independent"] = True
+        path.write_text(json.dumps(data))
+        row = {"name": "T/fresh", "sha256": "a", "Q": 1.2, "V": 1.1, "A": 1.3, "unmeasured": 0, "blockers": []}
+        control = row | {"name": "control", "sha256": "c", "Q": 1.1, "V": 1.2}
+        final = {"head_to_head": [row, control, row | {"sha256": "b", "Q": 2, "blockers": ["failed"]},
+                                  row | {"name": "hist/d", "sha256": "d", "Q": 3, "unmeasured": 1}]}
+        own = rounds.discovery(folder, final)
+        self.assertEqual(own["delta"], {"Q": 0.1, "V": -0.1, "A": 0})
+        self.assertTrue(own["baseline"])
+        self.assertIsNone(rounds.discovery(folder, {"fallback": {"ranking": [row, control]}})["delta"])
+
     def test_the_report_separates_eligible_fallback_and_unmeasured(self):
         s = paired_settings(self.tmp, "combined.enabled=true")
         problems = {p.slug: p for p in preflight.problem.load_all(self.data)}

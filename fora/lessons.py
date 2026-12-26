@@ -263,17 +263,37 @@ def summary(items: list[dict], *, consumer: str = "a2", chars: int = CHARS, run:
             text += f"; diagnosis: {_clip(diagnosis[0], 220)}"
         lines.append(text)
     if consumer == "a1":
-        lines.append("The methods above did not make these cases feasible. Check that the formulation's feasibility "
-                     "strategy and method plans cover them (their size, the tight constraints the checker names) "
-                     "before proposing the same approach again.")
+        lines.append("Check the formulation's feasibility strategy against each violated requirement. Identify "
+                     "a structural assumption that failed, derive a different mechanism, and predict when it fails.")
     else:
-        lines.append("Do not repeat what failed above: change what the failing cases need (a construction that "
-                     "reaches a complete feasible answer at their size within the time limit, before any "
-                     "improvement), and keep what passes.")
+        lines.append("Do not repeat what failed. Use these counterexamples to diagnose the violated invariant. "
+                     "Repair it for arbitrary inputs and retain time for objective improvement.")
     text = "\n".join(lines)
     if len(text) > chars:
         text = text[: chars - 40].rsplit("\n", 1)[0] + "\n(history truncated)"
     return text
+
+
+def patterns(run_dir: Path | str) -> str:
+    """Fresh designs see failure classes and method coverage, without input fingerprints or answers."""
+    groups = defaultdict(set)
+    symptoms = Counter()
+    for item in entries(run_dir, earlier=False):
+        for failure in item.get("failures") or []:
+            key = (item.get("method") or "unknown", failure.get("class") or "failed")
+            groups[key].add(identity(failure))
+            # Retain the constraint description, dropping identifiers, quantities and decision vectors.
+            message = str(failure.get("message") or "").replace(str(failure.get("case") or ""), "")
+            message = re.split(r"[\[\{\n]", message)[0]
+            symptom = re.sub(r"\S*\d\S*", "…", message).strip(" :,")[:120]
+            if symptom:
+                symptoms[symptom] += 1
+    if not groups:
+        return ""
+    lines = [f"- {method} / {kind} on {len(inputs)} distinct inputs"
+             for (method, kind), inputs in list(groups.items())[-12:]]
+    lines += [f"- Checker symptom: {message}" for message, _ in symptoms.most_common(4)]
+    return "## Failure patterns in this run. Reconsider the underlying algorithm.\n" + "\n".join(lines)
 
 
 def section(run_dir: Path | str, consumer: str = "a2", *, chars: int = CHARS) -> str:

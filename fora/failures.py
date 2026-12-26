@@ -162,7 +162,7 @@ def _bytes(n) -> str:
     return f"{n} B"
 
 
-def compact(d: dict, *, requirements: list[str] | None = None) -> str:
+def compact(d: dict, *, requirements: list[str] | None = None, show_target: bool = True) -> str:
     """One line for an author: status, the solver's termination, sizes, and the checker's first line."""
     s, o, c = d["solver"], d["output"], d["checker"]
     term = s["outcome"]
@@ -191,8 +191,9 @@ def compact(d: dict, *, requirements: list[str] | None = None) -> str:
         judged += f": {c['first_line']}"
     parts.append(judged)
     if c.get("known_feasible"):
-        parts.append("a feasible solution is known" + (f" (objective {c['witness_objective']:.10g})"
-                                                         if isinstance(c.get("witness_objective"), (int, float)) else ""))
+        target = c.get("witness_objective") if show_target else None
+        parts.append("a feasible solution is known" + (f" (objective {target:.10g})"
+                                                       if isinstance(target, (int, float)) else ""))
     if requirements:
         parts.append("requirements " + ", ".join(sorted(set(requirements))[:8]))
     return "; ".join(parts)
@@ -201,7 +202,8 @@ def compact(d: dict, *, requirements: list[str] | None = None) -> str:
 def compact_block(details: list[dict], *, requirements: dict[str, list[str]] | None = None,
                   rows: int = PROMPT_ROWS, chars: int = PROMPT_CHARS) -> str:
     """The prompt section body: one compact line per failing case (solver and checker outcomes apart)."""
-    lines = [f"- {compact(d, requirements=(requirements or {}).get(d['case']))}" for d in details[:rows]]
+    lines = [f"- {compact(d, requirements=(requirements or {}).get(d['case']), show_target=False)}"
+             for d in details[:rows]]
     if len(details) > rows:
         lines.append(f"- ... and {len(details) - rows} more failing case(s)")
     text = "\n".join(lines)

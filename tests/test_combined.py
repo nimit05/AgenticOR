@@ -2,7 +2,7 @@
 
 import unittest
 
-from fora import combined, config
+from fora import combined, config, paired
 
 
 def settings(**values):
@@ -23,8 +23,17 @@ class PolicyTest(unittest.TestCase):
     def test_the_pools_match_the_two_tracks_together(self):
         self.assertEqual(combined.policy(settings()).a2_calls, 2 * config.load().budget["calls"]["a2"])
 
+    def test_discovery_budget_only_reserves_fresh_development_and_preserves_the_control(self):
+        fresh, inherited = settings(enabled=True), settings(enabled=True, independent=False)
+        pin = {"sha256": "a" * 64, "editable": True}
+        self.assertNotEqual(combined.experiment(fresh)["id"], combined.experiment(inherited)["id"])
+        self.assertEqual(paired.starting_points(fresh, pin)["lines"], ["fresh"])
+        self.assertEqual(paired.starting_points(fresh, pin)["control"], 1)
+        self.assertEqual(paired.starting_points(fresh, pin, {pin["sha256"]: {}})["control"], 0)
+        self.assertIn("incumbent", paired.starting_points(inherited, pin)["lines"])
+
     def test_bad_settings_are_refused(self):
-        for bad in ({"typo": 1}, {"enabled": "yes"}, {"nominees": 0}, {"a2_pools": {"build": 4}},
+        for bad in ({"typo": 1}, {"enabled": "yes"}, {"continuity": "no"}, {"nominees": 0}, {"a2_pools": {"build": 4}},
                     {"a2_pools": combined.A2_POOLS | {"build": 0}}, {"third_reviewer": "claude-opus-5-5"}):
             with self.subTest(bad), self.assertRaises(ValueError):
                 combined.policy(settings(**bad))

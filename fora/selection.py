@@ -52,6 +52,7 @@ experiment and are recorded in every decision (Policy.record()).
 from __future__ import annotations
 
 import ast
+import logging
 import math
 import re
 import time
@@ -59,9 +60,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable
 
-from fora import feasibility
-import logging
-
+from fora import feasibility, transfer
 from fora.types import (ADV_VALIDATION, CHECKER_ERROR, CRASH, HOST_SLEPT, INVALID_JSON, KINDS, MEMORY, NO_OUTPUT, PUBLIC,
                         REGRESSION, STRESS, TIMEOUT, TINY, TOO_LARGE, TRAIN, VALIDATION, BudgetExceeded, Case, Report,
                         RunResult, score)
@@ -149,6 +148,7 @@ class Policy:
     finalists: int = DEFAULTS["finalists"]
     max_challengers: int = DEFAULTS["max_challengers"]
     sealed: bool = DEFAULTS["sealed"]
+    matched: bool = False  # combined final comparison only
 
     @property
     def threshold(self) -> float:
@@ -194,7 +194,7 @@ class Policy:
         return {"weights": dict(self.weights), "min_gain": self.min_gain, "worst_drop": self.worst_drop,
                 "min_margin": self.min_margin, "min_ordinary": self.min_ordinary,
                 "min_adversarial": self.min_adversarial, "repeats": self.repeats, "repeat_cases": self.repeat_cases,
-                "retries": self.retries}
+                "retries": self.retries, **({"ordering": "matched_mean"} if self.matched else {})}
 
 
 def group(case: Case) -> str | None:
@@ -500,6 +500,8 @@ def profile(runs: list[Report], cases: list[Case], plan_: dict, direction: str, 
             entry.update(score=sum(values) / len(values), scores=[round(v, 6) for v in values],
                          range=max(values) - min(values), ok=all(r.ok for r in taken),
                          objectives=[r.objective for r in taken])
+            if policy.matched:
+                entry["valid"] = [r.ok and r.objective is not None for r in taken]
         per_case[name] = entry
     means, noise, repeated = _group_stats(per_case)
     combined, applied = combine(means, policy.weights)
@@ -661,6 +663,11 @@ def judge(challenger: dict, incumbent: dict, policy: Policy, sealed: set[str] = 
         if "score" not in mine or "score" not in theirs:
             continue
         drop = theirs["score"] - mine["score"]
+        if policy.matched and mine.get("matched") is not None and theirs.get("matched") is not None:
+            # A bad regression can be invisible when both solutions saturated the weak witness at 2.
+            if theirs["matched"] - mine["matched"] > max(drop, policy.worst_drop):
+                mine, theirs = {"score": mine["matched"]}, {"score": theirs["matched"]}
+                drop = theirs["score"] - mine["score"]
         if drop > policy.worst_drop and (worst is None or drop > worst[1]):
             worst = (name, drop, mine["score"], theirs["score"])
     if worst is not None:
@@ -765,9 +772,12 @@ def against_reference(challenger: dict, reference: dict, policy: Policy, sealed:
 
 
 def order(rows: list[dict], policy: Policy) -> list[dict]:
-    """Qualifying contenders, best first: Q (differences within min_gain are ties), then the worst scored case,
-    then the runtime margin. Rows carry "Q" (or "mean"), "worst" and "margin"."""
-    key = lambda r: r.get("Q", r.get("mean", 0.0))  # noqa: E731
+    """Use one scale for the entire comparison. Preserve the gain tolerance and worst-case tie break."""
+    matched = policy.matched and all(r.get("matched_mean") is not None for r in rows)
+
+    def key(row):
+        return row["matched_mean"] if matched else row.get("Q", row.get("mean", 0.0))
+
     pool, ordered = sorted(rows, key=lambda r: -key(r)), []
     while pool:
         band = [r for r in pool if key(pool[0]) - key(r) <= max(policy.min_gain, 1e-12)]
@@ -820,6 +830,10 @@ def decide(profiles: dict[str, dict], blockers: dict[str, list[str]], *, incumbe
                                                f"(no eligible incumbent: no improvement claimed)")}
         rows[name] = verdict | {"Q": prof["Q"], "V": prof.get("V"), "A": prof.get("A"), "worst": prof["worst"],
                                 "margin": prof["margin"], "name": name}
+        if policy.matched:
+            rows[name].update(matched_mean=prof.get("matched_mean"))
+            if verdict["accept"] and prof.get("matched_mean") is not None:
+                rows[name]["why"] += f"; local matched mean {prof['matched_mean']:.6f}"
     qualified = order([r for r in rows.values() if r["accept"]], policy)
     ranking = [r["name"] for r in qualified]
     if anchor is not None:
@@ -896,6 +910,10 @@ def _reduced(prof: dict, keep: set[str], policy: Policy) -> dict:
     means, noise, repeated = _group_stats(per_case)
     combined, applied = combine(means, policy.weights)
     values = [e["score"] for e in per_case.values() if "score" in e]
+    matched = [e["matched"] for e in per_case.values() if "matched" in e]
+    if policy.matched:
+        prof = prof | {"matched_mean": round(sum(matched) / len(matched), 8)
+                       if matched and len(matched) == len(per_case) else None}
     return prof | {"per_case": per_case, "Q": round(combined, 6), "weights_applied": applied,
                    **({"repeated": repeated} if isinstance(prof.get("repeated"), dict) else {}),
                    "V": None if means[ORDINARY] is None else round(means[ORDINARY], 6),
@@ -994,6 +1012,8 @@ def generalization(profiles: dict[str, dict], cases: list[Case], plan_: dict, po
                  "decision": {"outcome": decision.get("outcome"), "evidence": decision["evidence"],
                               "why": str(decision.get("why") or "")[:600]},
                  "promotion": "decided by the full decision alone; gains and contributions are descriptive"}
+    if policy.matched:
+        out["local_signal"] = transfer.signal(profiles, policy.min_gain)
     labels: dict[str, str] = {}
     seen: dict[str, int] = {}
     for n in plan_.get("scored") or []:  # sealed names never leave: such a case is named by its family and a number
@@ -1114,6 +1134,8 @@ def head_to_head(names: list[str], cases: list[Case], run: Callable, *, incumben
                                                      sealed=set(sealed), policy=policy, direction=direction))
                 + list((extra_blockers or {}).get(n) or []) for n in names}
     profiles = {n: profile(runs[n], cases, plan_, direction, policy, observed=observed[n]) for n in names}
+    if policy.matched:
+        transfer.attach(profiles, direction)
     decision = decide(profiles, blockers, incumbent=incumbent, plan_=plan_, policy=policy,
                       incomplete=measurement["incomplete"], incumbent_failures=failures, sealed=set(sealed))
     if decision["outcome"] == UNRESOLVED and runs:  # decision 3: never unresolved while a contender ran
@@ -1164,7 +1186,8 @@ def record(decision: dict, *, kind: str, contenders: dict[str, str], incumbent: 
             "excluded": (decision.get("plan") or {}).get("excluded") or {},
             "references": (decision.get("plan") or {}).get("references") or {},
             "repeat": [c.name for c in (decision.get("plan") or {}).get("repeat") or []],
-            "scores": {contenders.get(n, n): {k: p.get(k) for k in ("Q", "V", "A", "worst", "margin", "noise", "unmeasured")}
+            "scores": {contenders.get(n, n): {k: p.get(k) for k in (
+                "Q", "V", "A", "worst", "margin", "noise", "unmeasured", "matched_mean") if k in p}
                        for n, p in (decision.get("profiles") or {}).items()},
             "suspend": contenders.get(decision.get("suspend") or ""),
             "report": _named_report(decision.get("report"), contenders),

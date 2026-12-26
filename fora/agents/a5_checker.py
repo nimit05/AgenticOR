@@ -38,7 +38,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from fora import coverage, engine, feasibility, instances, llm, recompute, safety
+from fora import combined, coverage, engine, feasibility, instances, llm, recompute, safety
 from fora import strategy as strategies
 from fora.problem import instance_stats
 from fora.types import (ADV_VALIDATION, CHECKER_ERROR, CRASH, HOLD, INFEASIBLE, INVALID_JSON, MEMORY, NO_OUTPUT, OK,
@@ -998,6 +998,28 @@ def _suite_seed(ctx: Context) -> int:
         return seed
 
 
+def suite_construction(ctx: Context, kind: str) -> str:
+    """Independent validation designs fixed before seeing any contender. Keep the same draw and witness budgets."""
+    original = CONSTRUCTIONS[kind]
+    folders = tuple(combined.VERIFIERS.values())
+    if ctx.run_dir.name not in folders or not combined.author_policy(ctx.settings):
+        return original
+    if ctx.run_dir.name == folders[0]:
+        distribution = (
+            "Preserve the problem's natural joint distribution. Infer units, correlations, sparsity, variability "
+            "and relative constraint scales from the statement and public structure. Scale counts without "
+            "changing those relationships. Sample fresh values and never copy a public input.")
+    else:
+        distribution = (
+            "Test plausible changes in the joint distribution. Across seeds vary concentration and correlations, "
+            "clustered versus diffuse demand or costs, and which resources compete. Choose analogues appropriate "
+            "to this problem. Respect the specified scale, feature and difficulty levels and all domain limits.")
+    return original + "\n" + distribution + (
+        " Ensure there are genuine tradeoffs at each scale. Avoid constructions where the witness is the only "
+        "feasible choice or every choice has the same objective when the specification permits alternatives. "
+        "Construct a strong feasible reference with an independent improvement pass inside the generator budget.")
+
+
 def suite_generator(ctx: Context, kind: str) -> str:
     """The source of A5's generator for a suite kind ("" when it was not written yet)."""
     return _read_text(_private(ctx) / "suites" / SUITES[kind]["folder"] / "generator.py")
@@ -1023,7 +1045,8 @@ def draw_suite(problem: Problem, kit: Kit | None, ctx: Context, kind: str, *, dr
     out = folder / (label or f"draw-{draw}")
     source = verifier if verifier is not None else (kit.verifier if kit else "")
     check = None if problem.checker else _witness_verifier(ctx, source)
-    info = {"role": spec["role"], "family": spec["family"], "construction": CONSTRUCTIONS[kind][:240],
+    construction = suite_construction(ctx, kind)
+    info = {"role": spec["role"], "family": spec["family"], "construction": construction,
             "independent_of": "A6's training generator (other role, context, prompt and construction method)",
             "path": str(code_path), "seed": seed, "draw": int(draw), "knobs": knobs, "problems": []}
     code = _read_text(code_path)
@@ -1035,7 +1058,7 @@ def draw_suite(problem: Problem, kit: Kit | None, ctx: Context, kind: str, *, dr
             repairs = max(0, min(2, int(ctx.settings.budget.get("repairs", 2))))
             cases = instances.make(problem, ctx, role=spec["role"], purpose=spec["purpose"], kind=as_kind or kind,
                                    knobs=knobs, out_dir=out, seed=seed, repairs=repairs,
-                                   features=coverage.schema_text(schema), construction=CONSTRUCTIONS[kind],
+                                   features=coverage.schema_text(schema), construction=construction,
                                    assess=(lambda found: coverage.gaps_for(problem, ctx, found, [], None)) if schema else None,
                                    prefix=prefix or spec["prefix"], verifier=check)
             code = _read_text(out / "generator.py")

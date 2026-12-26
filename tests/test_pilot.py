@@ -354,7 +354,7 @@ class EvaluateTests(unittest.TestCase):
 
     def test_a_cross_reviewed_solver_is_measured_beside_an_independent_incumbent_and_never_wins(self):
         w = World(self)
-        w.values |= {"inc-h(opus)": 11.0, "inc-h(opus)-h(gpt)": 13.0}
+        w.values |= TEAM_VALUES  # a mixed-author fresh solver must still respect the incumbent's review status
         with mock.patch.object(registry, "review_status", side_effect=lambda s, k, sha: (
                 registry.INDEPENDENT if sha == w.sha else None)):
             w.both()

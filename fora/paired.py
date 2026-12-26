@@ -102,9 +102,10 @@ import re
 import stat
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 
-from fora import changes, combined, config, engine, failures, registry, selection, suites, tasks, track_lines
+from fora import changes, combined, config, engine, experience, failures, registry, selection, suites, tasks, track_lines
 from fora import fallback as fallbacks
 from fora import release as releases
 from fora import required as required_list
@@ -202,9 +203,18 @@ def pin_incumbent(settings, problem, run_dir: Path, *, python: str, log=print, q
         pin["requalified"] = [{k: r.get(k) for k in ("sha256", "outcome", "new_sha256", "loader_from", "why")}
                               for r in requalified]
     sha = view["incumbent"]
+
+    def save_pin():
+        # Freeze evidence after qualification (a disqualified incumbent cannot be the success example).
+        # Dispatch authenticates this record and a resume reads it without scanning newer experiments.
+        policy = combined.policy(settings)
+        if policy.enabled and policy.continuity:
+            pin["experience"] = experience.snapshot(settings, problem, key, run_dir, log)
+        _write_once(run_dir / PIN, json.dumps(pin, indent=2, default=str).encode())
+
     if sha is None:
         pin["why"] = "no eligible incumbent in the registry: a first run (both tracks develop their fresh solver)"
-        _write_once(run_dir / PIN, json.dumps(pin, indent=2).encode())
+        save_pin()
         log(f"pin: {pin['why']}")
         return pin
     data = registry.solver_bytes(settings, key, sha)  # checked against its hash
@@ -259,7 +269,7 @@ def pin_incumbent(settings, problem, run_dir: Path, *, python: str, log=print, q
             pin["qualification"]["witnesses"] = [c["name"] for c in failed_cases]
             pin["suspended"] = True
             pin["token"] = registry.view(settings, key)["token"]
-    _write_once(run_dir / PIN, json.dumps(pin, indent=2, default=str).encode())
+    save_pin()
     log(f"pin: incumbent {sha[:12]} ({pin.get('version')}): {pin.get('why')}; qualified {pin.get('qualified')}")
     return pin
 
@@ -289,6 +299,14 @@ REFERENCE_RULE = ("every scored case (ordinary and adversarial validation) is sc
                   "reason (fora.selection.reference)")
 SEED_RULE = ("round 0 runs every case once; round k of the repeat subset passes seed k to a solve() that takes one; "
              "a retry reruns the same round with the same seed for every contender (fora.selection.measure)")
+
+
+def promotion_policy(settings, *, matched_pilot=False) -> selection.Policy:
+    """Protect every scored case of an eligible control. Use one rule for both arms of a matched pilot."""
+    policy = selection.Policy.from_settings(settings)
+    if combined.enabled(settings) or matched_pilot:
+        return replace(policy, worst_drop=min(0.0, policy.worst_drop), matched=True)
+    return policy
 
 
 def resolved_protocol(settings, problem, *, code: dict | None = None) -> dict:
@@ -332,6 +350,8 @@ def resolved_protocol(settings, problem, *, code: dict | None = None) -> dict:
                    "open_files": engine.MAX_OPEN_FILES, "checker_timeout_s": engine.CHECKER_TIMEOUT_S,
                    "host_sleep_s": engine.HOST_SLEEP_S, "host_sleep_reruns": engine.HOST_SLEEP_RERUNS},
         "release": {"post_check": str(selection.section(settings, "release").get("post_check", "public")),
+                    "combined_worst_drop": promotion_policy(settings, matched_pilot=True).worst_drop,
+                    "combined_ordering": "matched_mean",
                     "fallback_reserve_minutes": float(selection.section(settings, "fallback").get("reserve_minutes", 10))},
         "problem": {"slug": problem.slug, "specification": key["spec"], "checker": key["checker"],
                     "environment": key["env"], "key_id": registry.key_id(key), "direction": problem.direction},
@@ -1280,6 +1300,9 @@ def starting_points(settings, pin: dict, suspended: dict | None = None) -> dict:
         return {"lines": ["fresh"], "control": 0,
                 "why": f"the pinned incumbent {sha[:12]} is suspended (a confirmed failure): no control and no copy to "
                        "develop; the fresh start only"}
+    if combined.discovery(settings):
+        return {"lines": ["fresh"], "control": int(bool(pin.get("editable") or pin.get("qualified"))),
+                "why": "independent discovery builds from the formulation and only compares eligible pins"}
     if pin.get("editable"):
         return {"lines": list(LINES), "control": 1,
                 "why": f"the pinned incumbent {sha[:12]} is the control; its editable copy and the fresh start are developed"}
@@ -1381,7 +1404,7 @@ def track_work(settings, problem, pin: dict, start: dict, *, measured: float | N
     checks = [top] * int(regressions)
     workers = max(1, int(settings.run.get("workers", 2)))
     cuts = {"fresh": True, "incumbent": True}
-    if pin.get("editable") and pin.get("candidate"):
+    if "incumbent" in start["lines"] and pin.get("editable") and pin.get("candidate"):
         try:
             from fora.agents import a4_research
 
@@ -2410,6 +2433,8 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
 
     def save() -> None:
         (folder / RECORD).write_text(json.dumps(record, indent=2, default=str))
+        if "seconds" in record and not protocol.get("held") and combined.enabled(base):
+            experience.remember(base, problem, registry.key_of(problem, base), run_dir, record, log)
 
     if protocol.get("held"):  # the protocol is lost or rewritten, or the code or the problem's key changed since launch:
         #                       nothing is opened, nothing is decided (issue 14)
@@ -2702,7 +2727,7 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
     record["evidence"]["cases"] = {"scored": {VALIDATION: sum(c.kind == VALIDATION for c in cases),
                                               ADV_VALIDATION: sum(c.kind == ADV_VALIDATION for c in cases)},
                                    "gates": sum(c.kind not in suites.SCORED_KINDS for c in cases)}
-    policy = selection.Policy.from_settings(base)
+    policy = promotion_policy(base)
     plan = selection.plan(cases, policy)
 
     # 3b. The time check (issue 13): every contender, the historical ones included, the required regressions,
@@ -3042,7 +3067,7 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
     record["disclosed_after_decision"] = len(failing_scored)
     profiles = decision.get("profiles") or {}
     record["head_to_head"] = [{"name": n, "sha256": shas[n], **{k: (profiles.get(n) or {}).get(k) for k in (
-        "Q", "V", "A", "worst", "margin", "noise", "failures", "timeouts", "unmeasured")},
+        "Q", "V", "A", "worst", "margin", "noise", "failures", "timeouts", "unmeasured", "matched_mean")},
         "blockers": (decision.get("blockers") or {}).get(n), "verdict": ((decision.get("rows") or {}).get(n) or {}).get("why")}
         for n in contenders]
     # issue 05 and plan task 4: the comparison's trail of attempts, kept as a single track's comparison.json keeps it:

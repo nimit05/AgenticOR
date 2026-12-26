@@ -18,8 +18,8 @@ reasoning = "medium"
 models = ["gpt-6.3-astra", "gpt-6.2-sol"]   # role "literature"
 calls = 4          # model calls per problem: plan + synthesis, one format retry each
 seconds = 240      # wall-clock cap on retrieval per problem; a failing service is skipped after one retry
-reuse = true       # reuse a dossier built for the same statement (state/literature/dossiers/): no new calls
-cache_days = 30    # HTTP answers cached under state/literature/http/
+reuse = true       # reuse academic work for the same statement. Combined runs review implementations separately.
+cache_days = 30    # expiry for both the academic dossier and HTTP responses
 
 [budget]
 # Separate limits for model calls, compute time, repairs and final testing (architecture section 8).
@@ -57,7 +57,7 @@ certify_seconds = 60         # A4 exact certification, per instance
 #   An ordinary gain is always required for a replacement (plan task 8).
 weights = { ordinary = 0.70, adversarial = 0.30 }
 min_gain = 2e-4        # the smallest gain that counts (ordinary and combined); also the ranking tie band
-worst_drop = 0.05      # largest allowed score drop on any scored case
+worst_drop = 0.05      # largest allowed score drop on any scored case. Combined promotions cap this at zero.
 min_margin = 0.05      # every timed run must leave at least 5% of its time limit unused
 min_ordinary = 3       # referenced ordinary validation cases required, else the decision is held
 min_adversarial = 2    # referenced adversarial validation cases required, else the decision is held
@@ -465,6 +465,12 @@ audit_calls = 2            # model calls of the audit per track (role "audit")
 # portfolio: either model may extend a solver the other wrote, and each change is reviewed by the opposite family.
 # Off: a paired run is unchanged (the pilot's control).
 enabled = false
+independent = true           # build from the statement. Prior solvers remain controls at final comparison.
+continuity = true            # reuse problem-specific experimental findings. Disable for a blind discovery run.
+iterative_search = true      # A3 proposes complete algorithm-block rewrites and learns from each measurement.
+baseline_fraction = 0.55     # share of the development window for the initial baseline wave
+recovery_trials = 6          # maximum A3 feasibility trials before a second C1/C2 attempt
+implementation_review = true # A1 literature subagent reads public GitHub source. Uses the shared literature budget.
 # A2's development calls per problem, both models together: construction and repair, a different method, integration,
 # and flexible ones (feasibility first). 32 = the two paired tracks' 16 + 16. Fixes and handoffs charge the same pools.
 a2_pools = { build = 12, alternative = 8, integrate = 8, flexible = 4 }

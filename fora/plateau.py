@@ -64,10 +64,11 @@ def decide(info: dict, *, left_s: float, window_s: float, calls_left: int, resta
     if calls_left < MIN_CALLS:
         return stop(f"{calls_left} model call(s) left (a restart needs {MIN_CALLS})", spare=True)
     per_child = info.get("per_child_s") or 60.0
-    need = per_child * max(3, patience) + 60.0
+    probes = MIN_CALLS if info.get("stop") == "flat" else max(MIN_CALLS, patience)
+    need = per_child * probes + 60.0
     if left_s < need:
         return stop(f"{left_s:.0f} s left; a useful restart needs about {need:.0f} s "
-                    f"({per_child:.0f} s per child x {max(3, patience)})")
+                    f"({per_child:.0f} s per child x {probes})")
     count = max(2 * patience, iterations - int(info.get("children") or 0))
     count = max(1, min(count, calls_left))
     if info.get("flat"):

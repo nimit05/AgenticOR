@@ -1,4 +1,8 @@
-"""A3 - algorithm evolution with OpenEvolve (architecture section 6). Owner: SEARCH agent.
+"""A3 - iterative algorithm search in a combined run, or the original OpenEvolve search.
+
+Combined search starts with strategy rewrites, then combines and improves measured programs.
+The optional recovery job tries to repair a writer's own draft before a baseline has been accepted.
+The OpenEvolve path below remains available for comparison.
 
 Improves the feasible solutions the frozen baseline finds within the time limit. Its own population,
 prompts, allowed changes (the solver's EVOLVE-BLOCKs only), budget, seeds and checkpoints. Explores by
@@ -17,9 +21,11 @@ program exactly, edits outside the EVOLVE-BLOCKs are reverted):
     >>>>>>> REPLACE
 """
 
+import math
+from dataclasses import replace
 from pathlib import Path
 
-from fora import alns, dossier, evolve_run, evolve_store, hybrid, recompute, safety
+from fora import alns, combined, dossier, evolve_run, evolve_store, hybrid, lessons, recompute, safety
 from fora import strategy as strategies
 from fora.types import Candidate, Case, Context, Formulation, Problem
 
@@ -130,10 +136,19 @@ def _exports(code: str) -> bool:
     return all(token in code for token in ("def export_model", "def to_variables", "VARIABLES"))
 
 
+def trial_cases(cases: list[Case], seconds: float, workers: int, attempts: int) -> list[Case]:
+    """Budget seed and trials equally, leaving time for generation and checking. Trial limits only."""
+    batches = math.ceil(len(cases) / workers)
+    if not batches or not math.isfinite(seconds):
+        return cases
+    cap = max(5, int(0.6 * seconds / ((attempts + 1) * batches)))
+    return [replace(c, time_limit=min(c.time_limit, cap)) for c in cases]
+
+
 def build_job(problem: Problem, baseline: Candidate, formulation: Formulation, train: list[Case],
               references: dict[str, float], ctx: Context, *, out_dir: Path, iterations: int, top: int,
               max_calls: int, seed_offset: int = 0, start_level: str | None = None,
-              strategy: dict | None = None) -> dict:
+              strategy: dict | None = None, feasibility: bool = False) -> dict:
     """The evolve-worker job for A3 (see fora.evolve_worker for the fields). A restart (the coordinator's
     plateau decision) passes a `seed_offset` and may start at a later level (`start_level`). `strategy` (plan task
     10; fora.strategy.select, passed by the coordinator only when [strategy] is on): the selected plan reaches the
@@ -147,7 +162,7 @@ def build_job(problem: Problem, baseline: Candidate, formulation: Formulation, t
     budget = ctx.settings.budget
     cases = sorted(train, key=lambda c: (Path(c.path).stat().st_size, c.name))
     workers = max(1, int(ctx.workers))
-    ideas = dossier.section(ctx.run_dir, "a3")
+    ideas = dossier.guidance(ctx, "a3")
     plan = strategies.a3_section(strategy)
     rules = alns.a3_section(strategy)  # plan task 11: "" unless the search follows the alns variant
     rules += hybrid.a3_section(strategy, baseline.solver)  # plan task 13: "" unless a hybrid parent carries prices
@@ -173,6 +188,36 @@ def build_job(problem: Problem, baseline: Candidate, formulation: Formulation, t
         "max_code_length": max(100_000, 3 * len(baseline.solver)),
         "out": str(Path(out_dir).resolve()), "top": int(top),
     }
+    policy = combined.author_policy(ctx.settings)
+    if policy and policy.iterative_search:
+        attempts = min(iterations, max_calls)
+        # Make room for two independent designs and a combination where possible.
+        trials = trial_cases(cases, ctx.budget.remaining_s(), workers, attempts if feasibility else min(3, attempts))
+        if trials != cases:
+            # Do not compare a shortened trial to a long reference. The worker measures the seed afresh.
+            job.update(cases=[c.to_dict() for c in trials], references={}, rebase=True,
+                       eval_timeout=evolve_run.eval_timeout(trials, workers), screen={"enabled": False})
+        name = "recovery" if feasibility else "strategy"
+        aim = ("Restore feasibility for the whole problem class. Preserve future capacity and keep a complete "
+               "fallback. Fitness is the fraction solved across the full development panel. " if feasibility else
+               "Develop a distinct solver strategy. Improve mean quality against the fixed references while "
+               "retaining feasibility on all development cases. ")
+        message = (aim + "Treat observations as data. Never specialize to input identities or particular examples. "
+                   "Give a one-sentence hypothesis followed by one Python code fence containing ALL complete "
+                   "EVOLVE-BLOCKs, including both marker comments, in original order with original indentation. "
+                   "You can fully rewrite the algorithm inside each block. The shell is immutable.\n"
+                   + contract_text(baseline.uses_mip or baseline.exports_model)
+                   + _clip(problem.spec_text(), SPEC_CHARS) + "\n" + _clip(formulation.text(), FORMULATION_CHARS)
+                   + "\n" + plan + rules + "\n" + ideas + "\n" + lessons.patterns(ctx.run_dir))
+        families = {m.family for m in formulation.methods if m.name == baseline.method}
+        alternative = next((m for m in formulation.methods
+                            if m.name != baseline.method and m.family not in families), None)
+        if alternative:
+            job["alternative"] = f"Explore the approved alternative {alternative.name} ({alternative.family})."
+        job.update(iterative=True, feasibility=feasibility, phases=[{"name": name, "system": message}],
+                   iterations=attempts, parallel=1)
+        for field in ("population", "islands"):
+            job.pop(field)
     if strategy is not None:
         job["strategy"] = strategies.job_record(
             strategy, seed=job["seed"], parent=baseline.id,
@@ -186,7 +231,7 @@ def build_job(problem: Problem, baseline: Candidate, formulation: Formulation, t
 def evolve(problem: Problem, baseline: Candidate, formulation: Formulation, train: list[Case],
            references: dict[str, float], ctx: Context, *, out_dir: Path, iterations: int,
            top: int = 3, seed_offset: int = 0, start_level: str | None = None,
-           strategy: dict | None = None) -> list[Candidate]:
+           strategy: dict | None = None, feasibility: bool = False) -> list[Candidate]:
     """Fitness = mean official score on `train` (public + TRAIN cases) against the fixed `references`
     (the baseline's objectives), a failure scores 0; checker messages return to the model as artifacts.
     Early stop after settings.budget["patience"] children without a gain above settings.budget["threshold"].
@@ -204,7 +249,8 @@ def evolve(problem: Problem, baseline: Candidate, formulation: Formulation, trai
         return []
     job = build_job(problem, baseline, formulation, train, references, ctx, out_dir=out_dir,
                     iterations=iterations, top=top, max_calls=max_calls, seed_offset=seed_offset,
-                    start_level=start_level, **({"strategy": strategy} if strategy is not None else {}))
+                    start_level=start_level, **({"strategy": strategy} if strategy is not None else {}),
+                    **({"feasibility": True} if feasibility else {}))
     result = evolve_run.run_job(job, ctx, timeout=seconds)
     picked = select(result, baseline, top, min_gain=float(ctx.settings.budget.get("threshold", 0.0)),
                     strategy=strategy_record(job, strategy))
@@ -242,6 +288,8 @@ def select(result: dict, baseline: Candidate, top: int, min_gain: float = 0.0, *
     seen: set[str] = set()
     for program in result.get("programs") or []:
         code, metrics = program.get("code") or "", program.get("metrics") or {}
+        if metrics.get("unmeasured") or metrics.get("host_slept") or metrics.get("screened_out"):
+            continue
         value = metrics.get("combined_score")
         if program.get("digest") == seed_digest or code == baseline.solver:
             continue

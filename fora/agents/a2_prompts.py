@@ -31,6 +31,10 @@ solution was already written. An infeasible, empty, missing or late answer score
 instance zeroes the whole problem, so feasibility and the deadline come first, then solution quality.
 
 Good practice that always applies:
+- Solve the full problem in the statement. Examples are counterexamples to bad assumptions. Never branch on a \
+case name, fingerprint, specific dimensions, expected answer or observed objective. Choose algorithms by structural \
+properties, estimated work and remaining time. In your notes state the invariant, how recovery restores it and \
+one different regime that could break it. Preserve objective quality on easy and difficult inputs.
 - Scale: there is no size cap. Hidden instances can be ten or more times larger than the public ones and get \
 the same time limit. Use linear or near-linear data structures (dicts, lists, numpy arrays, heaps), avoid \
 quadratic or worse loops over large sets, keep memory well below 4 GB (no swap: going over ends the run), and \
@@ -399,8 +403,7 @@ def feasibility_messages(problem: Problem, formulation: Formulation, method: Met
     """The feasibility-repair line (reviewer item P1-a): the strongest available solver (`seed` says where it came
     from) and the known-feasible cases it fails (blocking regression cases first, then any public, tiny or gate case it
     fails), each with its size and structure, the run's outcome and the published checker's message; the visible test
-    results with log tails; the failure history of earlier attempts. The ONLY goal: a feasible answer on those cases in
-    time, without breaking what passes."""
+    results with log tails; the failure history of earlier attempts. Repair the underlying failure mechanism."""
     parts = _context(problem, formulation, method, stats, literature, gate, history, strategy)
     parts.append(f"## Current solver (candidate {candidate.id}{'; ' + seed if seed else ''})\n```python\n"
                  + candidate.solver.rstrip() + "\n```\nIts requirement mapping: "
@@ -409,19 +412,17 @@ def feasibility_messages(problem: Problem, formulation: Formulation, method: Met
     lines = []
     for case in failing[:FAILING_CASES]:
         r = rows.get(case.name)
-        target = feasibility.witness_objective(case.expected)
         try:
             size = Path(case.path).stat().st_size
         except OSError:
             size = 0
-        head = (f"### {case.name} ({case.kind}, {size // 1024} KB, time limit {case.time_limit} s"
-                + (f"; a feasible solution with objective {target:.10g} is known" if target is not None else "") + ")")
+        head = f"### {case.name} ({case.kind}, {size // 1024} KB, time limit {case.time_limit} s)"
         if r is not None:
             klass = feasibility.classify(r, case, direction=problem.direction).get("class")
             head += (f"\nOutcome: {feasibility.describe(klass)} (status {r.status}, ran {r.seconds:.1f} s"
                      + (f", peak {r.peak_mb:.0f} MB" if isinstance(r.peak_mb, (int, float)) else "") + ")"
                      + (f"\nChecker: {clip(r.message, 400)}" if r.message and r.status != "ok" else "")
-                     + f"\nRun: {failures.compact(failures.detail(r, case))}")
+                     + f"\nRun: {failures.compact(failures.detail(r, case), show_target=False)}")
             ids = _requirement_ids(formulation, r.message)
             if ids:
                 head += f"\nConstraint requirements its checker message names: {', '.join(ids)}"
@@ -448,10 +449,9 @@ def feasibility_messages(problem: Problem, formulation: Formulation, method: Met
     parts.append("## Task: feasibility repair\nThis solver is the strongest available implementation of this problem, "
                  "but it fails the known-feasible cases above: each has a feasible solution (planted by the generator "
                  "and accepted by the published checker), so an empty, infeasible, late or missing answer there scores "
-                 "0, and earlier methods and fresh builds failed them too (see the failure history). Your ONLY goal in "
-                 "this reply: make the solver answer these cases feasibly within their time limits, without breaking "
-                 "any public or tiny case it answers now. Keep the method, the input handling, the output format and "
-                 "everything that works; change what these instances need at their size: a construction and repair "
+                 "0. Treat these as counterexamples. Identify the violated invariant and repair the entire class of "
+                 "inputs, including unseen sizes, orderings and constraint combinations. Keep the input handling, "
+                 "output format and working improvement operators. Design a scalable construction and repair "
                  "that reach a complete feasible answer first (contract point 4a), the time split that leaves it "
                  "enough of the limit, and a last line that never returns an incomplete or unvalidated answer. Set the "
                  "recovery time aside BEFORE any optimization and scale it with the input. Validate every original "
@@ -459,7 +459,7 @@ def feasibility_messages(problem: Problem, formulation: Formulation, method: Met
                  "Never return an empty answer (no decisions) as a silent sentinel on an instance with demand: the "
                  "framework counts it as a failure even when a checker accepts it; with no feasible answer found, "
                  "return the best attempt, which is recorded as a failed attempt (a fallback designation never turns "
-                 "it into a passing case). Do not spend this reply on solution quality.\n\n" + REPLY)
+                 "it into a passing case). Once feasible, use remaining time to improve the objective.\n\n" + REPLY)
     return [{"role": "system", "content": SYSTEM}, {"role": "user", "content": "\n\n".join(p for p in parts if p)}]
 
 
@@ -503,12 +503,10 @@ def gate_message(public: RunResult, failures: list[tuple[Case, RunResult, dict]]
     for case, result, info in failures:
         klass = info.get("class")
         classes.add(klass)
-        target = feasibility.witness_objective(case.expected)
         lines.append(f"- {case.name} (time limit {case.time_limit} s, ran {result.seconds:.1f} s): "
                      f"{feasibility.describe(klass).upper()} (status {result.status})"
-                     + (f"; checker: {clip(result.message, 400)}" if result.message and result.status != "ok" else "")
-                     + (f"; a feasible solution with objective {target:.10g} exists" if target is not None else ""))
-        lines.append(f"  details: {_compact(_detail(result, case))}")  # `failures` is the argument here
+                     + (f"; checker: {clip(result.message, 400)}" if result.message and result.status != "ok" else ""))
+        lines.append(f"  details: {_compact(_detail(result, case), show_target=False)}")
         if result.log.strip() and result.status != "ok":
             lines.append(f"  log tail:\n```\n{clip(result.log, 1200)}\n```")
         try:
@@ -519,7 +517,8 @@ def gate_message(public: RunResult, failures: list[tuple[Case, RunResult, dict]]
         lines.append(ADVICE[klass])
     if gaps:
         lines.append("It also misses part of the contract:\n- " + "\n- ".join(gaps))
-    lines.append("Keep everything that works and fix the construction so that these instances get a feasible answer.")
+    lines.append("Identify the structural cause. Restore the violated invariant for arbitrary inputs and keep "
+                 "the improvement phase effective on other regimes.")
     return "\n".join(lines) + "\n" + AGAIN
 
 

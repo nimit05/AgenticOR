@@ -45,9 +45,10 @@ from pathlib import Path
 USER_AGENT = "fora-literature/0.2"
 MAX_BYTES = 4 * 1024 * 1024
 ABSTRACT_CHARS = 1200
-SERVICES = ("crossref", "arxiv", "opencitations", "openalex", "semantic_scholar")
+SERVICES = ("crossref", "arxiv", "opencitations", "openalex", "semantic_scholar", "github")
 SEARCH_SERVICES = ("crossref", "arxiv", "openalex", "semantic_scholar")
-PAUSE_S = {"crossref": 1.05, "arxiv": 3.0, "opencitations": 1.0, "openalex": 0.2, "semantic_scholar": 1.1}
+PAUSE_S = {"crossref": 1.05, "arxiv": 3.0, "opencitations": 1.0, "openalex": 0.2, "semantic_scholar": 1.1,
+           "github": 1.1}
 KEY_ENV = {"openalex": "OPENALEX_API_KEY", "semantic_scholar": "S2_API_KEY"}
 RETRY_S = 5.0  # longest wait before the one retry
 DOI_BATCH = 20  # DOIs per Crossref filter request
@@ -59,6 +60,11 @@ CROSSREF_SELECT = ("DOI,title,author,issued,published-print,published-online,con
 _ATOM = "{http://www.w3.org/2005/Atom}"
 _ARXIV = "{http://arxiv.org/schemas/atom}"
 _STOP = frozenset("a an the and or of for to in on with by from at as is are its via using use based new".split())
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
 
 
 class _Unavailable(RuntimeError):
@@ -229,7 +235,8 @@ class Library:
                                                            **(headers or {})})
             wait = 1.0
             try:
-                with urllib.request.urlopen(request, timeout=max(1.0, min(self.timeout, remaining))) as response:
+                get = (urllib.request.build_opener(_NoRedirect).open if service == "github" else urllib.request.urlopen)
+                with get(request, timeout=max(1.0, min(self.timeout, remaining))) as response:
                     body = response.read(MAX_BYTES)
                 if accept == "application/json" and body.lstrip()[:1] == b"<":  # an HTML challenge page
                     raise ValueError("an HTML page instead of JSON (anti-bot challenge?)")
@@ -268,6 +275,14 @@ class Library:
         except ValueError:
             self._skip(service, "unreadable JSON answer")
             raise _Unavailable("unreadable JSON") from None
+
+    def github(self, path: str, **params) -> dict:
+        """Read one public GitHub API object. No tokens, HTML, redirects, or model-supplied hosts."""
+        url = "https://api.github.com/" + path
+        if params:
+            url += "?" + urllib.parse.urlencode(params)
+        data = self._json("github", url)
+        return data if isinstance(data, dict) else {}
 
     # -------------------------------------------------------------------------------- crossref
 

@@ -4,15 +4,22 @@ One problem has one formulation, one working baseline, one development portfolio
 [FrontierOR-Fully-Combined-Architecture.md](FrontierOR-Fully-Combined-Architecture.md); this page maps it to the code
 and fixes the interfaces between its parts.
 
+The default combines a [fresh implementation](INDEPENDENT-DISCOVERY.md) with
+[findings from previous runs of the problem](REPEAT-RUNS.md). A retained release, a fresh build informed by
+prior work and a blind build are reported separately. The two settings are part of the experiment id.
+The [search and scoring guide](SEARCH-AND-SCORING.md) explains the protected improvement window,
+iterative rewrites, feasibility recovery and the limits of the local ranking on the Wang archive.
+
 `python -m fora.run --combined [SLUG ...]` is a paired run ([ARCHITECTURE.md](ARCHITECTURE.md), "Paired runs") with
 `[combined] enabled = true` under its own experiment id. The frozen protocol, pin, budget plan, sealed suites,
-comparison rule, C5, registry and fallback chain are the paired runner's. What replaces the two author tracks is one
-team folder and two isolated verifier folders:
+C5, registry and fallback chain use the paired runner. Combined promotion also requires zero loss on each
+scored case. The two authors share one team folder and have two isolated verifier folders.
 
 ```
 <runs>/<slug>/<run id>/
   protocol.json launch.json pin.json budget.json dispatch.json     as in a paired run
   team/            the one development coordinator (state.json, calls.jsonl, reviews/, solutions/, cases/ ...)
+    experience.md  previous findings frozen for this run, with the full record in experience.json
     tasks.jsonl    the task queue's journal          (fora/tasks.py)
     pools.jsonl    the A2 pools' ledger            (fora/tasks.py)
     changes/       the accepted transitions          (fora/changes.py)
@@ -30,8 +37,7 @@ team folder and two isolated verifier folders:
    unavailable review holds the candidate. Deterministic tests alone never authorize a release.
 3. **Sealed stays sealed.** Private tests, raw reviewer contexts, validation, C2 stress and final cases stay in the
    verifier folders and `final/`. A writer's prompt shows only disclosed cases, reviewed components and lessons.
-4. **The mode is opt-in.** Every hook in a shared module is guarded by `combined.enabled(settings)`; with it off, a
-   paired run's behaviour, records and prompts are unchanged.
+4. **The mode is opt-in.** Ordinary paired runs keep their own prompts and selection thresholds.
 5. **Reserves come first.** Comparison, retries, C5, approval and fallback time are never spent on development.
 6. **Unreadable evidence holds or is reported.** It is never read as "no failure" or "approved".
 
@@ -300,19 +306,26 @@ win its ablation, as in a paired run.
 
 **The flow.**
 
-1. *Formulation*: two proposals written apart, then one writer answers the other's proposal; C0 by the opposite side.
-2. *Baseline*: the eligible incumbent's editable copy if it passes every current check, else a repair of it, else a repair
-   of a recorded solver of either family, else a new build. A recorded solver without a release approval first needs a
-   complete review of its whole program (`seed_reviews`); one of unknown authorship is never used. One with an older loader
-   is recomposed with the present one, a ledger step of its own, and measured and built on as those bytes.
+1. *Formulation* starts from one academic dossier, a review of public implementations and the same frozen summary
+   of earlier work for both authors. A1 identifies what to preserve, what to change after a failure and what to
+   test next. Two proposals are written independently, then reconciled. The opposite side reviews the result at C0.
+2. *Baseline* starts from the approved formulation. Both models may work on their own team's drafts. Previously
+   recorded programs stay outside development. When two methods fail the same blocking constraint, A1 can revisit
+   the research and propose a new design once, subject to C0. The team can repair its own strongest candidate.
+   With `--set combined.independent=false`, the team may instead adopt the eligible incumbent after checks or
+   repair a recorded solver. The source review, authorship and loader rules for inherited solvers still apply.
+   The first wave gets up to 55% of development time. If it ends without an approved solver, the original
+   writer can use up to six A3 trials on its own failed draft. The resulting draft starts again at C1.
 3. *Defence* (`defend`), before the first search and after every phase: both A6 generators against the baseline and every
    nominee, then all of them and the control on what the required list gained. A counterexample that a reviewer reproduced
    enters the list the same way. A defeated baseline is repaired first.
-4. *Search phases*, each from the best accepted program that passes the whole list; without one no search starts. A3 is on
-   one side, A4 on the other, swapped at the next phase. A phase that was killed starts again.
-5. *A different method*, once, when a phase brings nothing better or nothing passes (pool `alternative`). The working
-   baseline stays unless it is defeated. The method is never the baseline's own, by name, and one of another family goes
-   first; the incumbent's families are read from its recorded formulation.
+4. *Quality search* starts from an accepted program passing the whole list. A3 tries structural rewrites,
+   combinations and refinements. A4 explores mathematical improvements. The two writers swap roles in
+   the next phase, which can use a verified alternative after a stall. An interrupted phase starts again.
+5. *A different method* uses the existing `alternative` pool at most once. A stall or failure can trigger it.
+   On a repeat run an approved alternative from a previously unbuilt family can also use this pool after successful
+   search. The working baseline stays unless it is defeated. Only inheritance mode consults the incumbent's
+   recorded formulation.
 6. *Shortlist* (`close_track`): at most `[combined] nominees` distinct programs, each accepted and none failing the present
    list, which is brought up to date once more, with its review status and changes. A case that came too late to be
    measured (`unmeasured`) is a gate of the final comparison. A side whose probe never finished is named (`unprobed`).
@@ -321,7 +334,7 @@ win its ablation, as in a paired run.
 
 - The phases run one after the other; only A3 and A4, the two proposals and the evidence sessions run in parallel.
 - A pinned incumbent without editable source is a control only: the team does not migrate it.
-- A recorded seed that is known to fail can be refused by its review, and the team then builds afresh.
+- In inheritance mode a review can refuse a recorded seed, in which case the team builds afresh.
 - One side writes the literature dossier; both read it, or both go on without one when that stage fails. Each proposal
   has its own files (`a1/<side>/`).
 - When H is nominated while HC still waits for a review, HC is withdrawn without one: a line has one nominee.
@@ -368,6 +381,12 @@ compares again.
   While no run has one, nothing is measured, so no rollback passes.
 - The team's required list joins the kits' and the registry's (`team_evidence.required_kit`): the comparison and C5 run all
   of it.
+- `paired.promotion_policy` caps the allowed per-case score drop at zero in a combined run. Both ordinary and
+  combined gains still have to clear their noise and minimum-gain thresholds. The matched pilot uses the same
+  strict rule for both arms. The run records the effective limit in `final/paired.json` under `policy.worst_drop`.
+- Among qualified programs, the matched mean orders contenders using equally weighted validation inputs
+  and stronger checked references. The record also shows how many inputs distinguished the contenders.
+  The [portal audit](SEARCH-AND-SCORING.md) is a separate read-only check against completed submissions.
 - A candidate that `changes.displaces` refuses (against an eligible incumbent, or under a strict review rule without one)
   leaves the shortlist. It is measured with the time C5 does not need and recorded under `apart`; it never wins. A
   recorded solver whose release would hold for the same reason is skipped and gets no reserved slot

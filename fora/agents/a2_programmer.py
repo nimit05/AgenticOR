@@ -26,7 +26,7 @@ import dataclasses
 import json
 from pathlib import Path
 
-from fora import alns, dossier, engine, feasibility, hybrid, lessons, recompute, safety
+from fora import alns, combined, dossier, engine, feasibility, hybrid, lessons, recompute, safety
 from fora import strategy as strategies
 from fora.agents import a2_prompts as prompts
 from fora.agents import a2_static as static
@@ -306,9 +306,12 @@ def build(problem: Problem, formulation: Formulation, method: Method, ctx: Conte
     feasibility failure on a witnessed feature-rich case is A2's own to repair. Candidate.origin "A2",
     .mapping requirement -> component, .uses_mip, .exports_model, .formulation_version, .metrics["gate"].
     Saves a2/candidate-<id>.json."""
+    # Withhold diagnostic examples during independent design. The same gate still runs on every attempt.
+    fresh = combined.discovery(ctx.settings)
     messages = prompts.build_messages(problem, formulation, method, public_stats(problem),
-                                      dossier.section(ctx.run_dir, "a2", method=method), gate=gate,
-                                      history=lessons.section(ctx.run_dir, "a2"), strategy=_strategy(ctx, method))
+                                      dossier.guidance(ctx, "a2", method=method), gate=() if fresh else gate,
+                                      history=lessons.patterns(ctx.run_dir) if fresh else lessons.section(ctx.run_dir, "a2"),
+                                      strategy=_strategy(ctx, method))
     return _develop(problem, formulation, method, ctx, messages, role="a2:build", origin="A2",
                     needs_mip=method.uses_mip, gate=list(gate))
 
@@ -320,7 +323,7 @@ def repair(problem: Problem, formulation: Formulation, candidate: Candidate, rev
     candidate.id), checked on `gate` like build()."""
     method = _method_of(formulation, candidate)
     messages = prompts.repair_messages(problem, formulation, method, candidate, review, report, public_stats(problem),
-                                       dossier.section(ctx.run_dir, "a2", method=method), gate=gate,
+                                       dossier.guidance(ctx, "a2", method=method), gate=gate,
                                        history=lessons.section(ctx.run_dir, "a2"), strategy=_strategy(ctx, method))
     return _develop(problem, formulation, method, ctx, messages, role="a2:repair",
                     origin=candidate.origin if candidate.strengthening else "A2", parent=candidate.id,
@@ -340,7 +343,7 @@ def repair_feasibility(problem: Problem, formulation: Formulation, candidate: Ca
     prompt too. Returns a new runnable candidate (parent = candidate.id, origin "A2"), checked on `gate` like build()."""
     method = _method_of(formulation, candidate)
     messages = prompts.feasibility_messages(problem, formulation, method, candidate, report, list(failing),
-                                            public_stats(problem), dossier.section(ctx.run_dir, "a2", method=method),
+                                            public_stats(problem), dossier.guidance(ctx, "a2", method=method),
                                             gate=gate, history=lessons.section(ctx.run_dir, "a2"), seed=seed,
                                             attempts=list(attempts), attribution=attribution,
                                             strategy=_strategy(ctx, method))
@@ -358,7 +361,7 @@ def migrate(problem: Problem, formulation: Formulation, legacy: str, sha256: str
     method = method or Method(name="incumbent (migrated)", family="", rank=0, plan="Keep the legacy program's algorithm.",
                               applies="", resources="", reproducible="", experiment="")
     messages = prompts.migration_messages(problem, formulation, method, legacy, sha256, public_stats(problem),
-                                          dossier.section(ctx.run_dir, "a2", method=method), gate=gate,
+                                          dossier.guidance(ctx, "a2", method=method), gate=gate,
                                           history=lessons.section(ctx.run_dir, "a2"))
     return _develop(problem, formulation, method, ctx, messages, role="a2:migrate", origin="A2 (migration)",
                     parent=sha256[:12], previous=legacy, needs_mip=method.uses_mip, gate=list(gate))
@@ -372,7 +375,7 @@ def construct(problem: Problem, formulation: Formulation, ctx: Context, *, repor
     Checked like build() (runnable, contract gaps, gate). Candidate.origin "A2 (construction)"."""
     method = prompts.CONSTRUCTION_METHOD
     messages = prompts.construction_messages(problem, formulation, public_stats(problem),
-                                             dossier.section(ctx.run_dir, "a2", method=method), gate=gate, report=report,
+                                             dossier.guidance(ctx, "a2", method=method), gate=gate, report=report,
                                              previous=previous.solver if previous is not None else None,
                                              history=lessons.section(ctx.run_dir, "a2"))
     return _develop(problem, formulation, method, ctx, messages, role="a2:construct", origin="A2 (construction)",
@@ -478,7 +481,7 @@ def integrate_decomposition(problem: Problem, formulation: Formulation, parent: 
     texts = {r.id: f"[{r.kind}] {r.text}" for r in formulation.requirements}
     messages = prompts.decomposition_messages(problem, formulation, method, parent, relaxation.render(proposal, texts),
                                               relaxation.A2_RULES, public_stats(problem),
-                                              dossier.section(ctx.run_dir, "a2", method=method), gate=gate,
+                                              dossier.guidance(ctx, "a2", method=method), gate=gate,
                                               history=lessons.section(ctx.run_dir, "a2"))
     candidate = _develop(problem, formulation, method, ctx, messages, role="a2:decomposition", origin="A2+A4",
                          parent=parent.id, strengthening=parent.strengthening, previous=parent.solver,
@@ -514,7 +517,7 @@ def integrate_hybrid(problem: Problem, formulation: Formulation, base: Candidate
     texts = {r.id: f"[{r.kind}] {r.text}" for r in formulation.requirements}
     messages = prompts.hybrid_messages(problem, formulation, method, base, relaxation.render(proposal, texts),
                                        relaxation.A2_RULES + "\n\n" + hybrid.INTEGRATION + "\n\n" + alns.A2_CONTRACT,
-                                       hybrid.TASK, public_stats(problem), dossier.section(ctx.run_dir, "a2", method=method),
+                                       hybrid.TASK, public_stats(problem), dossier.guidance(ctx, "a2", method=method),
                                        gate=gate, history=lessons.section(ctx.run_dir, "a2"))
     candidate = _develop(problem, formulation, method, ctx, messages, role="a2:hybrid", origin="A2+A4", parent=base.id,
                          strengthening=base.strengthening, previous=base.solver, needs_mip=method.uses_mip,

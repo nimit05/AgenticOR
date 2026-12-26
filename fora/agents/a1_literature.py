@@ -18,7 +18,7 @@ Development time only: nothing here reaches a generated solver except through A1
 benchmark's reference code and formulation files are not used.
 
 Outputs: <run>/literature/dossier.json, dossier.md, retrieval.json; a copy keyed by the statement's hash in
-<state>/literature/dossiers/ (reused when [literature] reuse is on: no new calls); a "literature" record in
+<state>/literature/dossiers/ (academic work only). A combined run adds its own implementations.json. A "literature" record in
 research memory. CLI: python -m fora.agents.a1_literature [slugs ...] (stage only, no solvers).
 """
 
@@ -35,12 +35,13 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable
 
-from fora import config, dossier as dossiers, literature
+from fora import combined, config, dossier as dossiers, literature
+from fora.agents import a1_implementations
 from fora.agents.a1_text import clip, json_block, public_stats
 from fora.types import Budget, BudgetExceeded, Context, Problem
 
 ROLE = "literature"
-VERSION = 1
+VERSION = 2  # recover missing abstracts before synthesis and validate the stated evidence basis
 FORMAT_RETRIES = 1
 MAX_KNOWN = 14  # works the planner may name
 MAX_QUERIES = 6
@@ -186,7 +187,7 @@ def _pool_text(pool: list[dict]) -> str:
             lines.append(f"   Planner's note: {r['claim_note']}")
         abstract = " ".join((r.get("abstract") or "").split())
         if abstract:
-            lines.append(f"   Abstract: {abstract[:550]}" + ("..." if len(abstract) > 550 else ""))
+            lines.append(f"   Abstract: {abstract[:1200]}" + ("..." if len(abstract) > 1200 else ""))
     return "\n".join(lines)
 
 
@@ -235,7 +236,9 @@ def synthesis_messages(problem: Problem, hint: str | None, stats: str, plan: dic
         "}\n"
         "Rules: cite sources only by the ids above (C<k>) or your extra works (X<k>); an empty sources list means "
         "your own knowledge without a source and is labelled UNVERIFIED. Order methods from most to least "
-        "promising for this challenge. Be concrete and brief.")
+        "promising for the whole input family. For each, identify a transferable mechanism, the hidden "
+        "assumption most likely to fail here, its scaling cost and a test that would disprove the transfer. "
+        "Distinguish a paper's reported idea from your own proposed adaptation. Be concrete and brief.")
     return [{"role": "system", "content": SYSTEM}, {"role": "user", "content": user}]
 
 
@@ -367,6 +370,26 @@ def retrieve(problem: Problem, plan: dict, hint: str | None, lib: literature.Lib
             "citing": citing}
 
 
+def recover_abstracts(pool: list[dict], lib: literature.Library) -> None:
+    """A metadata hit need not end the search. Try secondary indexes for the first six verified gaps."""
+    missing = [r for r in pool if r["status"] == "verified" and r.get("title") and not r.get("abstract")]
+    for paper in missing[:6]:
+        for service, search in (("arxiv", lib.arxiv_search), ("openalex", lib.openalex_search),
+                                ("semantic_scholar", lib.s2_search)):
+            if not lib.available(service):
+                continue
+            matches = search(paper["title"], 3, **({"title": True} if service == "arxiv" else {}))
+            for other in matches:
+                if not other.get("abstract") or (paper.get("doi") and other.get("doi")
+                                                  and paper["doi"] != other["doi"]):
+                    continue
+                if literature.judge(paper, other, service)["status"] == "verified":
+                    paper.update(abstract=other["abstract"][:1200], abstract_via=service)
+                    break
+            if paper.get("abstract"):
+                break
+
+
 def _pool(plan: dict, found: dict) -> tuple[list[dict], str | None]:
     """Candidate records with ids C1.. (source first), deduplicated by DOI or title."""
     rows: list[dict] = []
@@ -374,9 +397,14 @@ def _pool(plan: dict, found: dict) -> tuple[list[dict], str | None]:
 
     def add(record: dict, **extra) -> str | None:
         key = record.get("doi") or literature.normalize(record.get("title", ""))
-        if not key or key in seen or len(rows) >= MAX_POOL:
-            return next((r["cid"] for r in rows if (r.get("doi") or literature.normalize(r.get("title", ""))) == key),
-                        None)
+        if key in seen:
+            known = next(r for r in rows if (r.get("doi") or literature.normalize(r.get("title", ""))) == key)
+            if not known.get("abstract") and record.get("abstract") and extra.get("status") == "verified" and \
+                    literature.judge(known, record, "duplicate")["status"] == "verified":
+                known.update(abstract=record["abstract"], abstract_via=record.get("source") or extra.get("found"))
+            return known["cid"]
+        if not key or len(rows) >= MAX_POOL:
+            return None
         seen.add(key)
         row = dict(record) | extra | {"cid": f"C{len(rows) + 1}"}
         rows.append(row)
@@ -420,13 +448,18 @@ def assemble(problem: Problem, hint: str | None, plan: dict, found: dict, pool: 
             return
         eid = f"L{len(entries) + 1}"
         mapping[ref] = eid
+        # A synthesis cannot have read the abstract of a work it first named in its reply.
+        if fields.get("basis") not in {"model knowledge", "title only", "abstract"} or (
+                fields.get("basis") == "abstract" and (ref not in by_cid or not record.get("abstract"))):
+            fields["basis"] = "model knowledge"
+            warnings.append(f"{eid}: unsupported evidence basis downgraded to model knowledge")
         entries.append({
             "id": eid, "title": record.get("title", ""), "authors": list(record.get("authors") or [])[:8],
             "year": record.get("year"), "venue": record.get("venue", ""), "doi": record.get("doi", ""),
             "url": record.get("url") or (f"https://doi.org/{record['doi']}" if record.get("doi") else ""),
             "status": record.get("status", "unverified"), "verified_by": record.get("found", ""),
             "check": record.get("check", ""), "origin": record.get("origin", ""),
-            "abstract": (record.get("abstract") or "")[:1200], **fields})
+            "abstract": (record.get("abstract") or "")[:1200], "abstract_via": record.get("abstract_via"), **fields})
 
     chosen_source = synth.get("source") if synth.get("source") in by_cid else None
     if source_cid and chosen_source and chosen_source != source_cid:
@@ -540,10 +573,15 @@ def build(problem: Problem, ctx: Context, *, lib: literature.Library | None = No
             ctx.log(f"literature: memory digest failed ({type(error).__name__})")
     started = time.time()
     plan = _ask_json(ctx, f"{ROLE}:plan", plan_messages(problem, hint, stats, memory), _parse_plan)
-    lib = lib or literature.Library(_state_dir(ctx), seconds=float(cfg.get("seconds", 240)),
+    seconds = float(cfg.get("seconds", 240))
+    policy = combined.author_policy(ctx.settings)
+    if policy and policy.implementation_review:
+        seconds -= min(40.0, seconds / 4)  # leave retrieval time for the child without increasing the stage cap
+    lib = lib or literature.Library(_state_dir(ctx), seconds=seconds,
                                     cache_days=float(cfg.get("cache_days", 30)), log=ctx.log)
     found = retrieve(problem, plan, hint, lib, ctx.log)
     pool, source_cid = _pool(plan, found)
+    recover_abstracts(pool, lib)
     ctx.log(f"literature: source {'found' if source_cid else 'not found'}; {len(pool)} records "
             f"({sum(r['status'] == 'verified' for r in pool)} verified) for the synthesis")
     lib.pause()  # the time cap covers retrieval, not the model call
@@ -571,28 +609,44 @@ def review(problem: Problem, ctx: Context, *, force: bool = False) -> dict | Non
         existing = dossiers.load(ctx.run_dir)
         if existing:
             return existing
+    policy = combined.author_policy(ctx.settings)
+
+    def finish(papers):
+        result = papers
+        if policy and policy.implementation_review:
+            # The child runs once before the two formulations, even when the parent reused its academic work.
+            base = papers or {"version": VERSION, "problem": problem.slug, "name": problem.name,
+                              "spec_hash": spec_hash(problem), "entries": [], "warnings": ["Paper stage unavailable"]}
+            report = a1_implementations.review(problem, base, ctx, _state_dir(ctx), cfg)
+            ctx.save(f"{dossiers.FOLDER}/implementations.json", report)
+            ctx.log(f"literature: implementation review {report['status']} ({len(report['sources'])} source excerpts)")
+            if papers or report["findings"]:
+                result = base | {"implementations": report}
+        if result:
+            dossiers.save(ctx.run_dir, result)
+            ctx.log(f"literature: {'reused dossier ' if result.get('reused_from') else ''}{dossiers.summary(result)}")
+        return result
+
     cache = _state_dir(ctx) / "dossiers" / f"{problem.slug}-{spec_hash(problem)}.json"
     if not force and cfg.get("reuse", True):
         try:
-            reused = json.loads(cache.read_text())
+            age = time.time() - cache.stat().st_mtime
+            reused = json.loads(cache.read_text()) if age < 86400 * float(cfg.get("cache_days", 30)) else None
         except (OSError, ValueError):
             reused = None
         if isinstance(reused, dict) and reused.get("version") == VERSION and isinstance(reused.get("entries"), list):
             reused["reused_from"] = str(cache)
-            dossiers.save(ctx.run_dir, reused)
-            ctx.log(f"literature: reused dossier ({dossiers.summary(reused)})")
-            return reused
+            return finish(reused)
     try:
         result = build(problem, ctx)
     except BudgetExceeded as error:
         if ctx.budget.remaining_s() <= 0:
             raise
-        ctx.log(f"literature: stage stopped ({error}); A1 continues without a dossier")
-        return None
+        ctx.log(f"literature: paper stage stopped ({error})")
+        return finish(None)
     except Exception as error:  # noqa: BLE001 - the dossier is an aid; A1 continues without it
-        ctx.log(f"literature: stage failed ({type(error).__name__}: {str(error)[:300]}); A1 continues without a dossier")
-        return None
-    dossiers.save(ctx.run_dir, result)
+        ctx.log(f"literature: paper stage failed ({type(error).__name__}: {str(error)[:300]})")
+        return finish(None)
     try:
         cache.parent.mkdir(parents=True, exist_ok=True)
         cache.write_text(json.dumps(result, indent=1, ensure_ascii=False))
@@ -603,8 +657,7 @@ def review(problem: Problem, ctx: Context, *, force: bool = False) -> dict | Non
             ctx.memory.add("literature", dossiers.memory_record(result), problem=problem.slug)
         except Exception as error:  # noqa: BLE001
             ctx.log(f"literature: memory update failed ({type(error).__name__})")
-    ctx.log(f"literature: {dossiers.summary(result)}")
-    return result
+    return finish(result)
 
 
 # ------------------------------------------------------------------------------------------------ CLI

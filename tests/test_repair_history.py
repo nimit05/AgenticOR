@@ -94,6 +94,22 @@ class PromptTest(unittest.TestCase):
     def tearDown(self):
         llm.set_responder(None)
 
+    def test_discovery_sees_general_failures_but_still_runs_the_gate(self):
+        problem = toy_problem()
+        formulation = a1.parse_formulation(formulation_json(), version=1)
+        fake = Script({"a2": [a2_reply(GREEDY)]})
+        ctx = make_ctx(fake, overrides={"combined": {"enabled": True}})
+        gate = Case("private-sized-example", problem.public[0].path, 5, REGRESSION, expected={"feasible": True})
+        lessons.set_registry(ctx.run_dir, [entry("a" * 64, method="inherited trick")])
+        lessons.record(ctx.run_dir, entry("b" * 64, case="recognizable-case", method="first construction"))
+        candidate = a2.build(problem, formulation, formulation.methods[0], ctx, gate=[gate])
+        prompt = fake.requests[0][1][-1]["content"]
+        self.assertIn("first construction / infeasible", prompt)
+        for detail in ("inherited trick", "recognizable-case", gate.name, "leg 3 is not covered"):
+            self.assertNotIn(detail, prompt)
+        self.assertEqual(candidate.metrics["gate"]["cases"], [gate.name])
+        self.assertEqual(candidate.metrics["gate"]["failed"], [])
+
     def test_a2_build_and_a1_revision_carry_the_history(self):
         problem = toy_problem()
         formulation = a1.parse_formulation(formulation_json(), version=1)

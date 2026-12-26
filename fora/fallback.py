@@ -57,7 +57,7 @@ EVIDENCE_VERSION = 1  # the format of a designation's per-case evidence (designa
 # The ranked row's fields a designation keeps ("rank"; fora.registry.set_fallback): the package manifest copies them.
 RANK_FIELDS = ("name", "fallback_rank", "public_native", "public_docker", "docker_note", "public_failed",
                "public_unmeasured", "blocking", "blocking_count", "matched_failures", "unknown", "required_unmeasured",
-               "incomplete", "Q", "V", "A", "worst", "margin", "quality_withheld")
+               "incomplete", "Q", "V", "A", "matched_mean", "worst", "margin", "quality_withheld")
 
 
 def _measured(row) -> bool:
@@ -137,6 +137,8 @@ def row_of(name: str, runs: list[Report], cases: list[Case], *, direction: str, 
                                "fail": sum(1 for n in meta if n in sealed and outcome[n] == FAIL),
                                "unmeasured": sum(1 for n in meta if n in sealed and outcome[n] == UNMEASURED)},
            **quality, "quality_withheld": withheld}
+    if "matched_mean" in profile:
+        out.update(matched_mean=None if withheld else profile["matched_mean"])
     out["tier"] = tier_of(out)
     out["unresolved"] = unresolved(out)
     return out
@@ -214,9 +216,10 @@ def sort_key(row: dict) -> tuple:
     matched = row.get("matched_failures")
     q = row.get("Q")
     compared = isinstance(q, (int, float)) and not isinstance(q, bool) and not row.get("quality_withheld")
+    quality = row["matched_mean"] if row.get("matched_mean") is not None else q
     return (public, -(public_failed + public_unknown), -public_unknown, -(blocking + unknown), -unknown,
             -(blocking if matched is None else int(matched)),
-            1 if compared else 0, float(q) if compared else 0.0,
+            1 if compared else 0, float(quality) if compared else 0.0,
             float(row.get("worst") or 0.0) if compared else 0.0, float(row.get("margin") or 0.0) if compared else 0.0)
 
 
@@ -399,7 +402,7 @@ def designation_record(row: dict, *, checker: str | None, extra: dict | None = N
             "blocking": list(row.get("blocking") or []), "blocking_count": int(row.get("blocking_count") or 0),
             "unknown": unknown_of(row), "required_unmeasured": list(row.get("required_unmeasured") or []),
             "incomplete": list(row.get("incomplete") or []),
-            "quality": {k: row.get(k) for k in ("Q", "V", "A", "worst", "margin")}
+            "quality": {k: row[k] for k in ("Q", "V", "A", "matched_mean", "worst", "margin") if k in row}
             | {"withheld": row.get("quality_withheld")}} | (extra or {})
 
 

@@ -250,6 +250,34 @@ def _score(record: dict, sha: str) -> float | None:
                 None)
 
 
+def discovery(folder: Path, final: dict) -> dict | None:
+    """Credit only this team's accepted nominees on the same final measurement as the historical reference.
+    The release decision, including review status, remains separate. Fallback rankings cannot establish parity."""
+    try:
+        state = json.loads((folder / combined.TEAM / "state.json").read_text())
+        team = state.get("paired") or {}
+        if team.get("independent") is not True:
+            return None
+        nominees = {n["sha256"] for n in team.get("nominees") or []}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+    usable = [r for r in final.get("head_to_head") or [] if isinstance(r, dict) and r.get("sha256")
+              and not r.get("blockers") and r.get("unmeasured") == 0 and _number(r.get("Q"))]
+
+    def best(rows):
+        top = max(rows, key=lambda r: r["Q"], default=None)
+        return {k: top.get(k) for k in ("name", "sha256", "Q", "V", "A")} if top else None
+
+    fresh = best(r for r in usable if r["sha256"] in nominees)
+    old = best(r for r in usable if r["sha256"] not in nominees and
+               (r.get("name") == "control" or str(r.get("name")).startswith(("hist/", "arch/"))))
+    delta = {k: round(fresh[k] - old[k], 6) for k in ("Q", "V", "A")
+             if fresh and old and _number(fresh[k]) and _number(old[k])}
+    return {"baseline": bool(state.get("baseline")), "nominees": len(nominees), "best": fresh,
+            "informed": team.get("informed", False), "prior_runs": team.get("prior_runs", []),
+            "reference": old, "delta": delta or None, "reconsidered": state.get("strategy_reconsidered")}
+
+
 def report(settings, problems: dict, run_ids: dict[str, str]) -> dict:
     """What the round left for each problem ({slug: Problem}): "eligible", "fallback" or "unresolved" as the registry
     stands now, the review status of an eligible solver, and its score in this run's final step. The mean gives every
@@ -272,7 +300,8 @@ def report(settings, problems: dict, run_ids: dict[str, str]) -> dict:
         except (OSError, ValueError):
             record = {}
         rows.append({"slug": slug, "state": state, "sha256": sha, "Q": _score(record, sha) if sha else 0.0,
-                     "review_status": coordinator.release_review_status(settings, key, view["incumbent"])})
+                     "review_status": coordinator.release_review_status(settings, key, view["incumbent"]),
+                     "discovery": discovery(folder, record)})
     scored = [r["Q"] for r in rows if r["Q"] is not None]
     return {"problems": rows, "mean_Q": sum(scored) / len(scored) if scored else None, "counted": len(scored),
             "unmeasured": [r["slug"] for r in rows if r["Q"] is None],
@@ -284,6 +313,14 @@ def report_lines(found: dict) -> list[str]:
     lines = [f"{r['slug']}: {r['state']}" + (f", {r['review_status'] or 'review status not recorded'}"
              if r["state"] == "eligible" else "") + (f", Q {r['Q']:.4f}" if r["Q"] is not None else ", Q not measured")
              for r in found["problems"]]
+    for result in found["problems"]:
+        own = result.get("discovery")
+        if own:
+            gap = (own["delta"] or {}).get("Q")
+            comparison = "no matched comparison" if gap is None else f"matched Q difference {gap:+.6f}"
+            mode = "fresh build using previous findings" if own.get("informed") else "independent baseline"
+            lines.append(f"{result['slug']}: {mode} {'yes' if own['baseline'] else 'no'}, "
+                         f"{own['nominees']} nominee(s), {comparison}")
     mean = "none" if found["mean_Q"] is None else f"{found['mean_Q']:.4f}"
     return [*lines, f"equal-problem mean Q {mean} over {found['counted']} problem(s), not measured in this run: "
                     f"{len(found['unmeasured'])} ({found['note']})"]

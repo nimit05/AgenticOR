@@ -13,7 +13,7 @@ from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
-from fora import changes, combined, config, coordinator, engine, llm, paired, registry, tasks, team, team_evidence
+from fora import changes, combined, config, coordinator, engine, lessons, llm, paired, registry, tasks, team, team_evidence
 from fora.agents import a1_formulation as a1
 from fora.agents import a2_programmer as a2
 from fora.agents import a3_evolution as a3
@@ -310,8 +310,28 @@ class MixedAuthorTests(Base):
                 self.assertFalse(set(b["reviewer_models_used"]) & set(b["author_models_used"]), path.name)
         self.assertGreater(found, 5)
 
-    def test_the_pinned_incumbent_is_the_baseline_and_its_approval_the_root(self):
+    def test_discovery_builds_even_with_an_eligible_pinned_solver(self):
         h = self.team()
+        old = h.seed_incumbent("inc")
+        h.launch()
+        with mock.patch.object(team.Team, "adopt_incumbent", side_effect=AssertionError("adoption")), \
+                mock.patch.object(coordinator._Run, "history_start", side_effect=AssertionError("prior history")), \
+                mock.patch.object(coordinator._Run, "seed_records", side_effect=AssertionError("inherited source")):
+            run = h.coordinator()
+            self.assertTrue(combined.discovery(run.ctx.settings))
+            self.assertEqual(run.seed_records(set()), ([], []))
+            self.assertFalse(run.seed_permission(old)[0])
+            run.baseline_phase()
+            self.assertEqual(h.errors(), [])
+            self.assertEqual(tag_of(h.text(h.st["baseline"])), "gpt-m1")
+            h.coordinator().improve_phase()
+        self.assertEqual(h.errors(), [])
+        self.assertTrue(h.st["paired"]["independent"])
+        self.assertEqual(h.st["paired"]["pin"]["sha256"], old)
+        self.assertNotIn(old, [n["sha256"] for n in h.st["paired"]["nominees"]])
+
+    def test_the_pinned_incumbent_is_the_baseline_and_its_approval_the_root(self):
+        h = self.team(sets=["combined.independent=false"])
         sha = h.seed_incumbent("inc")
         with mock.patch.object(registry, "review_status", return_value=registry.INDEPENDENT):
             h.values = {"inc": 10.0, "inc-h(opus)": 12.0}
@@ -602,7 +622,7 @@ class ApprovalTests(Base):
         self.assertTrue(h.st["baseline"])
 
     def test_no_search_and_no_other_method_starts_on_a_refused_formulation(self):
-        h = self.team()
+        h = self.team(sets=["combined.independent=false"])
         h.seed_incumbent("inc")
         h.reviews["review_formulation"] = [HOLD] * 30
         h.launch()
@@ -1024,7 +1044,7 @@ class FailureTests(Base):
         self.assertEqual(run.drafts[out.id]["writer"], "opus")
 
     def test_an_outage_never_refuses_a_recorded_seed(self):
-        h = self.team()
+        h = self.team(sets=["combined.independent=false"])
         h.seed_incumbent("inc")
         asked = []
 
@@ -1329,7 +1349,7 @@ class RuleTests(Base):
 
     # seeds, repairs and stalls
     def test_an_incumbent_that_fails_a_current_check_is_no_baseline_as_it_is(self):
-        h = self.team()
+        h = self.team(sets=["combined.independent=false"])
         h.seed_incumbent("inc")
         h.launch()
         h.blocked = {"inc-r": set(), "inc": {h.kit.stress[0].name}}
@@ -1342,7 +1362,7 @@ class RuleTests(Base):
     def test_the_baseline_stands_on_the_bytes_that_were_measured(self):
         for loader in engine.LOADERS:
             with self.subTest(loader):
-                h = self.team()
+                h = self.team(sets=["combined.independent=false"])
                 old = h.seed_incumbent("inc", loader=loader)
                 h.launch()
                 with mock.patch.object(registry, "review_status", return_value=registry.INDEPENDENT):
@@ -1367,7 +1387,7 @@ class RuleTests(Base):
                 self.assertFalse(run.baseline_stands())
 
     def test_a_recorded_seed_with_an_older_loader_can_be_the_baseline(self):
-        h = self.team()
+        h = self.team(sets=["combined.independent=false"])
         sha = h.seed_incumbent("inc", loader="legacy-1")
         key = registry.key_of(h.problem, h.base)
         registry.suspend(h.base, key, sha, why="test", witnesses=[], actor="test")
@@ -1379,6 +1399,42 @@ class RuleTests(Base):
         self.assertEqual(tag_of(run.candidate(run.st["baseline"]).solver), "inc")
         run.improve_phase()
         self.assertIn("inc", h.nominees)
+
+    def test_discovery_prioritizes_an_untried_family_before_another_similar_attempt(self):
+        h, run = self.ready()
+        run.st["baseline"] = None
+        original = run.reviewed.methods[0]
+        run.reviewed = replace(run.reviewed, methods=[
+            replace(original, name="one", family="cp-sat", rank=1),
+            replace(original, name="two", family="cp-sat", rank=2),
+            replace(original, name="three", family="flow + constructive", rank=3)])
+        self.assertEqual(run.next_method(["one"]).name, "three")
+        self.assertEqual(run.next_method(["one", "three"]).name, "two")
+
+    def test_two_methods_repeating_a_blocker_reopen_the_strategy_once_with_c0(self):
+        h, run = self.ready()
+        run.st["baseline"] = run.st["incumbent"] = None
+        case = h.witness("reg")
+        run.kit.regression.append(case)
+        run.st["methods"]["tried"] = ["m1", "m2"]
+        for name in ("m1", "m2"):
+            lessons.record(run.ctx.run_dir, {"method": name, "sha256": name * 32, "failures": [
+                {"case": case.name, "blocking": True, "input": run._input(case.path)[0], "class": "infeasible"}]})
+        self.assertEqual(run.feasibility_trigger()["sources"], ["current run"])
+        before = run.reviewed
+        new = replace(before, version=before.version + 1, methods=[
+            replace(before.methods[0], name="different", family="flow", rank=1)])
+        with mock.patch.object(run, "revise", return_value=new) as revise, \
+                mock.patch.object(run, "c0", return_value=(new, Review("C0", PASS, "reconsidered"))) as c0, \
+                mock.patch.object(coordinator._Run, "try_feasibility_line", return_value=False) as repair:
+            self.assertFalse(run.try_feasibility_line("after m2"))
+            repair.assert_not_called()
+            self.assertEqual(run.next_method(["m1", "m2"]).name, "different")
+            self.assertTrue(run.st["strategy_reconsidered"]["accepted"])
+            run.try_feasibility_line("after different")
+            repair.assert_called_once()
+            revise.assert_called_once()
+            c0.assert_called_once_with(new)
 
     def test_a_different_method_differs_from_the_one_in_use(self):
         h, run = self.ready()
@@ -1393,7 +1449,7 @@ class RuleTests(Base):
             self.assertEqual(found.name if found else None, chosen)
 
     def test_an_adopted_incumbent_is_not_built_again_as_the_alternative(self):
-        h = self.team(sets=["combined.search_phases=1"])
+        h = self.team(sets=["combined.independent=false", "combined.search_phases=1"])
         h.seed_incumbent("inc")  # method m1
         h.values = {"inc": 10.0, "inc-h": 9.0}
         with mock.patch.object(registry, "review_status", return_value=registry.INDEPENDENT):
@@ -1403,7 +1459,7 @@ class RuleTests(Base):
         self.assertEqual([w[2] for w in h.wrote if w[0] == "build"], ["m2"])
 
     def test_a_solver_of_unknown_authorship_is_no_seed(self):
-        h, run = self.ready()
+        h, run = self.ready(sets=["combined.independent=false"])
         self.assertTrue(run.seed_permission(h.seed_incumbent("known"))[0])
         self.assertFalse(run.seed_permission(h.seed_incumbent("unknown", authors=()))[0])
 

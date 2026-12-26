@@ -83,7 +83,7 @@ Rules checked automatically:
 of every constraint family it honours, and its "anytime" time budget; ranks are unique integers starting at 1; names are unique;
 - "uses_mip" is true only when the solver builds an explicit LP/MIP model (a solver-built model can later \
 take cutting planes);
-- when a literature dossier is given, "sources" may only name its ids (L1, L2, ...) and at least one method \
+- when a literature dossier has paper ids, "sources" may only name those ids (L1, L2, ...) and at least one method \
 cites it; an UNVERIFIED entry is a hypothesis: never rely on it alone for a hard requirement.
 Method portfolio: when the problem supports them, include (a) a fast constructive method that gives a \
 feasible solution quickly, (b) a mathematical-programming baseline (MIP or CP-SAT) and (c) a specialized \
@@ -129,7 +129,10 @@ def formulation_messages(problem: Problem, stats: list[str], hint: str | None, p
         parts.append("## Literature dossier (ids L1, L2, ...; cite them in each method's \"sources\")\n" + dossier
                      + "\nUse it to choose and rank methods: say in \"resources\" why each method fits this setting "
                      "and in \"reproducible\" what it takes from its sources; take cut_families from the verified "
-                     "entries where they apply, and record the variant differences.")
+                     "entries where they apply, and record the variant differences. For reviewed implementations "
+                     "give an adopt or reject decision with reasons in reproducible. G ids belong only in prose. "
+                     "If there are no L ids use empty sources. State an invariant and a falsifying test on a new "
+                     "family of inputs for each selected mechanism.")
     if literature:
         parts.append("## Literature search results (titles and abstracts only; judge their relevance)\n" + literature)
     if memory:
