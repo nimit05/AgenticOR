@@ -132,6 +132,22 @@ class MissingMonitor(unittest.TestCase):
 
 
 class CheckerMonitor(unittest.TestCase):
+    def test_monitor_startup_failure_is_not_solver_infeasibility(self):
+        wrapper = self.dir / "wrapper.py"
+        wrapper.write_text("raise ImportError('monitor failed')")
+        with mock.patch.object(engine, "CHECK_RUNNER", wrapper):
+            result = engine.check_measured(algo_python(), self.problem.checker, self.problem.public[0].path, self.answer)
+        self.assertEqual(result["status"], CHECKER_ERROR)
+        self.assertIn("monitor failed", result["message"])
+
+    def test_monitor_does_not_import_its_sibling_types(self):
+        wrapper = self.dir / "wrapper.py"
+        shutil.copy2(engine.CHECK_RUNNER, wrapper)
+        (self.dir / "types.py").write_text("raise ImportError('wrong types')")
+        with mock.patch.object(engine, "CHECK_RUNNER", wrapper):
+            result = engine.check_measured(algo_python(), self.problem.checker, self.problem.public[0].path, self.answer)
+        self.assertEqual(result["status"], OK, result["message"])
+
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp(prefix="fora-checkcap-"))
         self.addCleanup(shutil.rmtree, self.dir, True)

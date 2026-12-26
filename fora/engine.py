@@ -497,7 +497,8 @@ def check_measured(python: str, checker: str, instance: str, solution: Path, *, 
             with heavy_check(instance):  # large instances: one checker at a time in this process
                 done = subprocess.run(command, cwd=root, capture_output=True, text=True, errors="replace",
                                       timeout=timeout,
-                                      env={"HOME": str(root), "LANG": "C.UTF-8", "PYTHONDONTWRITEBYTECODE": "1"})
+                                      env={"HOME": str(root), "LANG": "C.UTF-8", "PYTHONDONTWRITEBYTECODE": "1",
+                                           "PYTHONSAFEPATH": "1"})
         except subprocess.TimeoutExpired:
             if timeout < CHECKER_TIMEOUT_S:
                 raise BudgetExceeded("evaluation deadline reached during checker") from None
@@ -519,6 +520,8 @@ def check_measured(python: str, checker: str, instance: str, solution: Path, *, 
             return out | {"message": f"The checker was killed by signal {-done.returncode}."}
         if done.returncode != 0:
             last = _last_line(done.stdout + done.stderr)
+            if not used:
+                return out | {"message": f"Checker monitor failed before recording execution: {last[:200]}"}
             return out | {"status": INFEASIBLE,
                           "message": f"Checker exited with code {done.returncode}" + (f": {last[:200]}" if last else "")}
         try:

@@ -264,11 +264,12 @@ def pin_incumbent(settings, problem, run_dir: Path, *, python: str, log=print, q
         if check.get("failed"):  # a confirmed failure on public or registry regression cases: never eligible again
             # issue 21: the exact failed cases go with the suspension (failed_by per case, with the captured detail)
             failed_cases = failures.witnesses(check, [*problem.public, *registry.regression_cases(settings, key)])
-            registry.suspend(settings, key, sha, why=f"paired-run qualification failed on {check['failed'][:10]}",
-                             witnesses=failed_cases, actor=f"paired {problem.slug}/{run_dir.name}")
+            after = registry.suspend(settings, key, sha, why=f"paired-run qualification failed on {check['failed'][:10]}",
+                                     witnesses=failed_cases, actor=f"paired {problem.slug}/{run_dir.name}")
             pin["qualification"]["witnesses"] = [c["name"] for c in failed_cases]
-            pin["suspended"] = True
-            pin["token"] = registry.view(settings, key)["token"]
+            # The registry records non-public failures of protected champions without suspending them.
+            pin["suspended"] = sha in after["suspended"]
+            pin["token"] = after["token"]
     save_pin()
     log(f"pin: incumbent {sha[:12]} ({pin.get('version')}): {pin.get('why')}; qualified {pin.get('qualified')}")
     return pin

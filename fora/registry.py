@@ -1460,7 +1460,10 @@ def suspend(settings, key: dict, sha: str, *, why: str, witnesses: list | None =
     with `failed_by` = sha, and staged packages containing it are invalidated. Idempotent. A champion (protect) is
     suspended only for a failure on a public case; any other is recorded with its witnesses and changes nothing else."""
     folder = home(settings, key)
-    if sha in protected(folder) and not any(getattr(w, "kind", None) == "public" for w in witnesses or []):
+    # failures.witnesses supplies serialized cases with diagnostic detail. Other callers pass Case objects.
+    public_failure = any((w.get("kind") if isinstance(w, dict) else getattr(w, "kind", None)) == "public"
+                         for w in witnesses or [])
+    if sha in protected(folder) and not public_failure:
         if witnesses:
             add_regressions(settings, key, list(witnesses), failed_by=sha, why=why, actor=actor)
         with locked(settings, key):

@@ -114,7 +114,11 @@ def main(argv):
     atexit.register(report)
     threading.Thread(target=watch, daemon=True).start()
     sys.argv = [checker, *argv[4:]]
-    sys.path[0] = os.path.dirname(checker)
+    if getattr(sys.flags, "safe_path", False):
+        sys.path.insert(0, os.path.dirname(checker))
+    else:
+        sys.path[0] = os.path.dirname(checker)
+    report()  # Even a checker using os._exit has started. A monitor import failure never reaches here.
     runpy.run_path(checker, run_name="__main__")
 
 

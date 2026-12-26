@@ -105,6 +105,18 @@ class ClassificationTests(unittest.TestCase):
 
 
 class RecheckTests(unittest.TestCase):
+    def test_pin_records_the_actual_registry_decision_for_a_protected_champion(self):
+        s = Store(self)
+        registry.protect(s.settings, s.key, s.sha, why="champion")
+        for label, case, suspended in (("regression", s.case, False), ("public", s.public, True)):
+            with checker("reject", case.path):
+                pin = paired.pin_incumbent(s.settings, s.problem, s.root / "runs" / "toyknap" / label,
+                                           python=algo_python(), log=lambda m: None)
+            self.assertFalse(pin["qualified"])
+            self.assertEqual(pin["suspended"], suspended)
+            self.assertEqual(pin["suspended"], s.sha in s.view()["suspended"])
+            self.assertEqual(pin["token"], s.view()["token"])
+
     def test_a_checker_timeout_on_required_cases_is_unmeasured_never_failed(self):
         s = Store(self)
         with checker("timeout", s.case.path, s.public.path):
