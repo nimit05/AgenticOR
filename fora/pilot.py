@@ -267,7 +267,7 @@ def witness_kits(history: Path, slug: str, names: list[str]) -> tuple[Path, ...]
 
 
 def freeze_suite(place: Place, problem, sets: list[str], pilot: str, *, history: Path, python: str,
-                 write: bool = False, log=print) -> list[dict]:
+                 write: bool = False, log=print, generator_pack: Path | None = None) -> list[dict]:
     """The neutral suite of one problem: ordinary and adversarial cases from each family's A5 generator on fresh seeds,
     frozen in the evaluator's own store (verified witnesses only, no input known to the snapshot in any role). A
     problem without earlier generators (or, without a published checker, earlier verifiers) needs `write`: both families
@@ -275,7 +275,7 @@ def freeze_suite(place: Place, problem, sets: list[str], pilot: str, *, history:
     below its minimum: never a partial evaluation."""
     base = place.settings(sets)
     names = paired.track_names(base)
-    earlier = generators(history, problem.slug, names)
+    earlier = {} if generator_pack else generators(history, problem.slug, names)
     minimum = {VALIDATION: "validation_min", ADV_VALIDATION: "adversarial_min"}
     rows = []
     store = suites.Store.of(base, problem.slug, problem)
@@ -297,6 +297,14 @@ def freeze_suite(place: Place, problem, sets: list[str], pilot: str, *, history:
         folder, ctx.kit_runs = ctx.run_dir, kits
         for kind in suites.SCORED_KINDS:
             source = earlier.get((name, kind))
+            levels = None
+            if generator_pack:
+                folder_in = generator_pack / problem.slug / name / kind
+                source = folder_in / "generator.py"
+                levels = _read(folder_in / "knobs.json")
+                if not (source.is_file() and isinstance(levels, list) and levels
+                        and all(isinstance(k, dict) for k in levels)):
+                    raise Refused(f"incomplete generator pack at {folder_in}")
             if source is None and not write:
                 raise Refused(f"{problem.slug}: no earlier {kind} generator of {name}'s A5 under {history}/runs; "
                               "--write-generators lets both families write theirs before the arms start (model calls)")
@@ -305,9 +313,11 @@ def freeze_suite(place: Place, problem, sets: list[str], pilot: str, *, history:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(source, target)
             least = int(((base.data or {}).get("suites") or {}).get(minimum[kind], suites.MINIMUM[kind]))
+            if levels:
+                least = max(least, len(levels))
             for draw in range(DRAW, DRAW + DRAWS):
                 cases, info = a5.draw_suite(problem, None, ctx, kind, draw=draw, write=write and source is None,
-                                            neutral_pilot=True)
+                                            neutral_pilot=True, knobs=levels)
                 if not cases and info.get("error"):
                     why = info["error"]
                     continue
@@ -321,7 +331,9 @@ def freeze_suite(place: Place, problem, sets: list[str], pilot: str, *, history:
                 if frozen["suite"]["sufficient"]:
                     rows.append({"id": frozen["suite"]["id"], "track": name, "kind": kind,
                                  "cases": [row["exact"] for row in frozen["suite"]["cases"]],
-                                 "generator": str(source) if source else "written by the evaluator"})
+                                 "generator": str(source) if source else "written by the evaluator",
+                                 "version": hashlib.sha256(target.read_bytes()).hexdigest() if levels else info.get("version"),
+                                 "knobs": levels or info.get("knobs")})
                     break
                 why = f"{len(frozen['cases'])} usable case(s), {least} needed"
                 store.retire(frozen["suite"]["id"], by=pilot, why="insufficient")
@@ -360,7 +372,7 @@ def _seal(place: Place, *, closed: bool) -> None:
 
 def prepare(slugs: list[str], out: Path, *, sets=(), source: Path = config.ROOT, history: Path | None = None,
             data: Path | None = None, python: str | None = None, concurrency: int = 1, write_generators: bool = False,
-            log=print) -> dict:
+            log=print, generator_pack: Path | None = None) -> dict:
     """Build both arms and the evaluator's frozen suites under `out` (a new folder). Returns the manifest."""
     out, source, sets = Path(out).resolve(), Path(source).resolve(), list(sets)
     history = Path(history or source).resolve()
@@ -404,12 +416,17 @@ def prepare(slugs: list[str], out: Path, *, sets=(), source: Path = config.ROOT,
         for slug, problem in problems.items():
             with evaluator.active():
                 frozen[slug] = freeze_suite(evaluator, problem, sets, pilot, history=history, python=python,
-                                            write=write_generators, log=log)
+                                            write=write_generators, log=log, generator_pack=generator_pack)
                 cases = suite_cases(evaluator, sets, problem, frozen[slug])
             for arm in ARMS:
                 found = exposure(arms[arm.name], sets, problem, cases)
                 if found["unknown"] or found["seen"]:
                     raise Refused(f"{slug}: the evaluation suite is not fresh for the {arm.name} arm: {found}")
+        if generator_pack:
+            used = {slug: [[r["track"], r["kind"], r["version"], r["knobs"]] for r in rows]
+                    for slug, rows in frozen.items()}
+            matched["generator_pack"] = _sha(json.dumps(used, sort_keys=True))
+            matched["conditions"] = _sha(matched["conditions"] + matched["generator_pack"])
         manifest = {"version": VERSION, "pilot": pilot, "created": round(time.time(), 3), "slugs": list(slugs),
                     "sets": sets, "concurrency": int(concurrency), "arms": [asdict(arm) for arm in ARMS],
                     "matched": matched, "suites": frozen, "history": str(history), "registry": str(live)}
@@ -1207,6 +1224,7 @@ def main(argv=None) -> None:
     one.add_argument("--history", type=Path, help="the worktree whose state/ and runs/ are the history (default: this)")
     one.add_argument("--data", type=Path, help="data folder holding problems/<slug>/ (default: data/)")
     one.add_argument("--python", help="the algorithm environment's interpreter")
+    one.add_argument("--generator-pack", type=Path, help="trusted slug/track/kind/{generator.py,knobs.json} tree")
     one.add_argument("--concurrency", type=int, default=1, help="problems at once in each arm")
     one.add_argument("--minutes", type=int, default=540,
                      help="each problem's budget, with the launch profile of fora.preflight (default 540)")
@@ -1231,7 +1249,7 @@ def main(argv=None) -> None:
         if args.command == "prepare":
             manifest = prepare(args.slugs, args.out, sets=[*preflight.profile(args.minutes), *args.set],
                                history=args.history, data=args.data, python=args.python, concurrency=args.concurrency,
-                               write_generators=args.write_generators)
+                               write_generators=args.write_generators, generator_pack=args.generator_pack)
             print(f"{manifest['pilot']} is ready in {args.out}; nothing was launched")
         elif args.command == "launch-command":
             print("\n".join(f"# {what}\n{command}" for what, command in launch_commands(args.out)))

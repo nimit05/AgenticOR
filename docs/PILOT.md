@@ -1,31 +1,48 @@
 # The matched pilot
 
 `fora/pilot.py` compares the paired runner (control) with the combined mode on the same problems, budget and fresh
-evidence. It never launches a run, submits or publishes: a person starts the runs with the commands it prints. It has
-never been run live; only the offline tests (`tests/test_pilot.py`, scripted models and solver runs) have exercised it.
+evidence. Preparation prints launch commands. Running those commands affects isolated copies only.
 
-**The [fresh confirmation](GENERATOR-QUALITY.md) passed with 31/43 correct. The pilot has not started.** When resuming,
+**The [fresh confirmation](GENERATOR-QUALITY.md) passed with 31/43 correct.** Before preparing a new pilot,
 set `FORA_REGISTRY` to a [protected copy](PROTECTION.md) before `prepare`. The history argument alone does
 not activate the eight champions. The command does not enforce the research threshold.
 
-**Check the generator source before spending model calls.** With the history path below, all 32
-generator files were available at review time. None matched the corresponding problem's generator
-files from the successful scoring confirmation by SHA-256. The pilot uses the same A5 checks on
-fresh inputs, but its draw can have different difficulty and ranking quality. Inspect the generator
-versions and the preparation result before starting either arm. Keep confirmation inputs out of the pilot.
+**Pin the validated generators.** The 32 scripts in the historical runs differ from the confirmation
+scripts. With the local confirmation evidence available, export a trusted pack outside the worktree
+history. Export checks the scoring result and copies only the scripts and their draw parameters.
+Each script is executable code. Only use packs from a trusted source. The pack layout is
+`<slug>/<track>/<kind>/{generator.py,knobs.json}`. An incomplete pack or a short draw fails preparation.
+Preparation records the script hashes and parameters in the repeat conditions and generates new
+cases. Without a pack the default still selects the newest historical generators for other experiments.
 
 ```
 P=starter/.venv/bin/python
 # Once, with a new directory for the champion copy
 COPY="$PWD/../registry-pilot-champions"
+PACK="$PWD/../pilot-generators"
+$P -m benchmarks.quality_confirmation export --out "$PACK"
 $P -m fora.champions "$COPY"
-FORA_REGISTRY="$COPY" $P -m fora.pilot prepare SLUG ... --out DIR --history ../AgenticOR-five
+FORA_REGISTRY="$COPY" $P -m fora.pilot prepare SLUG ... --out DIR --history ../AgenticOR-five --generator-pack "$PACK"
 $P -m fora.pilot launch-command DIR          # prints: control, combined, evaluate; run them in this order
 $P -m fora.pilot report DIR [--earlier DIR]  # the verdict and a summary; --json for everything
 ```
 
 `decide` prints the verdict alone, as JSON. `prepare` uses the launch profile of `fora.preflight` (`--minutes`, 540 by
 default; every advanced strategy on) and then `--set`, for both arms alike.
+
+### 27 December local experiment
+
+The control launched on Wang, Hoffman, Nagy and StockSim. Two frozen draws each contain 48
+verified cases, disjoint from one another and from the scoring confirmation. Each arm starts from
+the same protected records. The second matched comparison deliberately keeps those records
+fixed. A separate combined run reads summaries from the two completed combined arms to test
+continuity. Only an `advance` verdict from the two matched comparisons permits expansion to eight.
+
+The local experiment runs one problem at a time with one case worker per track and 540 minutes
+per problem per arm. The shared Docker memory limit is 3,300 MiB with swap disabled. Some
+problems omit the optional five-variant comparison under this budget. Both arms use the 3.14
+solver image with `run.docker=false` inside it. Before any real release, separately replay the
+package with the official solver and checker images. No pilot verdict authorizes submission.
 
 **Cost.** Per problem and arm, up to 540 minutes, its own final step included, and up to 292 model calls before that
 step (the default ceilings): up to 18 hours a problem for both arms, at one problem at a time. On top come one

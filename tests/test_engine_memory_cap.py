@@ -23,6 +23,16 @@ GROW = "import time\nblock = bytearray({mb} * 1024 * 1024)\nblock[::4096] = b'x'
 
 
 class MemoryCap(unittest.TestCase):
+    def test_helper_directory_does_not_shadow_standard_library(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "types.py").write_text("raise RuntimeError('shadowed types')")
+            script = root / "helper.py"
+            script.write_text("from types import GenericAlias\nprint('loaded')")
+            result = engine.run_helper(algo_python(), script, [], timeout=10)
+            self.assertEqual(result["code"], 0, result["output"])
+            self.assertIn("loaded", result["output"])
+
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp(prefix="fora-memcap-"))
         patch = mock.patch.object(engine, "MEMORY_POLL_S", 0.2)

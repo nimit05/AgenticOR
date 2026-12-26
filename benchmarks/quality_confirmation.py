@@ -136,13 +136,38 @@ def compare():
     return {"pass":0, "fail":1, "incomplete":2}[verdict]
 
 
+def export_generators(out: Path):
+    """Export only verified scripts and their draw parameters. Never reuse seeds, inputs or solver results."""
+    from benchmarks.quality_draw import knobs
+    if compare():
+        raise ValueError("confirmation did not pass")
+    out.mkdir(parents=True)
+    for slug in PROBLEMS:
+        record, _ = check(slug)
+        for side in config.SIDES:
+            for kind in (VALIDATION, ADV_VALIDATION):
+                info = json.loads((PANEL / slug / f"verify-{side}" / f"{kind}.json").read_text())["info"]
+                code = Path(info["path"]).read_bytes()
+                if (hashlib.sha256(code).hexdigest() != record["materials"][f"{side}-{kind}"]
+                        or info["knobs"] != knobs(slug, kind)):
+                    raise ValueError(f"{slug}: generator or parameters changed")
+                dest = out / slug / f"{side}-author" / kind
+                write(dest / "knobs.json", info["knobs"])
+                (dest / "generator.py").write_bytes(code)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=("freeze", "run", "compare"))
+    parser.add_argument("action", choices=("freeze", "run", "compare", "export"))
+    parser.add_argument("--out", type=Path)
     args = parser.parse_args()
     os.environ["FORA_REGISTRY"] = str(OLD / "registry")
     if args.action == "freeze":
         freeze()
+    elif args.action == "export":
+        if not args.out:
+            parser.error("export requires --out")
+        export_generators(args.out)
     elif args.action == "run":
         with ThreadPoolExecutor(2) as pool:
             list(pool.map(measure, PROBLEMS))

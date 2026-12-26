@@ -661,6 +661,9 @@ def run_helper(python: str, script: Path, args: list[str], *, timeout: float, cw
         root = Path(scratch)
         log = root / "log.txt"
         env = candidate_env(python, "helper", int(timeout), root)
+        # Helpers live beside fora/types.py. Prepending that folder can shadow stdlib types
+        # before the script even starts in the Linux sandbox.
+        env["PYTHONSAFEPATH"] = "1"
         run = run_process([python, str(script), *map(str, args)], cwd=cwd or root, env=env, limit=timeout, log=log,
                           memory_mb=MEMORY_MB)
         return run | {"output": _tail(log)}

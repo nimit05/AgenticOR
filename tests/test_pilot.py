@@ -144,6 +144,27 @@ class World(Paired):
 
 
 class PrepareTests(unittest.TestCase):
+    def test_generator_pack_requires_both_families_and_binds_scripts_and_settings(self):
+        w = World(self)
+        pack = w.tmp / "pack"
+        with self.assertRaisesRegex(pilot.Refused, "incomplete generator pack"):
+            w.prepare_pilot(generator_pack=pack)
+        for name in NAMES:
+            for kind in a5.SUITES:
+                path = pack / SLUG / name / kind
+                path.mkdir(parents=True)
+                (path / "generator.py").write_text("# pinned")
+                (path / "knobs.json").write_text('[{"size": 0.5}]')
+        signatures = []
+        for i in range(3):
+            w.out = w.tmp / f"draw-{i}"
+            if i == 1:
+                (path / "generator.py").write_text("# different")
+            if i == 2:
+                (path / "knobs.json").write_text('[{"size": 0.7}]')
+            signatures.append(w.prepare_pilot(generator_pack=pack)["matched"]["conditions"])
+        self.assertEqual(len(set(signatures)), 3)
+
     def test_arms_start_equal_isolated_and_the_suite_is_closed(self):
         w = World(self)
         panel = w.history / "state" / "scoring-20261226"

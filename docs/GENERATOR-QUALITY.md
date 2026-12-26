@@ -2,7 +2,7 @@
 
 **Passed on 27 December.** The matched mean got **31 of 43** portal comparisons right (72.1%),
 three above the predeclared threshold. The [previous medium draw](SCORING-AUDIT.md) got 20 right.
-The live pilot has not started.
+The [matched pilot](PILOT.md) launched on separate draws from the verified generators.
 
 | Problem | Right | Tied | Wrong | Distinguishing cases out of 12 | Local top group |
 | --- | ---: | ---: | ---: | ---: | --- |
