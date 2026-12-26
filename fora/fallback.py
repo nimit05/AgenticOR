@@ -48,6 +48,7 @@ CLI (issue 21; the registry is $FORA_REGISTRY, else fora.toml [registry] path, e
 
 from __future__ import annotations
 
+from fora import feasibility
 from fora.types import CHECKER_ERROR, HOST_SLEPT, PUBLIC, REGRESSION, Case, Report
 
 FALLBACK, LAST_RESORT = "fallback", "last-resort"
@@ -104,6 +105,7 @@ def row_of(name: str, runs: list[Report], cases: list[Case], *, direction: str, 
     failed_public = sorted(n for n in public if outcome[n] == FAIL)
     unmeasured_public = sorted(n for n in public if outcome[n] == UNMEASURED)
     required = {n for n in (selection.required_feasible(cases) | set(known_feasible)) if n in meta} - set(public)
+    required -= {n for n in required if feasibility.advisory(meta[n])}  # disclosed, never ranked before quality
     blocking = set(selection.feasibility_failures(runs, cases, known_feasible=required, direction=direction))
     blocking |= {n for n, rows in by_case.items() if n in required and any(_measured(r) and not r.ok for r in rows)}
     for n in blocking:  # an accepted answer with empty decisions far below a known witness fails too (fora.feasibility)

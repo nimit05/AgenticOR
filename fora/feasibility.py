@@ -7,8 +7,10 @@ A run's FAILURE CLASS refines the engine status with what the answer contains:
                solution of the same instance), and either the published checker rejected the answer or the
                instance is known feasible and the answer scores below 1 - gap against that solution; or
                (plan task 4) the decisions are EMPTY on a known-feasible case whose witness decides at least
-               one entry (positive demand), whatever a checker or a claimed objective says: a silent empty
-               sentinel (a minimization answer of objective 0 would otherwise score 2). This is
+               one entry (positive demand): a silent empty sentinel (a minimization answer that merely claims
+               objective 0 would otherwise score 2). The one exception: the PUBLISHED checker accepted the empty
+               decisions and its own objective is at least as good as the witness's. Doing nothing is then a valid
+               and good plan (StockSim), not a sentinel. This is
                the signature of a construction that failed and gave up; it is reported apart from
                "infeasible" because the fix is a feasibility-first construction, not a model correction.
   infeasible   the published checker rejects a non-empty answer
@@ -19,15 +21,20 @@ A run's FAILURE CLASS refines the engine status with what the answer contains:
 
 FEASIBILITY lists the classes that score 0 on a feasible instance; a defeat or failure of one of these
 classes on a case with a planted witness is a blocking regression case by default (CONTRACTS.md).
+
+ADVISORY cases (a combined run, [combined] extremes = "advisory"): an EXTREME case, one made to defeat a solver, is
+measured, shown to the authors and scored where it is scored, but a failure on it alone never blocks, suspends or
+removes a solver (docs/PROTECTION.md). advise() marks such a case in `expected`, so every gate reads one flag.
 """
 
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 
-from fora.types import (CHECKER_ERROR, CRASH, INFEASIBLE, INVALID_JSON, MEMORY, NO_OUTPUT, OK, TIMEOUT, TOO_LARGE,
-                        score)
+from fora.types import (ADV_VALIDATION, CHECKER_ERROR, CRASH, INFEASIBLE, INVALID_JSON, MEMORY, NO_OUTPUT, OK, STRESS, TIMEOUT,
+                        TOO_LARGE, score)
 
 EMPTY = "empty"
 GAP = "gap"
@@ -120,7 +127,8 @@ def classify(result, case=None, *, direction: str = "minimize", gap: float = DEF
         row["class"] = CHECKER_ERROR
     elif result.status == OK:
         poor = row["score"] is not None and row["score"] < 1 - gap
-        if info["empty"] and witnessed and (info["reference"] or 0) >= 1:
+        accepted = result.checked and row["score"] is not None and row["score"] >= 1  # by the published checker
+        if info["empty"] and witnessed and (info["reference"] or 0) >= 1 and not accepted:
             row["class"] = EMPTY  # plan task 4: a silent empty sentinel where the witness decides something
         elif (info["empty"] or info["near_empty"]) and poor:
             row["class"] = EMPTY
@@ -129,6 +137,33 @@ def classify(result, case=None, *, direction: str = "minimize", gap: float = DEF
     else:
         row["class"] = result.status
     return row
+
+
+ADVISORY = "advisory"  # the flag in Case.expected
+
+
+def extreme(case) -> bool:
+    """A case made to defeat a solver rather than to resemble a hidden instance: a stress or adversarial validation
+    case, an A6 defeat, or a regression case disclosed from an adversarial suite. Public, tiny and ordinary cases and a
+    reviewer's reproduced counterexample never are."""
+    expected = case.expected or {}
+    return case.kind in (STRESS, ADV_VALIDATION) or bool(expected.get("defeat")) or \
+        str(expected.get("disclosed_from") or "").startswith("adv-")
+
+
+def advise(cases) -> list:
+    """`cases` with every extreme one marked advisory."""
+    return [replace(c, expected=dict(c.expected or {}) | {ADVISORY: True}) if extreme(c) and not advisory(c) else c
+            for c in cases]
+
+
+def advisory(case) -> bool:
+    return bool(case is not None and (case.expected or {}).get(ADVISORY))
+
+
+def blocks(case) -> bool:
+    """May a feasibility failure on this case block a solver? A known-feasible case that is not advisory."""
+    return known_feasible(case) and not advisory(case)
 
 
 def is_feasibility_failure(klass: str | None) -> bool:

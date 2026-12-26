@@ -520,7 +520,7 @@ def recheck(settings, slug: str, problem, python: str, text: str, *, extra=(), w
     appended; the cases are rehashed again right before and right after the replay (required.verify: an input,
     witness, expectation, checker version or limit changed, a case gone, or a required case with no result HOLDS:
     "held", nothing suspended on it)."""
-    from fora import engine, failures, recompute, selection
+    from fora import engine, failures, feasibility, recompute, selection
     from fora import required as required_list
     from fora.types import Kit
 
@@ -552,6 +552,7 @@ def recheck(settings, slug: str, problem, python: str, text: str, *, extra=(), w
                      if any(str(x).startswith(required_list.REGISTRY + ":") for x in e.get("sources") or [])}
     must = selection.required_feasible(cases, strict=True) | from_registry | \
         {c.name for c in suite if (c.expected or {}).get("feasible") is True}
+    must -= {c.name for c in suite if feasibility.advisory(c)}  # a combined run's extreme cases: run, never a veto
     unmeasured = sorted(r.case for r in report.results if not r.measured)
     failed = sorted(set(selection.feasibility_failures([report], cases, known_feasible=must,
                                                        direction=problem.direction))

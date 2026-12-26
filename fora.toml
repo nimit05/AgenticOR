@@ -470,6 +470,8 @@ continuity = true            # reuse problem-specific experimental findings. Dis
 iterative_search = true      # A3 proposes complete algorithm-block rewrites and learns from each measurement.
 baseline_fraction = 0.55     # share of the development window for the initial baseline wave
 recovery_trials = 6          # maximum A3 feasibility trials before a second C1/C2 attempt
+extremes = "advisory"         # a failure on a case made to defeat a solver is recorded and scored, never a veto ("block")
+drop_tolerance = 0.01        # a loss this small on one scored case is noise, not a regression
 implementation_review = true # A1 literature subagent reads public GitHub source. Uses the shared literature budget.
 # A2's development calls per problem, both models together: construction and repair, a different method, integration,
 # and flexible ones (feasibility first). 32 = the two paired tracks' 16 + 16. Fixes and handoffs charge the same pools.

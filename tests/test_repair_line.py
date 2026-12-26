@@ -372,8 +372,11 @@ class ProgressTest(unittest.TestCase):
                     expected={"feasible": True, "witness": str(witness), "witness_objective": 9.0})
         row = RunResult(case="reg-x", kind=REGRESSION, status=OK, message="feasible", objective=0.0, claimed=0.0,
                         seconds=0.1, limit=5, solution=str(empty), checked=True)
-        for direction in ("minimize", "maximize"):  # a checker (or a claimed objective) that accepted it
-            self.assertEqual(feasibility.classify(row, case, direction=direction)["class"], feasibility.EMPTY)
+        self.assertEqual(feasibility.classify(row, case, direction="maximize")["class"], feasibility.EMPTY)
+        self.assertEqual(feasibility.classify(replace(row, checked=False), case, direction="minimize")["class"],
+                         feasibility.EMPTY)  # objective 0 is only the solver's own claim
+        # the published checker accepted it and recomputed a better objective: doing nothing is a valid plan
+        self.assertIsNone(feasibility.classify(row, case, direction="minimize")["class"])
         nothing = h.tmp / "w0.json"
         nothing.write_text(json.dumps({"objective_value": 0, "chosen": []}))  # nothing to decide: empty is right
         quiet = replace(case, expected={"feasible": True, "witness": str(nothing), "witness_objective": 0.0})

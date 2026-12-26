@@ -62,12 +62,17 @@ signs and units shared with the unchanged code, a valid answer preserved through
 bounds or cuts that may prune only when proved, and anything unrelated or unexplained in the change.
 PASS only when every hunk is acceptable. REVISE for a concrete defect (name the hunk and line). HOLD when you cannot
 tell.
+The program already passed every required case. An objection blocks it only when it is demonstrated: give each finding
+"instance", one small complete input with exactly the structure of the public instances (same keys, types and nesting,
+realistic values) on which the program fails: a crash, a timeout, no or invalid output, or an answer the checker
+rejects. The framework runs it. An objection without a failing instance is recorded for the authors and blocks nothing.
 
 Reply with one ```json block and nothing else:
 {{"decision": "PASS" | "HOLD" | "REVISE",
  "sha256": "<the full SHA-256 of the resulting program, copied from above>",
  "hunks": ["<the id of every hunk you reviewed, copied from its header>"],
- "findings": [{{"observation": "<what you see>", "severity": "critical" | "major" | "minor"}}],
+ "findings": [{{"observation": "<what you see>", "severity": "critical" | "major" | "minor",
+               "instance": <an input on which the program fails, or null>}}],
  "untested": ["<an assumption the evidence did not test>"],
  "summary": "<two sentences>"}}"""
 
@@ -281,7 +286,8 @@ def _verdict(reply: str, sha: str, ids: list[str]) -> dict:
     if sorted(str(h).strip() for h in named) != sorted(ids):
         raise ValueError(f'"hunks" must name exactly the hunks shown: {ids}')
     findings = [{"observation": str(f["observation"]).strip()[:600],
-                 "severity": f.get("severity") if f.get("severity") in a5.SEVERITIES else "major"}
+                 "severity": f.get("severity") if f.get("severity") in a5.SEVERITIES else "major",
+                 "instance": f.get("instance") if isinstance(f.get("instance"), dict) else None}
                 for f in data.get("findings") or [] if isinstance(f, dict) and str(f.get("observation") or "").strip()]
     if decision == PASS and any(f["severity"] == "critical" for f in findings):
         raise ValueError("a PASS cannot carry a critical finding: answer REVISE, or correct the severity")
@@ -346,7 +352,7 @@ def review_change(run, parent, cand: Candidate, *, writer: str, ctx, merged=(), 
         before, parents = Ledger.of(run).text(str(parent)), [str(parent)]
     return _review(run, ctx, side=combined.opposite(writer), authors=[pair_of(run)[writer]], before=before, after=after,
                    parents=[*parents, *merged], subject=cand.id, origin=cand.origin, parent=cand.parent,
-                   formulation=formulation, evidence=evidence, facts={"writer": writer} | dict(bind or {}))
+                   formulation=formulation, evidence=evidence, facts={"writer": writer} | dict(bind or {}), cand=cand)
 
 
 def review_seed(run, key: dict, sha: str, *, side: str, ctx, formulation=None, evidence=None) -> Review:
@@ -364,7 +370,11 @@ def review_seed(run, key: dict, sha: str, *, side: str, ctx, formulation=None, e
 
 
 def _review(run, ctx, *, side: str, authors: list[str], before: str | None, after: str, parents: list[str],
-            subject: str, origin: str, parent: str | None, formulation, evidence, facts: dict) -> Review:
+            subject: str, origin: str, parent: str | None, formulation, evidence, facts: dict,
+            cand: Candidate | None = None) -> Review:
+    """`cand`: the program, already past every required case. A refusal of it then stands only when an instance the
+    reviewer gave makes it fail (_demonstrated); any other objection is recorded beside a PASS ("objection"). A seed
+    has no such evidence: every refusal stands."""
     model = pair_of(run)[side]
     if not hasattr(ctx, "calls") or list(ctx.settings.models("a5")) != [model]:
         raise Refused(f"the review needs a job's context with {model} alone as its reviewer")
@@ -400,17 +410,26 @@ def _review(run, ctx, *, side: str, authors: list[str], before: str | None, afte
     given = {v["decision"] for v in verdicts}
     decision = HOLD if problems else next((d for d in (REVISE, HOLD) if d in given), PASS)
     owner = a5._origin_owners(origin)[0]
+    objection, cases = None, []
+    if decision != PASS and not problems and cand is not None:
+        cases, tried = _demonstrated(run, ctx, cand, verdicts, owner, path.stem)
+        if cases:
+            decision = REVISE
+        else:
+            objection, decision = {"decision": decision, "demonstrated": False, "instances": tried}, PASS
     findings = [Finding(observation=p, owner="A5", severity="major") for p in problems] + [
         Finding(observation=f["observation"], owner=owner, severity=f["severity"], confirmed=False)
         for v in verdicts for f in v["findings"]]
     name = str(path.relative_to(ctx.run_dir))
     review = Review(CHECK, decision, subject, findings=findings,
                     feedback={owner: "; ".join(f.observation for f in findings)[:1500]} if findings else {},
-                    untested=[u for v in verdicts for u in v["untested"]][:8],
-                    evidence={"record": name, "sha256": sha, "parents": parents, "parts": len(parts),
+                    untested=[*(f"Undemonstrated objection: {f.observation[:240]}" for f in findings if objection),
+                              *(u for v in verdicts for u in v["untested"])][:8],
+                    evidence=({"objection": objection} if objection else {})
+                    | ({"regression_cases": cases} if cases else {}) | {"record": name, "sha256": sha, "parents": parents, "parts": len(parts),
                               "hunks": len(hunks), "summaries": [v["summary"] for v in verdicts]})
     _record(path, review, facts | {
-        "checkpoint": CHECK, "record": name, "decision": decision, "subject": subject, "author": origin,
+        "checkpoint": CHECK, "record": name, "decision": decision, **({"objection": objection} if objection else {}), "subject": subject, "author": origin,
         "reviewer": "A5", "scope": SCOPE, "author_models_used": authors, "reviewer_models_used": answered,
         "reviewer_side": side,
         "artifact_sha256": sha, "parent": parent, "parents": parents, "diff_sha256": _diff(parents, sha, hunks)[0],
@@ -418,6 +437,17 @@ def _review(run, ctx, *, side: str, authors: list[str], before: str | None, afte
         "same_family": bool({config.family(m) for m in answered} & {config.family(m) for m in authors})})
     run.event(CHECK, "review", decision=decision, subject=subject, record=name, owners=[], untested=review.untested)
     return review
+
+
+def _demonstrated(run, ctx, cand: Candidate, verdicts: list[dict], owner: str, label: str) -> tuple[list, list]:
+    """Run the program on every instance its reviewer gave (a5._reproduce: the checks of any case). Returns (the failing
+    ones as regression cases, what each objection's instance showed)."""
+    given = [f for v in verdicts for f in v["findings"]]
+    made = [Finding(observation=f["observation"], owner=owner, severity=f["severity"], confirmed=True) for f in given]
+    rows = a5._reproduce(run.p, _kit(run), cand, {"findings": made, "instances": [f["instance"] for f in given]}, ctx,
+                         label=label)
+    return [r["case"] for r in rows if r.get("reproduced")], [
+        {k: r.get(k) for k in ("finding", "why", "run")} for r in rows if not r.get("reproduced")]
 
 
 def _record(path: Path, review: Review, binding: dict) -> None:
@@ -468,13 +498,17 @@ def _package_problems(package: dict, *, model: str, sha: str, parents: list[str]
         out.append("its review record and binding do not belong together")
     if (binding.get("artifact_sha256"), binding.get("parents"), binding.get("diff_sha256")) != (sha, parents, diff):
         out.append("its review is bound to other bytes, other parents or another change")
+    # an objection the framework tested and could not demonstrate (_review): its answer names the change, blocks nothing
+    objection = binding.get("objection")
+    overruled = isinstance(objection, dict) and objection.get("demonstrated") is False \
+        and (record.get("evidence") or {}).get("objection") == objection
     for request in package["requests"]:
         wrong = [m for m in request["models"] if not _alias(m, model)]
         if wrong:
             out.append(f"unexpected model: {wrong} in the review, not {model}")
         try:
             decision = _verdict(request["reply"], sha, request["hunks"])["decision"]
-            if decision != PASS or request["truncated"]:
+            if (decision != PASS and not overruled) or request["truncated"]:
                 out.append(f"the reviewer's reply is {'cut' if request['truncated'] else decision}")
         except ValueError as error:
             out.append(f"the reviewer's reply does not approve it: {error}")

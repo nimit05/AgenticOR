@@ -242,7 +242,7 @@ class FinalStepTests(unittest.TestCase):
         self.assertEqual({i for _, i in h.asked}, {None})  # nothing to displace; a strict review rule still counts
 
     def test_a_c5_failure_never_promotes_the_second_best(self):
-        h = Combined(self)
+        h = Combined(self, sets=['combined.extremes="block"'])
         inc = h.seed_incumbent("inc")
         h.values = {"inc-h": 11.0, "team-m1-h": 12.0}
         h.blocked = {"team-m1-h": {f"final{a}-k0" for a in range(5)}}
@@ -684,8 +684,15 @@ class ResumeTests(unittest.TestCase):
                 self.assertTrue(record["decision"]["historical"])
                 self.assertEqual(self.settled(h), settled)
 
-    def test_a_confirmed_c5_failure_is_settled(self):
+    def test_an_extreme_final_case_advises(self):
         h = Combined(self)
+        h.seed_incumbent("inc")
+        h.values = {"team-m1-h": 12.0}
+        h.blocked = {"team-m1-h": {f"final{a}-k0" for a in range(5)}}
+        self.assertEqual(h.run()["release"]["outcome"], "pass")
+
+    def test_a_confirmed_c5_failure_is_settled(self):
+        h = Combined(self, sets=['combined.extremes="block"'])
         h.seed_incumbent("inc")
         h.values = {"team-m1-h": 12.0}
         h.blocked = {"team-m1-h": {f"final{a}-k0" for a in range(5)}}

@@ -381,8 +381,8 @@ compares again.
   While no run has one, nothing is measured, so no rollback passes.
 - The team's required list joins the kits' and the registry's (`team_evidence.required_kit`): the comparison and C5 run all
   of it.
-- `paired.promotion_policy` caps the allowed per-case score drop at zero in a combined run. Both ordinary and
-  combined gains still have to clear their noise and minimum-gain thresholds. The matched pilot uses the same
+- `paired.promotion_policy` caps the allowed per-case score drop at `[combined] drop_tolerance` (0.01) in a combined
+  run, and extreme cases only advise ([PROTECTION.md](PROTECTION.md)). Both ordinary and combined gains still have to clear their noise and minimum-gain thresholds. The matched pilot uses the same
   strict rule for both arms. The run records the effective limit in `final/paired.json` under `policy.worst_drop`.
 - Among qualified programs, the matched mean orders contenders using equally weighted validation inputs
   and stronger checked references. The record also shows how many inputs distinguished the contenders.

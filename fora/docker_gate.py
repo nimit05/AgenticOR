@@ -233,11 +233,12 @@ def _judged(report: Report, cases: Sequence[Case], *, python: str, checker) -> R
     return Report(rows)
 
 
-def verdict(report: Report, *, emulated: bool | None = None) -> tuple[str, list[str], dict]:
+def verdict(report: Report, *, emulated: bool | None = None, advisory=frozenset()) -> tuple[str, list[str], dict]:
     """("pass" | "fail" | "incomplete", gate problems, summary) for a C5 replay of public, regression and final
     cases. "fail": a blocking solver failure (problems lists them; sealed final cases by count only).
     "incomplete": no solver failure, but the published checker could not judge some rows (a defective test, a
-    missing measurement: C5 holds; summary["unjudged"])."""
+    missing measurement: C5 holds; summary["unjudged"]). `advisory`: names of cases whose failure only advises
+    (summary["advisory"] counts them)."""
     emulated = EMULATED if emulated is None else emulated
     problems = []
     unjudged = [r for r in report.results if r.status == CHECKER_ERROR]
@@ -245,7 +246,8 @@ def verdict(report: Report, *, emulated: bool | None = None) -> tuple[str, list[
     public = [r for r in judged if r.kind == "public"]
     if public and not all(r.ok for r in public):
         problems.append("public case failed in Docker: " + Report([r for r in public if not r.ok]).summary()[:400])
-    others = [r for r in judged if r.kind != "public"]
+    advised = [r for r in judged if r.case in advisory and not r.ok]
+    others = [r for r in judged if r.kind != "public" and r.case not in advisory]
     blocking = [r for r in others if not r.ok and not (r.status == TIMEOUT and emulated)]
     slow = [r for r in others if r.status == TIMEOUT and emulated]
     regression = [r for r in blocking if r.kind == "regression"]
@@ -260,7 +262,7 @@ def verdict(report: Report, *, emulated: bool | None = None) -> tuple[str, list[
     summary = {"cases": len(stress), "ok": sum(r.ok for r in stress), "blocking": len(blocking),
                "regression": {"cases": sum(1 for r in report.results if r.kind == "regression"),
                               "ok": sum(1 for r in report.results if r.kind == "regression" and r.ok)},
-               "emulated_timeouts": len(slow), "unjudged": len(unjudged)}
+               **({"advisory": len(advised)} if advisory else {}), "emulated_timeouts": len(slow), "unjudged": len(unjudged)}
     status = "fail" if problems else ("incomplete" if unjudged else "pass")
     return status, problems, summary
 

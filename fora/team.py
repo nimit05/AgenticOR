@@ -25,7 +25,8 @@ from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 
-from fora import changes, combined, config, coordinator, evolve_store, experience, lessons, llm, registry, tasks, team_evidence
+from fora import (changes, combined, config, coordinator, evolve_store, experience, feasibility, lessons, llm, registry,
+                  tasks, team_evidence)
 from fora.agents import a1_formulation as a1
 from fora.agents import a3_evolution as a3
 from fora.agents import a5_checker as a5
@@ -235,6 +236,7 @@ class Team(coordinator._Run):
             self.cast.queue.fail(task, str(error)[:300], type(error).__name__)
             raise
         self.close_review(task, review, cand.id, "CR")
+        self.keep_witnesses(review)  # an instance that made the program fail
         return review
 
     def accept_change(self, review: Review, cand: Candidate, checkpoint: str) -> Review:
@@ -881,7 +883,8 @@ class Team(coordinator._Run):
         report = team_evidence.measured(self, cand, cases, "incumbent-check")
         _evidence, problem = self.verified(cand)
         infeasible = {c.name for c in cases if (c.expected or {}).get("feasible") is False}
-        failing = sorted(r.case for r in report.results if not r.ok and r.case not in infeasible)
+        advice = {c.name for c in cases if feasibility.advisory(c)}
+        failing = sorted(r.case for r in report.results if not r.ok and r.case not in infeasible | advice)
         if problem is None and not failing:
             self.last_record = ""
             self.freeze(cand, Review("C2", PASS, cand.id), why=f"the pinned incumbent {sha[:12]} passes every current "

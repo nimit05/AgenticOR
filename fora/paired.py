@@ -302,10 +302,12 @@ SEED_RULE = ("round 0 runs every case once; round k of the repeat subset passes 
 
 
 def promotion_policy(settings, *, matched_pilot=False) -> selection.Policy:
-    """Protect every scored case of an eligible control. Use one rule for both arms of a matched pilot."""
+    """Protect every scored case of an eligible control, up to [combined] drop_tolerance (a smaller loss is noise).
+    Use one rule for both arms of a matched pilot. In a combined run extreme cases only advise."""
     policy = selection.Policy.from_settings(settings)
     if combined.enabled(settings) or matched_pilot:
-        return replace(policy, worst_drop=min(0.0, policy.worst_drop), matched=True)
+        return replace(policy, worst_drop=min(combined.policy(settings).drop_tolerance, policy.worst_drop), matched=True,
+                       advisory=combined.advisory(settings))
     return policy
 
 

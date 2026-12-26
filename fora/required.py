@@ -43,7 +43,7 @@ import json
 from dataclasses import replace
 from pathlib import Path
 
-from fora import feasibility, registry, suites
+from fora import combined, feasibility, registry, suites
 from fora.types import REGRESSION, Case
 
 REGISTRY = "registry"  # the source label of a registry row on a list entry ("registry:<row name>")
@@ -220,6 +220,8 @@ def build(problem, settings, kits, *, reserved=(), base: tuple | None = None) ->
         index[content] = len(out)
         out.append(replace(case, name=name, kind=REGRESSION, expected=expected or None))
         entries.append({"id": name, "content": content, "sources": [tag], **frozen(out[-1])})
+    if combined.advisory(settings):  # an extreme case stays on the list and runs everywhere; it blocks nobody
+        out = feasibility.advise(out)
     for entry, case in zip(entries, out):
         entry["known_feasible"] = feasibility.known_feasible(case)
     record = {"version": VERSION, "count": len(out), "cases": entries, "problems": problems,

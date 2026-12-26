@@ -1352,7 +1352,7 @@ class RuleTests(Base):
         h = self.team(sets=["combined.independent=false"])
         h.seed_incumbent("inc")
         h.launch()
-        h.blocked = {"inc-r": set(), "inc": {h.kit.stress[0].name}}
+        h.blocked = {"inc-r": set(), "inc": {h.kit.tiny[0].name}}
         h.reviews["review_baseline"] = [REVISE]
         with mock.patch.object(registry, "review_status", return_value=registry.INDEPENDENT):
             h.coordinator().baseline_phase()

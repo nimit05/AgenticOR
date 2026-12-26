@@ -690,27 +690,31 @@ def verified(run, case: Case) -> tuple[Case | None, str]:
 
 def block(run, required: Required, cases: list[Case], why: str) -> dict:
     """Require every case whose witness is verified, and give it to the kit so that C1 and C2 run it. Returns
-    {"version", "added": [names], "held": [{"case", "why"}]}: a held case blocks nobody."""
-    ready, held = [], []
+    {"version", "added": [names], "held": [{"case", "why"}], "advisory": [names]}: a held case blocks nobody, and an
+    advisory one (fora.feasibility) only joins the kit, where C2 runs it and the authors see it."""
+    ready, held, advice = [], [], []
+    if combined.advisory(run.ctx.settings):
+        cases = feasibility.advise(cases)
     for case in cases:
         found, problem = verified(run, case)
         if found is None:
             held.append({"case": case.name, "why": problem})
         else:
-            ready.append(found)
+            (advice if feasibility.advisory(found) else ready).append(found)
     before = required.version
+    if ready or advice:
+        register(run, [*ready, *advice])
     if ready:
-        register(run, ready)
         required.add(ready, why)
     present = {_content(c) for c in run.kit.regression}
-    fresh = [c for c in required.cases if _content(c) not in present]
+    fresh = [c for c in (*required.cases, *advice) if _content(c) not in present]
     if fresh:
         run.set_kit(replace(run.kit, regression=[*run.kit.regression, *fresh]))
     version = required.version
     if version != before or held:
         run.event("required", "list advanced" if version != before else "cases held", why=f"version {version}, "
                   f"{len(required.cases)} case(s): {why}" + (f"; held {held[:3]}" if held else ""))
-    return {"version": version, "added": [c.name for c in ready], "held": held}
+    return {"version": version, "added": [c.name for c in ready], "held": held, "advisory": [c.name for c in advice]}
 
 
 def reconcile(run, required: Required) -> dict:
@@ -719,7 +723,7 @@ def reconcile(run, required: Required) -> dict:
     cases, record = coordinator.required_regressions(run.p, run.ctx.settings, [("kit", run.kit)],
                                                      reserved={c.name for c in run.p.public})
     known = {_content(c): c.time_limit for c in required.cases}
-    new = [c for c in cases if feasibility.known_feasible(c)
+    new = [c for c in cases if feasibility.blocks(c)
            and known.get(_content(c), c.time_limit + 1) > c.time_limit]
     return block(run, required, new, "known regression cases") | {"problems": record["problems"]}
 
@@ -737,7 +741,7 @@ def triage(run, cases: list[Case], report: Report) -> dict[str, list[Case]]:
         elif feasibility.known_feasible(case):
             klass = feasibility.classify(row, case, direction=run.p.direction)["class"]
             if klass in feasibility.FEASIBILITY:
-                out["disclose" if case.kind == STRESS else "block"].append(case)
+                out["training" if feasibility.advisory(case) else "disclose" if case.kind == STRESS else "block"].append(case)
             elif klass == feasibility.GAP:
                 out["training"].append(case)
     return out

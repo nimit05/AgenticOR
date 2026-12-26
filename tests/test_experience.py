@@ -167,7 +167,7 @@ class RepeatRuns(unittest.TestCase):
         first = h.run()
         strongest = h.view()["incumbent"]
         self.assertEqual(first["decision"]["sha256"], strongest)
-        self.assertEqual(first["policy"]["worst_drop"], 0)
+        self.assertEqual(first["policy"]["worst_drop"], 0.01)
         self.assertFalse(h.pin["experience"]["informed"])
         self.assertEqual(len(list(h.base.state_dir.glob("experience/*/*/R1.json"))), 1)
         h.run_dir = h.run_dir.with_name("R2")
@@ -211,15 +211,17 @@ class RepeatRuns(unittest.TestCase):
         self.assertNotEqual(combined.experiment(h.base)["id"],
                             combined.experiment(config.load(overrides={"combined": {"enabled": True}}))["id"])
 
-    def test_combined_rejects_an_average_gain_with_any_individual_drop(self):
+    def test_combined_rejects_an_average_gain_with_an_individual_drop_beyond_noise(self):
         plain = config.load()
         team = config.load(overrides={"combined": {"enabled": True}, "selection": {"worst_drop": 0.5}})
         old = {"V": 1.0, "Q": 1.0, "noise": {}, "worst": 1.0, "margin": 0.8,
                "per_case": {"a": {"score": 1.0}, "b": {"score": 1.0}}}
-        new = old | {"V": 1.01, "Q": 1.01, "worst": 0.999, "per_case": {"a": {"score": 0.999}, "b": {"score": 1.021}}}
+        new = old | {"V": 1.01, "Q": 1.01, "worst": 0.98, "per_case": {"a": {"score": 0.98}, "b": {"score": 1.04}}}
+        tiny = new | {"worst": 0.995, "per_case": {"a": {"score": 0.995}, "b": {"score": 1.025}}}
         self.assertTrue(selection.judge(new, old, paired.promotion_policy(plain))["accept"])
         for policy in (paired.promotion_policy(team), paired.promotion_policy(plain, matched_pilot=True)):
             self.assertEqual(selection.judge(new, old, policy)["worst_case"], "a")
+            self.assertTrue(selection.judge(tiny, old, policy)["accept"])  # within [combined] drop_tolerance
             better = new | {"worst": 1.0, "per_case": {"a": {"score": 1.0}, "b": {"score": 1.02}}}
             self.assertTrue(selection.judge(better, old, policy)["accept"])
             self.assertFalse(selection.judge(old, old, policy)["accept"])

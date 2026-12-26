@@ -1417,6 +1417,8 @@ class _Run:
         return Kit.from_dict(json.loads(path.read_text())) if path.is_file() else None
 
     def set_kit(self, kit: Kit) -> None:
+        if combined.advisory(self.ctx.settings):
+            kit = replace(kit, stress=feasibility.advise(kit.stress), regression=feasibility.advise(kit.regression))
         self.kit = kit
         self.ctx.save(str(self.ctx.private_root / KIT), kit.to_dict())
         self.st["kit"] = {"path": KIT, "invariants": len(kit.invariants), "tiny": len(kit.tiny),
@@ -2582,7 +2584,7 @@ class _Run:
                 return None
         except Exception:  # noqa: BLE001 - an unreadable registry proves nothing about an incumbent
             return None
-        blocking = [c for c in self.kit.regression if feasibility.known_feasible(c)]
+        blocking = [c for c in self.kit.regression if feasibility.blocks(c)]
         if not blocking:
             return None
         ident = {c.name: self._input(c.path)[0] for c in blocking}
@@ -2663,7 +2665,7 @@ class _Run:
         """What the line must pass deterministically: every public case, A5's tiny cases, every known-feasible
         regression case and the gate (the scale ladder's case included). Never a sealed case: C2 runs those."""
         kit = self.kit or Kit(invariants=[], verifier="", tiny=[], stress=[])
-        cases = [*self.p.public, *kit.tiny, *[c for c in kit.regression if feasibility.known_feasible(c)],
+        cases = [*self.p.public, *kit.tiny, *[c for c in kit.regression if feasibility.blocks(c)],
                  *self.gate_cases()]
         return list({c.name: c for c in cases}.values())
 
@@ -3381,7 +3383,7 @@ class _Run:
 
     def blocking_check_s(self) -> float:
         """Time of one blocking regression check (the incumbent copy's, or the fresh parent's repair check)."""
-        cases = [c for c in (self.kit.regression if self.kit else []) if feasibility.known_feasible(c)]
+        cases = [c for c in (self.kit.regression if self.kit else []) if feasibility.blocks(c)]
         return self.estimate(cases) if cases else 0.0
 
     def build_boundary(self, before: str) -> dict:
@@ -3798,7 +3800,7 @@ class _Run:
         comparison); a failing copy is not evolved."""
         if not self.pin.get("sha256") or self.kit is None:
             return
-        cases = [c for c in self.kit.regression if feasibility.known_feasible(c)]
+        cases = [c for c in self.kit.regression if feasibility.blocks(c)]
         pinned = self.pinned_source()
         if not cases or pinned is None:
             return
@@ -4767,7 +4769,7 @@ class _Run:
             return [c for c in cases if c.kind not in suites.SCORED_KINDS]
         if dropped:
             self.event("suites", "label check", why=f"dropped from the comparison: {dropped}")
-        return kept
+        return feasibility.advise(kept) if combined.advisory(self.ctx.settings) else kept
 
     def close_suites(self) -> None:
         """After the comparison decision: retire every suite a contender ran (one comparison per suite; a decision
@@ -4918,7 +4920,7 @@ class _Run:
         would score 0 there). A regression case of unknown feasibility never blocks here. `cases`: the regression
         list to judge (C5: the required list), default the kit's."""
         source = list(cases) if cases is not None else (self.kit.regression if self.kit else [])
-        blocking = [c for c in source if feasibility.known_feasible(c)]
+        blocking = [c for c in source if feasibility.blocks(c)]
         return selection.feasibility_failures([report], blocking, known_feasible={c.name for c in blocking},
                                               direction=self.p.direction)
 
@@ -4994,7 +4996,7 @@ class _Run:
         [budget] repair_switches other methods) until a repaired candidate passes C2 and C5 or the budget is spent.
         A resolved repair replaces the baseline and the incumbent (the old ones stay in "verified"); otherwise the
         previous incumbent is restored and the failure is recorded as unresolved. Returns the incumbent."""
-        cases = [c for c in (self.kit.regression if self.kit else []) if feasibility.known_feasible(c)]
+        cases = [c for c in (self.kit.regression if self.kit else []) if feasibility.blocks(c)]
         if not cases:
             return incumbent
         self.need("repair check", self.estimate(cases))
@@ -6049,7 +6051,8 @@ class _Run:
                     if not _replay_matches(replayed, docker):
                         raise docker_gate.GateError("results do not match the requested Docker cases and limits")
                     self.exposed(final, docker, label=f"C5-{attempt}-docker", candidate=cand.id)
-                    status, problems, stress = docker_gate.verdict(docker)
+                    status, problems, stress = docker_gate.verdict(
+                        docker, advisory={c.name for c in replayed if feasibility.advisory(c)})
                     docker_info = {"status": status, "summary": self.visible(docker).summary()[:2000], "stress": stress,
                                    "replayed": {"public": sum(c.kind == PUBLIC for c in replayed),
                                                 "final": sum(c.kind == STRESS for c in replayed),
@@ -6756,7 +6759,7 @@ class _Run:
                 continue
             ok_cases = {r.case for r in results.values() if selection.measured(r) and r.ok}
             unmeasured = [name for name in public if name not in ok_cases]
-            unmeasured.extend(c.name for c in active if c.name not in ok_cases)
+            unmeasured.extend(c.name for c in active if c.name not in ok_cases and not feasibility.advisory(c))
             if unmeasured:
                 rows.append(row | {"outcome": "not qualified", "why": "incomplete evidence: not measured "
                                    f"{unmeasured[:10]}"})
@@ -7048,6 +7051,9 @@ class _Run:
             self.event("C5", "final suite", why=self.final_problem)
         if final:
             self.coverage(final=final)
+        if combined.advisory(self.ctx.settings):  # the typical final cases stay gates
+            ordinary = {c.name for c in typical}
+            final = [c if c.name in ordinary else feasibility.advise([c])[0] for c in final]
         return final
 
     @staticmethod

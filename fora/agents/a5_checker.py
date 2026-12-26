@@ -1218,7 +1218,7 @@ def verify(problem: Problem, kit: Kit, case: Case, solution_path: str, ctx: Cont
 
 @dataclass
 class _Issue:
-    kind: str  # defect | dispute | unverified (block a PASS) | gap | resource | note (informative)
+    kind: str  # defect | dispute | unverified (block a PASS) | gap | resource | note | advisory (informative)
     finding: Finding
     case: str | None = None
     locked: bool = False  # hard evidence (official checker rejection, run failure): only authors may own it
@@ -1262,9 +1262,13 @@ def _classify(r: RunResult, case: Case | None, verdict: dict | None, direction: 
     where = f"{label}{r.case} [{kind}]"
     stress = kind == STRESS
     issues: list[_Issue] = []
+    advice = feasibility.advisory(case)  # an extreme case of a combined run: reported, never by itself a REVISE or HOLD
 
     def add(what: str, observation: str, *, severity="major", who=owner, locked=False, confirmed=True,
             hypothesis=None, blocking=True, accepted=False):
+        if advice and what in ("defect", "dispute", "unverified"):
+            what, severity, locked, blocking = "advisory", "minor", False, False
+            observation += " [extreme case: advisory, no reason by itself to ask for changes]"
         issues.append(_Issue(what, Finding(
             observation=observation, owner=who, severity=severity, hypothesis=hypothesis,
             witness=None if stress or not case else case.path, retest=_retest(r.case, kind, expected),
@@ -1993,6 +1997,9 @@ def _finish(ctx: Context, problem: Problem, checkpoint: str, path: Path, *, subj
             reproduced = [r for r in reproduction if r.get("reproduced")]
             if reproduced:
                 said = REVISE
+            elif said == HOLD and decision == PASS and combined.author_policy(ctx.settings):
+                said = PASS  # a combined run: a doubt without a failing case is recorded, never a block
+                evidence["critique_hold_unbacked"] = True
             elif said == REVISE and decision != REVISE:
                 said = decision  # an unreproduced claim cannot make REVISE
                 evidence["critique_revise_unbacked"] = True

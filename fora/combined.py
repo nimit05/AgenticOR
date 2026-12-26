@@ -20,7 +20,7 @@ from pathlib import Path
 
 from fora import config
 
-VERSION = 5  # matched comparisons, bounded recovery and iterative search
+VERSION = 6  # extreme cases advise, protected champions, objections need a failing case
 TEAM = "team"  # <run>/team/: the one development folder (the place of a paired run's track folder)
 VERIFIERS = {side: f"verify-{side}" for side in config.SIDES}  # <run>/verify-opus/, <run>/verify-gpt/
 A2_POOLS = {"build": 12, "alternative": 8, "integrate": 8, "flexible": 4}  # A2's development calls by purpose
@@ -50,6 +50,8 @@ class Policy:
     baseline_fraction: float = 0.55
     recovery_trials: int = 6
     implementation_review: bool = True
+    extremes: str = "advisory"  # what a failure on an extreme case does (fora.feasibility.extreme): "advisory" | "block"
+    drop_tolerance: float = 0.01  # the largest loss on one scored case that is still noise
     round_ends_at: float = 0.0
     third_reviewer: str = ""
 
@@ -59,6 +61,10 @@ class Policy:
                 raise ValueError(f"[combined] {name} must be true or false")
         if type(self.baseline_fraction) not in (int, float) or not 0 < self.baseline_fraction <= 1:
             raise ValueError("[combined] baseline_fraction must be in (0, 1]")
+        if self.extremes not in ("advisory", "block"):
+            raise ValueError('[combined] extremes must be "advisory" or "block"')
+        if type(self.drop_tolerance) not in (int, float) or not 0 <= self.drop_tolerance < 1:
+            raise ValueError("[combined] drop_tolerance must be in [0, 1)")
         for name in ("nominees", "search_phases", "stall_repeats", "pending_reviews", "recovery_trials"):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value < 1:
@@ -101,6 +107,12 @@ def author_policy(settings) -> Policy | None:
         return None
     found = policy(settings)
     return found if found.enabled else None
+
+
+def advisory(settings) -> bool:
+    """Do extreme cases only advise in this run (fora.feasibility.advise)?"""
+    found = author_policy(settings)
+    return bool(found and found.extremes == "advisory")
 
 
 def discovery(settings) -> bool:

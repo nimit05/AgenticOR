@@ -149,6 +149,7 @@ class Policy:
     max_challengers: int = DEFAULTS["max_challengers"]
     sealed: bool = DEFAULTS["sealed"]
     matched: bool = False  # combined final comparison only
+    advisory: bool = False  # extreme cases never veto; only a public failure removes the incumbent (docs/PROTECTION.md)
 
     @property
     def threshold(self) -> float:
@@ -194,7 +195,8 @@ class Policy:
         return {"weights": dict(self.weights), "min_gain": self.min_gain, "worst_drop": self.worst_drop,
                 "min_margin": self.min_margin, "min_ordinary": self.min_ordinary,
                 "min_adversarial": self.min_adversarial, "repeats": self.repeats, "repeat_cases": self.repeat_cases,
-                "retries": self.retries, **({"ordering": "matched_mean"} if self.matched else {})}
+                "retries": self.retries, **({"ordering": "matched_mean"} if self.matched else {}),
+                **({"extremes": "advisory"} if self.advisory else {})}
 
 
 def group(case: Case) -> str | None:
@@ -543,7 +545,7 @@ def feasibility_failures(runs: list[Report], cases: list[Case], *, known_feasibl
     meta = {c.name: c for c in cases}
     out = set()
     for name, rows in rows_by_case(runs).items():
-        if name not in known_feasible:
+        if name not in known_feasible or feasibility.advisory(meta.get(name)):
             continue
         for r in rows:
             if measured(r) and feasibility.is_feasibility_failure(
@@ -555,17 +557,21 @@ def feasibility_failures(runs: list[Report], cases: list[Case], *, known_feasibl
 def required_feasible(cases: list[Case], *, strict: bool = False) -> set[str]:
     """Cases known to be feasible independently of any contender: public instances and cases with an accepted
     witness; unless `strict`, also regression cases not known to be infeasible (a gate for challengers). The
-    strict set is what can confirm a feasibility failure of an incumbent (and suspend it)."""
-    return {c.name for c in cases if c.kind == PUBLIC or (c.expected or {}).get("feasible") is True
-            or (not strict and c.kind == REGRESSION and (c.expected or {}).get("feasible") is not False)}
+    strict set is what can confirm a feasibility failure of an incumbent (and suspend it). An advisory case
+    (fora.feasibility) is never required."""
+    return {c.name for c in cases if not feasibility.advisory(c) and (
+        c.kind == PUBLIC or (c.expected or {}).get("feasible") is True
+        or (not strict and c.kind == REGRESSION and (c.expected or {}).get("feasible") is not False))}
 
 
 def gates(runs: list[Report], cases: list[Case], *, known_feasible: set[str], sealed: set[str], policy: Policy,
           margin: bool = True, stage: str = "", direction: str | None = None) -> list[str]:
     """Hard gates, feasibility first. A case counts as failed when any measured run of it failed. With
     `direction`, an answer the checker accepts but whose decisions are empty or near-empty, far below a known
-    feasible solution of the case (fora.feasibility), fails the gate too: it scores like no answer."""
-    by_case = rows_by_case(runs)
+    feasible solution of the case (fora.feasibility), fails the gate too: it scores like no answer. Advisory cases
+    are no gate."""
+    advice = {c.name for c in cases if feasibility.advisory(c)}
+    by_case = {n: rows for n, rows in rows_by_case(runs).items() if n not in advice}
     meta = {c.name: c for c in cases}
     known_feasible = set(known_feasible) | {c.name for c in cases if (c.expected or {}).get("feasible") is True}
     failed = {name for name, rows in by_case.items() if any(measured(r) and not r.ok for r in rows)}
@@ -660,20 +666,22 @@ def judge(challenger: dict, incumbent: dict, policy: Policy, sealed: set[str] = 
     worst = None
     for name, mine in challenger["per_case"].items():
         theirs = incumbent["per_case"].get(name) or {}
-        if "score" not in mine or "score" not in theirs:
+        if "score" not in mine or "score" not in theirs or (policy.advisory and mine.get("group") == ADVERSARIAL):
             continue
+        spread = max(float(e.get("range") or 0.0) for e in (mine, theirs)) if policy.advisory else 0.0
+        allowed = max(policy.worst_drop, spread)  # what either solver varies by itself on this case is no regression
         drop = theirs["score"] - mine["score"]
         if policy.matched and mine.get("matched") is not None and theirs.get("matched") is not None:
             # A bad regression can be invisible when both solutions saturated the weak witness at 2.
-            if theirs["matched"] - mine["matched"] > max(drop, policy.worst_drop):
+            if theirs["matched"] - mine["matched"] > max(drop, allowed):
                 mine, theirs = {"score": mine["matched"]}, {"score": theirs["matched"]}
                 drop = theirs["score"] - mine["score"]
-        if drop > policy.worst_drop and (worst is None or drop > worst[1]):
-            worst = (name, drop, mine["score"], theirs["score"])
+        if drop > allowed and (worst is None or drop > worst[1]):
+            worst = (name, drop, mine["score"], theirs["score"], allowed)
     if worst is not None:
         out["worst_case"] = alias([worst[0]], set(sealed))[0]
         return out | {"why": f"worst-case regression on {out['worst_case']}: score {worst[2]:.4f} vs incumbent "
-                             f"{worst[3]:.4f} (drop {worst[1]:.4f} > {policy.worst_drop})"}
+                             f"{worst[3]:.4f} (drop {worst[1]:.4f} > {worst[4]:g})"}
     short = []
     if gain["V"] <= required["V"]:
         short.append(f"ordinary gain {gain['V']:.6f} <= required {required['V']:.6f}"
@@ -1123,7 +1131,7 @@ def head_to_head(names: list[str], cases: list[Case], run: Callable, *, incumben
     required = required_feasible(cases) | set(known_feasible)
     failures = []
     if incumbent in observed:  # the incumbent's own feasibility: only cases feasible independently of it
-        own = required_feasible(cases, strict=True)
+        own = {c.name for c in cases if c.kind == PUBLIC} if policy.advisory else required_feasible(cases, strict=True)
         failures = sorted(set(feasibility_failures(observed[incumbent], cases, known_feasible=own, direction=direction))
                           | {r.case for rep in observed[incumbent] for r in rep.results
                              if measured(r) and not r.ok and r.case in own})

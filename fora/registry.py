@@ -154,6 +154,7 @@ FALLBACK_TIERS = ("fallback", "last-resort")
 HISTORY = "history.jsonl"
 PACKAGES = "packages.json"
 CANDIDATES = "candidates.json"
+PROTECTED = "protected.json"  # the champions nothing but a public failure removes (protect)
 PROVENANCE = "provenance.json"
 INVENTORY = "inventory.json"
 AWAITING, QUALIFIED = "awaiting", "qualified"
@@ -769,7 +770,7 @@ def _refuse_blocked(key: dict, folder: Path, data: dict, sha: str, what: str) ->
         raise Refused(f"{key['problem']}: {sha[:12]} is suspended and cannot {what}: "
                       f"{data['suspended'][sha].get('why')}")
     failed = failures(None, None, sha, _folder=folder)
-    if failed:
+    if failed and sha not in protected(folder):
         raise Refused(f"{key['problem']}: {sha[:12]} has a recorded failure on regression case(s) "
                       f"{[f['name'] for f in failed]} and cannot {what}")
 
@@ -822,6 +823,39 @@ def publish(settings, key: dict, sha: str, *, expected: str, why: str, actor: st
         _history(folder, "publish", sha=sha, replaces=previous, why=why, actor=actor, claim=claim,
                  generation=data["generation"], publication=(pub or {}).get("id"), authorization=(auth or {}).get("id"))
         _supersede_fallback(folder, f"{sha[:12]} published")
+    return view(settings, key)
+
+
+def protected(folder: Path) -> dict:
+    """{sha: {"since", "why", "actor"}}: the champions of a key's folder (protect)."""
+    found = _read_json(folder / PROTECTED, {})
+    return found if isinstance(found, dict) else {}
+
+
+def protect(settings, key: dict, sha: str, *, why: str, actor: str = "cli") -> dict:
+    """Make a recorded solver the key's CHAMPION: the incumbent every later run must beat, whatever failures on generated
+    cases are on record. They stay recorded, but neither they nor new ones suspend it (suspend); only a failure on a
+    public case does. A solver that beats it in a comparison and passes C5 replaces it as the incumbent as usual, and
+    the champion stays eligible. The person who runs the experiment decides this, never a run. Idempotent."""
+    folder = home(settings, key)
+    with locked(settings, key):
+        if record(settings, key, sha) is None:
+            raise Refused(f"{key['problem']}: no record of {sha[:12]}: import it first")
+        data, champions, cands = _eligibility(folder), protected(folder), _candidates(folder)
+        if sha in champions and data["incumbent"] == sha and sha not in data["suspended"]:
+            return view(settings, key)
+        previous, lifted = data["incumbent"], data["suspended"].pop(sha, None)
+        champions[sha] = {"since": _now(), "why": why, "actor": actor} | ({"lifted": lifted} if lifted else {})
+        _write_json(folder / PROTECTED, champions)
+        data["eligible"][sha] = {"since": _now(), "why": f"champion: {why}"}
+        data["incumbent"] = sha
+        _save_eligibility(folder, data, key)
+        if sha in cands:
+            cands[sha] |= {"status": "published", "published": {"time": _now(), "why": why}}
+            _write_json(folder / CANDIDATES, cands)
+        _history(folder, "protect", sha=sha, replaces=previous, why=why, actor=actor, lifted=lifted,
+                 generation=data["generation"])
+        _supersede_fallback(folder, f"{sha[:12]} protected")
     return view(settings, key)
 
 
@@ -882,7 +916,8 @@ def _row_identity(folder: Path, row: dict) -> str:
 
 
 def _failed_hashes(folder: Path) -> set[str]:
-    return {f.get("sha256") for row in _regression_rows(folder) for f in row.get("failed_by") or [] if f.get("sha256")}
+    return {f.get("sha256") for row in _regression_rows(folder) for f in row.get("failed_by") or []
+            if f.get("sha256")} - set(protected(folder))
 
 
 # Issue 07: the index (regression/cases.json) alone cannot tell "no regression case" from "the index is gone": every
@@ -1422,8 +1457,15 @@ def suspend(settings, key: dict, sha: str, *, why: str, witnesses: list | None =
             actor: str = "coordinator") -> dict:
     """A confirmed blocking failure of `sha`: it leaves the eligible set for good (an incumbent leaves its post:
     no incumbent until a new comparison or a rechecked rollback), its witnesses join the key's regression suite
-    with `failed_by` = sha, and staged packages containing it are invalidated. Idempotent."""
+    with `failed_by` = sha, and staged packages containing it are invalidated. Idempotent. A champion (protect) is
+    suspended only for a failure on a public case; any other is recorded with its witnesses and changes nothing else."""
     folder = home(settings, key)
+    if sha in protected(folder) and not any(getattr(w, "kind", None) == "public" for w in witnesses or []):
+        if witnesses:
+            add_regressions(settings, key, list(witnesses), failed_by=sha, why=why, actor=actor)
+        with locked(settings, key):
+            _history(folder, "champion kept", sha=sha, why=why, actor=actor)
+        return view(settings, key)
     with locked(settings, key):
         data = _eligibility(folder)
         fresh = sha not in data["suspended"]

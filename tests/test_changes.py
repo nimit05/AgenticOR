@@ -262,10 +262,12 @@ class ChangeTests(unittest.TestCase):
     def test_a_forged_pass_is_checked_against_the_recorded_reply(self):
         self.t.model.change = lambda messages, model: verdict(messages, decision="REVISE")
         job, review = self.t.review("opus", self.cand)
-        self.assertEqual(review.decision, "REVISE")
+        self.assertEqual(review.evidence["objection"]["decision"], "REVISE")  # nothing demonstrated: beside a PASS
         path = self.t.team / review.evidence["record"]
-        for file in (path, path.with_name(path.stem + ".binding.json")):
-            file.write_text(json.dumps(json.loads(file.read_text()) | {"decision": PASS}))
+        for file in (path, path.with_name(path.stem + ".binding.json")):  # without the record of what was tested
+            data = json.loads(file.read_text())
+            data.pop("objection", None), (data.get("evidence") or {}).pop("objection", None)
+            file.write_text(json.dumps(data))
         self.refused("reply is REVISE", job=job, review=review)
 
     def test_failed_checks_hidden_characters_and_an_unavailable_reviewer_hold(self):
