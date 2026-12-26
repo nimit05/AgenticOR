@@ -4,6 +4,10 @@ The combined experiment now uses a bounded construction phase, a private repair 
 and an iterative search over complete algorithm blocks. The final step compares independently
 reviewed candidates on fresh evidence. The two writers still work on one portfolio.
 
+The [December 26–27 scoring audit](SCORING-AUDIT.md) covers 34 submitted solvers across eight problems.
+The medium confirmation got 20 of 43 pairs right. The [fresh A5 confirmation](GENERATOR-QUALITY.md)
+got 31 of 43 right, clearing the threshold of 28. The pilot has not launched.
+
 ## What the Wang comparison shows
 
 The [FrontierOR scoring rules](https://frontieror-challenge.com/docs/main/scoring) average scores
@@ -24,8 +28,8 @@ with supplied portal results, matched by full solver hash.
 On the scored cases the 24 December solver beat the 20 December version five times and tied
 nine times. No weighting of those observations with nonnegative weights can make 20 December
 strictly better. Both local metrics got **one of three** pairwise comparisons right on this
-archive. The separate 7/16 figure needs more matched observations to reproduce. There is no
-evidence yet that the new metric predicts private results better.
+archive. This older replay counts every unequal portal pair. The later confirmation excludes
+differences below 0.0004, so only two of the three Wang comparisons count there.
 
 Run the read-only audit from the repository root.
 
@@ -89,8 +93,10 @@ read-only replay of draft selection. It does not establish that any repair would
   varies plausible correlations, concentration and bottlenecks. Both generate ordinary and
   adversarial suites independently of solver outcomes. They use the existing case counts.
 - The fixed-reference ordinary score V and weighted score Q still have to improve beyond noise
-  and the gain threshold for replacement. A measured per-case regression against an eligible
-  incumbent blocks promotion. Public, training, regression and stress cases receive no ranking weight.
+  and the gain threshold for replacement. With the default [combined protections](PROTECTION.md),
+  an ordinary case blocks promotion if its loss exceeds both the allowed drop and the observed repeat
+  spread. Adversarial validation contributes to Q and the matched mean without a per-case veto.
+  Public, training, regression and stress cases receive no ranking weight.
 - For ordering qualifying contenders, `matched_mean` averages repeats within each scored input,
   then averages inputs equally. The reference for each input is the strongest of the verified
   witness and the complete programs' successful measured objectives on that input. This separates

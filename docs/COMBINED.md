@@ -8,12 +8,18 @@ The default combines a [fresh implementation](INDEPENDENT-DISCOVERY.md) with
 [findings from previous runs of the problem](REPEAT-RUNS.md). A retained release, a fresh build informed by
 prior work and a blind build are reported separately. The two settings are part of the experiment id.
 The [search and scoring guide](SEARCH-AND-SCORING.md) explains the protected improvement window,
-iterative rewrites, feasibility recovery and the limits of the local ranking on the Wang archive.
+iterative rewrites and feasibility recovery. The [scoring audit](SCORING-AUDIT.md) reports how often local
+rankings picked the best submitted solver across eight problems.
+The [A5 generator quality check and fresh confirmation](GENERATOR-QUALITY.md) cover the current
+validation process. The experiment used revised copies of four problems' generators or settings.
+The pilot checks its own generators on fresh draws. It does not import the experiment's generators
+or scoring data automatically.
 
 `python -m fora.run --combined [SLUG ...]` is a paired run ([ARCHITECTURE.md](ARCHITECTURE.md), "Paired runs") with
 `[combined] enabled = true` under its own experiment id. The frozen protocol, pin, budget plan, sealed suites,
-C5, registry and fallback chain use the paired runner. Combined promotion also requires zero loss on each
-scored case. The two authors share one team folder and have two isolated verifier folders.
+C5, registry and fallback chain use the paired runner. Combined promotion applies the
+[ordinary-case loss tolerance and advisory extreme-case rule](PROTECTION.md). The two authors share one
+team folder and have two isolated verifier folders.
 
 ```
 <runs>/<slug>/<run id>/

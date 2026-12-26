@@ -35,8 +35,8 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from fora import (changes, combined, config, coordinator, engine, experience, lessons, lineage, paired, preflight, recompute,
-                  registry, selection, suites, tasks, team_evidence, tracks)
+from fora import (changes, combined, config, coordinator, engine, experience, feasibility, lessons, lineage, paired,
+                  preflight, recompute, registry, selection, suites, tasks, team_evidence, tracks)
 from fora import problem as problem_loader
 from fora import required as required_list
 from fora.agents import a5_checker as a5
@@ -157,7 +157,12 @@ def snapshot(place: Place, *, source: Path, history: Path, data: Path, live: Pat
     link(place, source, data)
     for name in ("state", "algorithms"):
         if (history / name).is_dir():
-            shutil.copytree(history / name, root / name, ignore=shutil.ignore_patterns("usage.jsonl", "*.lock"))
+            # Offline scoring panels contain portal labels, previous draws, and a separate registry.
+            # They are not solver history. Only the explicitly selected registry is copied below.
+            ignored = ["usage.jsonl", "*.lock"]
+            if name == "state":
+                ignored += ["scoring-*", "portal.json"]
+            shutil.copytree(history / name, root / name, ignore=shutil.ignore_patterns(*ignored))
     for slug in slugs:
         for path in (history / "runs" / slug).rglob(lessons.FILE):
             target = root / path.relative_to(history)
@@ -301,7 +306,11 @@ def freeze_suite(place: Place, problem, sets: list[str], pilot: str, *, history:
                 shutil.copy2(source, target)
             least = int(((base.data or {}).get("suites") or {}).get(minimum[kind], suites.MINIMUM[kind]))
             for draw in range(DRAW, DRAW + DRAWS):
-                cases, info = a5.draw_suite(problem, None, ctx, kind, draw=draw, write=write and source is None)
+                cases, info = a5.draw_suite(problem, None, ctx, kind, draw=draw, write=write and source is None,
+                                            neutral_pilot=True)
+                if not cases and info.get("error"):
+                    why = info["error"]
+                    continue
                 try:
                     frozen = store.freeze(kind, cases, run=f"{problem.slug}/{pilot}", track=name, minimum=least,
                                           generator={k: v for k, v in info.items() if k != "cases"},
@@ -893,6 +902,11 @@ def measure_and_select(row: dict, arms: dict, evaluator: Place, problem, scored:
     texts = {names[sha]: entry["text"] for sha, entry in entries.items()}
     base = evaluator.settings(sets)
     policy = paired.promotion_policy(base, matched_pilot=True)
+    if policy.advisory:
+        # The neutral evaluator has no author mode. Mark the same cases for both arms, including
+        # disclosed adversarial regressions passed on to their dry release checks.
+        required = (tuple(feasibility.advise(required[0])), required[1])
+        scored = feasibility.advise(scored)
     cases = [*problem.public, *(c for c in required[0] if (c.expected or {}).get("feasible") is not False), *scored]
     sealed = {c.name for c in scored}
     plan = selection.plan(cases, policy)

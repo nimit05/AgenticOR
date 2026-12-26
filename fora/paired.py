@@ -306,8 +306,9 @@ def promotion_policy(settings, *, matched_pilot=False) -> selection.Policy:
     Use one rule for both arms of a matched pilot. In a combined run extreme cases only advise."""
     policy = selection.Policy.from_settings(settings)
     if combined.enabled(settings) or matched_pilot:
-        return replace(policy, worst_drop=min(combined.policy(settings).drop_tolerance, policy.worst_drop), matched=True,
-                       advisory=combined.advisory(settings))
+        rules = combined.policy(settings)
+        return replace(policy, worst_drop=min(rules.drop_tolerance, policy.worst_drop), matched=True,
+                       advisory=rules.extremes == "advisory")
     return policy
 
 
@@ -353,6 +354,7 @@ def resolved_protocol(settings, problem, *, code: dict | None = None) -> dict:
                    "host_sleep_s": engine.HOST_SLEEP_S, "host_sleep_reruns": engine.HOST_SLEEP_RERUNS},
         "release": {"post_check": str(selection.section(settings, "release").get("post_check", "public")),
                     "combined_worst_drop": promotion_policy(settings, matched_pilot=True).worst_drop,
+                    "combined_extremes": combined.policy(settings).extremes,
                     "combined_ordering": "matched_mean",
                     "fallback_reserve_minutes": float(selection.section(settings, "fallback").get("reserve_minutes", 10))},
         "problem": {"slug": problem.slug, "specification": key["spec"], "checker": key["checker"],

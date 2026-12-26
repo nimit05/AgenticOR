@@ -21,7 +21,7 @@ from pathlib import Path
 
 from fora import fallback, registry, selection, suites
 from fora.types import CRASH, HOST_SLEPT, INFEASIBLE, OK, PUBLIC, REGRESSION, Case, Report, RunResult
-from tests.support import ROOT, toy_problem
+from tests.support import ROOT, registry_as_of, toy_problem
 from tests.test_registry_submission import settings_at
 
 
@@ -580,13 +580,15 @@ class HistoricalDesignationReplay(unittest.TestCase):
         tmp = Path(tempfile.mkdtemp(prefix="fora-historical-"))
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
         for slug, (kid, sha, run) in HISTORICAL.items():
-            live = json.loads((LIVE_REGISTRY / slug / kid / "fallback.json").read_text())
-            if live.get("sha256") != sha:
-                self.skipTest(f"the live {slug} designation moved since 22 December")
-            folder = self.copy_key(slug, kid, tmp / "registry")
+            original = (LIVE_REGISTRY / slug / kid / "fallback.json").read_bytes()
+            target = tmp / slug / "registry"
+            folder = self.copy_key(slug, kid, target)
             for path in folder.rglob("*"):  # attachments are read-only once written; the copy must be removable
                 path.chmod(0o755 if path.is_dir() else 0o644)
-            with mock.patch.dict(os.environ, {registry.ENV_VAR: str(tmp / "registry")}):
+            registry_as_of(target)
+            live = json.loads((folder / "fallback.json").read_text())
+            self.assertEqual(live["sha256"], sha)
+            with mock.patch.dict(os.environ, {registry.ENV_VAR: str(target)}):
                 settings = settings_at(tmp / "worktree")
                 key = json.loads((folder / "key.json").read_text())
                 key = {k: key[k] for k in ("problem", "spec", "checker", "env")}
@@ -612,7 +614,7 @@ class HistoricalDesignationReplay(unittest.TestCase):
                 self.assertEqual(reread["tier"], live["tier"], slug)
                 self.assertEqual(sorted(f["name"] for f in reread["failures"]), sorted(failing), slug)
                 self.assertEqual(reread["regression_unmeasured"], [], slug)
-            self.assertEqual(json.loads((LIVE_REGISTRY / slug / kid / "fallback.json").read_text()), live)  # untouched
+            self.assertEqual((LIVE_REGISTRY / slug / kid / "fallback.json").read_bytes(), original)  # untouched
 
 
 if __name__ == "__main__":

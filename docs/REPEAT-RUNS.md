@@ -23,14 +23,15 @@ that code, how A3 recovers a failed draft, and how to audit a completed comparis
 
 A challenger must pass the existing correctness, resource and review checks. The gains in ordinary validation
 (V) and the weighted ordinary plus adversarial score (Q) must **each** exceed the larger of their measured
-noise and the configured minimum gain. A combined promotion also requires **no score decrease on any
-compared scored case**. The matched pilot applies this rule equally to both arms. Ordinary paired runs
-retain their configured tolerance.
+noise and the configured minimum gain. Under the default [combined protections](PROTECTION.md),
+an ordinary case blocks promotion when its score loss exceeds both the configured allowance
+(0.01 by default) and the spread of either solver's repeated scores on that case. Adversarial
+validation still contributes to Q and the matched mean without a per-case veto. The matched pilot
+applies the same rule to both arms. A tie, missing evidence or an inconclusive gain keeps a valid
+incumbent in place.
 
-If a challenger gains 2.1% on one equally weighted case and loses 0.1% on the other, the average rises
-by 1%. The incumbent stays. A tie, missing evidence or an inconclusive gain also leaves a valid incumbent in place.
-
-A confirmed feasibility failure can still suspend the incumbent. If no eligible solver exists, qualification and
+Only a confirmed public-case failure can suspend a protected champion. These protections require a
+registry prepared with `fora.champions`. If no eligible solver exists, qualification and
 fallback rules apply. A fallback is provisional. These safeguards apply to the scores measured in the
 matched comparison. New cases, runtime variation and the hidden challenge distribution can change results.
 

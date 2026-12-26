@@ -38,7 +38,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from fora import combined, coverage, engine, feasibility, instances, llm, recompute, safety
+from fora import combined, coverage, engine, feasibility, generator_quality, instances, llm, recompute, safety
 from fora import strategy as strategies
 from fora.problem import instance_stats
 from fora.types import (ADV_VALIDATION, CHECKER_ERROR, CRASH, HOLD, INFEASIBLE, INVALID_JSON, MEMORY, NO_OUTPUT, OK,
@@ -1027,7 +1027,7 @@ def suite_generator(ctx: Context, kind: str) -> str:
 
 def draw_suite(problem: Problem, kit: Kit | None, ctx: Context, kind: str, *, draw: int, write: bool = True,
                verifier=None, knobs: list[dict] | None = None, as_kind: str | None = None, label: str | None = None,
-               prefix: str | None = None, block: int | None = None) -> tuple[list[Case], dict]:
+               prefix: str | None = None, block: int | None = None, neutral_pilot: bool = False) -> tuple[list[Case], dict]:
     """Cases from A5's own generator for a validation suite (kind VALIDATION or ADV_VALIDATION), as (cases, info).
     The first draw of a run writes the generator (role a5:validation or a5:adversarial; fresh context, the
     specification and the public instances' structure only; its own construction method; repaired when it leaves
@@ -1035,7 +1035,8 @@ def draw_suite(problem: Problem, kit: Kit | None, ctx: Context, kind: str, *, dr
     Witnesses are checked by the published checker (A5's verifier without one; `verifier` may be its source or a
     function returning it) and judged within the checker's allowance (fora.instances). `as_kind`, `knobs`,
     `prefix`, `block` and `label` reuse a generator for another purpose (the typical case of a C5 final suite:
-    as_kind STRESS). info = {"role", "family", "construction", "version", "path", "seed", "draw", "knobs",
+    as_kind STRESS). Both combined runs and the neutral pilot assess scored batches before measurement.
+    info = {"role", "family", "construction", "version", "path", "seed", "draw", "knobs", "quality"?,
     "problems", "cases": {name: generation record}, "error"?}. Never raises (an empty list on failure)."""
     spec = SUITES[kind]
     folder = _private(ctx) / "suites" / spec["folder"]
@@ -1046,6 +1047,7 @@ def draw_suite(problem: Problem, kit: Kit | None, ctx: Context, kind: str, *, dr
     source = verifier if verifier is not None else (kit.verifier if kit else "")
     check = None if problem.checker else _witness_verifier(ctx, source)
     construction = suite_construction(ctx, kind)
+    quality = (neutral_pilot or combined.enabled(ctx.settings)) and as_kind in (None, VALIDATION, ADV_VALIDATION)
     info = {"role": spec["role"], "family": spec["family"], "construction": construction,
             "independent_of": "A6's training generator (other role, context, prompt and construction method)",
             "path": str(code_path), "seed": seed, "draw": int(draw), "knobs": knobs, "problems": []}
@@ -1055,11 +1057,18 @@ def draw_suite(problem: Problem, kit: Kit | None, ctx: Context, kind: str, *, dr
             if not write:
                 return [], info | {"error": "no generator written for this suite kind"}
             schema = coverage.schema_features(problem)
+
+            def assess(found):
+                issues = generator_quality.assess(problem.slug, found)["problems"] if quality else []
+                if schema:
+                    issues += coverage.gaps_for(problem, ctx, found, [], None)
+                return issues
+
             repairs = max(0, min(2, int(ctx.settings.budget.get("repairs", 2))))
             cases = instances.make(problem, ctx, role=spec["role"], purpose=spec["purpose"], kind=as_kind or kind,
                                    knobs=knobs, out_dir=out, seed=seed, repairs=repairs,
                                    features=coverage.schema_text(schema), construction=construction,
-                                   assess=(lambda found: coverage.gaps_for(problem, ctx, found, [], None)) if schema else None,
+                                   assess=assess if schema or quality else None,
                                    prefix=prefix or spec["prefix"], verifier=check)
             code = _read_text(out / "generator.py")
             if code:
@@ -1081,6 +1090,13 @@ def draw_suite(problem: Problem, kit: Kit | None, ctx: Context, kind: str, *, dr
                        for c in cases}}
     ctx.log(f"A5: {kind} draw {draw}: {len(cases)} case(s), "
             f"{sum(1 for c in cases if (c.expected or {}).get('feasible') is True)} with a verified witness")
+    if quality:
+        check = generator_quality.assess(problem.slug, cases)
+        info["quality"] = check
+        if check["problems"]:
+            info["problems"] += check["problems"]
+            ctx.log(f"A5: {kind} draw {draw} withheld by generator quality check")
+            return [], info | {"error": "generator quality: " + " ".join(check["problems"])}
     return list(cases), info
 
 

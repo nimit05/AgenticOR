@@ -14,8 +14,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from fora import (changes, combined, config, engine, llm, paired, pilot, preflight, recompute, registry, selection,
-                  suites)
+from fora import (changes, combined, config, engine, feasibility, llm, paired, pilot, preflight, recompute, registry,
+                  selection, suites)
 from fora import problem as problem_loader
 from fora.agents import a5_checker as a5
 from fora.types import (ADV_VALIDATION, CHECKER_ERROR, INFEASIBLE, OK, REGRESSION, VALIDATION, Case, Kit, Report,
@@ -146,11 +146,18 @@ class World(Paired):
 class PrepareTests(unittest.TestCase):
     def test_arms_start_equal_isolated_and_the_suite_is_closed(self):
         w = World(self)
+        panel = w.history / "state" / "scoring-20261226"
+        panel.mkdir()
+        (panel / "portal.json").write_text("{}")
+        (panel / "compare.log").write_text("rankings")
+        w.before = tree(w.live)
         w.manifest = m = w.prepare_pilot()
         control, combined, evaluator = (w.place(n) for n in ("control", "combined", "evaluator"))
         self.assertEqual(pilot.tree_digest(control.registry), pilot.tree_digest(combined.registry))
         self.assertEqual(m["matched"]["snapshot"]["control"], m["matched"]["snapshot"]["combined"])
         for place in (control, combined):
+            self.assertFalse((place.root / "state" / panel.name).exists())
+            self.assertTrue((place.root / "state" / "memory" / "kept.txt").is_file())
             settings = place.settings(SETS)
             with place.active():
                 self.assertEqual(registry.location(settings), place.registry)
@@ -447,6 +454,22 @@ class EvaluateTests(unittest.TestCase):
         self.assertEqual((row["overlap"], row["opened"]), (1, True))
         self.assertNotIn(suites.hashes(case.path)[0], row["cases"])  # fresh evidence is what was scored
         self.assertEqual(len(row["cases"]) + 1, sum(len(r["cases"]) for r in w.manifest["suites"][SLUG]))
+
+    def test_neutral_comparison_marks_extremes_for_both_arms(self):
+        w = World(self)
+        w.both()
+        with mock.patch.object(pilot, "select", wraps=pilot.select) as compare:
+            self.assertTrue(w.evaluate_pilot()["opened"])
+        self.assertEqual(compare.call_count, 2)
+        for call in compare.call_args_list:
+            cases = call.args[3]
+            self.assertTrue(call.kwargs["policy"].advisory)
+            self.assertTrue(any(c.kind == ADV_VALIDATION for c in cases))
+            self.assertEqual([c.name for c in cases if feasibility.advisory(c)],
+                             [c.name for c in cases if feasibility.extreme(c)])
+        strict = w.place("evaluator").settings([*SETS, 'combined.extremes=block'])
+        self.assertFalse(paired.promotion_policy(strict, matched_pilot=True).advisory)
+        self.assertFalse(paired.promotion_policy(w.place("evaluator").settings(SETS)).advisory)
 
     def test_the_required_union_holds_both_arms_cases(self):
         w = World(self)

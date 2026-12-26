@@ -1,0 +1,87 @@
+{
+  "portal_sha256": "d921f3c931d644ad900dc7bfd3d8d327057ad20fd01c2e9ede8d832705d3c5be",
+  "problems": {
+    "barnhart2000": {
+      "sources": [
+        "2791bcb348dff2247fb3180ac2f2c64aa532bdc8f7eec35540e3c26c4bba37fa",
+        "8df583c192b304061671070ca6657c6f289f6bc52c37a84c743c0cbea8b2f9cc",
+        "a7e70933fa9d5e0da4479b19b07d502296818a8cf81a587d1d5059cef3fb240f",
+        "a8ea8dccce62af3f9623da4084acf359e1d04934201995978ca2abd1daec9583"
+      ],
+      "out": "9005c5cc3363ff0cc9978ab951c74aeb54c5956e07ee47414d0f751f252080fd",
+      "out-mid": "d7bb3c6b80e3105bfb5cdc1749111ce71ec59bb92dbb104dd6c6cdb854ac3b08"
+    },
+    "bodur2017": {
+      "sources": [
+        "1f56ca78bbb2bc17ce6fe4f651a7fe652cb9b871bb21c9b19fc84f5f188e2756",
+        "a16959bcc040267510bf93ed07e6c6cbf142d96dd165d0fc96e595685e9b8ee9",
+        "aa664f3d3c996c0d4eb27a34b7bc6ab1376e089379754a485dad6160e6bea625",
+        "b75beb1bae24d23a8bafc46e13896abba8207f3c452bbd74feb5c00d9f19be92"
+      ],
+      "out": "d3a1cfe043442be9e08d3a96f7cfb950e10ac2d0dadff7c31b4a53c910760979",
+      "out-mid": "fee30d8285e479b4134737e9e7a8f9505a6553b7ea06b151aa9d8e2e3392a2f3"
+    },
+    "cordeau2006": {
+      "sources": [
+        "43c7a61a4e1e5893d83c497c2da661d4b92f4ab69d312ee2268a907eab547588",
+        "c82b73ba455c4267b187804ba059bb161ba5092fe73c80b6d676ae230626f29a",
+        "f17ec447a8f6f5556d71b74362ddfeee5b711b743510e80c1cf808099a1267a0",
+        "f73c83f44ad5fcc619e18f51bb5fa5d7fd22eb17c23492902e996f984a89a348"
+      ],
+      "out": "9db0c3e6532bf29788cd8a4b89e778a8bba6fc4c472008a2c004746ed81dcf91",
+      "out-mid": "ba98ae8ea3254149fde86011a6519bcc0c1c17e39455c272396ea97f0ac2413d"
+    },
+    "fischetti1998": {
+      "sources": [
+        "15b958cdc4086a9b62781c9b24dfb408be634c832ae59462ca7b4a212bc7ab29",
+        "4f899f54df39f77a300458a6ae62629a18cef7edd420b411945ef44e1c5f8550",
+        "5908e76f0e8b6e1b7339a39a444a6c17b1fc813b1a215af501d9f3d5c1ff2002",
+        "88477b3bf0d76a19ab34ace39c862b8b1f442f22b04fc3c3355b9f572462da1a"
+      ],
+      "out": "5064996bfa040eaf134c044b929235a7e7c7eb85d1a97861f0dd9ff1119f78e8",
+      "out-mid": "7a46ef1935cb73452f8f30a38e6d82ac663957f4b628a4d721ada1a6bb73f869"
+    },
+    "hoffman1993": {
+      "sources": [
+        "7264e2b0911e84fc58fdf16ebb575b16d8c26487e9009b601503487468378bfb",
+        "962ee86d5a775b8bbdd4b293a2fcf8380359e52b06e9d6de03d209cfff535487",
+        "aea747dcbfbec14b7200a4ad6487bc4aff709fd0c2043e504ca506c602f258a2",
+        "b92a9c46c45609302b5599f3e6ce79189f31169e2bb62fb9bdbe10759e21f24a",
+        "ddd9b942e0e5b19a442c4e7170f492a5fdf1fd4d63152d6746f3c8dc768800fd"
+      ],
+      "out": "e625d1580a3b2938dabd3aaa64d98479e715de571248e42bf5c53a0fb371b271",
+      "out-mid": "461bf2a8d3b324994a7fd010e03aa5dc5053408efbabf6cae01f5fe5dc5e0dda"
+    },
+    "nagy2015": {
+      "sources": [
+        "25ffde5aab9b7d91ffa82b335d0fd558dcef5aa9333a1bfa1db1c2439a532155",
+        "407146725e104f1377fb830541ca9f3885307ef0cb7e588b37ee49f9f67398db",
+        "801eaa3639518f4f011e8bdf282faf326145db4a9b86bbd5d03f91fd56128c78",
+        "b4572ff9f61f6b8f46b947b33403e036eff899ba11c0216af51a2e0dea18e6f8"
+      ],
+      "out": "3b6b9cee685bd63ba59dbc24a45fdfe15470b5b9f2e0a7ab3ae0731cddf2779a",
+      "out-mid": "b8cdb6c3afe942bc508ec150b6ce18af5bc643f9e2bc077d3e31fc7b46e98b32"
+    },
+    "stocksim2026": {
+      "sources": [
+        "013e294bbeb17aa1a9a1fbd170235f5702fbfe56b37be1e5282d994dd94c1587",
+        "14e906614129880f8aeadf234f6b8dc32f51d7a7dfbdc0dc145cf74feeeaa738",
+        "357342e9f012067d65b297109215f804c7f4b20b99662d691de3e1ae16fce91a",
+        "5b0304e982c0dcbfe298be8bba978520f8e0c24a89124fce17d83ea9490f257d",
+        "ba44c6eddaac08633d4a763fa255c31a905be992926be3de1ac1348621e1ce89",
+        "f3246e824cc76e873535835c51711829461042a1ee7837f66d6b6ee5d38a0b01"
+      ],
+      "out": "7806a2fac1ce0f193af4124a1d6ad93bf540ec62e4c4df8bc528206464de4987",
+      "out-mid": "ff46aaab13de090e8fb646ed82d1d32ea4be6a6def072921f2f244e5d7fb28aa"
+    },
+    "wang2019_lmts": {
+      "sources": [
+        "b0aa846105ed9b4d95950da8be0e42e8d11e628ce7902e0cc029a642695287e2",
+        "b4987960c8bdee896e40be919b0e3a7ccabd71da1f64b4c9cc7c5d8bcdcdae2b",
+        "dee3511175bd37fdec72b55ae31052565261d9ded6fffb604fc2c18376507e6d"
+      ],
+      "out": "d90237366ee71cb2d7f7ea1fac96ecc2613ada000a8b2574a3ff5a5f0b1dc3f1",
+      "out-mid": "3b7a3b48312bc3906781e49fc48ba496e30289fe3b412fb3943072a7350d53ba"
+    }
+  }
+}

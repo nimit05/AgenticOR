@@ -272,7 +272,7 @@ class Paired:
                      expected=self.witnessed(f"{ctx.run_dir.name}-final{attempt}-{i}")) for i in range(2)]
 
     def draw_suite(self, problem, kit, ctx, kind, *, draw, write=True, verifier=None, knobs=None, as_kind=None,
-                   label=None, prefix=None, block=None):
+                   label=None, prefix=None, block=None, neutral_pilot=False):
         if as_kind is not None:
             return [], {}
         if write:

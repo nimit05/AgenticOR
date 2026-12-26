@@ -4,9 +4,22 @@
 evidence. It never launches a run, submits or publishes: a person starts the runs with the commands it prints. It has
 never been run live; only the offline tests (`tests/test_pilot.py`, scripted models and solver runs) have exercised it.
 
+**The [fresh confirmation](GENERATOR-QUALITY.md) passed with 31/43 correct. The pilot has not started.** When resuming,
+set `FORA_REGISTRY` to a [protected copy](PROTECTION.md) before `prepare`. The history argument alone does
+not activate the eight champions. The command does not enforce the research threshold.
+
+**Check the generator source before spending model calls.** With the history path below, all 32
+generator files were available at review time. None matched the corresponding problem's generator
+files from the successful scoring confirmation by SHA-256. The pilot uses the same A5 checks on
+fresh inputs, but its draw can have different difficulty and ranking quality. Inspect the generator
+versions and the preparation result before starting either arm. Keep confirmation inputs out of the pilot.
+
 ```
 P=starter/.venv/bin/python
-$P -m fora.pilot prepare SLUG ... --out DIR --history ../AgenticOR-five   # offline; --write-generators calls models
+# Once, with a new directory for the champion copy
+COPY="$PWD/../registry-pilot-champions"
+$P -m fora.champions "$COPY"
+FORA_REGISTRY="$COPY" $P -m fora.pilot prepare SLUG ... --out DIR --history ../AgenticOR-five
 $P -m fora.pilot launch-command DIR          # prints: control, combined, evaluate; run them in this order
 $P -m fora.pilot report DIR [--earlier DIR]  # the verdict and a summary; --json for everything
 ```
@@ -24,8 +37,8 @@ reviewing model, or both for a solver both wrote.
 - **One snapshot.** `DIR/control`, `DIR/combined` and `DIR/evaluator` each hold a copy of the code, `state/`,
   `algorithms/` and the problems' failure histories under `AgenticOR/`, beside their own `registry/`. Everything a run
   writes derives from that root, so an arm's own finalize publishes into its own registry only. Package manifest paths
-  are redirected. The usage ledger starts empty. Data and environments are plain links to the live folders: shared, and
-  not write-protected.
+  are redirected. The usage ledger starts empty. The snapshot omits `scoring-*` and `portal.json` from `state/`
+  to keep offline scoring data outside both arms. Data and environments are links to shared live folders.
 - **Matched conditions.** Both arms run this code; the control is the paired runner with the mode off. So the pilot
   measures the switch on one revision. It is no comparison with an earlier one (`fcca949`): `--history` supplies
   records, never code. Each arm's whole protocol is resolved and compared. Only what the mode itself causes may differ:
@@ -50,7 +63,9 @@ reviewing model, or both for a solver both wrote.
    every one must accept an answer with the same objective, or every one must reject it. No arm's verifiers can settle
    an answer alone or outvote the other's. If a verifier is missing or defective, or the four disagree on any answer
    after the retries, neither arm gets a decision on that problem.
-4. Decides per arm with the unchanged rule (`selection.head_to_head`) by replaying those measurements. A combined
+4. Decides per arm with the same rule (`selection.head_to_head`) by replaying those measurements. The neutral
+   evaluator applies the configured combined extreme-case policy to both shortlists. With the default setting,
+   extreme cases are advisory, including disclosed adversarial regressions. A combined
    nominee whose review status may not displace the incumbent is measured and reported, and never wins.
 5. Puts each selected challenger through its own arm's release step (`paired._c5`, or `_republish` for a historical
    version): C5 with a fresh final suite and the arm's own verifiers, then C5A. A solver of one author family is

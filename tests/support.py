@@ -54,6 +54,8 @@ def registry_as_of(copy: Path, moment: float = BEFORE_MIGRATION) -> None:
     """Take a writable COPY of the live registry's keys back to `moment` (epoch seconds): records are immutable and
     everything added is dated, so what came later is removed: records, attachments, index entries, suspensions, history
     rows and package invalidations; and the designation in force then is restored from its record's own attachment."""
+    from fora import registry
+
     def load(path: Path):
         return json.loads(path.read_text()) if path.is_file() else None
 
@@ -67,19 +69,48 @@ def registry_as_of(copy: Path, moment: float = BEFORE_MIGRATION) -> None:
             for path in (record / "attachments").glob("*.json"):  # <milliseconds>-<process>-<kind>.json
                 if int(path.name.split("-")[0]) > moment * 1000:
                     path.unlink()
+        rows = [json.loads(line) for line in (folder / "history.jsonl").read_text().splitlines()]
+        rows = [r for r in rows if r["time"] <= moment]
         for name in ("candidates.json", "provenance.json", "deferred.json", "eligibility.json"):
             data = load(folder / name)
             if data is None:
                 continue
+            # Later suspensions update candidates in place and remove eligible alternates.
+            if name == "candidates.json":
+                for entry in data.values():
+                    if (entry.get("suspended") or {}).get("time", 0) > moment:
+                        entry.pop("suspended")
+                        entry["status"] = registry.QUALIFIED if entry.get("qualification") else registry.AWAITING
+            if name == "eligibility.json":
+                for sha, info in data.get("suspended", {}).items():
+                    if info["time"] > moment:
+                        prior = next((r for r in reversed(rows) if r.get("sha") == sha and
+                                      r["action"] in ("eligible", "suspend", "publish")), None)
+                        if prior and prior["action"] == "eligible":
+                            data["eligible"][sha] = {"since": prior["time"], "why": prior["why"]}
             for part in (data, data.get("eligible"), data.get("suspended")):
                 for sha in [s for s, row in (part or {}).items() if s in late or (
                         isinstance(row, dict) and (row.get("time") or row.get("since") or 0) > moment)]:
                     del part[sha]
             if "deferred" in data:
-                data["deferred"] = [e for e in data["deferred"] if e["sha256"] not in late]
+                data["deferred"] = [e for e in data["deferred"] if e["sha256"] not in late and e["time"] <= moment]
+                data["compared"] = {s: e for s, e in data["compared"].items() if s not in late and e["time"] <= moment}
             (folder / name).write_text(json.dumps(data))
-        rows = [json.loads(line) for line in (folder / "history.jsonl").read_text().splitlines()]
-        rows = [r for r in rows if r["time"] <= moment]
+        # A later failure can also be appended to a case already present at the cutoff.
+        index = folder / "regression" / "cases.json"
+        cases = load(index)
+        if cases is not None:
+            kept = [c for c in cases if c.get("added", 0) <= moment]
+            for case in kept:
+                case["failed_by"] = [f for f in case.get("failed_by", []) if f.get("time", 0) <= moment]
+            index.write_text(json.dumps(kept))
+            seal_path = folder / registry.REGRESSION_SEAL
+            seal = load(seal_path)
+            if seal and len(kept) != len(cases):
+                names = {c["name"] for c in kept}
+                entries = [e for e in seal["entries"] if e["name"] in names]
+                seal.update(entries=entries, count=len(entries), digest=registry._seal_digest(entries, seal["version"]))
+                seal_path.write_text(json.dumps(seal))
         (folder / "history.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
         now, then = load(folder / "fallback.json"), next((r for r in rows[::-1] if r["action"] == "fallback"), None)
         if now and then and now["time"] > moment:
