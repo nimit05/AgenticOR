@@ -216,7 +216,7 @@ class SessionTests(unittest.TestCase):
             result = self.conduct(fake)
             self.assertEqual(result["status"], "complete")
             for lane in result["lanes"]:
-                self.assertAlmostEqual(lane["spent"], 7200, delta=evolution.MIN_SLICE)
+                self.assertAlmostEqual(lane["spent"], 7200, delta=15)
             self.assertEqual(result["leader"], self.ids[0])
             rows = result["slices"]
             self.assertEqual({r["model"] for r in rows}, {"a", "b"})
@@ -267,11 +267,24 @@ class SessionTests(unittest.TestCase):
 
         state = self.conduct(fake)
         self.assertEqual(state["status"], "paused")
-        self.assertAlmostEqual(state["lanes"][0]["spent"], 7200, delta=evolution.MIN_SLICE)
+        self.assertAlmostEqual(state["lanes"][0]["spent"], 7200, delta=15)
         self.assertLess(state["lanes"][1]["spent"], 15)
         saved = history.read(self.ctx.run_dir / evolution.CHECKPOINT)
         self.assertEqual(saved["lanes"][1]["paused"], "provider unavailable")
         self.assertFalse(any("active" in lane for lane in saved["lanes"]))
+
+    def test_a_remainder_too_short_for_a_model_call_ends_the_session(self):
+        left = 17
+
+        def fake(job, ctx, timeout):
+            self.assertGreater(timeout, evolution.RESERVE)
+            return {"seconds": timeout - left, "status": "done", "calls": 1}
+
+        self.state["budget"] = evolution.SLICE
+        state = self.conduct(fake)
+        self.assertEqual(state["status"], "complete")
+        self.assertEqual(len(state["slices"]), 2)
+        self.assertFalse(any("paused" in lane for lane in state["lanes"]))
 
     def test_drawn_cases_lose_their_answers_and_never_repeat(self):
         file = self.ctx.run_dir / "panels.json"

@@ -55,6 +55,7 @@ ORDER = ("structure", "neighborhood", "mathematics", "crossover",
          "neighborhood", "refinement", "structure", "refinement")
 SLICE = 1800  # seconds of one lane before it takes up the leader again; the last slice absorbs a short remainder
 RESERVE = 200  # a slice's last seconds: an evaluation under way may finish
+MIN_SLICE = RESERVE + 100  # less than this leaves no time for a model call: the lane is done
 PANEL = 6  # training cases per slice
 CONFIRM = 8  # held-out training cases when no confirmation panel is supplied
 LANE_WORKERS = 2  # solver runs at once per lane
@@ -63,7 +64,6 @@ CLOSE = 0.01  # a solver this close to the leader on the confirmation panel may 
 EARLY = {"cases": 2, "drop": 0.015}  # an attempt that fails or loses this much on its first cases stops there
 LESSONS = 12  # observations shown to a slice
 CHECKPOINT = "a3-session.json"
-MIN_SLICE = 15
 
 
 def digest(data):
