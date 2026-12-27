@@ -301,6 +301,17 @@ class SessionTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "inputs changed"):
                 evolution.session(settings, self.p, folder, "fake", 120, True)
 
+    def test_a_small_public_case_does_not_take_a_training_slot(self):
+        cases = []
+        for i in range(12):
+            file = self.ctx.run_dir / f"{i:02}.json"
+            file.write_text(" " * 10**6 + "0" * i)
+            cases.append(replace(self.train[0], name=file.stem, path=str(file)))
+        first, second = (evolution.panel(self.p, cases, i) for i in (0, 1))
+        self.assertEqual([c.name for c in first][:2], ["11", "07"])  # the largest and a middle one decide a stop
+        self.assertEqual((len(first), len(second)), (evolution.PANEL,) * 2)
+        self.assertFalse({c.name for c in first} & {c.name for c in second})
+
     def test_strip_only_known_packaging_and_reject_unsafe_solver(self):
         self.assertEqual(evolution.body(engine.compose(self.seed.solver).encode()), self.seed.solver.rstrip())
         with self.assertRaises(evolution.safety.Unsafe):

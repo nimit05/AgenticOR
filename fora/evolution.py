@@ -93,7 +93,7 @@ def sources(settings, problem):
     """Only matching registry keys and previously verified combined baselines are executable parents."""
     key = registry.key_of(problem, settings)
     view = registry.view(settings, key)
-    parents, provenance, teams = {}, {}, []
+    parents, provenance, teams, programs = {}, {}, [], set()
     for state in sorted(
         (settings.runs_dir / problem.slug).glob("*/team/state.json"), key=lambda f: f.stat().st_mtime, reverse=True
     ):
@@ -114,6 +114,9 @@ def sources(settings, problem):
             )
         except (safety.Unsafe, ValueError):
             continue
+        if (same := iterative.fingerprint(cand.solver)) in programs:
+            continue  # the same program under another composition
+        programs.add(same)
         parents[cand.id] = cand
         provenance[cand.id] = {"source": "registry", "sha256": sha}
     for path, data in teams:
@@ -135,6 +138,9 @@ def sources(settings, problem):
         raw = engine.compose(cand.solver).encode()
         if any(digest(engine.compose(cand.solver, loader=k).encode()) in view["suspended"] for k in engine.LOADERS):
             continue
+        if (same := iterative.fingerprint(cand.solver)) in programs:
+            continue
+        programs.add(same)
         parents[cid] = cand
         provenance[cid] = {"source": str(file), "sha256": digest(raw)}
     if not parents:
@@ -172,11 +178,11 @@ def _size(case):
 
 
 def panel(problem, train, index):
-    """One slice's cases: a rotating pick from every size stratum, plus the largest public case unless it is smaller
-    than all of those. The largest and a middle case come first: they decide an early stop."""
+    """One slice's cases: a rotating pick from every size stratum, plus the largest public case unless most of the
+    training cases are larger. The largest and a middle case come first: they decide an early stop."""
     ordered = sorted(train, key=lambda c: (_size(c), c.name))
     public = max(problem.public, key=_size, default=None)
-    if public is not None and len(ordered) >= PANEL and _size(public) < _size(ordered[0]):
+    if public is not None and len(ordered) >= PANEL and _size(public) < _size(ordered[len(ordered) // 2]):
         public = None
     count = min(PANEL - bool(public), len(ordered))
     groups = [ordered[i * len(ordered) // count : (i + 1) * len(ordered) // count] for i in range(count)]
@@ -440,12 +446,8 @@ def supplied(path, problem):
 
 def session(settings, problem, folder, python, minutes, resume, panels=None):
     key, parents, provenance, formulation, papers, train = sources(settings, problem)
-    if drawn := supplied(panels, problem) if panels else None:
-        known = {digest(Path(c.path).read_bytes()) for c in [*drawn[0], *drawn[1]]}
-        train = drawn[0] + [c for c in train if digest(Path(c.path).read_bytes()) not in known]
-        confirm = drawn[1]
-    else:
-        train, confirm = holdout(train)
+    drawn = supplied(panels, problem) if panels else None
+    train, confirm = drawn or holdout(train)  # earlier runs' cases, many made to defeat a solver, only without a draw
     expected = {
         "problem": problem.slug,
         "key": registry.key_id(key),
