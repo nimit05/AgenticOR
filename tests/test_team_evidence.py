@@ -19,7 +19,7 @@ from fora import combined, config, coordinator, llm, recompute, suites, tasks
 from fora import team_evidence as te
 from fora.agents import a5_checker as a5
 from fora.agents import a6_adversary as a6
-from fora.types import (CHECKER_ERROR, CRASH, INFEASIBLE, OK, PASS, REGRESSION, STRESS, TRAIN, BudgetExceeded,
+from fora.types import (CHECKER_ERROR, CRASH, INFEASIBLE, OK, PASS, REGRESSION, STRESS, TIMEOUT, TRAIN, BudgetExceeded,
                         Candidate, Case, Kit, Report, RunResult)
 from tests.support import as_json, fenced, make_ctx, toy_problem
 from tests.test_a5_checker import CRASHING_TINY, GOOD_TINY, GOOD_VERIFIER, STRICT_VERIFIER, kit_reply
@@ -440,6 +440,32 @@ class RequiredTests(Base):
         self.assertEqual(ran.call_count, te.TRIES)  # bounded, then it waits
         self.assertEqual((out["complete"], out["failed"], out["unmeasured"]), (False, {}, ["one"]))
         self.assertEqual(te.triage(self.team_run, [case], Report([lost]))["unmeasured"], [case])
+
+    def test_one_timeout_is_measured_again_and_the_second_run_decides(self):
+        cases = [self.proven(f"c{k}", 10 + k) for k in range(4)]
+        self.required.add(cases, "seed")
+        solver = {"s": Candidate(solver=GREEDY, origin="A2")}
+
+        def runs(*late):
+            """Each run's rows: the cases of `late[k]` time out in run k."""
+            left = list(late)
+
+            def evaluate(cand, todo, label, **kw):
+                slow = left.pop(0)
+                return Report([self.row(c, TIMEOUT if c.name in slow else OK) for c in todo])
+            return mock.patch.object(self.team_run, "evaluate", side_effect=evaluate)
+
+        with runs({"c1"}, set()) as ran:  # the machine was busy
+            self.assertTrue(te.recheck(self.team_run, self.required, solver)["s"]["complete"])
+        self.assertEqual([[c.name for c in call.args[1]] for call in ran.call_args_list],
+                         [["c0", "c1", "c2", "c3"], ["c1"]])
+        other = {"t": Candidate(solver=GREEDY + "\n# other", origin="A2")}
+        with runs({"c1"}, {"c1"}):  # the solver is slow
+            self.assertEqual(te.recheck(self.team_run, self.required, other)["t"]["failed"], {"c1": TIMEOUT})
+        third = {"u": Candidate(solver=GREEDY + "\n# third", origin="A2")}
+        with runs({"c0", "c1", "c2"}) as ran:  # too many to be chance: not run again
+            self.assertEqual(len(te.recheck(self.team_run, self.required, third)["u"]["failed"]), 3)
+        self.assertEqual(ran.call_count, 1)
 
     def test_a_confirmed_failure_stays_and_limits_count(self):
         case = self.proven("one", limit=5)

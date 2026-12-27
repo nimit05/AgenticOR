@@ -88,6 +88,20 @@ class MemoryTests(unittest.TestCase):
         )
         self.assertIn("local search", experience.brief(notes, consumer="a3"))
 
+    def test_submission_results_reach_the_user_page_and_no_author(self):
+        body = "def solve(instance, limit):\n    return 'uploaded'\n"
+        for n, status, score in ((1, "completed", 1.04321), (2, "failed", 0.12345)):
+            history.atomic(self.source / f"runs/submission-{n}/algorithms/{self.slug}/solve.py", body)
+            self.write(self.source / f"runs/submission-{n}-result.json",
+                       {"id": "87eb25c5-f760", "status": status, "problems": [{"slug": self.slug, "score": score}]})
+        for _ in range(2):  # again changes nothing
+            found = history.backfill(self.workspace, [self.source], [self.slug], self.root)[self.slug]
+            self.assertEqual(found["scored_solvers"], 1)
+        page = (self.root / self.slug / "overview.md").read_text()
+        self.assertIn("| 1.04321 | submission-1 (87eb25c5) |", page)
+        self.assertNotIn("0.12345", page)
+        self.assertNotIn("1.04321", json.dumps(history.projection(self.settings, self.slug, "key", "next")))
+
     def test_mode_respects_unknown_explicit_and_frozen_work(self):
         self.assertEqual(run.research_mode(self.settings, self.problem, "auto", None), "discovery")
         self.write(self.runs / "old/team/state.json", {"status": "running"})

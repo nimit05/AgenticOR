@@ -254,7 +254,8 @@ case enters only with a witness the judge accepted under the active specificatio
 advances the version. A result needs the published checker's verdict or, without one, agreement from at least
 two verifiers. Each row in an explicit batch must identify one input in that batch. `recheck` runs each candidate
 and the control on what it has yet to pass. A confirmed feasibility failure of the same bytes stays. A
-checker error, host sleep or missing row is run again once, then waits as `unmeasured`. A damaged or lost list, input or
+checker error, host sleep or missing row is run again once, then waits as `unmeasured`. A timeout on at most two cases
+of a batch is also run again once, and the second run decides. A damaged or lost list, input or
 witness raises `Damaged`. A quality gap is training evidence.
 
 **One coverage plan** (`team/cases/coverage-plan.json`): both ends of size, density and tightness, optional fields and
@@ -328,7 +329,8 @@ win its ablation, as in a paired run.
    nominee, then all of them and the control on what the required list gained. A counterexample that a reviewer reproduced
    enters the list the same way. Under the default policy, all A6 defeats including unsampled probes
    stay advisory. A baseline that fails a required case is repaired first.
-4. *Quality search* starts from an accepted program passing the whole list. A3 tries structural rewrites,
+4. *Quality search* starts from an accepted program passing the whole list. When nothing passes, not even a different
+   method, it starts from the accepted baseline, and only a variant that passes the list can be nominated. A3 tries structural rewrites,
    combinations and refinements. A4 explores mathematical improvements. The two writers swap roles in
    the next phase, which can use a verified alternative after a stall. An interrupted phase starts again.
 5. *A different method* uses the existing `alternative` pool at most once. A stall or failure can trigger it.

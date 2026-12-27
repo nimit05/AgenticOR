@@ -792,7 +792,7 @@ class FailureTests(Base):
         self.assertEqual(record["shortlist"], [])
         self.assertIsNone(h.view()["incumbent"])
 
-    def test_nothing_is_searched_while_no_program_passes_the_required_list(self):
+    def test_a_search_goes_on_from_an_accepted_baseline_that_a_required_case_defeats(self):
         h = self.team()
         h.launch()
         h.coordinator().baseline_phase()
@@ -800,9 +800,22 @@ class FailureTests(Base):
         h.block(run, run.required_list, *(f"{side}-{m}" for side in config.SIDES for m in ("m1", "m2")))
         run.improve_phase()
         self.assertEqual(h.errors(), [])
-        self.assertEqual([w for w in h.wrote if w[0] == "evolve"], [])
+        self.assertTrue([w for w in h.wrote if w[0] == "evolve"])
         self.assertEqual({w[2] for w in h.wrote if w[0] == "build"}, {"m1", "m2"})
-        self.assertEqual(h.nominees, {})
+        self.assertEqual(h.nominees, {})  # nothing that fails the list is ever nominated
+        self.assertFalse(any("no search starts" in u for u in h.st["unresolved"]))
+
+    def test_nothing_is_searched_without_an_accepted_program(self):
+        h = self.team()
+        h.launch()
+        h.coordinator().baseline_phase()
+        run = h.coordinator()
+        with mock.patch.object(run, "covered", return_value=False):
+            self.assertIsNone(run.defeated_start())
+        with mock.patch.object(run, "strongest", return_value=None), \
+                mock.patch.object(run, "defeated_start", return_value=None):
+            run.improve_phase()
+        self.assertEqual([w for w in h.wrote if w[0] == "evolve"], [])
         self.assertTrue(any("no search starts" in u for u in h.st["unresolved"]))
 
     def test_a_different_method_takes_the_place_of_a_baseline_nobody_can_repair(self):

@@ -1231,7 +1231,7 @@ class Team(coordinator._Run):
             self.reviewers_back()
             if self.strongest() is None:  # nothing passes: a different method before any search
                 self.different_method()
-            parent = self.strongest()
+            parent = self.strongest() or self.defeated_start()
             if k and self.policy_.iterative_search:
                 # Rotate to an independently constructed and approved alternative after a stalled phase.
                 used = {e["parent"].id for e in self.lines.values() if e.get("parent")}
@@ -1240,7 +1240,7 @@ class Team(coordinator._Run):
                 if alternative and parent and parent.id in used:
                     parent = self.candidate(alternative)
             if parent is None:
-                self.unresolved("no program passes the required list: no search starts")
+                self.unresolved("no accepted program to search from: no search starts")
                 break
             improved = self.search_phase(k, parent)
             if self.out_of_time():
@@ -1261,6 +1261,17 @@ class Team(coordinator._Run):
                 self.reviewers_back(wait=True)
             self.defend()
         self.measure_portfolio()
+
+    def defeated_start(self) -> Candidate | None:
+        """Where a search starts when nothing passes the required list: the accepted working baseline. It stays out of
+        the shortlist (entries()); a variant that passes the whole list may enter it. None without an accepted one."""
+        base = self.candidate(self.st["baseline"])
+        sha = self.base_sha(base)
+        if not self.covered(sha):
+            return None
+        self.event("required", "search from a defeated baseline", why=f"{base.id} fails "
+                   f"{sorted(self.required_list.failed(sha))[:4]}; only a variant that passes the list can be nominated")
+        return base
 
     def baseline_stands(self) -> bool:
         """Whether the working baseline passed every case of the present required list."""

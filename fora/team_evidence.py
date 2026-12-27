@@ -39,7 +39,7 @@ from fora import (combined, config, coordinator, coverage, engine, feasibility, 
 from fora.agents import a5_audit
 from fora.agents import a5_checker as a5
 from fora.agents import a6_adversary as a6
-from fora.types import (CHECKER_ERROR, INFEASIBLE, OK, PASS, REGRESSION, STRESS, TRAIN, Budget, BudgetExceeded,
+from fora.types import (CHECKER_ERROR, INFEASIBLE, OK, PASS, REGRESSION, STRESS, TIMEOUT, TRAIN, Budget, BudgetExceeded,
                         Candidate, Case, Context, Kit, Problem, Report, better, digest)
 
 EVALUATOR = "evaluator"  # <run>/evaluator/a5_private/: the team's private kit and its reviews' private evidence
@@ -48,6 +48,7 @@ MERGE = "a5_private/merge.json"  # in the evaluator folder: how the two kits wer
 TRIES = 2  # attempts at a verifier, an audit, a suite draw or a measurement: a bounded retry, then a hold
 SESSION_SHARE = 3  # a session may use at most 1/SESSION_SHARE of the team's A5 calls: the rest is for its reviews
 A6_SEED = {side: 5_000_000 * k for k, side in enumerate(config.SIDES)}  # disjoint seeds inside each of A6's blocks
+LATE = 2  # so many timeouts of one batch are measured once more
 MIN_PROBE_S = 60.0  # a shorter adversarial loop measures nothing
 
 
@@ -748,13 +749,17 @@ def triage(run, cases: list[Case], report: Report) -> dict[str, list[Case]]:
 
 
 def measured(run, cand: Candidate, cases: list[Case], label: str) -> Report:
-    """`cand` on `cases` with stored results reused (fora.evidence) and unmeasured rows run again, TRIES in all."""
+    """`cand` on `cases` with stored results reused (fora.evidence) and unmeasured rows run again, TRIES in all. So is a
+    timeout on at most LATE cases, which can be the machine's load: the second run decides. More of them are the
+    solver's."""
     rows, todo = {}, list(cases)
     for attempt in range(TRIES):
         if todo:
             found = run.evaluate(cand, todo, label + (f"-retry{attempt}" if attempt else ""), reuse=True)
             rows |= {r.case: r for r in found.results}
-            todo = [c for c in todo if c.name not in rows or not rows[c.name].measured]
+            late = {c.name for c in todo if c.name in rows and rows[c.name].status == TIMEOUT}
+            todo = [c for c in todo if c.name not in rows or not rows[c.name].measured
+                    or (c.name in late and len(late) <= LATE)]
     return Report([rows[c.name] for c in cases if c.name in rows])
 
 

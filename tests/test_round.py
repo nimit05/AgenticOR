@@ -352,7 +352,7 @@ class LaunchOptionTests(unittest.TestCase):
 
     def test_the_rehearsed_launch_is_the_launch(self):
         found, said = self.launch("--combined", *preflight._options(540))
-        self.assertEqual(found["sets"], preflight.profile(540, team=True))
+        self.assertEqual(found["sets"], [*preflight.profile(540, team=True), "combined.independent=true"])  # no history
         self.assertIn("540 min per problem, 2 problem(s) at once, advanced strategies on", said)
         for mode, jobs in preflight.CONCURRENCY.items():  # two problems at once in either mode
             self.assertEqual(self.launch(f"--{mode}")[0]["concurrency"], jobs)
@@ -366,7 +366,7 @@ class LaunchOptionTests(unittest.TestCase):
         def asked(*args):
             with mock.patch.object(paired, "run_all") as run_all, \
                     mock.patch.object(run.problem_loader, "load_all", return_value=[mock.Mock(slug="p1")]):
-                run._main(["p1", "--combined", "--python", "py", "--run-id", "R1", *args])
+                run._main(["p1", "--combined", "--mode", "improvement", "--python", "py", "--run-id", "R1", *args])
             return run_all.call_args.kwargs["settings"]
 
         first, later = asked("--round-minutes", "60"), asked("--round-minutes", "600")

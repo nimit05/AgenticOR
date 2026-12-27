@@ -483,6 +483,16 @@ class Archive:
                 self.db.execute(
                     "INSERT OR REPLACE INTO portal VALUES(?,?,?,?)", (slug, found[0][0], str(file), score)
                 )
+        for file in (source / "runs").glob("submission-*-result.json"):  # the portal's answer to an upload
+            answer, upload = read(file), file.with_name(file.name.removesuffix("-result.json"))
+            code = upload / "algorithms" / slug / "solve.py"
+            score = next((p.get("score") for p in answer.get("problems", []) if p.get("slug") == slug), None)
+            if answer.get("status") == "completed" and isinstance(score, (int, float)) and code.is_file():
+                sha = self.program(slug, code, code.read_bytes(), "submission")
+                self.db.execute(
+                    "INSERT OR REPLACE INTO portal VALUES(?,?,?,?)",
+                    (slug, sha, f"{upload.name} ({str(answer.get('id'))[:8]})", score),
+                )
         for row in read(source / "benchmarks/portal.json").get(slug, {}).get("records", []):
             self.db.execute(
                 "INSERT OR REPLACE INTO portal VALUES(?,?,?,?)", (slug, row["sha256"], row["label"], row["score"])
