@@ -1,8 +1,9 @@
 # Environments and downloads (rebuilt by setup.sh)
-/starter/
+/starter
 /.envs/
-/.venv-evolve/
-/data/
+/.venv-evolve
+/data
+.DS_Store
 # Runtime output
 /runs/
 /state/

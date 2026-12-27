@@ -144,11 +144,14 @@ def review(problem, dossier, ctx, state_dir, cfg):
             return report
         topic = {"name": problem.name, "class": (dossier.get("problem_class") or "")[:700]}
         notes = getattr(ctx, "experience", None) or {}
+        if notes.get("agenda"):
+            from fora import research
+            topic["priorities"] = research.text(notes["agenda"])
         if notes.get("informed") and notes.get("unexplored"):
             topic["untried families to consider for the related method"] = notes["unexplored"]
         plan = _ask(ctx, "implementation_plan",
                     'Return {"queries":["domain phrase","related method"]}. Two short public GitHub searches, '
-                    'one for this problem family and one for a transferable algorithm for its main bottleneck. '
+                    'one for improving the current method and one for a transferable algorithm for its main bottleneck. '
                     'Use 2-5 English words per search. No author, contest, identifiers, qualifiers or instance data.',
                     topic)
         report["queries"] = _queries(plan)
@@ -156,7 +159,7 @@ def review(problem, dossier, ctx, state_dir, cfg):
         if ctx.budget.remaining_s() < 45:
             return report
         lib = literature.Library(state_dir, seconds=min(remaining, max(1, ctx.budget.remaining_s() - 45)),
-                                 timeout=8, cache_days=float(cfg.get("cache_days", 30)), log=ctx.log)
+                                 timeout=8, cache_days=0, log=ctx.log)
         try:
             _collect(lib, report["queries"], sources, texts)
         except literature._Unavailable as error:

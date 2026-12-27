@@ -161,7 +161,7 @@ def snapshot(place: Place, *, source: Path, history: Path, data: Path, live: Pat
             # They are not solver history. Only the explicitly selected registry is copied below.
             ignored = ["usage.jsonl", "*.lock"]
             if name == "state":
-                ignored += ["scoring-*", "portal.json"]
+                ignored += ["scoring-*", "portal.json", "evolution", "experiment-*", "fast-*"]
             shutil.copytree(history / name, root / name, ignore=shutil.ignore_patterns(*ignored))
     for slug in slugs:
         for path in (history / "runs" / slug).rglob(lessons.FILE):
@@ -401,8 +401,13 @@ def prepare(slugs: list[str], out: Path, *, sets=(), source: Path = config.ROOT,
         target = evaluator.settings(sets)
         if combined.policy(target).continuity:
             source_settings = tracks._load(coordinator.parse_sets(sets), None, history)
+            from fora import history as archive
             for problem in problems.values():
                 experience.copy_history(source_settings, target, problem, log=log)
+                key = registry.key_of(problem, target)
+                notes = archive.projection(source_settings, problem.slug, registry.key_id(key), "",
+                                           registry.view(source_settings, key).get("incumbent"))
+                archive.atomic(experience._directory(target, key) / "archive" / "summary.json", json.dumps(notes))
         roots = (evaluator.registry, evaluator.root / "runs", target.state_dir / "experience")
         start = {slug: [tree_digest(folder / slug) for folder in roots]
                  for slug in slugs}  # before the migrations, which record when they ran
@@ -452,9 +457,14 @@ def launch_commands(out: Path) -> list[tuple[str, str]]:
             ["env", *env, str(place.root / "starter/.venv/bin/python"), "-m", *args])
 
     for arm in manifest["arms"]:
+        # Keep the pilot's frozen policy independent of local auto-mode history.
+        arm_config = manifest["matched"]["protocols"][arm["name"]][manifest["slugs"][0]]["configuration"]
+        policy = (["--set", "combined.independent=" + str(arm_config["combined"]["independent"]).lower()]
+                  if arm["flag"] == "--combined" and not any(
+                      x.startswith("combined.independent=") for x in manifest["sets"]) else [])
         rows.append((arm["name"], command(place_of(out, arm["name"]), "fora.run", arm["flag"], *manifest["slugs"],
                                           "--run-id", manifest["pilot"], "--concurrency",
-                                          str(manifest["concurrency"] * arm["jobs"]), *options)))
+                                          str(manifest["concurrency"] * arm["jobs"]), *options, *policy)))
     rows.append(("evaluate", command(place_of(out, "evaluator"), "fora.pilot", "evaluate", str(Path(out).resolve()),
                                      "--approve")))
     return rows

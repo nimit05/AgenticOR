@@ -1153,7 +1153,7 @@ def challenge(problem: Problem, ctx: Context, spec: Spec, code: str, incumbent: 
                           twin=bool(cfg.get("twins", True)))
     sampled = {r["case"] for r in kept}
     unsampled = [dataclasses.replace(cases_by_name[r["case"]], kind=TRAIN, expected=cases_by_name[r["case"]].expected
-                                     | {"class": None if r.get("suspect") else r["class"]})
+                                     | {"class": None if r.get("suspect") else r["class"], "a6_probe": True})
                  for r in rows if r["case"] not in sampled and r["class"] not in (None, feasibility.GAP)]
     record = {"rows": rows, "kept": [r["case"] for r in kept], "train": [c.name for c in train],
               "twins": [c.name for c in twins], "notes": notes,

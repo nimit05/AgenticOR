@@ -657,6 +657,28 @@ def main(argv=None) -> None:
         raise SystemExit(INTERRUPTED_EXIT) from None
 
 
+def research_mode(settings, problem, mode, run_id):
+    """Choose a mode once, before the launch protocol is frozen. A resume uses its original decision."""
+    from fora import history, registry
+    if run_id:
+        record = history.read(settings.runs_dir / problem.slug / run_id / "protocol.json")
+        frozen = (record.get("configuration") or {}).get("combined", {}).get("independent")
+        if isinstance(frozen, bool):
+            return "discovery" if frozen else "improvement"
+    if mode != "auto":
+        return mode
+    if not combined.policy(settings).continuity:
+        return "discovery"
+    key = registry.key_of(problem, settings)
+    if (registry.view(settings, key).get("incumbent")
+            or history.projection(settings, problem.slug, registry.key_id(key), run_id)
+            or any(history.read(path).get("key_id") == registry.key_id(key)
+                   for path in (settings.runs_dir / problem.slug).glob("*/pin.json")
+                   if path.parent.name != run_id)):
+        return "improvement"
+    return "discovery"
+
+
 def _main(argv=None) -> None:
     parser = argparse.ArgumentParser(prog="python -m fora.run", description="Run the five-agent workflow over problems.")
     parser.add_argument("slugs", nargs="*", help="problems to run (default: every problem in the data folder)")
@@ -674,10 +696,15 @@ def _main(argv=None) -> None:
                              "pinned incumbent copy and a fresh solver; one common comparison; C5 on the one winner")
     parser.add_argument("--combined", action="store_true",
                         help="one coordinator per problem, both models on one portfolio (docs/COMBINED.md)")
+    parser.add_argument("--mode", choices=("auto", "discovery", "improvement"),
+                        help="combined workflow, default auto. Standalone search uses python -m fora.evolution")
     parser.add_argument("--round-minutes", type=float, metavar="N",
                         help="with --combined: no problem's budget goes beyond N minutes from now (a resume keeps the "
                              "end declared at launch)")
     args = parser.parse_args(argv)
+    explicit = any(k.split("=")[0].strip() == "combined.independent" for k in args.set)
+    if args.mode and (not args.combined or explicit):
+        parser.error("--mode needs --combined and cannot be mixed with --set combined.independent")
     if args.combined:
         args.paired = True
         args.set.append("combined.enabled=true")
@@ -691,7 +718,8 @@ def _main(argv=None) -> None:
     settings = config.load(overrides=parse_sets(sets))
     root = settings.root
     data_dir = Path(args.data).resolve() if args.data else settings.data_dir
-    known = [p.slug for p in problem_loader.load_all(data_dir)]
+    problems = {p.slug: p for p in problem_loader.load_all(data_dir)}
+    known = list(problems)
     slugs = args.slugs or known
     unknown = sorted(set(slugs) - set(known))
     if unknown:
@@ -712,8 +740,21 @@ def _main(argv=None) -> None:
         if combined.enabled(settings):  # one job is a whole problem: two jobs of a paired run
             jobs = max(1, jobs // 2)
             _say(launch_line(settings, args.concurrency or jobs))
-        paired.run_all(slugs, root=root, settings=settings, python=python, data=args.data, sets=sets,
-                       concurrency=args.concurrency or jobs, stamp=stamp, run_id=args.run_id)
+        groups = {}
+        for slug in slugs:
+            mode = (research_mode(settings, problems[slug], args.mode or "auto", args.run_id)
+                    if args.combined and not explicit else None)
+            groups.setdefault(mode, []).append(slug)
+        for mode, group in groups.items():
+            options, resolved = sets, settings
+            if mode:
+                options = [*sets, "combined.independent=" + str(mode == "discovery").lower()]
+                if not any(x.startswith("strategy.") for x in sets):
+                    options += ["strategy.alns=true", "strategy.relaxation=true", "strategy.hybrid=true"]
+                resolved = config.load(overrides=parse_sets(options))
+                _say(f"Combined {mode} — {', '.join(group)}")
+            paired.run_all(group, root=root, settings=resolved, python=python, data=args.data, sets=options,
+                           concurrency=args.concurrency or jobs, stamp=stamp, run_id=args.run_id)
         return
     if args.tracks or settings.tracks.get("enabled"):
         from fora import tracks

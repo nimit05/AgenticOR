@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import tempfile
 import unittest
@@ -10,7 +11,7 @@ from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
-from fora import changes, combined, config, docker_gate, engine, fallback, feasibility, paired, registry, required, selection
+from fora import champions, changes, combined, config, docker_gate, engine, fallback, feasibility, paired, registry, required, selection
 from fora.agents import a5_checker as a5
 from fora.types import (ADV_VALIDATION, CRASH, INFEASIBLE, OK, PASS, REGRESSION, REVISE, STRESS, TINY, VALIDATION,
                         Candidate, Case, Report, RunResult)
@@ -84,6 +85,61 @@ class ExtremeTests(unittest.TestCase):
         self.assertFalse(selection.judge(profile(1.1, 0.9), profile(1.0, 1.0), replace(policy, advisory=False))["accept"])
 
 
+class ProtectedDefaultTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name) / "project"
+        root.mkdir()
+        self.settings = replace(config.load(), root=root)
+        self.manifest = json.loads((config.ROOT / "benchmarks/protected/manifest.json").read_text())
+        self.target = root.parent.resolve() / "registry-protected"
+        for folder in ("champions", "protected"):
+            shutil.copytree(config.ROOT / "benchmarks" / folder, root / "benchmarks" / folder)
+        default = mock.patch.object(registry, "DEFAULT_PATH", registry.SHARED_DEFAULT)
+        default.start()
+        self.addCleanup(default.stop)
+
+    def test_clean_setup_and_repeated_setup_preserve_all_decisions(self):
+        self.assertEqual(champions.init_default(self.settings), self.target)
+        self.assertEqual(len(self.manifest), 8)
+        for entry in self.manifest.values():
+            key = entry["key"]
+            view = registry.view(self.settings, key)
+            self.assertEqual(view["incumbent"], entry["incumbent"])
+            protected = registry.protected(registry.home(self.settings, key))
+            for sha in {entry["champion"], entry["incumbent"]}:
+                self.assertIn(sha, protected)
+                self.assertIn(sha, view["eligible"])
+                self.assertNotIn(sha, view["suspended"])
+                self.assertEqual(registry.sha256(registry.solver_bytes(self.settings, key, sha)), sha)
+        stock = self.manifest["stocksim2026"]
+        self.assertNotEqual(stock["champion"], stock["incumbent"])
+        registry.protect(self.settings, stock["key"], stock["champion"], why="later decision")
+        champions.init_default(self.settings)
+        self.assertEqual(registry.view(self.settings, stock["key"])["incumbent"], stock["champion"])
+
+    def test_wrong_bytes_or_incomplete_source_do_not_install_a_partial_default(self):
+        path = self.settings.root / "benchmarks/protected/stocksim2026/solve.py"
+        path.write_bytes(path.read_bytes() + b"\n")
+        with self.assertRaisesRegex(ValueError, "hash mismatch"):
+            champions.init_default(self.settings)
+        self.assertFalse(self.target.exists())
+        source = self.settings.root / "empty"
+        source.mkdir()
+        with self.assertRaisesRegex(ValueError, "source incumbent"):
+            champions.init_default(self.settings, source)
+        self.assertFalse(self.target.exists())
+
+    def test_environment_override_is_never_seeded(self):
+        custom = self.settings.root / "isolated"
+        with mock.patch.dict(os.environ, {registry.ENV_VAR: str(custom)}):
+            with self.assertRaisesRegex(ValueError, "override"):
+                champions.init_default(self.settings)
+        self.assertFalse(custom.exists())
+        self.assertFalse(self.target.exists())
+
+
 class ChampionTests(unittest.TestCase):
     def setUp(self):
         self.t = Team(self)
@@ -108,6 +164,20 @@ class ChampionTests(unittest.TestCase):
         self.assertEqual(len(registry.failures(self.settings, self.key, self.old)), 1)  # still on record
         registry.suspend(self.settings, self.key, self.old, why="public", witnesses=[self.t.problem.public[0]])
         self.assertIsNone(self.view()["incumbent"])
+
+    def test_an_unqualified_champion_without_source_is_still_the_control(self):
+        """StockSim, 27 December: its champion failed one oversized saved case and left the final comparison."""
+        def pin(name):
+            folder = self.settings.runs_dir / self.t.problem.slug / name
+            folder.mkdir(parents=True)
+            found = paired.pin_incumbent(self.settings, self.t.problem, folder, python="python3", qualify=False,
+                                         log=lambda *_: None)
+            return found | {"editable": False, "qualified": False}
+        self.assertEqual(paired.starting_points(self.settings, pin("before"))["control"], 0)
+        registry.protect(self.settings, self.key, self.old, why="chosen")
+        champion = pin("after")
+        self.assertEqual(paired.starting_points(self.settings, champion)["control"], 1)
+        self.assertEqual(paired.starting_points(self.settings, champion | {"suspended": True})["control"], 0)
 
     def test_a_better_solver_replaces_the_champion_which_stays_eligible(self):
         registry.protect(self.settings, self.key, self.old, why="chosen")

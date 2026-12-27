@@ -221,6 +221,8 @@ def pin_incumbent(settings, problem, run_dir: Path, *, python: str, log=print, q
     _write_once(folder / "solve.py", data)
     record = registry.record(settings, key, sha) or {}
     info = record.get("info") or {}
+    if sha in registry.protected(registry.home(settings, key)):
+        pin["protected"] = True
     pin.update(path=str(folder / "solve.py"), candidate_id=info.get("candidate"), origin=info.get("origin"),
                run=info.get("run"), version=info.get("ledger_version") or f"r-{sha[:12]}",
                reviews=list(record.get("reviews") or []), defects=list(record.get("defects") or []))
@@ -1292,6 +1294,12 @@ def rotate_after(settings, key: dict, run: str, historical: dict, contenders: li
     return out
 
 
+def replayable(pin: dict) -> bool:
+    """Whether the pinned bytes can stand as the control: editable, qualified, or the protected champion. A champion
+    that fails a saved generated case is still the solver to beat (docs/PROTECTION.md); a public failure suspends it."""
+    return bool(pin.get("editable") or pin.get("qualified") or pin.get("protected"))
+
+
 def starting_points(settings, pin: dict, suspended: dict | None = None) -> dict:
     """What a paired run can actually develop and compare (issue 13), fixed before dispatch: each track's starting
     points ("lines") and whether the pin is an ELIGIBLE control. No incumbent, or a suspended pin (in pin.json or in the
@@ -1306,16 +1314,16 @@ def starting_points(settings, pin: dict, suspended: dict | None = None) -> dict:
                 "why": f"the pinned incumbent {sha[:12]} is suspended (a confirmed failure): no control and no copy to "
                        "develop; the fresh start only"}
     if combined.discovery(settings):
-        return {"lines": ["fresh"], "control": int(bool(pin.get("editable") or pin.get("qualified"))),
+        return {"lines": ["fresh"], "control": int(replayable(pin)),
                 "why": "independent discovery builds from the formulation and only compares eligible pins"}
     if pin.get("editable"):
         return {"lines": list(LINES), "control": 1,
                 "why": f"the pinned incumbent {sha[:12]} is the control; its editable copy and the fresh start are developed"}
-    control = 1 if pin.get("qualified") else 0
+    control = int(replayable(pin))
     migrate = bool(settings.paired.get("migrate", True))
     return {"lines": list(LINES) if migrate else ["fresh"], "control": control,
             "why": (f"the pinned incumbent {sha[:12]} has no editable source: "
-                    + ("a qualified replay control" if control else "not qualified as a replay control (no control)")
+                    + ("a replay control" if control else "not qualified as a replay control (no control)")
                     + ("; A2 may migrate it into a new candidate (a second starting point)" if migrate
                        else "; migration off: the fresh start only"))}
 
@@ -2440,6 +2448,9 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
         (folder / RECORD).write_text(json.dumps(record, indent=2, default=str))
         if "seconds" in record and not protocol.get("held") and combined.enabled(base):
             experience.remember(base, problem, registry.key_of(problem, base), run_dir, record, log)
+        if "seconds" in record:
+            from fora import history
+            history.capture(base, problem.slug, run_dir, log)
 
     if protocol.get("held"):  # the protocol is lost or rewritten, or the code or the problem's key changed since launch:
         #                       nothing is opened, nothing is decided (issue 14)
@@ -2556,7 +2567,7 @@ def finalize(problem, run_dir: Path, *, python: str, sets: list[str] | None = No
     if pinned_ok:
         if pin["sha256"] in view["suspended"]:
             record["control_why"] = f"the pinned incumbent was suspended: {view['suspended'][pin['sha256']].get('why')}"
-        elif not pin.get("editable") and not pin.get("qualified"):
+        elif not replayable(pin):
             record["control_why"] = "a legacy release without editable source that did not qualify as a replay control"
         else:
             control = {"name": CONTROL, "sha256": pin["sha256"], "version": pin.get("version"),
@@ -3616,6 +3627,10 @@ def run_all(slugs: list[str], *, root: Path, settings, python: str, data: str | 
         except Exception as error:  # noqa: BLE001
             runner._say(f"[{slug}] could not run the {phase} phase of track {name}: {type(error).__name__}: {error}")
             code = -1
+        finally:
+            if mode == "combined":
+                from fora import history
+                history.capture(settings, slug, folder, runner._say)
         exits[slug][f"{name}:{phase}"] = code
         return code
 

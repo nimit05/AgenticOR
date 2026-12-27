@@ -72,6 +72,9 @@ class DossierStageTest(StageCase):
         self.assertEqual((ghost["status"], ghost["doi"]), ("unverified", ""))  # its invented DOI is not repeated
         greedy = entries["A greedy heuristic with local search for knapsack problems"]
         self.assertEqual((greedy["status"], greedy["origin"]), ("verified", "model, checked"))
+        self.assertIn("10.1000/greedy", {r["doi"] for r in result["ejor"]["records"]})
+        self.assertTrue(any("issn%3A0377-2217" in url for _, url, *_ in self.net.requests))
+        self.assertTrue((ctx.run_dir / "literature" / "ejor.json").is_file())
         self.assertEqual(entries["An imaginary paper on knapsack magic"]["status"], "unverified")
         self.assertEqual(result["entries"][0]["role"], "source")
         self.assertEqual([e["id"] for e in result["entries"]], [f"L{k}" for k in range(1, len(result["entries"]) + 1)])
@@ -154,9 +157,26 @@ class DossierStageTest(StageCase):
         ctx = self.ctx({"literature:plan": ["no json", "still no json"]})
         self.assertIsNone(lit.review(problem, ctx))
         self.assertFalse((ctx.run_dir / "literature" / "dossier.json").exists())
+        self.assertTrue((ctx.run_dir / "literature" / "ejor.json").is_file())
         ctx = self.ctx(self.stage_replies())
         ctx.budget = Budget({"literature": 1})  # the synthesis would be the second call
         self.assertIsNone(lit.review(problem, ctx))
+
+    def test_failed_planner_preserves_journal_results_in_combined_mode(self):
+        ctx = self.ctx({"literature:plan": ["no json", "no json"]},
+                       combined={"enabled": True, "implementation_review": False})
+        result = lit.review(toy_problem(), ctx)
+        self.assertEqual(result["ejor"]["status"], "verified")
+        self.assertIn("10.1000/greedy", dossier.section(ctx.run_dir, "a3"))
+        self.assertFalse(result["experiments"])
+
+    def test_verified_ejor_articles_survive_omission_in_synthesis(self):
+        ctx = self.ctx(self.stage_replies(synthesis={"entries": [], "methods": []}))
+        result = lit.review(toy_problem(), ctx)
+        entries = [row for row in result["entries"] if row["doi"] == "10.1000/greedy"]
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["basis"], "title only")
+        self.assertIn("EJOR review", dossier.markdown(result))
 
     def test_services_down_still_gives_a_dossier(self):
         self.net.fail = {"api.crossref.org", "export.arxiv.org", "api.opencitations.net"}

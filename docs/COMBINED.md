@@ -4,9 +4,9 @@ One problem has one formulation, one working baseline, one development portfolio
 [FrontierOR-Fully-Combined-Architecture.md](FrontierOR-Fully-Combined-Architecture.md); this page maps it to the code
 and fixes the interfaces between its parts.
 
-The default combines a [fresh implementation](INDEPENDENT-DISCOVERY.md) with
-[findings from previous runs of the problem](REPEAT-RUNS.md). A retained release, a fresh build informed by
-prior work and a blind build are reported separately. The two settings are part of the experiment id.
+The combined CLI uses [previous findings](REPEAT-RUNS.md) to choose improvement on known problems.
+It starts [independent discovery](INDEPENDENT-DISCOVERY.md) for new problems. The launch protocol
+freezes the choice. Both modes keep the incumbent as the control when eligible.
 The [search and scoring guide](SEARCH-AND-SCORING.md) explains the protected improvement window,
 iterative rewrites and feasibility recovery. The [scoring audit](SCORING-AUDIT.md) reports how often local
 rankings picked the best submitted solver across eight problems.
@@ -26,6 +26,8 @@ team folder and have two isolated verifier folders.
   protocol.json launch.json pin.json budget.json dispatch.json     as in a paired run
   team/            the one development coordinator (state.json, calls.jsonl, reviews/, solutions/, cases/ ...)
     experience.md  previous findings frozen for this run, with the full record in experience.json
+    research-plan.md  A0 priorities, preserved components, failures and questions
+    literature/ejor.json  dedicated EJOR search, selected references and any retrieval gaps
     tasks.jsonl    the task queue's journal          (fora/tasks.py)
     pools.jsonl    the A2 pools' ledger            (fora/tasks.py)
     changes/       the accepted transitions          (fora/changes.py)
@@ -315,16 +317,17 @@ win its ablation, as in a paired run.
 1. *Formulation* starts from one academic dossier, a review of public implementations and the same frozen summary
    of earlier work for both authors. A1 identifies what to preserve, what to change after a failure and what to
    test next. Two proposals are written independently, then reconciled. The opposite side reviews the result at C0.
-2. *Baseline* starts from the approved formulation. Both models may work on their own team's drafts. Previously
-   recorded programs stay outside development. When two methods fail the same blocking constraint, A1 can revisit
+2. *Baseline* starts from the approved formulation. Both models may work on their own team's drafts.
+   Discovery keeps earlier programs outside development. When two methods fail the same blocking constraint, A1 can revisit
    the research and propose a new design once, subject to C0. The team can repair its own strongest candidate.
-   With `--set combined.independent=false`, the team may instead adopt the eligible incumbent after checks or
+   With `--mode improvement`, the team may adopt the eligible incumbent after checks or
    repair a recorded solver. The source review, authorship and loader rules for inherited solvers still apply.
    The first wave gets up to 55% of development time. If it ends without an approved solver, the original
    writer can use up to six A3 trials on its own failed draft. The resulting draft starts again at C1.
 3. *Defence* (`defend`), before the first search and after every phase: both A6 generators against the baseline and every
    nominee, then all of them and the control on what the required list gained. A counterexample that a reviewer reproduced
-   enters the list the same way. A defeated baseline is repaired first.
+   enters the list the same way. Under the default policy, all A6 defeats including unsampled probes
+   stay advisory. A baseline that fails a required case is repaired first.
 4. *Quality search* starts from an accepted program passing the whole list. A3 tries structural rewrites,
    combinations and refinements. A4 explores mathematical improvements. The two writers swap roles in
    the next phase, which can use a verified alternative after a stall. An interrupted phase starts again.

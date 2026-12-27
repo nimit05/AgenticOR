@@ -147,7 +147,7 @@ def extreme(case) -> bool:
     case, an A6 defeat, or a regression case disclosed from an adversarial suite. Public, tiny and ordinary cases and a
     reviewer's reproduced counterexample never are."""
     expected = case.expected or {}
-    return case.kind in (STRESS, ADV_VALIDATION) or bool(expected.get("defeat")) or \
+    return case.kind in (STRESS, ADV_VALIDATION) or bool(expected.get("defeat") or expected.get("a6_probe")) or \
         str(expected.get("disclosed_from") or "").startswith("adv-")
 
 

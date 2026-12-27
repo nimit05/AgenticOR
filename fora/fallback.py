@@ -38,7 +38,7 @@ the designation, else rank_records() over every record of the problem (any key),
 A record's row (record_row) reconciles what the registry kept: its C5 evidence, its failure records, its replay and
 qualification attachments and the per-case evidence every designation of it persisted (designation_evidence).
 
-CLI (issue 21; the registry is $FORA_REGISTRY, else fora.toml [registry] path, else ../registry):
+CLI (issue 21; the registry is $FORA_REGISTRY, else fora.toml [registry] path, else ../registry-protected):
     python -m fora.fallback counts [SLUG ...]          read only: per record the distinct failures, suspension,
                                                        defects, measured and unmeasured regression cases
     python -m fora.fallback backfill-failures [SLUG ...] --runs DIR [--runs DIR ...] [--dry-run]
@@ -774,7 +774,7 @@ def counts(settings, key: dict) -> dict:
 def main(argv=None, *, settings=None) -> None:
     """python -m fora.fallback backfill-failures [SLUG ...] --runs DIR [--runs DIR ...] [--dry-run]
        python -m fora.fallback counts [SLUG ...]
-    The registry is fora.registry.location ($FORA_REGISTRY, else fora.toml [registry] path, else ../registry)."""
+    The registry is fora.registry.location ($FORA_REGISTRY, else fora.toml [registry] path, else ../registry-protected)."""
     import argparse
     import json
     from pathlib import Path

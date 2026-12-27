@@ -76,11 +76,11 @@ sealed = true          # the sealed C2 stress set joins the full comparison as a
 [registry]
 # The shared solver registry (fora/registry.py): immutable records per problem, specification, checker,
 # environment and SHA-256, and submission eligibility (incumbent, eligible, suspended, fallback). Default: the
-# folder `registry` beside this worktree ("../registry", resolved against the worktree root), so every worktree
+# folder `registry-protected` beside this worktree, initialized once from the eight protected incumbents. Every worktree
 # checked out under the same parent folder shares one registry with no setting. `path` (absolute, or relative to
 # the worktree root) or the environment variable FORA_REGISTRY overrides it. Submissions are built from it:
 # python -m fora.submission build.
-# path = "../registry"
+# path = "../registry-protected"
 
 [fallback]
 # The guaranteed solver chain (decision 3; fora/fallback.py, _Run.rescue): no problem ever ends unresolved and every
@@ -465,7 +465,7 @@ audit_calls = 2            # model calls of the audit per track (role "audit")
 # portfolio: either model may extend a solver the other wrote, and each change is reviewed by the opposite family.
 # Off: a paired run is unchanged (the pilot's control).
 enabled = false
-independent = true           # build from the statement. Prior solvers remain controls at final comparison.
+independent = true           # low-level/pilot default. fora.run --combined auto-selects improvement on known problems.
 continuity = true            # reuse problem-specific experimental findings. Disable for a blind discovery run.
 iterative_search = true      # A3 proposes complete algorithm-block rewrites and learns from each measurement.
 baseline_fraction = 0.55     # share of the development window for the initial baseline wave

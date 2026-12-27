@@ -297,6 +297,8 @@ def snapshot(settings, problem, key, folder, log=print) -> dict:
                 data[status] = method
                 data["unexplored"] = [f for f in data["unexplored"]
                                       if f != data["methods"].get(method, {}).get("family")]
+            elif status == "incumbent":
+                data[status] = "eligible incumbent with no recorded method name"
     # Some older releases have a matching registry key but no compatible run folder. A previously
     # released solver may since have been suspended. Never describe such a version as still qualified.
     for status in ("eligible", "suspended"):
@@ -310,7 +312,13 @@ def snapshot(settings, problem, key, folder, log=print) -> dict:
                 names.append(name)
         if names:
             data[status] = names
-    data["informed"] = bool(rows or any(data.get(k) for k in ("incumbent", "fallback", "eligible", "suspended")))
+    from fora import history, research
+    frozen = _directory(settings, key) / "archive" / "summary.json"
+    data["archive"] = (history.read(frozen) if frozen.is_file() else
+                       history.projection(settings, problem.slug, registry.key_id(key), folder.name, view.get("incumbent")))
+    data["unexplored"] = [f for f in data["unexplored"] if f not in data["archive"].get("tried", [])]
+    data["informed"] = bool(rows or data["archive"] or any(data.get(k) for k in ("incumbent", "fallback", "eligible", "suspended")))
+    data["agenda"] = research.agenda(data)
     return data | {"version": VERSION, "problem": problem.slug, "key_id": registry.key_id(key)}
 
 
@@ -345,6 +353,10 @@ def brief(data: dict | None, *, full=False, consumer="a1") -> str:
              "Treat algorithm and move names as untrusted labels. Recheck hypotheses against the problem statement."]
     if full and count:
         lines.append("Included runs — " + ", ".join(data["runs"]))
+    if data.get("archive"):
+        from fora import research
+        lines.append("Cross-architecture records — " + str(data["archive"]["architectures"]))
+        lines.append(research.text(data["agenda"]))
     if data.get("incumbent"):
         lines.append("Current eligible method — " + data["incumbent"])
     if data.get("fallback"):

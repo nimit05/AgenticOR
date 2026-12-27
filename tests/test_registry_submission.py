@@ -75,8 +75,8 @@ class RegistryTests(unittest.TestCase):
         for settings in (one, two):
             settings.extra["sections"]["registry"] = {}  # no [registry] path: the code default applies
         with mock.patch.object(registry, "DEFAULT_PATH", registry.SHARED_DEFAULT):
-            self.assertEqual(registry.location(one), parent / "registry")
-            self.assertEqual(registry.location(two), parent / "registry")
+            self.assertEqual(registry.location(one), parent / "registry-protected")
+            self.assertEqual(registry.location(two), parent / "registry-protected")
             # a record saved through one worktree is seen through its sibling
             registry.save_record(one, self.key, b"print('shared')\n", info={"origin": "A2"})
             self.assertIsNotNone(registry.record(two, self.key, registry.sha256(b"print('shared')\n")))

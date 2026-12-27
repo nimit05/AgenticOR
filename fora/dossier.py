@@ -186,7 +186,8 @@ def implementation_text(dossier: dict | None, *, full: bool = False) -> str:
 def for_a1(dossier: dict) -> str:
     """Everything, compact: one line per item with the fields A1 needs to choose and cite methods (the
     implementation notes go to A2, the abstracts stay in dossier.md)."""
-    return _clip("\n\n".join([LEGEND, _source_text(dossier), implementation_text(dossier)]
+    from fora import research
+    return _clip("\n\n".join([LEGEND, _source_text(dossier), implementation_text(dossier), research.guidance(dossier)[:2000]]
                             + _a1_parts(dossier, compact=True)), CHARS["a1"])
 
 
@@ -323,7 +324,9 @@ def section(run_dir: Path | str, consumer: str, **kw) -> str:
         if not dossier:
             return ""
         render = {"a1": for_a1, "a2": for_a2, "a3": for_a3, "a4": for_a4}[consumer]
-        return render(dossier, **kw)
+        from fora import research
+        body = render(dossier, **kw)
+        return body if consumer == "a1" else "\n".join(filter(None,(body, research.guidance(dossier, consumer)[:1800])))
     except Exception:  # noqa: BLE001 - never fail a prompt on the dossier
         return ""
 
@@ -346,7 +349,10 @@ def markdown(dossier: dict) -> str:
             f"{_source_text(dossier)}  ", f"Summary: {summary(dossier)}", "", LEGEND]
     if source.get("status") != "found" and source.get("candidates"):
         head += ["", "Closest records checked for the source paper: " + "; ".join(source["candidates"][:3])]
+    from fora import research
     full = "\n".join(head) + "\n\n" + "\n\n".join(_a1_parts(dossier, abstract=1200))
+    if guidance := research.guidance(dossier):
+        full += "\n\n## Journal coverage and proposed experiments\n\n" + guidance
     if dossier.get("implementations"):
         full += "\n\n" + implementation_text(dossier, full=True)
     warnings = dossier.get("warnings") or []

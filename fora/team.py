@@ -745,6 +745,10 @@ class Team(coordinator._Run):
     def propose(self):
         """Two formulations written without sight of each other on one dossier, then one: a designated writer answers
         the other's proposal (C0 by the opposite side follows)."""
+        from fora import research
+        agenda = research.agenda(self.ctx.experience)
+        self.ctx.save("research-plan.json", agenda)
+        (self.ctx.run_dir / "research-plan.md").write_text(research.text(agenda) + "\n")
         dossier = None
         if self.ctx.settings.run.get("literature", False):
             dossier = self.write("literature", lambda job, _start: a1._dossier(self.p, job),

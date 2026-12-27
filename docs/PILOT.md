@@ -3,9 +3,9 @@
 `fora/pilot.py` compares the paired runner (control) with the combined mode on the same problems, budget and fresh
 evidence. Preparation prints launch commands. Running those commands affects isolated copies only.
 
-**The [fresh confirmation](GENERATOR-QUALITY.md) passed with 31/43 correct.** Before preparing a new pilot,
-set `FORA_REGISTRY` to a [protected copy](PROTECTION.md) before `prepare`. The history argument alone does
-not activate the eight champions. The command does not enforce the research threshold.
+**The [fresh confirmation](GENERATOR-QUALITY.md) passed with 31/43 correct.** Pilot preparation uses the
+[protected default](PROTECTION.md) unless an override selects another registry. Each arm receives its
+own isolated copy. The command does not enforce the research threshold.
 
 **Pin the validated generators.** The 32 scripts in the historical runs differ from the confirmation
 scripts. With the local confirmation evidence available, export a trusted pack outside the worktree
@@ -17,12 +17,9 @@ cases. Without a pack the default still selects the newest historical generators
 
 ```
 P=starter/.venv/bin/python
-# Once, with a new directory for the champion copy
-COPY="$PWD/../registry-pilot-champions"
 PACK="$PWD/../pilot-generators"
 $P -m benchmarks.quality_confirmation export --out "$PACK"
-$P -m fora.champions "$COPY"
-FORA_REGISTRY="$COPY" $P -m fora.pilot prepare SLUG ... --out DIR --history ../AgenticOR-five --generator-pack "$PACK"
+$P -m fora.pilot prepare SLUG ... --out DIR --history ../AgenticOR-five --generator-pack "$PACK"
 $P -m fora.pilot launch-command DIR          # prints: control, combined, evaluate; run them in this order
 $P -m fora.pilot report DIR [--earlier DIR]  # the verdict and a summary; --json for everything
 ```

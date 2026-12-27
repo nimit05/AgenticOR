@@ -2,7 +2,7 @@
 
 Each new `--combined` run starts with two separate things. The authors receive a summary of previous
 experiments on the same problem. The coordinator keeps the current eligible solver as the control for
-the final comparison. The authors still write fresh code by default.
+the final comparison. By default the team improves an eligible, editable parent when available.
 The [search and scoring guide](SEARCH-AND-SCORING.md) covers the time reserved for improving
 that code, how A3 recovers a failed draft, and how to audit a completed comparison.
 
@@ -11,7 +11,8 @@ that code, how A3 recovers a failed draft, and how to audit a completed comparis
 | Step | What changes on a repeat run |
 | --- | --- |
 | Launch | Match the problem, specification, checker and execution environment. Freeze earlier findings in `pin.json`. Every phase and resume uses that snapshot. |
-| Research | The implementation reviewer can use the names of untried families to guide a related algorithm search. The academic dossier keeps its own cache. |
+| A0 | Freeze the incumbent, prior methods, component clues, failure classes and untried ideas in the research plan. Older records without a compatible key give hypotheses only. |
+| Research | A new combined run refreshes the paper and GitHub reviews. A1 searches EJOR explicitly. The dossier links proposals to references, a component, an owner and a comparison. A resume keeps the existing review. |
 | A1 | Both proposals and their reconciliation see the same findings. Identify a mechanism to preserve, a failed assumption to change, and an untested idea with an experiment that can disprove it. C0 still decides which plans are approved. |
 | A2 | Prefer an approved plan over repeating a failed method with no positive evidence. A failed method remains available. Recover feasibility from the constraints using the current run's drafts. |
 | A3 and A4 | Improve the same accepted solver. Compare operator changes and mathematical improvements against the parent. Prior gains are hypotheses to test again. |
@@ -30,8 +31,8 @@ validation still contributes to Q and the matched mean without a per-case veto. 
 applies the same rule to both arms. A tie, missing evidence or an inconclusive gain keeps a valid
 incumbent in place.
 
-Only a confirmed public-case failure can suspend a protected champion. These protections require a
-registry prepared with `fora.champions`. If no eligible solver exists, qualification and
+Only a confirmed public-case failure can suspend a protected champion. Setup prepares the
+[protected default](PROTECTION.md) for all eight problems. If no eligible solver exists, qualification and
 fallback rules apply. A fallback is provisional. These safeguards apply to the scores measured in the
 matched comparison. New cases, runtime variation and the hidden challenge distribution can change results.
 
@@ -65,8 +66,8 @@ and runtime on fresh cases. This is a proposed experiment, with no performance c
 ## Inspect or reproduce a run
 
 The offline checks below make no model calls. The JSON report shows the included run IDs and remaining
-enabled families. The full preflight profile enables ALNS, relaxation and hybrid search. A plain
-`fora.run --combined` leaves those optional strategies off.
+enabled families. The full profile and ordinary combined CLI enable ALNS, relaxation and hybrid search.
+Explicit strategy settings and the matched pilot retain their configured choices.
 
 ```sh
 starter/.venv/bin/python -m fora.preflight --combined --json
@@ -75,9 +76,10 @@ starter/.venv/bin/python -m fora.preflight --combined --cold --json
 
 | Mode | Settings for a new combined run |
 | --- | --- |
-| Fresh code with previous findings | Default `combined.independent=true` and `combined.continuity=true` |
-| Blind to prior experiments on this problem | Add `--set combined.continuity=false` with independent mode enabled |
-| Deliberate reuse of eligible code or historical repair seeds | Add `--set combined.independent=false` |
+| Automatic | `--mode auto` is the default. Known problems use improvement. New ones start in discovery. |
+| Fresh code with previous findings | `--mode discovery` |
+| Blind to prior experiments on this problem | `--mode discovery --set combined.continuity=false` |
+| Reuse of eligible code or historical repair seeds | `--mode improvement` |
 
 The blind setting controls what the authors learn. The control, required checks and record of the new
 experiment remain available. Start a **new run ID** to incorporate more recent findings.
@@ -85,6 +87,52 @@ experiment remain available. Start a **new run ID** to incorporate more recent f
 Read `runs/<slug>/<id>/team/experience.md` for the full brief, `experience.json` beside it for counts and
 `final/paired.json` for the decision. The round report records `discovery.informed` and
 `discovery.prior_runs` for fresh builds.
+
+## Shared history
+
+Run `starter/.venv/bin/python -m fora.history` to index the eight problems across sibling AgenticOR
+worktrees, registry backups, isolated development arms and saved submissions. The command only reads
+source artifacts. It writes the operator archive under `../research-memory/`. Use `--source` for an
+additional worktree. Use `--out` and matching `FORA_HISTORY` for a different archive location.
+Repeated imports update the same source records and reuse identical files within a problem by SHA-256.
+
+Open `README.md` in that folder for the problem index. Each problem has an overview, research backlog,
+trial records and a program index. Source records include unfinished work, repeated registry snapshots and
+diagnostics. Their count measures coverage. It cannot be used as a count of independent experiments.
+The SQLite index and solver copies are operator data. Authors receive a filtered summary. The pilot
+freezes the same summary in both arms and keeps the evaluator sealed. Combined phases and standalone A3
+update an initialized archive. Reimport after external work or an abrupt shutdown.
+
+## Literature review
+
+The new combined review searches Crossref by EJOR journal identifier and checks venue, DOI and topic.
+It targets three articles. `team/literature/ejor.json` distinguishes fresh retrieval from a curated
+reading lead available for each current problem domain. If retrieval fails or falls short the record
+preserves that fact. A lead based on a title alone cannot support a proposed experiment.
+The dossier includes paper and implementation references and proposed experiments. The review
+does not certify that an idea works. Each proposal needs an independent development comparison.
+
+## Standalone A3
+
+`python -m fora.evolution --session NAME [SLUG ...]` starts a research-only search when explicitly
+invoked. It uses the selected registry (`FORA_REGISTRY`), compatible verified baseline records,
+the earlier formulation and dossier, and public and TRAIN inputs. It makes no fresh literature
+requests. Preflight checks all requested problems before the first search. Each needs an editable
+parent, a checker and compatible training data. It skips suspended registry entries.
+
+The default is 120 minutes per problem, sequentially. Search allocates 35 minutes to structure,
+30 to neighborhoods, 25 to mathematical ideas, 15 to crossover and 15 to refinement. Shorter
+budgets scale those allocations. Each worker measures its parent again. A flat panel or plateau
+moves the search to another slice. The two writers alternate. A single available parent can supply
+several independent rewrites. Scores from different panels are never ranked together.
+
+The process tree is sampled with a 3,500 MiB stop threshold. This leaves headroom below 4 GB,
+but short spikes between samples and unrelated system memory are outside that guard. Missing
+monitoring, provider outages and worker failures pause the session. Inspect
+`state/evolution/<slug>/<name>/a3-session.json` and repeat the same command with `--resume`.
+Resume checks the problem key, source hashes, development inputs, budget, models, code and
+saved drafts. A changed input requires a new session. An interrupted slice is charged up to its
+limit. Drafts have no release rights. The full workflow must verify any proposed improvement.
 
 Completed combined runs write one digest under `state/experience/<slug>/<key>/<run>.json`. Older compatible
 combined and paired runs in the same checkout are discovered automatically. The current run, incomplete

@@ -287,7 +287,8 @@ class Library:
     # -------------------------------------------------------------------------------- crossref
 
     def crossref_search(self, query: str = "", rows: int = 6, *, author: str | None = None,
-                        years: tuple[int, int] | None = None, bibliographic: bool = True) -> list[dict]:
+                        years: tuple[int, int] | None = None, bibliographic: bool = True,
+                        issn: str | None = None) -> list[dict]:
         """Crossref works matching a citation-like string (bibliographic) or free text, optionally by author
         surname and publication years."""
         params = {"rows": str(max(1, min(int(rows), 20))), "select": CROSSREF_SELECT}
@@ -297,6 +298,8 @@ class Library:
             params["query.author"] = author
         if years:
             params["filter"] = f"from-pub-date:{years[0]}-01-01,until-pub-date:{years[1]}-12-31"
+        if issn:
+            params["filter"] = ",".join(filter(None, (params.get("filter"), "issn:" + issn)))
         if len(params) == 2:
             return []
         try:

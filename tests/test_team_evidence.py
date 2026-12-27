@@ -577,6 +577,21 @@ class ProbeTests(Base):
         self.assertEqual(len(self.required.cases), 6)
         self.assertEqual(len([c for c in te._train(run) if (c.expected or {}).get("defeat")]), 1)
 
+    def test_advisory_policy_covers_unsampled_legacy_a6_probes_and_remeasurement(self):
+        run = self.team_run
+        run.ctx.settings.extra["sections"]["combined"].update(enabled=True, extremes="advisory")
+        first = self.witnessed("unmarked", kind=TRAIN)
+        second = self.witnessed("unmeasured", capacity=11, kind=TRAIN)
+        probe = replace(first, expected=first.expected | {"class": "infeasible"})
+        data = {"train": [], "unsampled": [probe, second], "twins": []}
+        with mock.patch.object(te, "_join_train"), mock.patch.object(
+                te, "measured", return_value=Report([self.row(second, INFEASIBLE)])):
+            out = te._absorb(run, self.required, Candidate(GREEDY, "A2"), "opus", data)
+        self.assertEqual(out["blocked"], [])
+        self.assertCountEqual(out["advisory"], ["unmarked", "unmeasured"])
+        self.assertFalse(self.required.cases)
+        self.assertTrue(all(c.expected["advisory"] for c in run.kit.regression))
+
     def test_a_lost_measurement_outside_the_sample_is_taken_again(self):
         run, cand = self.sampled()
         with mock.patch.object(a6, "_slept", return_value=900.0):  # these outcomes say nothing about the solver

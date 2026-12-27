@@ -1,10 +1,10 @@
 """The shared solver registry (amendment section 5): release history and submission eligibility, kept apart,
 in one place shared by every worktree. Standard library only.
 
-Location: the environment variable FORA_REGISTRY, else fora.toml [registry] path, else DEFAULT_PATH ("../registry");
-a relative path is resolved against the worktree root. The default is therefore the folder `registry` BESIDE the
+Location: the environment variable FORA_REGISTRY, else fora.toml [registry] path, else DEFAULT_PATH ("../registry-protected");
+a relative path is resolved against the worktree root. The default is therefore the folder `registry-protected` BESIDE the
 worktree: every worktree checked out as a sibling under the same parent folder (frontierOR/AgenticOR-five,
-frontierOR/AgenticOR-five-mod-d, ...) shares <parent>/registry without any setting. FORA_REGISTRY (absolute, or
+frontierOR/AgenticOR-five-mod-d, ...) shares <parent>/registry-protected without any setting. FORA_REGISTRY (absolute, or
 relative to the worktree root) overrides it, e.g. for a scratch registry.
 
 Records are keyed by problem, specification version (statement, schemas, direction, limits), checker version
@@ -146,7 +146,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 ENV_VAR = "FORA_REGISTRY"
-SHARED_DEFAULT = "../registry"  # <parent of the worktree>/registry: shared by sibling worktrees
+SHARED_DEFAULT = "../registry-protected"  # writable shared copy, separate from the original experiment
 DEFAULT_PATH = SHARED_DEFAULT  # the test suite sets this to "state/registry" (a registry per temporary root)
 ELIGIBILITY = "eligibility.json"
 FALLBACK = "fallback.json"
@@ -190,7 +190,7 @@ def _digest(obj) -> str:
 
 def location(settings) -> Path:
     """The registry folder: $FORA_REGISTRY, else fora.toml [registry] path, else DEFAULT_PATH; a relative path is
-    resolved against the worktree root (settings.root) and normalised, so the default "../registry" is the folder
+    resolved against the worktree root (settings.root) and normalised, so the default "../registry-protected" is the folder
     beside the worktree, shared by every sibling worktree."""
     raw = os.environ.get(ENV_VAR) or ""
     if not raw:

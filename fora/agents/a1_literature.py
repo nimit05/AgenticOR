@@ -17,8 +17,8 @@ UNVERIFIED (fora.dossier).
 Development time only: nothing here reaches a generated solver except through A1-A4's own reasoning. The
 benchmark's reference code and formulation files are not used.
 
-Outputs: <run>/literature/dossier.json, dossier.md, retrieval.json; a copy keyed by the statement's hash in
-<state>/literature/dossiers/ (academic work only). A combined run adds its own implementations.json. A "literature" record in
+Outputs: <run>/literature/dossier.json, dossier.md, retrieval.json, ejor.json and a copy keyed by the statement's hash in
+<state>/literature/dossiers/ (academic work only). A new combined run refreshes both reviews and adds implementations.json. A "literature" record in
 research memory. CLI: python -m fora.agents.a1_literature [slugs ...] (stage only, no solvers).
 """
 
@@ -35,7 +35,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable
 
-from fora import combined, config, dossier as dossiers, literature
+from fora import combined, config, dossier as dossiers, literature, research
 from fora.agents import a1_implementations
 from fora.agents.a1_text import clip, json_block, public_stats
 from fora.types import Budget, BudgetExceeded, Context, Problem
@@ -424,6 +424,9 @@ def _pool(plan: dict, found: dict) -> tuple[list[dict], str | None]:
                  "doi": "", "abstract": "", "url": ""}, status="unverified", found="planner's memory (not found: "
                 f"{verdict.get('note') or 'no match'})", origin="model, not found", claim_note=note,
                 check=verdict.get("note", ""))
+    for record in found.get("ejor", {}).get("records", []):
+        how = "curated bibliography" if record.get("reading_only") else "Crossref journal search"
+        add(record, status="verified", found=how, origin="EJOR")
     for record in found.get("citing") or []:
         add(record, status="verified", found="OpenCitations (cites the source paper)", origin="citing")
     for record in sorted(found.get("topical") or [], key=lambda r: (r.get("overlap", 0), r.get("citations") or 0),
@@ -448,6 +451,8 @@ def assemble(problem: Problem, hint: str | None, plan: dict, found: dict, pool: 
             return
         eid = f"L{len(entries) + 1}"
         mapping[ref] = eid
+        if record.get("reading_only"):
+            fields.update(basis="title only", contribution="Candidate for further reading")
         # A synthesis cannot have read the abstract of a work it first named in its reply.
         if fields.get("basis") not in {"model knowledge", "title only", "abstract"} or (
                 fields.get("basis") == "abstract" and (ref not in by_cid or not record.get("abstract"))):
@@ -482,6 +487,10 @@ def assemble(problem: Problem, hint: str | None, plan: dict, found: dict, pool: 
                    "check": verdict.get("note", "")}
         add(work["ref"], record, role=work["role"], contribution=work["contribution"], basis=work["basis"])
 
+    included = {e["doi"] for e in entries if e.get("doi") and e["status"] == "verified"}
+    for record in pool:
+        if research.is_ejor(record) and record["status"] == "verified" and record["doi"] not in included:
+            add(record["cid"], record, role="related", contribution="Candidate for further reading", basis="title only")
     status = {e["id"]: e["status"] for e in entries}
 
     def remap(items: list[dict], where: str) -> list[dict]:
@@ -489,6 +498,9 @@ def assemble(problem: Problem, hint: str | None, plan: dict, found: dict, pool: 
         for item in items:
             srcs = []
             for ref in item.get("sources") or []:
+                if by_cid.get(ref, {}).get("reading_only"):
+                    warnings.append(f"{where}: {ref} is a reading lead only. Citation dropped.")
+                    continue
                 if ref in mapping:
                     srcs.append(mapping[ref])
                 elif ref in by_cid:  # cited but not listed as an entry: add it
@@ -571,25 +583,44 @@ def build(problem: Problem, ctx: Context, *, lib: literature.Library | None = No
                                        limit=5) or ""
         except Exception as error:  # noqa: BLE001 - memory is an aid
             ctx.log(f"literature: memory digest failed ({type(error).__name__})")
+    priorities = research.agenda(ctx.experience)
+    focus = research.text(priorities)
+    messages = plan_messages(problem, hint, stats, memory)
+    messages[-1]["content"] += ("\n\n" + focus + "\nPrioritize improvements to the existing method. "
+        "Search EJOR for the problem, its main bottleneck and transferable improvements. "
+        "Use only public domain terms in queries. Never include solver labels, local identifiers or case details.")
     started = time.time()
-    plan = _ask_json(ctx, f"{ROLE}:plan", plan_messages(problem, hint, stats, memory), _parse_plan)
     seconds = float(cfg.get("seconds", 240))
     policy = combined.author_policy(ctx.settings)
     if policy and policy.implementation_review:
         seconds -= min(40.0, seconds / 4)  # leave retrieval time for the child without increasing the stage cap
-    lib = lib or literature.Library(_state_dir(ctx), seconds=seconds,
-                                    cache_days=float(cfg.get("cache_days", 30)), log=ctx.log)
-    found = retrieve(problem, plan, hint, lib, ctx.log)
+    plan = {}
+    try:
+        plan = _ask_json(ctx, f"{ROLE}:plan", messages, _parse_plan)
+    finally:
+        # A broken planner must not silently drop the journal review.
+        lib = lib or literature.Library(_state_dir(ctx), seconds=min(seconds, ctx.budget.remaining_s()),
+                                    cache_days=0 if policy else float(cfg.get("cache_days", 30)), log=ctx.log)
+        journal = research.journal(lib, problem, plan, priorities)
+        ctx.save(f"{dossiers.FOLDER}/ejor.json", journal)
+    found = retrieve(problem, plan, hint, lib, ctx.log) | {"ejor": journal}
     pool, source_cid = _pool(plan, found)
     recover_abstracts(pool, lib)
     ctx.log(f"literature: source {'found' if source_cid else 'not found'}; {len(pool)} records "
             f"({sum(r['status'] == 'verified' for r in pool)} verified) for the synthesis")
     lib.pause()  # the time cap covers retrieval, not the model call
-    synth = _ask_json(ctx, f"{ROLE}:synthesize",
-                      synthesis_messages(problem, hint, stats, plan, pool, source_cid), _parse_synthesis)
+    messages = synthesis_messages(problem, hint, stats, plan, pool, source_cid)
+    messages[-1]["content"] += ("\n\n" + focus + "\nInclude relevant European Journal of Operational Research "
+        "records (target three). Connect each supported idea to one bottleneck, the component to change, "
+        "and a falsifiable comparison with the unchanged parent. Use title-only records solely as reading leads.")
+    synth = _ask_json(ctx, f"{ROLE}:synthesize", messages, _parse_synthesis)
     lib.resume(minimum=EXTRA_CHECK_S)
     extra_checks = lib.verify_many(synth["extra_works"]) if synth["extra_works"] else []
     result = assemble(problem, hint, plan, found, pool, source_cid, synth, extra_checks)
+    result["ejor"] = journal
+    if journal["live_hits"] < journal["target"]:
+        result["warnings"].append(f"EJOR search: {journal['status']}, {journal['live_hits']} verified topical hits "
+                                  f"out of {journal['target']} targeted. See ejor.json for queries and errors.")
     result["retrieval"] = lib.summary() | {"queries": plan.get("queries", []), "records": len(pool),
                                            "stage_seconds": round(time.time() - started, 1)}
     ctx.save(f"{dossiers.FOLDER}/retrieval.json", {"plan": plan, "pool": pool, "found": {
@@ -607,11 +638,20 @@ def review(problem: Problem, ctx: Context, *, force: bool = False) -> dict | Non
     cfg = _settings(ctx)
     if not force:
         existing = dossiers.load(ctx.run_dir)
-        if existing:
+        if existing and existing.get("ejor"):
             return existing
     policy = combined.author_policy(ctx.settings)
 
     def finish(papers):
+        fallback = ctx.run_dir / dossiers.FOLDER / "ejor.json"
+        if not papers and policy and fallback.is_file():
+            journal = json.loads(fallback.read_text())
+            entries = [dict(r, id=f"L{i}", status="verified", origin="EJOR", verified_by=r.get("source") or "Crossref",
+                            basis="title only", role="related", contribution="Candidate for further reading")
+                       for i, r in enumerate(journal["records"], 1)]
+            papers = {"version": VERSION, "problem": problem.slug, "name": problem.name,
+                      "spec_hash": spec_hash(problem), "entries": entries, "ejor": journal,
+                      "warnings": ["Paper synthesis unavailable. Journal records are reading leads only."]}
         result = papers
         if policy and policy.implementation_review:
             # The child runs once before the two formulations, even when the parent reused its academic work.
@@ -623,18 +663,21 @@ def review(problem: Problem, ctx: Context, *, force: bool = False) -> dict | Non
             if papers or report["findings"]:
                 result = base | {"implementations": report}
         if result:
+            result = dict(result, experiments=research.experiments(result, research.agenda(ctx.experience)))
             dossiers.save(ctx.run_dir, result)
             ctx.log(f"literature: {'reused dossier ' if result.get('reused_from') else ''}{dossiers.summary(result)}")
         return result
 
     cache = _state_dir(ctx) / "dossiers" / f"{problem.slug}-{spec_hash(problem)}.json"
-    if not force and cfg.get("reuse", True):
+    if not force and not policy and cfg.get("reuse", True):
         try:
             age = time.time() - cache.stat().st_mtime
             reused = json.loads(cache.read_text()) if age < 86400 * float(cfg.get("cache_days", 30)) else None
         except (OSError, ValueError):
             reused = None
-        if isinstance(reused, dict) and reused.get("version") == VERSION and isinstance(reused.get("entries"), list):
+        if (isinstance(reused, dict) and reused.get("version") == VERSION and isinstance(reused.get("entries"), list)
+                and reused.get("ejor")):
+            ctx.save(f"{dossiers.FOLDER}/ejor.json", reused["ejor"])
             reused["reused_from"] = str(cache)
             return finish(reused)
     try:

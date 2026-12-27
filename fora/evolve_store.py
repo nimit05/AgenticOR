@@ -199,18 +199,23 @@ def install_fake_responder() -> bool:
 # ----------------------------------------------------------------------------------------- process tree
 
 
-def descendants(pid: int, min_depth: int = 1) -> list[int]:
+def descendants(pid: int, min_depth: int = 1, *, strict: bool = False) -> list[int]:
     """Processes below `pid` (by parent links, so also those in their own sessions), at least `min_depth`
     levels down (1 = children)."""
     try:
-        listing = subprocess.run(["ps", "-A", "-o", "pid=,ppid="], capture_output=True, text=True, timeout=10).stdout
-    except (OSError, subprocess.SubprocessError):
+        listing = subprocess.run(["ps", "-A", "-o", "pid=,ppid="], capture_output=True, text=True,
+                                 check=strict, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError) as exc:
+        if strict:
+            raise MemoryError("process tree unavailable") from exc
         return []
     children: dict[int, list[int]] = {}
     for line in listing.splitlines():
         parts = line.split()
         if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
             children.setdefault(int(parts[1]), []).append(int(parts[0]))
+    if strict and not children:
+        raise MemoryError("process list empty")
     found, stack = [], [(pid, 0)]
     while stack:
         parent, depth = stack.pop()

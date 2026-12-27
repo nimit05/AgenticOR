@@ -20,7 +20,7 @@ from pathlib import Path
 
 from fora import config
 
-VERSION = 6  # extreme cases advise, protected champions, objections need a failing case
+VERSION = 7  # cross-architecture research priorities, journal review and advisory A6 provenance
 TEAM = "team"  # <run>/team/: the one development folder (the place of a paired run's track folder)
 VERIFIERS = {side: f"verify-{side}" for side in config.SIDES}  # <run>/verify-opus/, <run>/verify-gpt/
 A2_POOLS = {"build": 12, "alternative": 8, "integrate": 8, "flexible": 4}  # A2's development calls by purpose

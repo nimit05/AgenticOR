@@ -907,7 +907,7 @@ def probe(run, solvers: dict[str, Candidate], *, required: Required | None = Non
     required = required or Required(run.ctx.run_dir)
     training_cases(run)
     done = run.st.setdefault("probes", {})
-    out: dict = {"blocked": [], "training": [], "held": [], "incomplete": []}
+    out: dict = {"blocked": [], "advisory": [], "training": [], "held": [], "incomplete": []}
     todo = [(label, cand, side) for label, cand in solvers.items() for side in config.SIDES
             if f"{run.exact_sha(cand)}:{side}" not in done]
     for k, (label, cand, side) in enumerate(todo):
@@ -919,15 +919,15 @@ def probe(run, solvers: dict[str, Candidate], *, required: Required | None = Non
                                       "why": f"{type(error).__name__}: {str(error)[:200]}"})
             continue
         found = _absorb(run, required, cand, side, result)
-        for name in ("blocked", "training", "held"):
-            out[name] += found[name]
+        for name in ("blocked", "advisory", "training", "held"):
+            out[name] += found.get(name, [])
         done[f"{run.exact_sha(cand)}:{side}"] = {
             "solver": label, "probes": len(result["rows"]), "calls": result["calls"],
-            **{n: len(found[n]) for n in ("blocked", "training", "held")}}
+            **{n: len(found.get(n, [])) for n in ("blocked", "advisory", "training", "held")}}
         run.save()
     out |= {"version": required.version, "uncovered": [c["id"] for c in coverage_plan(run)["uncovered"]]}
     run.event("A6", "probed", why=f"{len(todo) - len(out['incomplete'])} of {len(todo)} probe(s); blocked "
-              f"{out['blocked']}, {len(out['held'])} held; required list version {out['version']}"
+              f"{out['blocked']}, {len(out['advisory'])} advisory, {len(out['held'])} held; required list version {out['version']}"
               + (f"; incomplete: {out['incomplete'][:3]}" if out["incomplete"] else ""))
     return out
 
@@ -959,12 +959,14 @@ def _challenge(run, cand: Candidate, side: str, seconds: float) -> dict:
 
 
 def _absorb(run, required: Required, cand: Candidate, side: str, result: dict) -> dict:
-    """File a loop's defeats: EVERY confirmed feasibility failure blocks, a quality gap is training evidence, a row the
+    """File a loop's defeats under the frozen advisory policy. A quality gap is training evidence, a row the
     checker or the host lost is measured again and held when still lost. Only the loop's sample of them ("train") trains
     the searches, and there only the first kind keeps the "defeat" mark that makes a case a blocker
     (_Run.block_defeats)."""
     train = result["train"]
-    every = [*train, *result.get("unsampled", [])]
+    # Older A6 results lost the origin on probes outside the training sample. Keep it even on remeasurement.
+    every = [*train, *(replace(c, expected=dict(c.expected or {}) | {"a6_probe": True})
+                       for c in result.get("unsampled", []))]
     failed = [c for c in every if c.expected.get("class") in feasibility.FEASIBILITY]
     gaps = [c for c in every if c.expected.get("class") == feasibility.GAP]
     lost = [c for c in every if c not in failed and c not in gaps]
@@ -978,4 +980,5 @@ def _absorb(run, required: Required, cand: Candidate, side: str, result: dict) -
     _join_train(run, [*(c for c in failed if c in train), *unmarked, *result["twins"]], result)
     found = block(run, required, failed, f"A6 ({side}) defeated solver {run.exact_sha(cand)[:12]}") if failed else \
         {"added": [], "held": []}
-    return {"blocked": found["added"], "training": [c.name for c in gaps if c in train], "held": held + found["held"]}
+    return {"blocked": found["added"], "advisory": found.get("advisory", []),
+            "training": [c.name for c in gaps if c in train], "held": held + found["held"]}

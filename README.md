@@ -29,7 +29,9 @@ solver portfolio together (`fora.run --combined`) is in [docs/COMBINED.md](docs/
 `setup.sh` clones the official starter toolkit (pinned revision) into `starter/`, builds its Python 3.14
 environment (`starter/.venv`, used for the framework, the coordinator and the Docker gate) and a Python 3.12
 environment with OpenEvolve (`.venv-evolve`, used by the A3 and A4 searches). It needs `git` and
-[`uv`](https://docs.astral.sh/uv/).
+[`uv`](https://docs.astral.sh/uv/). Setup also initializes the [protected registry](docs/PROTECTION.md)
+once. Existing installations can use `starter/.venv/bin/python -m fora.champions --init-default` to
+install the eight protected incumbents without launching a workflow.
 
 **Problem data.** The workflow reads `data/problems/<slug>/` (problem.json, instances/, checker/) and
 `data/image/` (the official image's metadata and requirements lock). Download them with the starter (it
@@ -153,11 +155,10 @@ starter/.venv/bin/python -m fora.release verify hoffman1993 --repair --run   # p
 starter/.venv/bin/python -m fora.release adopt hoffman1993 runs/hoffman1993/<id>/release/solve.py --run-dir runs/hoffman1993/<id>
 ```
 
-The shared registry (`fora/registry.py`) decides submission eligibility across worktrees. By default it is the
-folder `registry` beside the worktree (`../registry`, resolved against the worktree root), so every worktree checked
-out under the same parent folder shares it with no setting; `FORA_REGISTRY=/path/to/registry` (or `[registry] path`)
-overrides it. A hash with a confirmed feasibility failure is suspended for good. Submission packages are built from it
-and never uploaded by fora:
+The shared registry (`fora/registry.py`) decides submission eligibility across worktrees. The default
+`../registry-protected` sits beside the worktree. The `FORA_REGISTRY` environment variable takes
+precedence over `[registry] path`, which overrides the default. Only a confirmed public failure
+suspends a protected champion. The following commands inspect or build local packages.
 
 ```sh
 starter/.venv/bin/python -m fora.registry import-ledger state/releases --runs runs   # migrate a worktree's ledger (restores
@@ -414,12 +415,12 @@ of the registry (repointed first, as below) and compares them with the plan's; `
 plan's per-problem experiment matrix for pilot review (production code stays generic).
 
 **Dry build** on a disposable copy of the registry. `tests/test_dry_build.py` runs it, plus one tampered copy each for
-a missing, duplicate, substituted and stale row, and skips when `../registry` or `data/` is absent. By hand, every
+a missing, duplicate, substituted and stale row, and skips when its legacy `../registry` fixture or `data/` is absent. By hand, every
 output in a temporary folder:
 
 ```sh
 T=$(mktemp -d)
-cp -Rp ../registry "$T/registry" && mkdir "$T/foreign"
+cp -Rp ../registry-protected "$T/registry" && mkdir "$T/foreign"
 # packages.json names each registered package's manifest by its absolute path, and an invalidation on the copy writes
 # an INVALIDATED marker beside it: point the copied rows into $T first, or the copy marks the live package
 starter/.venv/bin/python - "$T" <<'PY'
