@@ -139,6 +139,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 import time
@@ -1431,6 +1432,48 @@ def add_regressions(settings, key: dict, witnesses: list, *, failed_by: str | No
         attach(settings, key, failed_by, "failures", {"why": why, "actor": actor,
                                                       "cases": result["added"] + result["noted"]})
     return result
+
+
+PROBE_NAME = re.compile(r"adv\d+-k\d+-\d+")  # what A6's adversarial loop names its probes
+
+
+def mark_probes(settings, key: dict, *, dry_run: bool = False, actor: str = "cli") -> list[str]:
+    """Runs before 2026-12-27 stored an A6 probe outside the loop's training sample without its origin, so it read as an
+    ordinary blocking case. Give those rows the label new ones carry (fora.team_evidence._absorb): they stay in the
+    suite and run everywhere, as advice under [combined] extremes. Only a row an A6 probe named, with a recorded failure
+    class and no origin, changes. Returns their names. Idempotent."""
+    from fora import feasibility
+
+    folder = home(settings, key)
+    if dry_run and not folder.is_dir():
+        return []
+
+    def settle() -> list[str]:
+        state, rows, _ = _index_state(folder)
+        found = []
+        for row in rows or []:
+            expected = row.get("expected") or {}
+            if (PROBE_NAME.fullmatch(str(row.get("source") or "")) and expected.get("class") in feasibility.FEASIBILITY
+                    and not any(expected.get(k) for k in ("defeat", "a6_probe", "disclosed_from", "suite_id"))):
+                row["expected"] = expected | {"a6_probe": True}
+                found.append(row["name"])
+        if found and not dry_run:
+            if _evidence(folder)["state"] != "verified":
+                raise Refused(f"{key['problem']}: the regression evidence is not verified; repair it first")
+            data = _eligibility(folder)
+            _write_json(folder / "regression" / "cases.json", rows)
+            _save_eligibility(folder, data, key)
+            _history(folder, "regression-origin", names=found, why="A6 probes stored without their origin", actor=actor,
+                     generation=data["generation"])
+        return found
+
+    if dry_run:
+        return settle()
+    with locked(settings, key):
+        found = settle()
+    if found:
+        invalidate_problem_packages(settings, key["problem"], f"regression evidence relabelled: {found}")
+    return found
 
 
 def _expose_regressions(settings, key: dict, names: list[str]) -> None:
@@ -2914,6 +2957,10 @@ def main(argv=None) -> None:
     p_seal = sub.add_parser("seal-regressions", help="issue 07 migration: seal regression indexes written before the seal")
     p_seal.add_argument("slugs", nargs="*")
     p_seal.add_argument("--dry-run", action="store_true", help="report what would be sealed; write nothing")
+    p_mark = sub.add_parser("mark-probes", help="label A6 probes that an earlier run stored without their origin, so an "
+                                                "extreme case advises instead of blocking")
+    p_mark.add_argument("slugs", nargs="+")
+    p_mark.add_argument("--dry-run", action="store_true", help="list the rows; write nothing")
     p_req = sub.add_parser("requalify-loader", help="reviewer P0: recompose solvers that failed with an answer over the "
                                                     "size limit with the compact loader, as new candidates awaiting "
                                                     "qualification")
@@ -3029,6 +3076,8 @@ def main(argv=None) -> None:
                           "evidence": suite["evidence"]}, indent=2, default=str))
     elif args.command == "seal-regressions":
         print(json.dumps(seal_regressions(settings, args.slugs, dry_run=args.dry_run, actor="cli"), indent=2))
+    elif args.command == "mark-probes":
+        print(json.dumps({s: mark_probes(settings, current_key(s), dry_run=args.dry_run) for s in args.slugs}, indent=2))
     elif args.command == "requalify-loader":
         root = location(settings)
         slugs = list(args.slugs) or (sorted(p.name for p in root.iterdir() if p.is_dir()) if root.is_dir() else [])

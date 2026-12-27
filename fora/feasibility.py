@@ -144,11 +144,11 @@ ADVISORY = "advisory"  # the flag in Case.expected
 
 def extreme(case) -> bool:
     """A case made to defeat a solver rather than to resemble a hidden instance: a stress or adversarial validation
-    case, an A6 defeat, or a regression case disclosed from an adversarial suite. Public, tiny and ordinary cases and a
+    case, an A6 defeat, or a regression case that came from an adversarial suite. Public, tiny and ordinary cases and a
     reviewer's reproduced counterexample never are."""
     expected = case.expected or {}
     return case.kind in (STRESS, ADV_VALIDATION) or bool(expected.get("defeat") or expected.get("a6_probe")) or \
-        str(expected.get("disclosed_from") or "").startswith("adv-")
+        any(str(expected.get(k) or "").startswith("adv-") for k in ("disclosed_from", "suite_id"))
 
 
 def advise(cases) -> list:

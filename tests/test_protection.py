@@ -189,6 +189,30 @@ class ChampionTests(unittest.TestCase):
         with self.assertRaises(registry.Refused):
             registry.protect(self.settings, self.key, "0" * 64, why="chosen")
 
+    def test_old_a6_probes_get_their_origin_back_and_other_cases_do_not(self):
+        base = json.loads(Path(self.path).read_text())
+        rows = {"adv1-k2-35620758": {"feasible": True, "class": "infeasible"},  # an A6 probe that lost its origin
+                "hard-k2-90523508": {"feasible": True, "suite_id": "adv-0fb88c7bf110"},  # an adversarial suite's case
+                "val-k0-80392144": {"feasible": True, "suite_id": "val-c0f752247413", "class": "empty"},
+                "counterexample": {"feasible": True, "class": "infeasible"}}
+        for i, (name, expected) in enumerate(rows.items()):
+            path = self.settings.root / f"{name}.json"
+            path.write_text(json.dumps(base | {"capacity": 100 + i}))
+            registry.add_regressions(self.settings, self.key, [Case(name, str(path), 5, REGRESSION, expected=expected)],
+                                     why="test")
+        blocking = lambda: {r["source"] for r in registry.regression_rows(self.settings, self.key) if feasibility.blocks(
+            feasibility.advise([Case(r["name"], r["path"], 5, REGRESSION, expected=r["expected"])])[0])}
+        self.assertEqual(blocking(), {"adv1-k2-35620758", "val-k0-80392144", "counterexample"})
+        before = self.view()["generation"]
+        found = registry.mark_probes(self.settings, self.key, dry_run=True)
+        self.assertEqual((len(found), self.view()["generation"]), (1, before))
+        self.assertEqual(registry.mark_probes(self.settings, self.key), found)
+        self.assertEqual(blocking(), {"val-k0-80392144", "counterexample"})
+        self.assertGreater(self.view()["generation"], before)
+        self.assertEqual(registry.mark_probes(self.settings, self.key), [])  # idempotent
+        suite = registry.regression_suite(self.settings, self.key)
+        self.assertEqual((len(suite["cases"]), suite["missing"]), (4, []))  # nothing is dropped, the seal still holds
+
     def test_the_required_list_marks_the_registrys_extreme_cases(self):
         hard = Case("hard", self.path, 5, REGRESSION, expected={"feasible": True, "defeat": "failed"})
         registry.add_regressions(self.settings, self.key, [hard], why="test")
