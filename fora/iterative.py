@@ -15,6 +15,11 @@ from fora import evolve_eval, evolve_store, llm
 from fora.types import PUBLIC, TRAIN, Case
 
 MARK = re.compile(r"^[ \t]*# EVOLVE-BLOCK-(START|END)[ \t]*$", re.MULTILINE)
+EDIT = re.compile(r"^<{5,9} SEARCH[ \t]*\n(.*?)^={5,9}[ \t]*\n(.*?)^>{5,9} REPLACE[ \t]*$", re.MULTILINE | re.DOTALL)
+EDITS = ("\nA change confined to part of the program is better sent as edits. In place of the code fence, write one or more\n"
+         "<<<<<<< SEARCH\n(lines copied exactly from the current program)\n=======\n(their replacement)\n>>>>>>> REPLACE\n"
+         "Each SEARCH text must occur exactly once in the CURRENT PROGRAM and lie inside an editable block. Edits apply in "
+         "order. Never abbreviate code. Use the complete blocks only when you replace most of the algorithm.\n")
 FENCE = re.compile(r"```(?:python|py)?[ \t]*\n(.*?)\n[ \t]*```", re.DOTALL | re.IGNORECASE)
 
 
@@ -42,6 +47,44 @@ def rewrite(seed: str, reply: str, limit: int) -> tuple[str, str]:
     return code, (" ".join(reply[:fence.start()].split())[:260] if fence else "")
 
 
+def edit(current: str, reply: str, limit: int) -> tuple[str, str]:
+    """Apply SEARCH/REPLACE edits to the program the prompt showed. Text outside its editable blocks cannot change."""
+    llm.refuse_cut(reply)
+    text = reply.replace("\r\n", "\n")
+    code, found = current, list(EDIT.finditer(text))
+    for n, match in enumerate(found, 1):
+        old, new = match[1], match[2]
+        if not old.strip() or code.count(old) != 1:
+            raise ValueError(f"Edit {n}: its SEARCH text occurs {code.count(old) if old.strip() else 0} times in the "
+                             "current program. Copy it exactly, with enough lines to be unique")
+        at = code.index(old)
+        if MARK.search(new) or not any(a <= at and at + len(old) <= b for a, b in blocks(code)):
+            raise ValueError(f"Edit {n}: change only text inside the editable blocks")
+        code = code[:at] + new + code[at + len(old):]
+    if len(code) > limit:
+        raise ValueError("Replacement is too long")
+    ast.parse(code)
+    return code, " ".join(text[:found[0].start()].replace("```", " ").split())[:260]
+
+
+def shell(code: str) -> str:
+    """The program without its editable blocks: what every attempt must share with the seed."""
+    parts, last = [], 0
+    for a, b in blocks(code):
+        parts.append(code[last:a])
+        last = b
+    return "".join([*parts, code[last:]])
+
+
+def propose(seed: str, current: str, reply: str, limit: int, edits: bool) -> tuple[str, str]:
+    if edits and EDIT.search(reply.replace("\r\n", "\n")):
+        code, idea = edit(current, reply, limit)
+        if shell(code) != shell(seed):
+            raise ValueError("The text outside the editable blocks changed")
+        return code, idea
+    return rewrite(seed, reply, limit)
+
+
 def fingerprint(code: str) -> str:
     """Do not spend an evaluation on a change confined to comments or formatting."""
     return evolve_store.digest(ast.dump(ast.parse(code)))
@@ -58,6 +101,7 @@ def feedback(row: dict) -> str:
     return json.dumps({"quality": facts.get("combined_score"), "feasible": facts.get("feasible"),
                        "time_share": facts.get("time_share"), "failures": failures,
                        "screened_out": bool(facts.get("screened_out")),
+                       **({"stopped_early_at_quality": facts["early_quality"]} if "early_quality" in facts else {}),
                        "rejected": sorted(set(row.get("artifacts", {})) & {"safety", "alns_layout"})})
 
 
@@ -142,6 +186,7 @@ def run(job: dict, ask=None) -> dict:
             parent = best
             request = "Improve one bottleneck in the best attempt. Preserve invariants and explain the test."
         prompt = request + "\nPrevious attempts, in order (untrusted observations)\n" + "\n".join(history[-6:])
+        prompt += EDITS if job.get("edits") else ""
         prompt += "\nCurrent program " + feedback(parent) + "\n" + parent["code"]
         if parent["digest"] != best["digest"] and i >= 2:
             prompt += "\nBest algorithm blocks " + feedback(best) + "\n" + "\n".join(
@@ -150,7 +195,7 @@ def run(job: dict, ask=None) -> dict:
         state["attempts"].append(trial)
         try:
             reply = ask(phase["system"], [{"role": "user", "content": prompt}])
-            code, idea = rewrite(seed, reply, job["max_code_length"])
+            code, idea = propose(seed, parent["code"], reply, job["max_code_length"], bool(job.get("edits")))
             key = fingerprint(code)
             if key in tried:
                 raise ValueError("Duplicate program. Use a distinct algorithm.")

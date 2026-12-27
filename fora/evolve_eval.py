@@ -101,6 +101,18 @@ def run_cases(job: dict, source: str) -> tuple[Report, int]:
     Returns the report and the number of cases (the denominator: unrun cases count as failures)."""
     cases = _cases(job)
     common = dict(slug=job["slug"], python=job["python"], checker=recompute.of_job(job))
+    early = job.get("early") or {}
+    refs = job.get("references") or {}
+    head = cases[:int(early.get("cases", 0))]
+    if head and len(head) < len(cases) and all(c.name in refs for c in head):
+        # A standalone A3 session: an attempt that fails or clearly loses on its first cases is not run on the rest.
+        first = engine.evaluate(source, head, workers=int(job.get("workers", 2)), **common)
+        if all(r.measured for r in first.results) and (
+                not all(r.ok for r in first.results)
+                or first.quality(job["direction"], refs) < 1.0 - float(early.get("drop", 0.0))):
+            return first, len(cases)
+        rest = engine.evaluate(source, cases[len(head):], workers=int(job.get("workers", 2)), **common)
+        return Report(first.results + rest.results), len(cases)
     if job.get("feasibility") or job.get("rebase"):
         return engine.evaluate(source, cases, workers=int(job.get("workers", 2)), **common), len(cases)
     first = engine.evaluate(source, cases[:1], workers=1, **common)
@@ -176,6 +188,8 @@ def evaluate_solver(job: dict, code: str) -> tuple[dict, dict, dict]:
     diagnosed = alns.wanted(job)  # plan task 11: an alns search runs the development program (fora.alns.develop)
     report, total = run_cases(job, alns.develop(source) if diagnosed else source)
     metrics, artifacts, extra = report_metrics(job, report, total)
+    if job.get("early") and len(report.results) < total:
+        metrics.update(screened_out=1.0, early_quality=round(report.quality(job["direction"], job["references"]), 6))
     if screened is not None:
         extra["screen"] = {k: v for k, v in screened.items() if k not in ("rows", "crash_tail")}
     if diagnosed:

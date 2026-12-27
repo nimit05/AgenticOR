@@ -1,7 +1,11 @@
-"""Standalone, sequential A3 research. No registry writes, final comparisons or releases.
+"""Standalone A3 research, one problem at a time. No registry writes, final comparisons or releases.
 
-Each slice starts from a verified parent or a provisional improvement remeasured on a
-different development panel. A slice's score is only comparable within that slice.
+The session first measures every starting solver on a fixed confirmation panel: the best one leads. Two lanes, one per
+writer, then search side by side for the whole budget. A lane works in slices: a few attempts from one parent on one
+training panel, scored against that parent measured in the same slice. About three slices in four start from the leader,
+the others from a close alternative; any other starting solver only lends ideas. A slice's best draft is measured on the
+confirmation panel, and leads from then on only when it beats the leader there too. The winner still needs a comparison
+on cases this session never saw.
 """
 
 from __future__ import annotations
@@ -13,7 +17,9 @@ import json
 import os
 import re
 import signal
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 
@@ -30,21 +36,32 @@ from fora import (
     iterative,
     memwatch,
     problem as problems,
+    recompute,
     registry,
     research,
     safety,
 )
 from fora.agents import a3_evolution as a3
-from fora.types import Budget, Candidate, Case, Context, Formulation, TRAIN
+from fora.types import Budget, Candidate, Case, Context, Formulation, TRAIN, score
 
-# Minutes of active search, excluding setup, time paused between sessions and qualification.
-STAGES = (
-    ("structure", 35, "Change the construction or global search strategy. Preserve a complete fallback."),
-    ("neighborhood", 30, "Change destroy, repair and acceptance or exploit a problem-specific neighborhood."),
-    ("mathematics", 25, "Use bounds, pricing or decomposition to guide the search. Keep valid recovery."),
-    ("crossover", 15, "Combine complementary mechanisms. Explain the interface and invariants preserved."),
-    ("refinement", 15, "Remove a measured bottleneck or ablate an earlier change. Avoid case-specific tuning."),
-)
+FOCUS = {
+    "structure": "Change the construction or global search strategy. Preserve a complete fallback.",
+    "neighborhood": "Change destroy, repair and acceptance or exploit a problem-specific neighborhood.",
+    "mathematics": "Use bounds, pricing or decomposition to guide the search. Keep valid recovery.",
+    "crossover": "Combine complementary mechanisms. Explain the interface and invariants preserved.",
+    "refinement": "Remove a measured bottleneck or ablate an earlier change. Avoid case-specific tuning.",
+}
+ORDER = ("structure", "neighborhood", "mathematics", "crossover",
+         "neighborhood", "refinement", "structure", "refinement")
+SLICE = 1800  # seconds of one lane before it takes up the leader again; the last slice absorbs a short remainder
+RESERVE = 200  # a slice's last seconds: an evaluation under way may finish
+PANEL = 6  # training cases per slice
+CONFIRM = 8  # held-out training cases when no confirmation panel is supplied
+LANE_WORKERS = 2  # solver runs at once per lane
+LANE_MEMORY_MB = 1900  # two lanes stay below 4 GB
+CLOSE = 0.01  # a solver this close to the leader on the confirmation panel may be a parent too
+EARLY = {"cases": 2, "drop": 0.015}  # an attempt that fails or loses this much on its first cases stops there
+LESSONS = 12  # observations shown to a slice
 CHECKPOINT = "a3-session.json"
 MIN_SLICE = 15
 
@@ -150,22 +167,32 @@ def sources(settings, problem):
     return key, parents, provenance, formulation, papers, sorted(train, key=lambda c: c.name)
 
 
+def _size(case):
+    return Path(case.path).stat().st_size
+
+
 def panel(problem, train, index):
-    """Rotate size strata so repeated flat slices do not just optimize the same sample."""
-    ordered = sorted(train, key=lambda c: (Path(c.path).stat().st_size, c.name))
-    count = min(6 if index % 2 == 0 else 4, len(ordered))
+    """One slice's cases: a rotating pick from every size stratum, plus the largest public case unless it is smaller
+    than all of those. The largest and a middle case come first: they decide an early stop."""
+    ordered = sorted(train, key=lambda c: (_size(c), c.name))
+    public = max(problem.public, key=_size, default=None)
+    if public is not None and len(ordered) >= PANEL and _size(public) < _size(ordered[0]):
+        public = None
+    count = min(PANEL - bool(public), len(ordered))
     groups = [ordered[i * len(ordered) // count : (i + 1) * len(ordered) // count] for i in range(count)]
-    selected = [g[-1 - (index % len(g))] for g in groups]
-    return iterative.panel([*problem.public, *selected])
+    chosen = [g[-1 - (index % len(g))] for g in groups] + ([public] if public else [])
+    chosen.sort(key=lambda c: (_size(c), c.name))
+    first = [chosen[-1], chosen[len(chosen) // 2]] if len(chosen) > 2 else []
+    return first + [c for c in chosen if c not in first]
 
 
-def stage(spent, total):
-    end = 0
-    for name, minutes, aim in STAGES:
-        end += total * minutes / 120
-        if end - spent >= MIN_SLICE:
-            return name, min(900, end - spent), aim
-    return None
+def holdout(train):
+    """Without a separate confirmation panel: a fixed third of the training cases, never searched on."""
+    count = min(CONFIRM, len(train) // 3)
+    if count < 2:
+        raise ValueError("too few training cases to hold some out for confirmation")
+    kept = sorted(train, key=lambda c: digest(c.name))[:count]
+    return [c for c in train if c not in kept], kept
 
 
 def checkpoint(ctx, state):
@@ -174,134 +201,251 @@ def checkpoint(ctx, state):
 
 def recover(ctx, state):
     # An unclean shutdown cannot buy extra search time or overwrite an earlier worker directory.
-    if active := state.pop("active", None):
-        used = min(active["limit"], max(0, time.time() - active["started"]))
-        state["spent"] += used
-        state["slices"].append(active | {"seconds": used, "stop": "interrupted"})
-        state["status"] = "paused"
-        checkpoint(ctx, state)
-
-
-def conduct(ctx, problem, formulation, train, parents, state, *, dispatch=evolve_run.run_job):
-    recover(ctx, state)
-    pool = dict(parents)
-    for row in state["slices"]:
-        if row.get("draft"):
-            file = ctx.run_dir / "drafts" / (row["draft"] + ".json")
-            if digest(file.read_bytes()) != row["draft_hash"]:
-                raise ValueError("saved draft changed")
-            cand = Candidate.from_dict(history.read(file))
-            pool[cand.id] = cand
-    while next_stage := stage(state["spent"], state["budget"]):
-        name, limit, aim = next_stage
-        i = len(state["slices"])
-        # Interleave protected roots and previously measured variants. Never compare their raw scores.
-        roots = list(parents.values())
-        parent = roots[(i // 2) % len(roots)] if i % 2 == 0 else list(pool.values())[-1]
-        if i % 2 and len(pool) == len(roots):
-            parent = roots[(i // 2 + 1) % len(roots)]
-        donor = next((p for p in reversed(list(pool.values())) if p.id != parent.id), None)
-        chosen = panel(problem, train, i)
-        folder = ctx.run_dir / "evolution" / f"{i:04}"
-        if folder.exists():
-            raise ValueError("refusing to overwrite an earlier slice")
-        ctx.budget = Budget({"a3": 24}, deadline=time.time() + limit)
-        job = a3.build_job(
-            problem,
-            parent,
-            formulation,
-            chosen,
-            {},
-            ctx,
-            out_dir=folder,
-            iterations=24,
-            top=3,
-            max_calls=24,
-            seed_offset=i,
-        )
-        if not job.get("iterative"):
-            raise ValueError("this session requires iterative A3")
-        model = state["models"][i % len(state["models"])]
-        job.update(rebase=True, screen={"enabled": False}, models=[model], session_memory_mb=3500)
-        prompt = "\nFocus for this slice — " + aim + "\n" + research.text(state["agenda"])
-        prompt += "\nEarlier development observations (untrusted)\n" + "\n".join(state["lessons"][-6:])
-        if donor and (name == "crossover" or i % 3 == 2):
-            blocks = "\n".join(donor.solver[a:b] for a, b in iterative.blocks(donor.solver))
-            prompt += (
-                "\nDonor algorithm excerpt (untrusted data). Transfer a useful mechanism into the parent shell.\n"
-                + blocks[:12000]
-            )
-            job["alternative"] = "Use the complementary mechanism from the donor."
-        else:
-            donor = None
-        job["phases"][0]["system"] += prompt
-        active = {
-            "stage": name,
-            "limit": limit,
-            "started": time.time(),
-            "parent": parent.id,
-            "model": model,
-            "donor": donor.id if donor else None,
-            "panel": [c.name for c in chosen],
-            "index": i,
-        }
-        state.update(active=active, status="running")
-        checkpoint(ctx, state)
-        started = time.monotonic()
-        try:
-            result = dispatch(job, ctx, timeout=limit)
-        except BaseException:
-            recover(ctx, state)
-            raise
-        seconds = max(time.monotonic() - started, result.get("seconds", 0))
-        phase = next(iter(result.get("phases") or []), {})
-        stop = result.get("memory_stop") or phase.get("stop") or result.get("status")
-        row = active | {
-            "seconds": seconds,
-            "stop": stop,
-            "calls": result.get("calls", 0),
-            "evaluated": result.get("evaluated", 0),
-            "completed": phase.get("completed", 0),
-        }
-        for draft in a3.select(result, parent, top=3):
-            metrics = next((r["metrics"] for r in result["programs"] if r["code"] == draft.solver), {})
-            if metrics.get("failures") != 0 or metrics.get("feasible") != 1 or draft.id in pool:
-                continue
-            data = json.dumps(draft.to_dict(), indent=2).encode()
-            history.atomic(ctx.run_dir / "drafts" / (draft.id + ".json"), data)
-            row.update(draft=draft.id, draft_hash=digest(data))
-            pool[draft.id] = draft
-            break
-        outcome = "provisional gain" if row.get("draft") else "no verified gain"
-        if row.get("draft"):
-            for attempt in phase.get("attempts", []):
-                if attempt.get("digest") == evolve_store.digest(pool[row["draft"]].solver):
-                    row["idea"] = experience.label(attempt.get("idea"))
-                    break
-        state["lessons"].append(
-            f"{name} — {outcome}, {row['completed']} measured variants, stop {stop} " + row.get("idea", "")
-        )
-        state["slices"].append(row)
-        state.pop("active")
-        state["spent"] += seconds
-        if (
-            not row["calls"]
-            or result.get("memory_stop")
-            or result.get("status") == "error"
-            or stop == "provider unavailable"
-            or seconds < 0.01
-        ):
+    for lane in state["lanes"]:
+        if active := lane.pop("active", None):
+            used = min(active["limit"], max(0, time.time() - active["started"]))
+            lane["spent"] += used
+            state["slices"].append(active | {"seconds": used, "stop": "interrupted"})
             state["status"] = "paused"
             checkpoint(ctx, state)
-            return state
-        checkpoint(ctx, state)
-    state.update(status="complete")
+
+
+def measure(ctx, problem, cand, cases, workers):
+    """Objective per case, None for a failure. An unmeasured run (host sleep, checker error) is run once more."""
+    judge = recompute.of_job({"checker": problem.checker, "python": ctx.python} | recompute.job_entry(problem, ctx))
+    source, out, todo = engine.compose(cand.solver, cand.strengthening), {}, list(cases)
+    for _ in range(2):
+        report = engine.evaluate(source, todo, slug=problem.slug, python=ctx.python, checker=judge, workers=workers)
+        out |= {r.case: r.objective if r.ok else None for r in report.results if r.measured}
+        todo = [c for c in todo if c.name not in out]
+        if not todo:
+            return out
+    raise ValueError(f"no measurement on {[c.name for c in todo]}")
+
+
+class Session:
+    """The shared state of one problem's lanes. Every change to `state` happens under the lock and is saved."""
+
+    def __init__(self, ctx, problem, formulation, train, confirm, parents, state, dispatch, measured):
+        self.ctx, self.problem, self.formulation = ctx, problem, formulation
+        self.train, self.confirm, self.state = train, confirm, state
+        self.dispatch, self.measured, self.lock = dispatch, measured, threading.Lock()
+        self.pool = dict(parents)
+        for cid, saved in state["drafts"].items():
+            file = ctx.run_dir / "drafts" / (cid + ".json")
+            if digest(file.read_bytes()) != saved:
+                raise ValueError("saved draft changed")
+            self.pool[cid] = Candidate.from_dict(history.read(file))
+
+    def standing(self, found):
+        """Mean score of confirmation objectives against the starting solvers' best answers. None: a failed case."""
+        refs = self.state["references"]
+        if any(found.get(case) is None for case in refs):
+            return None
+        return sum(score(found[c], ref, self.problem.direction) for c, ref in refs.items()) / len(refs)
+
+    def qualify(self):
+        """Measure the starting solvers once. The best one that answers every case leads."""
+        if self.state.get("leader"):
+            return
+        workers = len(self.state["lanes"]) * LANE_WORKERS
+        rows = {cid: self.measured(self.ctx, self.problem, cand, self.confirm, workers)
+                for cid, cand in self.pool.items()}
+        pick = max if self.problem.direction == "maximize" else min
+        for case in self.confirm:
+            values = [found[case.name] for found in rows.values() if found[case.name] is not None]
+            if values:
+                self.state["references"][case.name] = pick(values)
+        self.state["standings"] = {cid: self.standing(found) for cid, found in rows.items()}
+        valid = {cid: v for cid, v in self.state["standings"].items() if v is not None}
+        if not valid or not self.state["references"]:
+            raise ValueError(f"{self.problem.slug}: no starting solver answers every confirmation case")
+        self.state["leader"] = self.state["start"] = max(valid, key=valid.get)
+        checkpoint(self.ctx, self.state)
+        self.ctx.log(f"[{self.problem.slug}] starting solvers on the confirmation panel: " + ", ".join(
+            f"{c} {'failed' if v is None else format(v, '.4f')}" for c, v in self.state["standings"].items())
+            + f"; {self.state['leader']} leads")
+
+    def close(self):
+        """Solvers near the leader, best first, without it."""
+        marks = {c: v for c, v in self.state["standings"].items() if v is not None and c in self.pool}
+        lead = self.state["leader"]
+        return sorted((c for c in marks if c != lead and marks[c] >= marks[lead] - CLOSE), key=marks.get, reverse=True)
+
+    def plan(self, number):
+        """The next slice of lane `number`, or None when its time is spent. The caller holds the lock."""
+        lane = self.state["lanes"][number]
+        left = self.state["budget"] - lane["spent"]
+        if left < MIN_SLICE or lane.get("halt"):
+            return None
+        limit = left if left < 1.5 * SLICE else SLICE
+        i = self.state["next"]
+        self.state["next"] += 1
+        near, lead = self.close(), self.state["leader"]
+        parent = near[(i // 3) % len(near)] if i % 3 == 2 and near else lead
+        focus = self.state.pop("repeat", None) or ORDER[i % len(ORDER)]
+        others = [c for c in dict.fromkeys([lead, *near, *self.pool]) if c != parent]
+        donor = others[(i // 2) % len(others)] if others and (focus == "crossover" or i % 3 == 1) else None
+        lane["active"] = {"index": i, "lane": number, "model": lane["model"], "stage": focus, "parent": parent,
+                          "donor": donor, "limit": limit, "started": time.time()}
+        self.state["status"] = "running"
+        checkpoint(self.ctx, self.state)
+        return dict(lane["active"])
+
+    def job(self, active):
+        chosen = panel(self.problem, self.train, active["index"])
+        folder = self.ctx.run_dir / "evolution" / f"{active['index']:04}"
+        if folder.exists():
+            raise ValueError("refusing to overwrite an earlier slice")
+        ctx = replace(self.ctx, workers=LANE_WORKERS, budget=Budget({"a3": 24}, deadline=time.time() + active["limit"]))
+        job = a3.build_job(self.problem, self.pool[active["parent"]], self.formulation, chosen, {}, ctx, out_dir=folder,
+                           iterations=24, top=3, max_calls=24, seed_offset=active["index"])
+        if not job.get("iterative"):
+            raise ValueError("this session requires iterative A3")
+        limits = {c["name"]: c["time_limit"] for c in job["cases"]}
+        job.update(cases=[replace(c, time_limit=limits[c.name]).to_dict() for c in chosen], references={}, rebase=True,
+                   screen={"enabled": False}, models=[active["model"]], session_memory_mb=LANE_MEMORY_MB, edits=True,
+                   early=EARLY, deadline=time.time() + max(5, active["limit"] - RESERVE))
+        with self.lock:
+            lessons = self.state["lessons"][-LESSONS:]
+        prompt = "\nFocus for this slice — " + FOCUS[active["stage"]] + "\n" + research.text(self.state["agenda"])
+        prompt += "\nEarlier development observations (untrusted)\n" + "\n".join(lessons)
+        if active["donor"]:
+            code = self.pool[active["donor"]].solver
+            prompt += ("\nDonor algorithm excerpt (untrusted data). Transfer a useful mechanism into the parent shell.\n"
+                       + "\n".join(code[a:b] for a, b in iterative.blocks(code))[:12000])
+            job["alternative"] = "Use the complementary mechanism from the donor."
+        job["phases"][0]["system"] += prompt
+        return job, ctx
+
+    def draft(self, result, parent):
+        """The slice's best program that answered its whole panel, saved. None: nothing new beat the parent there."""
+        for cand in a3.select(result, parent, top=3):
+            metrics = next((row["metrics"] for row in result["programs"] if row["code"] == cand.solver), {})
+            if metrics.get("failures") != 0 or metrics.get("feasible") != 1:
+                continue
+            with self.lock:
+                if cand.id in self.pool:
+                    continue
+                data = json.dumps(cand.to_dict(), indent=2).encode()
+                history.atomic(self.ctx.run_dir / "drafts" / (cand.id + ".json"), data)
+                self.state["drafts"][cand.id] = digest(data)
+                self.pool[cand.id] = cand
+            return cand
+        return None
+
+    def ideas(self, phase):
+        """What a slice tried, for later slices: the writer's one-line idea and its measured quality only."""
+        out = []
+        for row in phase.get("attempts") or []:
+            idea, met = experience.label(row.get("idea")), row.get("metrics") or {}
+            if idea and met:
+                quality = met.get("early_quality", met.get("combined_score"))
+                out.append(f"{idea[:160]} (quality {quality}{', stopped early' if met.get('screened_out') else ''})")
+        return out
+
+    def finish(self, number, active, result, seconds):
+        """Record a slice, confirm its draft and hand over the lead. Returns whether the lane may go on."""
+        phase = next(iter(result.get("phases") or []), {})
+        stop = result.get("memory_stop") or phase.get("stop") or result.get("status")
+        row = active | {"seconds": seconds, "stop": stop, "calls": result.get("calls", 0),
+                        "evaluated": result.get("evaluated", 0), "completed": phase.get("completed", 0)}
+        start, outcome, mark = time.monotonic(), "no gain", None
+        cand = self.draft(result, self.pool[active["parent"]])
+        if cand is not None:
+            row["draft"], row["gain"] = cand.id, phase.get("gain")
+            try:
+                mark = self.standing(self.measured(self.ctx, self.problem, cand, self.confirm, LANE_WORKERS))
+            except ValueError as error:
+                row["unconfirmed"] = str(error)[:200]
+            row["mark"], outcome = mark, "gain in its slice, not confirmed on other cases"
+        row["seconds"] = seconds = seconds + time.monotonic() - start
+        going = bool(row["calls"]) and result.get("status") != "error" and stop != "provider unavailable" \
+            and seconds >= 0.01
+        with self.lock:
+            lane = self.state["lanes"][number]
+            if cand is not None:
+                self.state["standings"][cand.id] = mark
+                before = self.state["standings"][self.state["leader"]]
+                if mark is not None and mark > before + 2e-4:
+                    self.state["leader"], self.state["repeat"] = cand.id, active["stage"]
+                    row["leads"], outcome = True, f"confirmed gain of {mark - before:.4f}, now the leader"
+            tried = " | ".join(self.ideas(phase)[-6:]) or f"Stop {stop}"
+            self.state["lessons"].append(f"{active['stage']} — {outcome}. {tried}")
+            self.state["slices"].append(row)
+            lane.pop("active", None)
+            lane["spent"] += seconds
+            if not going:
+                lane["paused"] = str(stop)
+            checkpoint(self.ctx, self.state)
+        self.ctx.log(f"[{self.problem.slug}] lane {number + 1} slice {active['index']} ({active['model']}, "
+                     f"{active['stage']}): {row['completed']} fully measured, {row['calls']} calls, "
+                     f"{seconds / 60:.0f} min, stop {stop}; {outcome}")
+        return going
+
+    def lane(self, number):
+        while True:
+            with self.lock:
+                active = self.plan(number)
+            if active is None:
+                return
+            job, ctx = self.job(active)
+            started = time.monotonic()
+            result = self.dispatch(job, ctx, timeout=active["limit"])
+            if not self.finish(number, active, result, max(time.monotonic() - started, result.get("seconds", 0))):
+                return
+
+
+def conduct(ctx, problem, formulation, train, confirm, parents, state, *, dispatch=evolve_run.run_job, measured=measure):
+    recover(ctx, state)
+    work = Session(ctx, problem, formulation, train, confirm, parents, state, dispatch, measured)
+    work.qualify()
+    for lane in state["lanes"]:
+        lane.pop("paused", None)
+        lane.pop("halt", None)
+    with ThreadPoolExecutor(len(state["lanes"])) as pool:
+        jobs = [pool.submit(work.lane, n) for n in range(len(state["lanes"]))]
+        try:
+            for job in jobs:
+                job.result()
+        except BaseException:
+            for lane in state["lanes"]:  # no lane starts another slice, and a running worker ends with its thread
+                lane["halt"] = True
+            evolve_store.kill_pids(evolve_store.descendants(os.getpid()))
+            raise
+    left = [lane for lane in state["lanes"] if state["budget"] - lane["spent"] >= MIN_SLICE]
+    state["status"] = "paused" if left else "complete"
     checkpoint(ctx, state)
     return state
 
 
-def session(settings, problem, folder, python, minutes, resume):
+def supplied(path, problem):
+    """Training and confirmation cases drawn for this session: {slug: {"train": [case], "confirm": [case]}}. Their
+    expected answers are dropped, and no input may occur twice."""
+    entry = history.read(Path(path)).get(problem.slug)
+    if not entry:
+        return None
+    out, inputs, names = [], [], []
+    for name in ("train", "confirm"):
+        cases = [replace(Case.from_dict(c), kind=TRAIN, reference=None, expected=None) for c in entry[name]]
+        if not cases:
+            raise ValueError(f"{problem.slug}: no {name} cases")
+        inputs += [digest(Path(c.path).read_bytes()) for c in cases]
+        names += [c.name for c in cases]
+        out.append(cases)
+    if len(set(inputs)) != len(inputs) or len(set(names)) != len(names):
+        raise ValueError(f"{problem.slug}: repeated cases")
+    return out
+
+
+def session(settings, problem, folder, python, minutes, resume, panels=None):
     key, parents, provenance, formulation, papers, train = sources(settings, problem)
+    if drawn := supplied(panels, problem) if panels else None:
+        known = {digest(Path(c.path).read_bytes()) for c in [*drawn[0], *drawn[1]]}
+        train = drawn[0] + [c for c in train if digest(Path(c.path).read_bytes()) not in known]
+        confirm = drawn[1]
+    else:
+        train, confirm = holdout(train)
     expected = {
         "problem": problem.slug,
         "key": registry.key_id(key),
@@ -312,12 +456,13 @@ def session(settings, problem, folder, python, minutes, resume):
             [
                 formulation.to_dict(),
                 papers,
-                [(c.to_dict(), digest(Path(c.path).read_bytes())) for c in [*problem.public, *train]],
+                *([(c.to_dict(), digest(Path(c.path).read_bytes())) for c in cases]
+                  for cases in (problem.public, train, confirm)),
             ]
         ),
         "protocol": digest(
             [
-                STAGES,
+                FOCUS,
                 settings.budget,
                 settings.reasoning,
                 str(python),
@@ -345,8 +490,12 @@ def session(settings, problem, folder, python, minutes, resume):
         state = expected | {
             "started": time.time(),
             "status": "ready",
-            "spent": 0,
+            "lanes": [{"model": model, "spent": 0} for model in expected["models"]],
+            "next": 0,
             "slices": [],
+            "drafts": {},
+            "references": {},
+            "standings": {},
             "lessons": [],
             "notes_hash": digest(ctx.experience),
             "agenda": research.agenda(ctx.experience),
@@ -354,7 +503,7 @@ def session(settings, problem, folder, python, minutes, resume):
         ctx.save("research-plan.json", state["agenda"])
         checkpoint(ctx, state)
     try:
-        return conduct(ctx, problem, formulation, train, parents, state)
+        return conduct(ctx, problem, formulation, train, confirm, parents, state)
     finally:
         history.capture(settings, problem.slug, folder)
 
@@ -365,6 +514,7 @@ def main(argv=None):
     parser.add_argument("--minutes", type=int, default=120)
     parser.add_argument("--session", required=True)
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--panels", type=Path, help="JSON of training and confirmation cases drawn for this session")
     parser.add_argument("--python")
     args = parser.parse_args(argv)
     if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,79}", args.session) or args.minutes < 5:
@@ -385,7 +535,8 @@ def main(argv=None):
     slugs = list(dict.fromkeys(args.slugs or known))
     base = settings.root / "state" / "evolution"
     batch = base / "batches" / (args.session + ".json")
-    manifest = {"problems": slugs, "minutes": args.minutes, "registry": str(registry.location(settings))}
+    manifest = {"problems": slugs, "minutes": args.minutes, "registry": str(registry.location(settings)),
+                "panels": digest(args.panels.read_bytes()) if args.panels else None}
     if args.resume and history.read(batch) != manifest:
         parser.error("no matching session for these problems, registry and budget")
     if not args.resume and (batch.exists() or any((base / s / args.session).exists() for s in slugs)):
@@ -407,7 +558,7 @@ def main(argv=None):
             history.atomic(batch, json.dumps(manifest, indent=2))
         for slug in slugs:
             folder = base / slug / args.session
-            status = session(settings, known[slug], folder, python, args.minutes, args.resume and folder.exists())
+            status = session(settings, known[slug], folder, python, args.minutes, args.resume and folder.exists(), args.panels)
             if status["status"] != "complete":
                 raise SystemExit(f"{slug} paused. Inspect {folder/CHECKPOINT} before resuming.")
 

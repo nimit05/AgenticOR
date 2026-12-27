@@ -72,6 +72,52 @@ class WorkerTests(SearchCase, unittest.TestCase):
             iterative.rewrite(seed, llm.Reply(seed), 10000)
         self.assertEqual(iterative.fingerprint(seed), iterative.fingerprint("# new\n" + seed))
 
+    def test_edits_apply_to_the_shown_program_and_stay_inside_its_blocks(self):
+        seed = read("greedy.py")
+        current = seed.replace('it["weight"]', 'it["weight"] + 1', 1)
+        line = next(row for row in current.splitlines() if 'it["weight"] + 1' in row)
+
+        def change(old, new):
+            return f"tighter key\n<<<<<<< SEARCH\n{old}\n=======\n{new}\n>>>>>>> REPLACE\n"
+
+        code, idea = iterative.propose(seed, current, change(line, line.replace("+ 1", "+ 2")), 10**5, True)
+        self.assertEqual((code, idea), (current.replace("+ 1", "+ 2"), "tighter key"))
+        marker = next(row for row in seed.splitlines() if "EVOLVE-BLOCK-END" in row)
+        outside = seed.splitlines()[0]
+        for old, new, why in (("not there", "x = 1", "occurs 0 times"), ("", "x = 1", "occurs 0 times"),
+                              (marker, "x = 1", "inside the editable"), (outside, "import os", "inside the editable"),
+                              (line, marker, "inside the editable")):
+            with self.assertRaisesRegex(ValueError, why):
+                iterative.propose(seed, current, change(old, new), 10**5, True)
+        with self.assertRaises(ValueError):  # without the option an edit is not a reply
+            iterative.propose(seed, current, change(line, line), 10**5, False)
+        self.assertEqual(iterative.propose(seed, current, seed, 10**5, True)[0], seed)
+
+    def test_a_clear_loss_stops_early_and_a_close_attempt_runs_on_every_case(self):
+        ran = []
+
+        def fake(source, cases, **kw):
+            ran.append([c.name for c in cases])
+            return Report([replace(row(c.name), objective=self.answers[c.name]) for c in cases])
+
+        job = {"cases": [case(n, TRAIN).to_dict() for n in "abcd"], "references": dict.fromkeys("abcd", 100.0),
+               "early": {"cases": 2, "drop": 0.015}, "rebase": True, "iterative": True, "direction": "maximize",
+               "slug": "toy", "python": "", "checker": "x", "workers": 2, "seed_program": "",
+               "screen": {"enabled": False}}
+        with mock.patch.object(evolve_eval.engine, "evaluate", side_effect=fake):
+            for value, runs in ((90.0, [["a", "b"]]), (99.0, [["a", "b"], ["c", "d"]])):
+                ran.clear()
+                self.answers = dict.fromkeys("abcd", value)
+                metrics, _, extra = evolve_eval.evaluate_solver(job, read("greedy.py"))
+                self.assertEqual(ran, runs)
+                self.assertEqual(bool(metrics.get("screened_out")), value == 90)
+                self.assertEqual(len(extra["report"]), 2 if value == 90 else 4)
+            self.assertAlmostEqual(metrics["combined_score"], 0.99)
+            self.assertEqual(metrics["failures"], 0)
+            ran.clear()  # the seed has no references yet: it always runs on every case
+            evolve_eval.evaluate_solver(job | {"references": {}}, read("greedy.py"))
+            self.assertEqual(ran, [["a", "b", "c", "d"]])
+
     def test_exploration_panel_keeps_extremes(self):
         cases = [case(f"train-{i:02}", TRAIN) for i in range(18)] + [case("public")]
         panel = iterative.panel(cases)

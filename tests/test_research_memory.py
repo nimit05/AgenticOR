@@ -148,71 +148,135 @@ class SessionTests(unittest.TestCase):
         self.seed = Candidate(body, "A2")
         second = Candidate(body.replace("weight", "cost"), "A2")
         self.parents = {p.id: p for p in (self.seed, second)}
+        self.confirm = [replace(c, name="confirm-" + c.name) for c in self.train[:2]]
+        self.ids = list(self.parents)
+        self.marks = {self.ids[0]: 10.0, self.ids[1]: 9.95}  # the toy problem maximizes
         self.state = {
             "status": "ready",
-            "spent": 0,
+            "lanes": [{"model": "a", "spent": 0}, {"model": "b", "spent": 0}],
+            "next": 0,
             "slices": [],
-            "models": ["a", "b"],
+            "drafts": {},
+            "references": {},
+            "standings": {},
             "budget": 7200,
             "lessons": [],
             "agenda": research.agenda({}),
         }
 
     def conduct(self, dispatch):
+        def measured(ctx, problem, cand, cases, workers):
+            self.assertEqual([c.name for c in cases], [c.name for c in self.confirm])
+            return {c.name: self.marks.get(cand.id, 10.0) for c in cases}
+
         return evolution.conduct(
-            self.ctx, self.p, formulation(), self.train, self.parents, self.state, dispatch=dispatch
+            self.ctx, self.p, formulation(), self.train, self.confirm, self.parents, self.state, dispatch=dispatch,
+            measured=measured
         )
 
-    def test_budget_rotation_crossover_and_no_automatic_promotion(self):
+    def improved(self, base, factor):
+        """A changed program that wins its slice."""
+        code = base.replace('it["weight"]', f'-{factor} * it["value"]', 1)
+        return {
+            "status": "done",
+            "seconds": 1800,
+            "calls": 2,
+            "phases": [{"gain": 0.1, "attempts": [{"idea": "rank by value", "metrics": {"combined_score": 1.1}}]}],
+            "seed": {"metrics": {"combined_score": 1}},
+            "programs": [{"code": code, "metrics": {"combined_score": 1.1, "failures": 0, "feasible": 1}}],
+        }
+
+    def test_two_writers_spend_the_budget_mostly_on_the_leader(self):
         jobs = []
 
         def fake(job, ctx, timeout):
-            self.assertEqual(job["workers"], 1)
-            self.assertTrue(job["rebase"] and job["iterative"])
-            self.assertLess(job["session_memory_mb"], 4000)
-            self.assertEqual({case["kind"] for case in job["cases"]}, {"public", "train"})
+            self.assertEqual(job["workers"], evolution.LANE_WORKERS)
+            self.assertTrue(job["rebase"] and job["iterative"] and job["edits"])
+            self.assertLess(2 * job["session_memory_mb"], 4000)
+            self.assertEqual({c["time_limit"] for c in job["cases"]}, {c.time_limit for c in self.train})  # full limits
+            self.assertFalse({c["name"] for c in job["cases"]} & {c.name for c in self.confirm})
             jobs.append(job)
             return {"seconds": timeout, "status": "done", "phases": [{"stop": "flat"}], "calls": 3, "evaluated": 4}
 
         with mock.patch.object(evolution.registry, "protect", side_effect=AssertionError):
             result = self.conduct(fake)
-            self.assertEqual(result["spent"], 7200)
             self.assertEqual(result["status"], "complete")
-            self.assertEqual({r["stage"] for r in result["slices"]}, {s[0] for s in evolution.STAGES})
-            self.assertNotEqual(jobs[0]["seed_program"], jobs[1]["seed_program"])
-            self.assertTrue(any(r["donor"] for r in result["slices"]))
-            self.assertEqual(self.conduct(None)["spent"], 7200)
+            for lane in result["lanes"]:
+                self.assertAlmostEqual(lane["spent"], 7200, delta=evolution.MIN_SLICE)
+            self.assertEqual(result["leader"], self.ids[0])
+            rows = result["slices"]
+            self.assertEqual({r["model"] for r in rows}, {"a", "b"})
+            self.assertEqual({r["stage"] for r in rows}, set(evolution.FOCUS))
+            self.assertEqual(sum(r["parent"] == self.ids[0] for r in rows), 6)
+            self.assertEqual(len(rows), 8)
+            self.assertTrue(any(r["donor"] for r in rows))
+            done = len(jobs)
+            self.conduct(fake)
+            self.assertEqual(len(jobs), done)
 
-    def test_remeasure_a_provisional_improvement_and_pause_on_outage(self):
-        changed = self.seed.solver.replace('it["weight"]', '-it["value"]', 1)
+    def test_a_weak_starting_solver_only_lends_ideas(self):
+        self.marks[self.ids[1]] = 9.0
+        rows = self.conduct(lambda job, ctx, timeout: {"seconds": timeout, "status": "done", "calls": 1})["slices"]
+        self.assertEqual({r["parent"] for r in rows}, {self.ids[0]})
+        self.assertIn(self.ids[1], {r["donor"] for r in rows})
+
+    def test_only_a_confirmed_draft_takes_the_lead(self):
+        self.state["lanes"] = self.state["lanes"][:1]
+        self.state["budget"] = 3 * evolution.SLICE
+        seeds = []
 
         def fake(job, ctx, timeout):
-            if self.state["slices"]:
-                self.assertEqual(job["seed_program"], changed)
-                return {"seconds": 1, "calls": 1, "phases": [{"stop": "provider unavailable"}]}
-            return {
-                "status": "done",
-                "seconds": 42,
-                "calls": 2,
-                "seed": {"metrics": {"combined_score": 1}},
-                "programs": [{"code": changed, "metrics": {"combined_score": 1.1, "failures": 0, "feasible": 1}}],
-            }
+            seeds.append(job["seed_program"])
+            result = self.improved(self.seed.solver, len(seeds))
+            draft = Candidate(result["programs"][0]["code"], "A3", parent=self.seed.id)
+            self.marks[draft.id] = {1: 9.99, 2: 10.5}.get(len(seeds), 0)  # the first win was noise, the second is real
+            return result
 
-        self.assertEqual(self.conduct(fake)["status"], "paused")
-        self.assertEqual(self.state["spent"], 43)
-        self.assertTrue(self.state["slices"][0]["draft"])
-        self.assertNotIn("active", self.state)
-        self.assertEqual(history.read(self.ctx.run_dir / evolution.CHECKPOINT)["spent"], 43)
+        state = self.conduct(fake)
+        first, second, _ = state["slices"]
+        self.assertNotIn("leads", first)
+        self.assertIn("not confirmed", state["lessons"][0])
+        self.assertTrue(second["leads"])
+        self.assertEqual((state["leader"], state["start"]), (second["draft"], self.ids[0]))
+        self.assertEqual(seeds[:2], [self.seed.solver] * 2)
+        self.assertNotEqual(second["draft"], first["draft"])
         file = next((self.ctx.run_dir / "drafts").glob("*.json"))
         file.write_text("{}")
         with self.assertRaisesRegex(ValueError, "saved draft changed"):
             self.conduct(None)
 
+    def test_one_writers_outage_leaves_the_other_working(self):
+        def fake(job, ctx, timeout):
+            if job["models"] == ["b"]:
+                return {"seconds": 1, "calls": 1, "phases": [{"stop": "provider unavailable"}]}
+            return {"seconds": timeout, "status": "done", "calls": 1}
+
+        state = self.conduct(fake)
+        self.assertEqual(state["status"], "paused")
+        self.assertAlmostEqual(state["lanes"][0]["spent"], 7200, delta=evolution.MIN_SLICE)
+        self.assertLess(state["lanes"][1]["spent"], 15)
+        saved = history.read(self.ctx.run_dir / evolution.CHECKPOINT)
+        self.assertEqual(saved["lanes"][1]["paused"], "provider unavailable")
+        self.assertFalse(any("active" in lane for lane in saved["lanes"]))
+
+    def test_drawn_cases_lose_their_answers_and_never_repeat(self):
+        file = self.ctx.run_dir / "panels.json"
+        rows = [c.to_dict() | {"kind": "validation", "expected": {"witness_objective": 3}} for c in self.train]
+        self.write(file, {self.p.slug: {"train": rows[:1], "confirm": rows[1:2]}})
+        train, confirm = evolution.supplied(file, self.p)
+        self.assertEqual({(c.kind, c.expected) for c in [*train, *confirm]}, {("train", None)})
+        self.write(file, {self.p.slug: {"train": rows, "confirm": rows[:1]}})
+        with self.assertRaisesRegex(ValueError, "repeated"):
+            evolution.supplied(file, self.p)
+
+    def write(self, path, obj):
+        history.atomic(path, json.dumps(obj))
+
     def test_interruption_charged_once_and_live_worker_stops_at_guard(self):
-        self.state["active"] = {"started": 0, "limit": 15}
+        self.state["lanes"][0]["active"] = {"started": 0, "limit": 15}
         evolution.recover(self.ctx, self.state)
         evolution.recover(self.ctx, self.state)
-        self.assertEqual(self.state["spent"], 15)
+        self.assertEqual([lane["spent"] for lane in self.state["lanes"]], [15, 0])
         proc = SimpleNamespace(pid=10, poll=lambda: None)
         with mock.patch("fora.memwatch.footprint_mb", return_value=1200), mock.patch(
             "fora.evolve_store.descendants", return_value=[11]
@@ -223,6 +287,7 @@ class SessionTests(unittest.TestCase):
     def test_session_snapshot_is_immutable_and_resume_checks_the_training_data(self):
         settings = self.ctx.settings
         folder = self.ctx.run_dir / "saved"
+        self.train = [replace(c, name=f"{c.name}-{i}") for i in range(3) for c in self.train]  # enough to hold some out
         src = (registry.key_of(self.p, settings), self.parents, {}, formulation(), None, self.train)
         with mock.patch.object(evolution, "sources", return_value=src), mock.patch.object(
             evolution.experience, "snapshot", return_value={"informed": False}
