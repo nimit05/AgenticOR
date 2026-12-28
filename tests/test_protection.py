@@ -108,7 +108,7 @@ class ProtectedDefaultTests(unittest.TestCase):
             view = registry.view(self.settings, key)
             self.assertEqual(view["incumbent"], entry["incumbent"])
             protected = registry.protected(registry.home(self.settings, key))
-            for sha in {entry["champion"], entry["incumbent"]}:
+            for sha in {entry["champion"], entry["incumbent"], entry.get("previous", entry["champion"])}:
                 self.assertIn(sha, protected)
                 self.assertIn(sha, view["eligible"])
                 self.assertNotIn(sha, view["suspended"])
@@ -130,6 +130,29 @@ class ProtectedDefaultTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "source incumbent"):
             champions.init_default(self.settings, source)
         self.assertFalse(self.target.exists())
+
+    def test_updated_controls_remain_editable_and_working_copy_is_not_promoted(self):
+        champions.init_default(self.settings)
+        for slug in ("barnhart2000", "stocksim2026", "wang2019_lmts"):
+            entry = self.manifest[slug]
+            key, sha = entry["key"], entry["incumbent"]
+            file = registry.record_dir(self.settings, key, sha) / "parent/candidate.json"
+            candidate = Candidate.from_dict(json.loads(file.read_text()))
+            self.assertEqual(registry.sha256(engine.compose(candidate.solver).encode()), sha)
+            if entry.get("working"):
+                file = self.settings.root / "benchmarks/protected" / slug / "working.py"
+                self.assertEqual(registry.sha256(file.read_bytes()), entry["working"])
+                self.assertNotIn(entry["working"], registry.view(self.settings, key)["eligible"])
+
+    def test_stale_update_cannot_replace_a_newer_operator_choice(self):
+        champions.init_default(self.settings)
+        stock = self.manifest["stocksim2026"]
+        key = stock["key"]
+        token = registry.view(self.settings, key)["token"]
+        registry.protect(self.settings, key, stock["previous"], why="operator choice")
+        with self.assertRaisesRegex(registry.Refused, "changed"):
+            registry.protect(self.settings, key, stock["incumbent"], why="old update", expected_token=token)
+        self.assertEqual(registry.view(self.settings, key)["incumbent"], stock["previous"])
 
     def test_environment_override_is_never_seeded(self):
         custom = self.settings.root / "isolated"

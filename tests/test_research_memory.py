@@ -92,6 +92,8 @@ class MemoryTests(unittest.TestCase):
         body = "def solve(instance, limit):\n    return 'uploaded'\n"
         for n, status, score in ((1, "completed", 1.04321), (2, "failed", 0.12345)):
             history.atomic(self.source / f"runs/submission-{n}/algorithms/{self.slug}/solve.py", body)
+            history.atomic(self.source / f"runs/submission-{n}-manifest.txt",
+                           f"{registry.sha256(body.encode())}  {self.slug}/solve.py\n")
             self.write(self.source / f"runs/submission-{n}-result.json",
                        {"id": "87eb25c5-f760", "status": status, "problems": [{"slug": self.slug, "score": score}]})
         for _ in range(2):  # again changes nothing
@@ -314,7 +316,10 @@ class SessionTests(unittest.TestCase):
     def test_session_snapshot_is_immutable_and_resume_checks_the_training_data(self):
         settings = self.ctx.settings
         folder = self.ctx.run_dir / "saved"
-        self.train = [replace(c, name=f"{c.name}-{i}") for i in range(3) for c in self.train]  # enough to hold some out
+        for i in range(9):
+            self.write(folder.parent / f"case-{i}.json", {"training": i})
+        self.train = [replace(self.train[0], path=str(folder.parent / f"case-{i}.json"), name=f"case-{i}")
+                      for i in range(9)]
         src = (registry.key_of(self.p, settings), self.parents, {}, formulation(), None, self.train)
         with mock.patch.object(evolution, "sources", return_value=src), mock.patch.object(
             evolution.experience, "snapshot", return_value={"informed": False}

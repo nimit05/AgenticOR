@@ -833,7 +833,8 @@ def protected(folder: Path) -> dict:
     return found if isinstance(found, dict) else {}
 
 
-def protect(settings, key: dict, sha: str, *, why: str, actor: str = "cli") -> dict:
+def protect(settings, key: dict, sha: str, *, why: str, actor: str = "cli",
+            expected_token: str | None = None) -> dict:
     """Make a recorded solver the key's CHAMPION: the incumbent every later run must beat, whatever failures on generated
     cases are on record. They stay recorded, but neither they nor new ones suspend it (suspend); only a failure on a
     public case does. A solver that beats it in a comparison and passes C5 replaces it as the incumbent as usual, and
@@ -843,6 +844,8 @@ def protect(settings, key: dict, sha: str, *, why: str, actor: str = "cli") -> d
         if record(settings, key, sha) is None:
             raise Refused(f"{key['problem']}: no record of {sha[:12]}: import it first")
         data, champions, cands = _eligibility(folder), protected(folder), _candidates(folder)
+        if expected_token is not None and token(data) != expected_token:
+            raise Refused("registry changed during protection update")
         if sha in champions and data["incumbent"] == sha and sha not in data["suspended"]:
             return view(settings, key)
         previous, lifted = data["incumbent"], data["suspended"].pop(sha, None)

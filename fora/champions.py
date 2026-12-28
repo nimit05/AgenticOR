@@ -29,6 +29,23 @@ SOLVERS = "benchmarks/champions"
 WHY = "the best solver of the earlier runs, chosen by the operator"
 
 
+def archive_control(settings, key, data, source):
+    """Keep an editable parent only if it reproduces the submitted bytes exactly."""
+    from fora import engine
+    from fora.types import Candidate
+
+    info = {"source": str(source), "label": "champion"}
+    parent = {}
+    text = data.decode()
+    if text.startswith(engine.DEFAULT_HOOKS) and text.endswith(engine.LOADER):
+        body = text[len(engine.DEFAULT_HOOKS):-len(engine.LOADER)].rstrip()
+        if engine.compose(body) == text:
+            cand = Candidate(body, "registry", method="protected solver")
+            parent["candidate.json"] = cand.to_dict()
+            info.update(candidate=cand.id, method=cand.method)
+    registry.import_candidate(settings, key, data, provenance=info, parent=parent, actor="champions")
+
+
 def init_default(settings, source: Path | None = None) -> Path:
     """Build off to the side. Never re-pin a newer incumbent or undo a public suspension on setup."""
     from fora.preflight import SLUGS
@@ -67,18 +84,18 @@ def init_default(settings, source: Path | None = None) -> Path:
                 if key["problem"] != slug:
                     raise ValueError(f"{slug}: wrong problem in registry key")
                 if source is not None and registry.view(scratch, key)["incumbent"] != entry["incumbent"]:
-                    raise ValueError(f"{slug}: source incumbent differs from the smaller job")
+                    raise ValueError(f"{slug}: source incumbent differs from the protected snapshot")
                 if registry.regression_suite(scratch, key)["missing"]:
                     raise ValueError(f"{slug}: incomplete regression evidence")
-                # StockSim's earlier champion stays protected alongside the promoted incumbent.
-                for sha in dict.fromkeys((entry["champion"], entry["incumbent"])):
+                versions = [entry["champion"], entry.get("previous"), entry["incumbent"]]
+                for sha in dict.fromkeys(filter(None, versions)):
                     if source is None:
                         folder = SOLVERS if sha == entry["champion"] else "benchmarks/protected"
-                        data = (settings.root / folder / slug / "solve.py").read_bytes()
+                        filename = "previous.py" if sha == entry.get("previous") else "solve.py"
+                        data = (settings.root / folder / slug / filename).read_bytes()
                         if registry.sha256(data) != sha:
                             raise ValueError(f"{slug}: saved solver hash mismatch")
-                        registry.import_candidate(scratch, key, data, provenance={"source": folder, "label": "champion"},
-                                                  actor="champions")
+                        archive_control(scratch, key, data, folder)
                     else:
                         registry.solver_bytes(scratch, key, sha)
                         current = registry.view(scratch, key)
@@ -86,11 +103,52 @@ def init_default(settings, source: Path | None = None) -> Path:
                             raise ValueError(f"{slug}: ineligible solver in source registry")
                         if sha in registry.protected(registry.home(scratch, key)):
                             continue
-                    registry.protect(scratch, key, sha, why="protected default from fast-20261227", actor="champions")
+                    registry.protect(scratch, key, sha, why="protected portfolio through submission 9", actor="champions")
                 if registry.view(scratch, key)["incumbent"] != entry["incumbent"]:
                     raise ValueError(f"{slug}: wrong incumbent after initialization")
             stage.rename(target)
     return target
+
+
+def update_default(settings):
+    """Explicit migration only. Refuse later operator choices or suspensions, precheck all keys before writing."""
+    from fora.preflight import SLUGS
+
+    target = (settings.root / registry.SHARED_DEFAULT).resolve()
+    if registry.location(settings).resolve() != target or os.environ.get(registry.ENV_VAR) or not target.is_dir():
+        raise ValueError("expected the initialized shared default registry")
+    folder = settings.root / "benchmarks/protected"
+    manifest = json.loads((folder / "manifest.json").read_bytes())
+    if set(manifest) != set(SLUGS):
+        raise ValueError("incomplete protected registry manifest")
+    pending = []
+    with registry._flock(target.with_name("." + target.name + ".init.lock")):
+        for slug, entry in manifest.items():
+            problem = problems.load(settings.data_dir / "problems" / slug)
+            key = registry.key_of(problem, settings)
+            if key != entry["key"]:
+                raise ValueError(f"{slug}: different specification, checker or environment")
+            current = registry.view(settings, key)
+            sha = entry["incumbent"]
+            if sha in current["suspended"] or current["incumbent"] not in {
+                entry["champion"], entry.get("previous", entry["champion"]), sha
+            }:
+                raise ValueError(f"{slug}: conflicting choice or suspension")
+            if current["incumbent"] == sha:
+                registry.solver_bytes(settings, key, sha)
+                continue
+            path = folder / slug / "solve.py"
+            data = path.read_bytes()
+            if registry.sha256(data) != sha:
+                raise ValueError(f"{slug}: saved solver hash mismatch")
+            pending.append((key, sha, path, data, current["token"]))
+        for key, sha, path, data, token in pending:
+            archive_control(settings, key, data, path)
+            if registry.view(settings, key)["token"] != token:
+                raise ValueError("registry changed during update")
+            registry.protect(settings, key, sha, why="protected portfolio through submission 9", actor="champions",
+                             expected_token=token)
+    return {key["problem"]: sha for key, sha, *_ in pending}
 
 
 def install(settings, solvers: Path, *, data_dir: Path) -> dict[str, str]:
@@ -111,12 +169,18 @@ def install(settings, solvers: Path, *, data_dir: Path) -> dict[str, str]:
 def main(argv=None) -> None:
     parser = argparse.ArgumentParser(prog="python -m fora.champions", description=__doc__.split("\n")[0])
     parser.add_argument("copy", type=Path, nargs="?")
+    parser.add_argument("--update-default", action="store_true", help="apply the reviewed portfolio once")
     parser.add_argument("--init-default", action="store_true", help="initialize the shared protected registry once")
     parser.add_argument("--from", dest="source", type=Path, help="default: the registry in force")
     parser.add_argument("--solvers", type=Path, default=Path(SOLVERS))
     parser.add_argument("--data", type=Path, help="data folder holding problems/<slug>/ (default: data/)")
     args = parser.parse_args(argv)
     settings = config.load()
+    if args.update_default:
+        if args.copy or args.source or args.init_default or args.solvers != Path(SOLVERS) or args.data:
+            parser.error("--update-default takes no other options")
+        print(json.dumps(update_default(settings), indent=2))
+        return
     if args.init_default:
         if args.copy or args.solvers != Path(SOLVERS) or args.data:
             parser.error("--init-default takes only an optional --from source")

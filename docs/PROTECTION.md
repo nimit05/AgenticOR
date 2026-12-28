@@ -2,21 +2,32 @@
 
 ## Default registry
 
-All eight problems use `../registry-protected`, resolved relative to the worktree. The initial incumbents
-come from `fast-20261227`. StockSim keeps the promoted `6b1974e6b93f` as incumbent and the earlier
-`f3246e824cc7` as an eligible protected version. Both are protected. The old shared `../registry`
-and smaller job's `state/fast-20261227/registry` remain separate.
+The default registry is `../registry-protected`, relative to the checkout. The tracked
+[manifest](../benchmarks/protected/manifest.json) pins the exact bytes, specification, checker and environment.
+The portfolio uses submission 9 for Barnhart, StockSim and Wang, and submission 7 for Nagy.
+Bodur, Cordeau, Fischetti and Hoffman were identical in both submissions.
 
-Setup initializes this directory once. Existing default registries keep their later decisions,
-including public suspensions. `FORA_REGISTRY` or `[registry] path` can select a different registry.
+| Problem | Protected control | Previous protected versions |
+| --- | --- | --- |
+| Barnhart | `594bf264fd69` | `2791bcb348df` |
+| StockSim | `6c995f07fe0c` | `6b1974e6b93f`, `f3246e824cc7` |
+| Wang | `f64194732deb` | `3a4e7d033c9d`, `dee3511175bd` |
+| Nagy | `b4572ff9f61f` | unchanged |
 
-- With the smaller job available, initialize a new shared directory using
-  `starter/.venv/bin/python -m fora.champions --init-default --from state/fast-20261227/registry`.
-  This copies the full registry, checks the stored bytes and regression seals, and preserves eligibility.
-- On a clean checkout, `./setup.sh` uses `fora.champions --init-default`. It reconstructs the protected
-  solver set from the versioned [manifest](../benchmarks/protected/manifest.json) and exact solver files.
-  Each entry uses its original specification, checker and environment key. Local run history,
-  regression inputs, previous approvals and supporting evidence stay in the full local registry.
+StockSim's [working copy](../benchmarks/protected/stocksim2026/working.py) measures the process clock
+from module startup. The original submission has a swallowed undefined-name error in that calculation.
+Standalone A3 measures the corrected copy separately when the corresponding original is the incumbent.
+The corrected file has no portal score, protection or release rights.
+
+`./setup.sh` creates a missing registry once. Repeated setup preserves local decisions and suspensions.
+A clean install uses the tracked solver files. The local registry additionally holds previous approvals,
+regression inputs and evidence. To initialize from an identical protected snapshot, pass
+`--init-default --from PATH` to `fora.champions`.
+
+To explicitly upgrade an existing shared default from the earlier portfolio, run
+`starter/.venv/bin/python -m fora.champions --update-default`. The command checks all eight keys
+before applying the changes, preserves old controls and refuses conflicting incumbents or a suspended target.
+It never targets a custom registry. Rerunning it on this portfolio makes no changes.
 
 ## Promotion rules
 

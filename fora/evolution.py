@@ -19,7 +19,7 @@ import re
 import signal
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import replace
 from pathlib import Path
 
@@ -36,10 +36,11 @@ from fora import (
     iterative,
     memwatch,
     problem as problems,
-    recompute,
+    panel_worker,
     registry,
     research,
     safety,
+    suites,
 )
 from fora.agents import a3_evolution as a3
 from fora.types import Budget, Candidate, Case, Context, Formulation, TRAIN, score
@@ -59,7 +60,7 @@ MIN_SLICE = RESERVE + 100  # less than this leaves no time for a model call: the
 PANEL = 6  # training cases per slice
 CONFIRM = 8  # held-out training cases when no confirmation panel is supplied
 LANE_WORKERS = 2  # solver runs at once per lane
-LANE_MEMORY_MB = 1900  # two lanes stay below 4 GB
+LANE_MEMORY_MB = 1750  # includes the controller in each lane, including during confirmation
 CLOSE = 0.01  # a solver this close to the leader on the confirmation panel may be a parent too
 EARLY = {"cases": 2, "drop": 0.015}  # an attempt that fails or loses this much on its first cases stops there
 LESSONS = 12  # observations shown to a slice
@@ -89,14 +90,15 @@ def body(raw):
     return code
 
 
-def sources(settings, problem):
-    """Only matching registry keys and previously verified combined baselines are executable parents."""
+def sources(settings, problem, panels=None):
+    """Eligible controls, compatible verified baselines and the checksum-pinned working copy for research."""
     key = registry.key_of(problem, settings)
     view = registry.view(settings, key)
     parents, provenance, teams, programs = {}, {}, [], set()
-    for state in sorted(
-        (settings.runs_dir / problem.slug).glob("*/team/state.json"), key=lambda f: f.stat().st_mtime, reverse=True
-    ):
+    local = (settings.runs_dir / problem.slug).glob("*/team/state.json")
+    archived = history.combined_states(settings, problem.slug, view["key_id"])
+    states = {f.resolve() for f in (*local, *archived)}
+    for state in sorted(states, key=lambda f: (f.stat().st_mtime, str(f)), reverse=True):
         data = history.read(state)
         if (
             data.get("slug") == problem.slug
@@ -119,6 +121,24 @@ def sources(settings, problem):
         programs.add(same)
         parents[cand.id] = cand
         provenance[cand.id] = {"source": "registry", "sha256": sha}
+    # A reviewed working copy may compete in research. Its score and authority never come from the original.
+    protected = settings.root / "benchmarks/protected"
+    entry = history.read(protected / "manifest.json").get(problem.slug, {})
+    working = entry.get("working")
+    if (working and entry["key"] == key and entry["incumbent"] == view["incumbent"]
+            and entry["incumbent"] in view["eligible"] and entry["incumbent"] not in view["suspended"]
+            and working not in view["suspended"]):
+        file = protected / problem.slug / "working.py"
+        raw = file.read_bytes()
+        if digest(raw) != working:
+            raise ValueError(f"{problem.slug}: working copy hash mismatch")
+        cand = Candidate(body(raw), "research", method="deadline correction")
+        if engine.compose(cand.solver).encode() != raw:
+            raise ValueError("working copy does not reproduce")
+        if iterative.fingerprint(cand.solver) not in programs:
+            programs.add(iterative.fingerprint(cand.solver))
+            parents[cand.id] = cand
+            provenance[cand.id] = {"source": str(file), "sha256": working}
     for path, data in teams:
         entry = data.get("baseline") or {}
         cid = entry.get("id", "")
@@ -168,9 +188,18 @@ def sources(settings, problem):
             if sha not in seen:
                 seen.add(sha)
                 train.append(replace(case, name="train-" + sha[:16], reference=None, expected=None))
-    if not formulation or not train or not problem.checker:
+    if panels and not formulation:
+        entry = history.read(Path(panels)).get(problem.slug, {})
+        if entry.get("key") == view["key_id"] and entry.get("formulation"):
+            formulation = Formulation.from_dict(entry["formulation"])
+    if not formulation or (not panels and not train) or not problem.checker:
         raise ValueError(f"{problem.slug} needs a compatible formulation, published checker and TRAIN inputs")
     return key, parents, provenance, formulation, papers, sorted(train, key=lambda c: c.name)
+
+
+def case_hash(case):
+    # Only the canonical exact hash is needed. The loose hash sorts huge distance matrices.
+    return digest(suites.canonical(json.loads(Path(case.path).read_bytes())).encode())
 
 
 def _size(case):
@@ -218,15 +247,9 @@ def recover(ctx, state):
 
 def measure(ctx, problem, cand, cases, workers):
     """Objective per case, None for a failure. An unmeasured run (host sleep, checker error) is run once more."""
-    judge = recompute.of_job({"checker": problem.checker, "python": ctx.python} | recompute.job_entry(problem, ctx))
-    source, out, todo = engine.compose(cand.solver, cand.strengthening), {}, list(cases)
-    for _ in range(2):
-        report = engine.evaluate(source, todo, slug=problem.slug, python=ctx.python, checker=judge, workers=workers)
-        out |= {r.case: r.objective if r.ok else None for r in report.results if r.measured}
-        todo = [c for c in todo if c.name not in out]
-        if not todo:
-            return out
-    raise ValueError(f"no measurement on {[c.name for c in todo]}")
+    source = engine.compose(cand.solver, cand.strengthening)
+    return panel_worker.objectives(source, cases, slug=problem.slug, python=ctx.python, checker=problem.checker,
+                                   workers=workers, limit=LANE_MEMORY_MB)
 
 
 class Session:
@@ -236,6 +259,8 @@ class Session:
         self.ctx, self.problem, self.formulation = ctx, problem, formulation
         self.train, self.confirm, self.state = train, confirm, state
         self.dispatch, self.measured, self.lock = dispatch, measured, threading.Lock()
+        if not 1 <= len(state["lanes"]) <= 2:
+            raise ValueError("A3 supports at most two lanes under the shared memory budget")
         self.pool = dict(parents)
         for cid, saved in state["drafts"].items():
             file = ctx.run_dir / "drafts" / (cid + ".json")
@@ -246,6 +271,8 @@ class Session:
     def standing(self, found):
         """Mean score of confirmation objectives against the starting solvers' best answers. None: a failed case."""
         refs = self.state["references"]
+        if not refs or set(refs) != {c.name for c in self.confirm}:
+            raise ValueError("incomplete confirmation references")
         if any(found.get(case) is None for case in refs):
             return None
         return sum(score(found[c], ref, self.problem.direction) for c, ref in refs.items()) / len(refs)
@@ -253,15 +280,19 @@ class Session:
     def qualify(self):
         """Measure the starting solvers once. The best one that answers every case leads."""
         if self.state.get("leader"):
+            self.standing(self.state["references"])  # reject truncated checkpoints too
             return
-        workers = len(self.state["lanes"]) * LANE_WORKERS
+        workers = LANE_WORKERS
         rows = {cid: self.measured(self.ctx, self.problem, cand, self.confirm, workers)
                 for cid, cand in self.pool.items()}
         pick = max if self.problem.direction == "maximize" else min
+        references = {}
         for case in self.confirm:
             values = [found[case.name] for found in rows.values() if found[case.name] is not None]
-            if values:
-                self.state["references"][case.name] = pick(values)
+            if not values:
+                raise ValueError(f"{self.problem.slug}: every starting solver failed confirmation case {case.name}")
+            references[case.name] = pick(values)
+        self.state["references"] = references
         self.state["standings"] = {cid: self.standing(found) for cid, found in rows.items()}
         valid = {cid: v for cid, v in self.state["standings"].items() if v is not None}
         if not valid or not self.state["references"]:
@@ -398,12 +429,15 @@ class Session:
             job, ctx = self.job(active)
             started = time.monotonic()
             result = self.dispatch(job, ctx, timeout=active["limit"])
+            if result.get("memory_stop"):
+                raise MemoryError(result["memory_stop"])
             if not self.finish(number, active, result, max(time.monotonic() - started, result.get("seconds", 0))):
                 return
 
 
 def conduct(ctx, problem, formulation, train, confirm, parents, state, *, dispatch=evolve_run.run_job, measured=measure):
     recover(ctx, state)
+    state.pop("memory_stop", None)
     work = Session(ctx, problem, formulation, train, confirm, parents, state, dispatch, measured)
     work.qualify()
     for lane in state["lanes"]:
@@ -412,7 +446,7 @@ def conduct(ctx, problem, formulation, train, confirm, parents, state, *, dispat
     with ThreadPoolExecutor(len(state["lanes"])) as pool:
         jobs = [pool.submit(work.lane, n) for n in range(len(state["lanes"]))]
         try:
-            for job in jobs:
+            for job in as_completed(jobs):
                 job.result()
         except BaseException:
             for lane in state["lanes"]:  # no lane starts another slice, and a running worker ends with its thread
@@ -430,29 +464,68 @@ def supplied(path, problem):
     expected answers are dropped, and no input may occur twice."""
     entry = history.read(Path(path)).get(problem.slug)
     if not entry:
-        return None
-    out, inputs, names = [], [], []
+        raise ValueError(f"{problem.slug}: missing supplied panel")
+    out, hashes, names = [], [], []
     for name in ("train", "confirm"):
-        cases = [replace(Case.from_dict(c), kind=TRAIN, reference=None, expected=None) for c in entry[name]]
+        cases = []
+        for raw in entry[name]:
+            c = Case.from_dict(raw)
+            file = (Path(path).resolve().parent / c.path).resolve()
+            if "hashes" in entry and digest(file.read_bytes()) != entry["hashes"].get(c.name):
+                raise ValueError(f"{problem.slug}: supplied panel hash mismatch")
+            cases.append(replace(c, path=str(file), kind=TRAIN, reference=None, expected=None))
         if not cases:
             raise ValueError(f"{problem.slug}: no {name} cases")
-        inputs += [digest(Path(c.path).read_bytes()) for c in cases]
+        hashes += [case_hash(c) for c in cases]
         names += [c.name for c in cases]
         out.append(cases)
-    if len(set(inputs)) != len(inputs) or len(set(names)) != len(names):
+    if len(set(hashes)) != len(hashes) or len(set(names)) != len(names):
         raise ValueError(f"{problem.slug}: repeated cases")
     return out
 
 
+def inputs(settings, problem, panels=None):
+    key, parents, provenance, formulation, papers, train = sources(settings, problem, panels)
+    if panels:
+        entry = history.read(Path(panels)).get(problem.slug, {})
+        if entry.get("key", registry.key_id(key)) != registry.key_id(key):
+            raise ValueError(f"{problem.slug}: incompatible panel")
+        train, confirm = supplied(panels, problem)
+    else:
+        train, confirm = holdout(train)
+    exposed = {case_hash(c) for c in problem.public}
+    if not panels:
+        exposed.update(case_hash(c) for c in train)
+    if any(case_hash(c) in exposed for c in confirm):
+        raise ValueError("confirmation repeats a public or training case")
+    return key, parents, provenance, formulation, papers, train, confirm
+
+
+def export_inputs(folder, prepared):
+    """Portable, local development bundle. No hidden evidence or prior programs."""
+    folder.mkdir(parents=True, exist_ok=False)
+    entries = {}
+    for slug, (key, _, _, formulation, _, train, confirm) in prepared.items():
+        entry = entries[slug] = {"key": registry.key_id(key), "formulation": formulation.to_dict(), "hashes": {}}
+        for name, cases in (("train", train), ("confirm", confirm)):
+            entry[name] = []
+            for c in cases:
+                raw = Path(c.path).read_bytes()
+                sha = entry["hashes"][c.name] = digest(raw)
+                path = Path(slug) / (sha + ".json")
+                history.atomic(folder / path, raw)
+                entry[name].append(replace(c, path=str(path), reference=None, expected=None).to_dict())
+    history.atomic(folder / "panels.json", json.dumps(entries, indent=2))
+
+
 def session(settings, problem, folder, python, minutes, resume, panels=None):
-    key, parents, provenance, formulation, papers, train = sources(settings, problem)
-    drawn = supplied(panels, problem) if panels else None
-    train, confirm = drawn or holdout(train)  # earlier runs' cases, many made to defeat a solver, only without a draw
+    key, parents, provenance, formulation, papers, train, confirm = inputs(settings, problem, panels)
     expected = {
         "problem": problem.slug,
         "key": registry.key_id(key),
         "budget": minutes * 60,
         "parents": provenance,
+        "development": sorted({case_hash(c) for c in (*problem.public, *train, *confirm)}),
         "models": list(config.paired_pair(settings.paired).values()),
         "inputs": digest(
             [
@@ -505,7 +578,27 @@ def session(settings, problem, folder, python, minutes, resume, panels=None):
         ctx.save("research-plan.json", state["agenda"])
         checkpoint(ctx, state)
     try:
-        return conduct(ctx, problem, formulation, train, confirm, parents, state)
+        result = conduct(ctx, problem, formulation, train, confirm, parents, state)
+        if result["status"] == "complete":
+            leader = result["leader"]
+            cand = parents.get(leader)
+            if cand is None:
+                draft = folder / "drafts" / (leader + ".json")
+                if digest(draft.read_bytes()) != result["drafts"][leader]:
+                    raise ValueError("leader draft changed")
+                cand = Candidate.from_dict(history.read(draft))
+            if cand.id != leader:
+                raise ValueError("leader identity mismatch")
+            raw = engine.compose(cand.solver, cand.strengthening).encode()
+            history.atomic(folder / "leader.py", raw)
+            result["leader_sha256"] = digest(raw)
+            checkpoint(ctx, result)
+        return result
+    except MemoryError as exc:
+        recover(ctx, state)
+        state.update(status="paused", memory_stop=str(exc))
+        checkpoint(ctx, state)
+        raise
     finally:
         history.capture(settings, problem.slug, folder)
 
@@ -514,27 +607,37 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("slugs", nargs="*")
     parser.add_argument("--minutes", type=int, default=120)
-    parser.add_argument("--session", required=True)
+    parser.add_argument("--session")
+    parser.add_argument("--check", action="store_true", help="validate inputs only, without launching a search")
+    parser.add_argument("--export-inputs", type=Path, help="write a portable development bundle and exit")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--panels", type=Path, help="JSON of training and confirmation cases drawn for this session")
     parser.add_argument("--python")
     args = parser.parse_args(argv)
-    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,79}", args.session) or args.minutes < 5:
+    offline = args.check or args.export_inputs
+    if not offline and (not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,79}", args.session or "") or args.minutes < 5):
         parser.error("supply a safe session name and at least five minutes")
     settings = config.load(
         overrides={"combined": {"enabled": True, "independent": False, "iterative_search": True}}
     )
-    python = args.python or coordinator.algorithm_python(settings.root)
-    if not python or not Path(python).is_file() or not settings.evolve_python.is_file():
-        parser.error("missing algorithm environment or evolution worker environment")
     known = {p.slug: p for p in problems.load_all(settings.data_dir)}
     if unknown := set(args.slugs) - known.keys():
         parser.error(f"unknown problems {sorted(unknown)}")
+    slugs = list(dict.fromkeys(args.slugs or known))
+    if offline:
+        prepared = {slug: inputs(settings, known[slug], args.panels) for slug in slugs}
+        for slug, (_, parents, _, _, _, train, confirm) in prepared.items():
+            print(f"{slug}: {len(parents)} parents, {len(train)} training, {len(confirm)} confirmation")
+        if args.export_inputs:
+            export_inputs(args.export_inputs, prepared)
+        return
+    python = args.python or coordinator.algorithm_python(settings.root)
+    if not python or not Path(python).is_file() or not settings.evolve_python.is_file():
+        parser.error("missing algorithm environment or evolution worker environment")
     # Fail before any request if process-tree accounting is unavailable or a problem has no safe seed.
     evolve_store.descendants(os.getpid(), strict=True)
     if memwatch.footprint_mb(os.getpid()) is None:
         parser.error("cannot monitor physical memory on this host")
-    slugs = list(dict.fromkeys(args.slugs or known))
     base = settings.root / "state" / "evolution"
     batch = base / "batches" / (args.session + ".json")
     manifest = {"problems": slugs, "minutes": args.minutes, "registry": str(registry.location(settings)),
@@ -545,7 +648,7 @@ def main(argv=None):
         parser.error("session already exists. Supply --resume or use a new name")
     for slug in slugs:
         try:
-            sources(settings, known[slug])
+            inputs(settings, known[slug], args.panels)
         except ValueError as exc:
             parser.error(str(exc))
 

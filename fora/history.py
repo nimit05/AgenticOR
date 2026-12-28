@@ -18,7 +18,7 @@ import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
-from fora import config, experience
+from fora import config, experience, receipts
 
 DB = "index.sqlite"
 TRACKS = ("team", "opus-author", "gpt-author")
@@ -161,11 +161,20 @@ class Archive:
         }
         if session:
             status = session["status"]
+            leader = folder / "leader.py"
+            if leader.is_file() and hashlib.sha256(leader.read_bytes()).hexdigest() == session.get("leader_sha256"):
+                detail["leader_sha256"] = self.program(slug, leader, leader.read_bytes(), "A3 leader")
+                comparison = read(folder / "final-comparison.json")
+                if (comparison.get("complete") and
+                        comparison.get("plan", {}).get("leader") == detail["leader_sha256"]):
+                    detail["final_comparison"] = {k: comparison[k] for k in ("verdict", "gain", "range90")}
             detail.update(
                 key=session["key"],
                 lessons=session.get("lessons", []),
                 slices=session.get("slices", []),
-                seconds=session.get("spent"),
+                seconds=sum(l["spent"] for l in session["lanes"]) if "lanes" in session else session.get("spent"),
+                start=session.get("start"), leader=session.get("leader"),
+                standings=session.get("standings"),
                 parents=session.get("parents"),
             )
         if kind == "design":
@@ -208,6 +217,7 @@ class Archive:
                 "comparison.json",
                 "release/release.json",
                 "a3-session.json",
+                "final-comparison.json",
             ):
                 if (t / f).is_file():
                     detail["documents"].append(str((t / f).relative_to(folder)))
@@ -484,15 +494,13 @@ class Archive:
                     "INSERT OR REPLACE INTO portal VALUES(?,?,?,?)", (slug, found[0][0], str(file), score)
                 )
         for file in (source / "runs").glob("submission-*-result.json"):  # the portal's answer to an upload
-            answer, upload = read(file), file.with_name(file.name.removesuffix("-result.json"))
-            code = upload / "algorithms" / slug / "solve.py"
-            score = next((p.get("score") for p in answer.get("problems", []) if p.get("slug") == slug), None)
-            if answer.get("status") == "completed" and isinstance(score, (int, float)) and code.is_file():
-                sha = self.program(slug, code, code.read_bytes(), "submission")
-                self.db.execute(
-                    "INSERT OR REPLACE INTO portal VALUES(?,?,?,?)",
-                    (slug, sha, f"{upload.name} ({str(answer.get('id'))[:8]})", score),
-                )
+            answer, uploaded = receipts.verified(file)
+            if slug in uploaded:
+                path, raw = uploaded[slug]
+                sha = self.program(slug, path, raw, "submission")
+                score = next(p["score"] for p in answer["problems"] if p["slug"] == slug)
+                cohort = f"{path.parents[2].name} ({answer['id'][:8]})"
+                self.db.execute("INSERT OR REPLACE INTO portal VALUES(?,?,?,?)", (slug, sha, cohort, score))
         for row in read(source / "benchmarks/portal.json").get(slug, {}).get("records", []):
             self.db.execute(
                 "INSERT OR REPLACE INTO portal VALUES(?,?,?,?)", (slug, row["sha256"], row["label"], row["score"])
@@ -541,6 +549,11 @@ def report(db, root, slug):
         lines.append(f"### {day} · {item['architecture']} · [{item['run']}]({path.as_uri()}) · {item['status']}")
         lines.append("")
         lines.append(f"Source `{path}`")
+        if d.get("leader_sha256"):
+            sha = d["leader_sha256"]
+            lines.append(f"\nResearch leader [`{sha[:12]}`](solvers/{sha}.py)")
+            if comparison := d.get("final_comparison"):
+                lines.append(f"\nFinal comparison — {comparison['verdict']}, mean gain {comparison['gain']:+.6f}")
         if item["architecture"] == "manifest":
             matches = [sha for sha in codes if sha.startswith(d["prefix"])]
             if len(matches) == 1:
@@ -660,6 +673,19 @@ def index(root, summary):
         )
         + "\n",
     )
+
+
+def combined_states(settings, slug, key_id):
+    """Use the archive as a locator only. The caller checks the actual run pin, slug and case paths again."""
+    path = home(settings) / DB
+    if not path.is_file():
+        return
+    with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+        for row in rows(db, slug):
+            if row["architecture"] == "combined" and row["detail"].get("key") == key_id:
+                file = Path(row["source"]) / "team/state.json"
+                if file.is_file():
+                    yield file
 
 
 def projection(settings, slug, key_id, current, incumbent=None):

@@ -428,236 +428,249 @@ def _decode_buckets(P, solver, groups, slots):
 
 
 # EVOLVE-BLOCK-START
-def _backward(P, mode, end, quick=False):
-    """Latest-release anchor; predecessor jobs use full route duration."""
-    rng = P.rng
-    rem = P.D[:]
-    ptr = [len(z) - 1 for z in P.coh]
-    top = [z[-1][1] if z else 0 for z in P.coh]
-    latest = [z[-1][0] if z else -1 for z in P.coh]
-    version = [0] * P.J
-    order = []
-    random_tie = mode >= 5
+_keep_base = _keep
 
-    def put(j):
-        if not rem[j]:
+
+def _keep(P, rows, partial=False):
+    """Record every complete schedule's (departure, route) columns in a pool."""
+    if not partial and rows:
+        try:
+            pool = getattr(P, "colpool", None)
+            if pool is None:
+                pool = set()
+                P.colpool = pool
+            if len(pool) < 20000:
+                for t, r, b in rows:
+                    pool.add((t, r))
+        except Exception:
+            pass
+    return _keep_base(P, rows, partial)
+
+
+def _catalogue(P, end, feasibility=False):
+    """Remove routes dominated on duration, coverage and, when needed, rides."""
+    name = "feas_routes" if feasibility else "quality_routes"
+    cached = getattr(P, name, None)
+    if cached is not None:
+        return cached
+    ordered = sorted(P.routes, key=lambda r: (
+        P.d[r], -len(P.use[r]),
+        sum(P.rt[r][k] for j, k in P.use[r]), r))
+    containing = defaultdict(list)
+    kept = []
+    for i, r in enumerate(ordered):
+        if i % 256 == 0:
+            _check(end)
+        entries = P.use[r]
+        anchor = min(entries, key=lambda x: len(containing[x[0]]))[0]
+        dominated = False
+        for s in containing[anchor][:100]:
+            if len(P.use[s]) < len(entries):
+                continue
+            pos = P.pos[s]
+            if all(j in pos and (
+                    feasibility or P.rt[s][pos[j]] <= P.rt[r][k])
+                   for j, k in entries):
+                dominated = True
+                break
+        if not dominated:
+            kept.append(r)
+            for j, k in entries:
+                containing[j].append(r)
+    result = sorted(kept)
+    setattr(P, name, result)
+    return result
+
+
+def _prepare(P):
+    if hasattr(P, "prefix"):
+        return
+    P.prefix = []
+    P.moments = []
+    for batches in P.coh:
+        counts = [0]
+        moments = [0]
+        for a, q in batches:
+            counts.append(counts[-1] + q)
+            moments.append(moments[-1] + a * q)
+        P.prefix.append(counts)
+        P.moments.append(moments)
+    P.scarcity = [1.0 / max(1, len(z)) for z in P.by]
+
+
+def _candidates(P, j, limit, randomize):
+    z = P.by[j]
+    if len(z) <= limit:
+        return z
+    a = limit // 2
+    if randomize:
+        return z[:a] + P.rng.sample(z[a:], limit - a)
+    step = max(1, (len(z) - a) // (limit - a))
+    return z[:a] + z[a::step][:limit - a]
+
+
+def _backward(P, mode, end):
+    """Pack latest cohorts first, undoing blocked predecessor choices."""
+    _prepare(P)
+    rng = P.rng
+    randomized = mode >= 5
+    style = mode % 5
+    remaining = P.D[:]
+    latest = [-1] * P.J
+    versions = [0] * P.J
+    priority = []
+    jitter = [rng.random() if randomized else 0 for j in range(P.J)]
+
+    def update(j):
+        versions[j] += 1
+        n = remaining[j]
+        if not n:
+            latest[j] = -1
             return
-        if random_tie:
-            tie = rng.random()
-        elif mode == 2:
-            tie = -P.mind[j]
-        elif mode == 3:
-            tie = -rem[j]
-        elif mode == 4:
-            tie = rem[j] % P.Q
+        h = bisect.bisect_left(P.prefix[j], n)
+        a = P.times[j][h - 1]
+        latest[j] = a
+        q = n - P.prefix[j][h - 1]
+        if randomized:
+            tie = (len(P.by[j]) * (.4 + jitter[j]), -q, -P.mind[j])
+        elif style == 2:
+            tie = (-P.mind[j], -q, len(P.by[j]))
+        elif style == 3:
+            tie = (-n, len(P.by[j]), -q)
+        elif style == 4:
+            tie = (n % P.Q, -P.mind[j], -q)
         else:
-            tie = len(P.by[j])
-        heapq.heappush(order, (-latest[j], tie, -P.mind[j], j, version[j]))
+            tie = (len(P.by[j]), -P.mind[j], -q)
+        heapq.heappush(priority, (-a, tie, j, versions[j]))
 
     for j in P.active:
-        put(j)
-    boundaries = []
-    unused = min(P.M, P.N)
-    result = []
+        update(j)
+    m = min(P.M, P.N)
+    if not m:
+        return [], P.N
+    sentinel = P.L + max(P.d, default=0) + 1
+    fleet = [(-sentinel, v) for v in range(m)]
+    chains = [[] for v in range(m)]
+    history = []
+    banned = set()
+    retries = 0
     left = P.N
     scans = 0
-    while left and order:
-        if len(result) % 64 == 0:
-            _check(end)
-        while order:
-            _, _, _, anchor, ver = heapq.heappop(order)
-            if rem[anchor] and version[anchor] == ver:
-                break
-        else:
-            break
-        if not unused and (not boundaries or quick):
-            break
-        boundary = None if unused else -boundaries[0]
-        choices = P.by[anchor]
-        if not choices:
-            break
-        if len(choices) > 160 and random_tie:
-            choices = choices[:32] + rng.sample(choices[32:], 112)
-        best = None
-        chosen = None
-        saturated = boundary is not None
-        for r in choices:
-            scans += 1
-            if scans % 2048 == 0:
-                _check(end)
-            dur = P.d[r]
-            t = P.L if boundary is None else boundary - dur
-            if t < latest[anchor]:
-                if not random_tie:
-                    break
-                continue
-            fill = min(P.Q, sum(rem[j] for j, k in P.use[r]))
-            ride = P.rt[r][P.pos[r][anchor]]
-            if quick:
-                key = (-fill, ride, dur, r)
-            elif saturated and (mode in (0, 2, 4) or mode % 5 == 0):
-                # At saturation never consume extra vehicle minutes
-                # merely to improve the anchor's ride.
-                key = (dur, -fill, ride, r)
-            elif mode == 0:
-                key = (-t, dur, -fill, ride, r)
-            elif mode == 1:
-                key = (-fill, dur, ride, r)
-            elif mode == 2:
-                key = (-fill, -dur, ride, r)
-            elif mode == 3:
-                key = (dur / fill, -fill, ride, r)
-            elif mode == 4:
-                key = (-fill, -sum(P.mind[j] * min(P.Q, rem[j])
-                                   for j, k in P.use[r]), ride, r)
-            else:
-                factor = rng.uniform(0.76, 1.24)
-                if boundary is None and mode % 2:
-                    key = (-fill * factor, -dur, ride, r)
-                elif mode % 3 == 0:
-                    key = (factor * dur / fill, -fill, ride, r)
-                elif mode % 3 == 1:
-                    key = (-fill * factor, dur, ride, r)
-                else:
-                    key = (dur * factor / (fill ** 0.65), -fill, r)
-            if best is None or key < best:
-                best = key
-                chosen = (t, r)
-        if chosen is None:
-            break
-        t, r = chosen
-        if unused:
-            unused -= 1
-        else:
-            heapq.heappop(boundaries)
-        heapq.heappush(boundaries, -t)
-        seats = P.Q
-        b = [0] * len(P.st[r])
-        h = []
-        for j, k in P.use[r]:
-            if rem[j]:
-                tie = len(P.by[j]) if not random_tie else rng.random()
-                heapq.heappush(h, (-latest[j], j != anchor, tie, k, j))
-        changed = []
-        while seats and h:
-            _, _, tie, k, j = heapq.heappop(h)
-            if not b[k]:
-                changed.append(j)
-            n = min(seats, top[j])
-            seats -= n
-            left -= n
-            rem[j] -= n
-            top[j] -= n
-            b[k] += n
-            if not top[j]:
-                ptr[j] -= 1
-                if ptr[j] >= 0:
-                    latest[j], top[j] = P.coh[j][ptr[j]]
-            if rem[j] and seats:
-                heapq.heappush(h, (-latest[j], j != anchor, tie, k, j))
-        for j in changed:
-            version[j] += 1
-            put(j)
-        result.append((t, r, tuple(b)))
-    result.sort(key=lambda z: (z[0], z[1]))
-    return result, left
-
-
-def _forward(P, mode, end):
-    rng = P.rng
-    arrivals = sorted((a, j, n) for j in P.active for a, n in P.coh[j])
-    waiting = [0] * P.J
-    first = [0] * P.J
-    portions = [0] * P.J
-    available = []
-    unused = min(P.M, P.N)
-    pending = set()
-    idx = t = 0
-    rows = []
-    left = P.N
     while left:
-        if len(rows) % 32 == 0:
+        if len(history) % 16 == 0:
             _check(end)
-        if not unused:
-            if not available:
-                break
-            t = max(t, available[0])
-        if not pending and idx < len(arrivals):
-            t = max(t, arrivals[idx][0])
-        if t > P.L:
+        while priority and priority[0][3] != versions[priority[0][2]]:
+            heapq.heappop(priority)
+        if not priority:
             break
-        while idx < len(arrivals) and arrivals[idx][0] <= t:
-            a, j, n = arrivals[idx]
-            waiting[j] += n
-            pending.add(j)
-            idx += 1
-        if not pending:
-            break
-        if len(pending) <= 400:
-            anchor = min(pending, key=lambda j: (
-                P.coh[j][first[j]][0], len(P.by[j]), -waiting[j], j))
-        else:
-            anchor = next(iter(pending))
+        j = priority[0][2]
+        a = latest[j]
+        neg, v = fleet[0]
+        boundary = -neg
+        terminal = boundary == sentinel
         best = None
-        selected = None
-        choices = P.by[anchor]
-        if len(choices) > 120:
-            choices = choices[:24] + rng.sample(choices[24:], 88)
-        for r in choices:
-            fill = min(P.Q, sum(waiting[j] for j, k in P.use[r]))
-            dur = P.d[r]
-            c = P.rt[r][P.pos[r][anchor]]
-            if mode == 0:
-                key = (P.p * c + P.w * dur / fill, -fill, dur)
-            elif mode == 1:
-                key = (dur / fill, c, -fill)
-            elif mode == 2:
-                key = (-fill, c, dur)
+        choice = None
+        routes = _candidates(P, j, 128 if P.arcs < 30000 else 48,
+                             randomized)
+        for r in routes:
+            scans += 1
+            if scans % 512 == 0:
+                _check(end)
+            if r in banned:
+                continue
+            d = P.d[r]
+            t = P.L if terminal else boundary - d
+            if t < a:
+                continue
+            entries = [(z, k) for z, k in P.use[r] if remaining[z]]
+            fill = min(P.Q, sum(remaining[z] for z, k in entries))
+            ride = P.rt[r][P.pos[r][j]]
+            if not randomized and style == 0:
+                key = (d, -fill, ride, r)
+            elif not randomized and style == 1:
+                key = (-fill, d, ride, r)
+            elif not randomized and style == 2:
+                key = ((-fill, -d, ride, r) if terminal else
+                       (d, -fill, ride, r))
             else:
-                key = ((dur * P.w + c * P.p) * rng.uniform(.7, 1.3) / fill,
-                       -fill)
+                late = min(P.Q, sum(remaining[z] for z, k in entries
+                                    if latest[z] == a))
+                scarcity = sum(min(remaining[z], P.Q) * P.scarcity[z]
+                               for z, k in entries)
+                bonus = fill + .22 * late + .18 * min(fill, scarcity)
+                factor = (.42, 1.1, .18, .78, .55)[style]
+                penalty = 1 + factor * (d / P.dm - 1) * (
+                    .08 if terminal else 1)
+                penalty += .25 * P.p * (ride - P.minride[j]) / (
+                    P.w * P.dm)
+                if randomized:
+                    bonus *= rng.uniform(.80, 1.20)
+                key = (-bonus / penalty, -fill, d, ride, r)
             if best is None or key < best:
                 best = key
-                selected = (r, fill)
-        if selected is None:
-            break
-        r, fill = selected
-        if (mode >= 2 and fill * 2 < P.Q and idx < len(arrivals)
-                and arrivals[idx][0] - t <= max(1, P.d[r] // 5)):
-            t = arrivals[idx][0]
-            continue
-        b = [0] * len(P.st[r])
-        seats = P.Q
-        cand = [(P.coh[j][first[j]][0], j != anchor, P.rt[r][k], j, k)
-                for j, k in P.use[r] if waiting[j]]
-        for _, _, _, j, k in sorted(cand):
-            take = min(waiting[j], seats)
-            b[k] = take
-            waiting[j] -= take
-            seats -= take
-            left -= take
-            if not waiting[j]:
-                pending.discard(j)
-            while take:
-                q = min(take, P.coh[j][first[j]][1] - portions[j])
-                portions[j] += q
-                take -= q
-                if portions[j] == P.coh[j][first[j]][1]:
-                    first[j] += 1
-                    portions[j] = 0
-            if not seats:
+                choice = (t, r)
+        if choice is None:
+            if not history or retries >= (5 if randomized else 2):
                 break
-        if unused:
-            unused -= 1
-        else:
-            heapq.heappop(available)
-        heapq.heappush(available, t + P.d[r])
-        rows.append((t, r, tuple(b)))
-    return rows, left
+            retries += 1
+            count = min(len(history), rng.randint(1, 4) if randomized else 1)
+            for _ in range(count):
+                oldv, oldr, oldb, previous = history.pop()
+                chains[oldv].pop()
+                for z, k in P.use[oldr]:
+                    if oldb[k]:
+                        remaining[z] += oldb[k]
+                        left += oldb[k]
+                        update(z)
+            banned = previous | {oldr}
+            fleet = [(-(chain[-1][0] if chain else sentinel), vv)
+                     for vv, chain in enumerate(chains)]
+            heapq.heapify(fleet)
+            continue
+        t, r = choice
+        b = [0] * len(P.st[r])
+        queue = []
+        for z, k in P.use[r]:
+            if remaining[z]:
+                extra = P.rt[r][k] - P.minride[z]
+                tie = (extra if style == 4 else 0, -P.scarcity[z],
+                       -remaining[z], jitter[z])
+                heapq.heappush(queue, (-latest[z], z != j, tie, z, k))
+        seats = P.Q
+        while queue and seats:
+            _, _, tie, z, k = heapq.heappop(queue)
+            h = bisect.bisect_left(P.prefix[z], remaining[z])
+            q = min(seats, remaining[z] - P.prefix[z][h - 1])
+            b[k] += q
+            seats -= q
+            left -= q
+            remaining[z] -= q
+            update(z)
+            if remaining[z] and seats:
+                heapq.heappush(queue, (-latest[z], z != j, tie, z, k))
+        b = tuple(b)
+        chains[v].append((t, r, b, a))
+        history.append((v, r, b, banned))
+        banned = set()
+        heapq.heapreplace(fleet, (-t, v))
+        if len(priority) > 6 * (len(P.active) + 100):
+            priority = [z for z in priority if versions[z[2]] == z[3]]
+            heapq.heapify(priority)
+
+    result = []
+    for chain in chains:
+        available = 0
+        for latest_t, r, b, a in reversed(chain):
+            t = max(a, available)
+            if t > latest_t:
+                return [], P.N
+            result.append((t, r, b))
+            available = t + P.d[r]
+    return sorted(result, key=lambda x: (x[0], x[1])), left
 
 
-def _compress(P, rows, end, passes=4, use_flow=True):
-    """Retiming is monotone: no trip moves past its old departure."""
+def _compress(P, rows, end, passes=4, flow=True):
+    """FIFO retiming, load-preserving route refinement, and integral reloading."""
     current = sorted(rows, key=lambda z: (z[0], z[1]))
     for iteration in range(passes):
         _check(end)
@@ -668,275 +681,446 @@ def _compress(P, rows, end, passes=4, use_flow=True):
         unused = min(P.M, len(current))
         shifted = []
         for i, ((t, r, b), a) in enumerate(zip(current, ready)):
-            if i % 2048 == 0:
+            if i % 256 == 0:
                 _check(end)
             if unused:
-                avail = 0
                 unused -= 1
+                available = 0
             else:
-                avail = heapq.heappop(heap)
-            nt = max(avail, a)
+                available = heapq.heappop(heap)
+            nt = max(a, available)
             if nt > t:
                 return current
+            loaded = [(j, b[k]) for j, k in P.use[r] if b[k]]
+            if loaded and len(loaded) <= 20:
+                anchor = min(loaded, key=lambda z: len(P.by[z[0]]))[0]
+                best = (sum(q * P.rt[r][P.pos[r][j]] for j, q in loaded),
+                        P.d[r], r)
+                for s in _candidates(P, anchor, 48, iteration > 0):
+                    if P.d[s] > P.d[r] or s == r:
+                        continue
+                    pos = P.pos[s]
+                    if all(j in pos for j, q in loaded):
+                        key = (sum(q * P.rt[s][pos[j]] for j, q in loaded),
+                               P.d[s], s)
+                        if key < best:
+                            best = key
+                if best[2] != r:
+                    r = best[2]
+                    bb = [0] * len(P.st[r])
+                    for j, q in loaded:
+                        bb[P.pos[r][j]] = q
+                    b = tuple(bb)
             heapq.heappush(heap, nt + P.d[r])
             shifted.append((nt, r, b))
         shifted.sort(key=lambda z: (z[0], z[1]))
-        changed = shifted != current
-        if changed:
+        if shifted != current:
             _keep(P, shifted)
-        if use_flow:
+        if flow:
             val = _flow(P, [(t, r) for t, r, b in shifted], end)
             if val is not None:
-                _, loaded = val
-                _keep(P, loaded)
-                changed = changed or loaded != shifted
-                shifted = loaded
-        current = shifted
-        if not changed:
+                shifted = val[1]
+                _keep(P, shifted)
+        if shifted == current:
             break
+        current = shifted
     return current
 
 
 def _construct(P, end):
-    start = _clock()
-    early = min(end, start + max(0.6, min(3.0, (end - start) * .07)))
-    if P.N <= P.M * P.Q:
-        try:
-            rows, left = _backward(P, 1, early, True)
-            _keep(P, rows, bool(left))
-            if not left:
-                _compress(P, rows, early, 3, False)
-        except Exception:
-            pass
-    for mode in range(30):
-        if _clock() >= early:
+    _prepare(P)
+    limit = min(end, _clock() + max(.8, min(3.2, .07 * (end - _clock()))))
+    for mode in range(36):
+        if _clock() >= limit:
             break
         try:
-            if mode in (5, 7, 10, 14):
-                rows, left = _forward(P, (5, 7, 10, 14).index(mode), early)
-            else:
-                rows, left = _backward(P, mode, early)
+            rows, left = _backward(P, mode, limit)
             if left:
                 if P.best is None and P.N - left > P.partial_served:
                     _keep(P, rows, True)
             else:
                 _keep(P, rows)
-                _compress(P, rows, early, 3, False)
-                if P.best and P.best["objective_value"] == P.lb:
+                _compress(P, rows, limit, 2, False)
+                if P.best["objective_value"] == P.lb:
                     return
         except Exception:
             pass
-        if P.best is not None and mode >= 10:
+        if mode >= 8 and P.best is not None:
             break
 
 
-def _push(P, sched):
-    heap = []
-    out = []
-    unused = min(P.M, len(sched))
-    for t, r in sorted(sched):
-        if unused:
-            unused -= 1
+def _forward(P, mode, end):
+    """Dispatch by marginal benefit, penalizing loss of future fleet slots."""
+    _prepare(P)
+    rng = P.rng
+    arrivals = sorted((a, j, n) for j in P.active for a, n in P.coh[j])
+    counts = [0] * P.J
+    served = [0] * P.J
+    oldest = [0] * P.J
+    pending = set()
+    idx = 0
+    fleet = [0] * min(P.M, P.N)
+    rows = []
+    left = P.N
+    waiting = 0
+    randomized = mode >= 4
+    style = mode % 4
+    duration_factor = (.65, 1.1, .25, .48)[style]
+    ride_factor = (.8, .3, 1.4, .85)[style]
+    if randomized:
+        duration_factor *= rng.uniform(.5, 1.6)
+        ride_factor *= rng.uniform(.5, 1.6)
+    now = 0
+    while left and fleet:
+        if len(rows) % 16 == 0:
+            _check(end)
+        now = max(now, fleet[0])
+        if not pending and idx < len(arrivals):
+            now = max(now, arrivals[idx][0])
+        if now > P.L:
+            break
+        while idx < len(arrivals) and arrivals[idx][0] <= now:
+            a, j, n = arrivals[idx]
+            if not counts[j]:
+                oldest[j] = a
+            counts[j] += n
+            waiting += n
+            pending.add(j)
+            idx += 1
+        if not pending:
+            break
+        if (style == 3 and idx < len(arrivals) and waiting < P.Q
+                and arrivals[idx][0] - now <= max(1, P.dm // 4)):
+            now = arrivals[idx][0]
+            continue
+        if P.arcs <= 1600:
+            routes = P.routes
         else:
-            t = max(t, heapq.heappop(heap))
-        if t > P.L:
-            return None
-        heapq.heappush(heap, t + P.d[r])
-        out.append((t, r))
-    return sorted(out)
+            anchors = heapq.nsmallest(8, pending, key=lambda j: (
+                oldest[j], len(P.by[j]), -counts[j]))
+            routes = sorted({r for j in anchors
+                             for r in _candidates(P, j, 40, randomized)})
+        future = left - waiting
+        future_slots = None
+        if future and len(fleet) <= 100:
+            wave = arrivals[idx][0]
+            future_slots = sum(1 + (P.L - max(u, wave)) // P.dm
+                               for u in fleet[1:] if max(u, wave) <= P.L)
+        best = None
+        selected = None
+        for ri, r in enumerate(routes):
+            if ri % 256 == 255:
+                _check(end)
+            entries = [(P.w * oldest[j] + P.p * (
+                P.rt[r][k] - P.minride[j]), -P.scarcity[j], j, k)
+                for j, k in P.use[r] if counts[j]]
+            if not entries:
+                continue
+            room = P.Q
+            gain = 0.0
+            excess = 0
+            board = []
+            for _, _, j, k in sorted(entries):
+                q = min(room, counts[j])
+                gain += q * (1 + .65 * (now - oldest[j]) / P.dm
+                             + .15 * P.scarcity[j])
+                excess += q * (P.rt[r][k] - P.minride[j])
+                board.append((j, k, q))
+                room -= q
+                if not room:
+                    break
+            load = P.Q - room
+            score = gain / (1 + duration_factor * (P.d[r] / P.dm - 1)
+                            + ride_factor * P.p * excess /
+                            (P.w * P.dm * load))
+            if future_slots is not None:
+                u = max(now + P.d[r], wave)
+                own = 1 + (P.L - u) // P.dm if u <= P.L else 0
+                if (future_slots + own) * P.Q < future:
+                    score *= .001
+            if randomized:
+                score *= rng.uniform(.81, 1.19)
+            key = (score, load, -excess, -P.d[r], -r)
+            if best is None or key > best:
+                best = key
+                selected = (r, board)
+        if selected is None:
+            break
+        r, board = selected
+        b = [0] * len(P.st[r])
+        for j, k, q in board:
+            b[k] = q
+            served[j] += q
+            counts[j] -= q
+            left -= q
+            waiting -= q
+            if counts[j]:
+                h = bisect.bisect_right(P.prefix[j], served[j]) - 1
+                oldest[j] = P.times[j][h]
+            else:
+                pending.discard(j)
+        heapq.heapreplace(fleet, now + P.d[r])
+        rows.append((now, r, tuple(b)))
+    return rows, left
 
 
-def _right_pack(P, rows):
-    """Push vehicle chains toward L, retaining the original trip order."""
-    trips = _color(P, rows)
-    if trips is None:
-        return None
-    boundary = {}
-    out = []
-    for z in reversed(trips):
-        v, r = z["vehicle"], z["route"]
-        t = P.L if v not in boundary else boundary[v] - P.d[r]
-        if t < z["departure"]:
-            return None
-        boundary[v] = t
-        out.append((t, r, tuple(z["board"])))
-    return sorted(out, key=lambda z: (z[0], z[1]))
-
-
-def _residual_repair(P, end, rounds=5):
+def _beam(P, end, width, variant):
     """
-    Maximum-service flow exposes the actual residual, even when the
-    greedy queue allocation hid a usable seat. Reroutes and shifts
-    are evaluated against the entire passenger network, not just the
-    missing destination.
+    Each state represents a complete prefix of a dispatch schedule.
+    Future feasibility depends only on boarded counts and sorted
+    vehicle availability, not on the particular prefix that produced it.
     """
-    if not P.partial_rows or P.best is not None:
+    _prepare(P)
+    active = P.active
+    J = len(active)
+    M = min(P.M, P.N)
+    if not M or not J:
+        return
+    if J * M > 150000 or J > 600 or M > 500:
         return
     rng = P.rng
-    current = P.partial_rows[:]
-    right = _right_pack(P, current)
-    if right:
-        current = right
-    schedule = [(t, r) for t, r, b in current]
-    val = _flow(P, schedule, end, True)
-    if val is None:
-        return
-    missing_count, current, missing = val
-    _keep(P, current, True)
-    if not missing_count:
-        exact = _flow(P, schedule, end)
-        if exact:
-            _keep(P, exact[1])
-        return
-    for loop in range(rounds):
+    local = {j: i for i, j in enumerate(active)}
+    demand = tuple(P.D[j] for j in active)
+    releases = [P.times[j] for j in active]
+    prefix = [P.prefix[j] for j in active]
+    moments = [P.moments[j] for j in active]
+    routes = _catalogue(P, end)
+    usable = set(routes)
+    by = [[r for r in P.by[j] if r in usable] for j in active]
+    entries = {
+        r: [(local[j], k, P.p * (P.rt[r][k] - P.minride[j]))
+            for j, k in P.use[r]]
+        for r in routes}
+    min_excess = P.best["objective_value"] - P.lb if P.best else 10 ** 30
+    serial = 0
+    initial = (0, (0,) * J, (P.events[0],) * M, None, P.N)
+    frontier = [initial]
+    best_partial = P.partial_served
+    duration_bias = (.18, .52, .9, .03)[variant % 4]
+    hold_depth = 2 if variant % 3 == 1 else 1
+    route_limit = max(8, min(45, 1600 // max(1, width)))
+    depths = 0
+
+    def moment(i, n):
+        h = bisect.bisect_right(prefix[i], n) - 1
+        if h == len(releases[i]):
+            return moments[i][-1]
+        return moments[i][h] + (n - prefix[i][h]) * releases[i][h]
+
+    def unpack(path):
+        rows = []
+        while path is not None:
+            path, t, r, board = path
+            b = [0] * len(P.st[r])
+            for i, k, q in board:
+                b[k] = q
+            rows.append((t, r, tuple(b)))
+        rows.reverse()
+        return rows
+
+    while frontier:
         _check(end)
-        schedule = [(t, r) for t, r, b in current]
-        ready, _ = _fifo(P, current)
-        if ready is None:
-            return
-        residual = sorted(missing, key=lambda j: (
-            -P.times[j][-1], len(P.by[j]), -missing[j], j))
-        if len(residual) > 16:
-            residual = residual[:8] + rng.sample(residual[8:], 8)
-        proposals = []
-        n = len(current)
-        indices = list(range(n))
-        if n > 160:
-            indices = rng.sample(indices, 140)
-            indices += list(range(max(0, n - 20), n))
-        for j in residual:
-            _check(end)
-            choices = P.by[j]
-            if not choices:
+        depths += 1
+        candidates = {}
+        for state_idx, (cost, done, fleet, path, left) in enumerate(frontier):
+            if state_idx % 4 == 0:
+                _check(end)
+            if cost >= min_excess:
                 continue
-            if len(choices) > 45:
-                choices = choices[:20] + rng.sample(choices[20:], 20)
-            first = P.times[j][0]
-            last = P.times[j][-1]
-            for r in choices[:4]:
-                for t in sorted({first, last, P.L}):
-                    proposals.append((-P.Q, (), ((t, r),)))
-            for i in indices:
-                t, r, b = current[i]
-                if t < first:
+            earliest = fleet[0]
+            if earliest > P.L:
+                continue
+            first = [None] * J
+            next_a = P.L + 1
+            for i in range(J):
+                if done[i] < demand[i]:
+                    h = bisect.bisect_right(prefix[i], done[i]) - 1
+                    first[i] = releases[i][h]
+                    next_a = min(next_a, first[i])
+            t0 = max(earliest, next_a)
+            if t0 > P.L:
+                continue
+            starts = [t0]
+            h = bisect.bisect_right(P.events, t0)
+            if h < len(P.events):
+                starts.extend(P.events[h:h + hold_depth])
+            for t in starts:
+                if t > P.L:
                     continue
-                load = sum(b)
-                if j in P.pos[r] and load < P.Q:
-                    proposals.append((-2 * P.Q, (i,), ((max(t, last), r),)))
-                loaded = [s for s, k in P.use[r] if b[k]]
-                for s in choices:
-                    if s == r:
+                stock = [0] * J
+                pending = []
+                for i in range(J):
+                    if first[i] is None or first[i] > t:
                         continue
-                    if P.d[s] > P.d[r] and load == P.Q:
+                    h = bisect.bisect_right(releases[i], t)
+                    stock[i] = prefix[i][h] - done[i]
+                    pending.append(i)
+                if not pending:
+                    continue
+                pending.sort(key=lambda i: (
+                    first[i], len(by[i]), -stock[i], i))
+                if len(routes) <= 2 * route_limit:
+                    pool = routes
+                else:
+                    poolset = set()
+                    anchors = pending[:6]
+                    if len(pending) > 6:
+                        anchors += rng.sample(pending[6:], min(3, len(pending) - 6))
+                    for i in anchors:
+                        rr = by[i]
+                        if len(rr) <= route_limit:
+                            poolset.update(rr)
+                        else:
+                            poolset.update(rr[:route_limit // 2])
+                            poolset.update(rng.sample(
+                                rr[route_limit // 2:], route_limit // 2))
+                    pool = sorted(poolset)
+                ranked = []
+                for ri, r in enumerate(pool):
+                    if ri % 128 == 127:
+                        _check(end)
+                    avail = [(i, k, ex) for i, k, ex in entries[r]
+                             if stock[i]]
+                    if not avail:
                         continue
-                    kept = sum(b[P.pos[r][x]] for x in loaded if x in P.pos[s])
-                    lost = load - kept
-                    gain = min(missing[j], P.Q - kept) - lost
-                    if gain < -1:
+                    loaded = min(P.Q, sum(stock[i] for i, k, ex in avail))
+                    urgency = max(t - first[i] for i, k, ex in avail)
+                    cheap = min(ex for i, k, ex in avail)
+                    bias = (loaded * (1 + .35 * urgency / P.dm)
+                            / (1 + duration_bias * (P.d[r] / P.dm - 1)
+                               + cheap / (P.w * P.dm)))
+                    ranked.append((-bias, r, avail))
+                if len(ranked) > route_limit:
+                    ranked = heapq.nsmallest(route_limit, ranked)
+                for _, r, avail in ranked:
+                    ret = t + P.d[r]
+                    ff = [max(t, u) for u in fleet[1:]]
+                    bisect.insort(ff, ret)
+                    ff = tuple(ff)
+                    future_cap = sum(1 + (P.L - u) // P.dm
+                                     for u in ff if u <= P.L) * P.Q
+                    if future_cap + P.Q < left:
                         continue
-                    score = (-gain + .06 * (P.d[s] - P.d[r])
-                             + .02 * rng.random())
-                    proposals.append((score, (i,), ((t, s),)))
-                    if len(proposals) >= 7000:
-                        break
-                if len(proposals) >= 7000:
-                    break
-            if len(proposals) >= 7000:
-                break
-        # Shorten existing routes before inserting another trip.
-        for i in indices[:80]:
-            t, r, b = current[i]
-            loaded = [j for j, k in P.use[r] if b[k]]
-            if not loaded:
-                continue
-            anchor = min(loaded, key=lambda j: len(P.by[j]))
-            for s in P.by[anchor][:16]:
-                if P.d[s] >= P.d[r]:
-                    break
-                if all(j in P.pos[s] for j in loaded):
-                    proposals.append((-.1 * (P.d[r] - P.d[s]), (i,),
-                                      ((ready[i], s),)))
-                    break
-        proposals.sort(key=lambda z: z[0])
-        if len(proposals) > 180:
-            proposals = proposals[:110] + rng.sample(proposals[110:], 70)
-        best = None
-        seen = set()
-        for score, delete, insert in proposals:
-            if _clock() + max(.025, 3 * P.flow_time) >= end:
-                break
-            key = (delete, insert)
-            if key in seen:
-                continue
-            seen.add(key)
-            candidate = [z for i, z in enumerate(schedule) if i not in delete]
-            candidate.extend(insert)
-            candidate = _push(P, candidate)
-            if candidate is None or candidate == schedule:
-                continue
-            evaluated = _flow(P, candidate, end, True)
-            if evaluated is None:
-                continue
-            m, rows, miss = evaluated
-            if m == 0:
-                _keep(P, rows)
-                exact = _flow(P, candidate, end)
-                if exact:
-                    _keep(P, exact[1])
-                return
-            if m < missing_count:
-                _keep(P, rows, True)
-                best = (m, rows, miss)
-                break
-            if m == missing_count and best is None:
-                if (sum(P.d[r] for t, r in candidate) <
-                        sum(P.d[r] for t, r in schedule)):
-                    best = (m, rows, miss)
-        if best is None:
+                    orders = [sorted(avail, key=lambda z: (
+                        P.w * first[z[0]] + z[2],
+                        len(by[z[0]]), -stock[z[0]], z[0]))]
+                    if len(avail) > 1 and sum(stock[i] for i, k, ex in avail) > P.Q:
+                        orders.append(sorted(avail, key=lambda z: (
+                            len(by[z[0]]), first[z[0]], z[2], z[0])))
+                        if variant % 2:
+                            orders.append(sorted(avail, key=lambda z: (
+                                z[2], -stock[z[0]], first[z[0]])))
+                    boards = set()
+                    for order in orders:
+                        room = P.Q
+                        board = []
+                        for i, k, ex in order:
+                            q = min(stock[i], room)
+                            board.append((i, k, q))
+                            room -= q
+                            if not room:
+                                break
+                        signature = tuple(sorted(board))
+                        if signature in boards:
+                            continue
+                        boards.add(signature)
+                        load = P.Q - room
+                        remaining = left - load
+                        if remaining > future_cap:
+                            continue
+                        new = list(done)
+                        newcost = cost
+                        for i, k, q in board:
+                            j = active[i]
+                            released_sum = moment(i, done[i] + q) - moment(i, done[i])
+                            newcost += P.w * (t * q - released_sum)
+                            newcost += q * P.p * (P.rt[r][k] - P.minride[j])
+                            new[i] += q
+                        if newcost >= min_excess:
+                            continue
+                        new = tuple(new)
+                        newpath = (path, t, r, signature)
+                        if not remaining:
+                            rows = unpack(newpath)
+                            if _keep(P, rows):
+                                min_excess = P.best["objective_value"] - P.lb
+                                if not min_excess:
+                                    return
+                            continue
+                        if ff[0] > P.L:
+                            continue
+                        key = (new, ff)
+                        old = candidates.get(key)
+                        if old is not None and old[1] <= newcost:
+                            continue
+                        ready = ff[0]
+                        unavoidable = 0
+                        waiting = 0
+                        pressure = 0.0
+                        for i in range(J):
+                            if new[i] == demand[i]:
+                                continue
+                            h = bisect.bisect_right(releases[i], ready)
+                            q = prefix[i][h] - new[i]
+                            if q > 0:
+                                waiting += q
+                                unavoidable += ready * q - (
+                                    moments[i][h] - moment(i, new[i]))
+                                pressure += q / max(1, len(by[i]))
+                        bound = newcost + P.w * unavoidable
+                        if bound >= min_excess:
+                            continue
+                        if waiting > P.Q:
+                            slots = list(ff)
+                            q = waiting
+                            extra = 0
+                            for _ in range(min(64, (q + P.Q - 1) // P.Q)):
+                                u = slots[0]
+                                take = min(P.Q, q)
+                                extra += take * (u - ready)
+                                q -= take
+                                heapq.heapreplace(slots, u + P.dm)
+                                if not q:
+                                    break
+                            bound += P.w * extra
+                            if bound >= min_excess:
+                                continue
+                        workload = sum(min(P.dm * 3, u - ready) for u in ff)
+                        score = (bound + P.w * (
+                            .12 * P.dm * pressure
+                            + duration_bias * workload *
+                            min(P.Q, remaining / max(1, M))
+                            + .09 * P.dm * remaining))
+                        if variant >= 3:
+                            score *= rng.uniform(.98, 1.02)
+                        serial += 1
+                        candidates[key] = (score, newcost, serial, newpath,
+                                           remaining)
+                if len(candidates) > max(5000, width * 100):
+                    small = heapq.nsmallest(
+                        width * 8, candidates.items(),
+                        key=lambda x: (x[1][0], x[1][1], x[1][2]))
+                    candidates = dict(small)
+        if not candidates:
             break
-        missing_count, current, missing = best
-
-
-def _feasibility_catalogue(P, end):
-    """
-    Feasibility-only dominance. A no-longer route containing every
-    active stop of another route can carry its entire load. For Q=1,
-    one shortest route per destination suffices.
-    """
-    if P.feas_routes is not None:
-        return P.feas_routes
-    if P.Q == 1:
-        routes = sorted({P.by[j][0] for j in P.active if P.by[j]})
-        P.feas_routes = routes
-        return routes
-    representative = {}
-    for i, r in enumerate(P.routes):
-        if i % 1024 == 0:
-            _check(end)
-        key = tuple(sorted(j for j, k in P.use[r]))
-        old = representative.get(key)
-        if old is None or (P.d[r], r) < (P.d[old], old):
-            representative[key] = r
-    ordered = sorted(representative.values(),
-                     key=lambda r: (P.d[r], -len(P.use[r]), r))
-    kept = []
-    containing = defaultdict(list)
-    for i, r in enumerate(ordered):
-        if i % 256 == 0:
-            _check(end)
-        js = [j for j, k in P.use[r]]
-        anchor = min(js, key=lambda j: len(containing[j]))
-        dominated = False
-        for s in containing[anchor][:80]:
-            if len(P.use[s]) >= len(js) and all(j in P.pos[s] for j in js):
-                dominated = True
+        ranked = heapq.nsmallest(
+            width * 4, candidates.items(),
+            key=lambda x: (x[1][0], x[1][1], x[1][2]))
+        frontier = []
+        pareto = defaultdict(list)
+        for (done, fleet), (score, cost, serial_id, path, left) in ranked:
+            previous = pareto[done]
+            if any(c <= cost and all(a <= b for a, b in zip(f, fleet))
+                   for c, f in previous):
+                continue
+            previous.append((cost, fleet))
+            frontier.append((cost, done, fleet, path, left))
+            if P.best is None and P.N - left > best_partial:
+                best_partial = P.N - left
+                if depths % 4 == 0 or left <= P.Q * M:
+                    _keep(P, unpack(path), True)
+            if len(frontier) >= width:
                 break
-        if not dominated:
-            kept.append(r)
-            for j in js:
-                containing[j].append(r)
-    P.feas_routes = sorted(kept)
-    return P.feas_routes
 
 
 def _cp_module(P):
@@ -946,225 +1130,149 @@ def _cp_module(P):
     return P.cp
 
 
-def _solver(P, cp, seconds, end, feasibility, offset=0):
-    left = min(seconds, end - _clock() - .35)
-    if left < .04:
+def _solver(P, cp, seconds, end, feasibility=False, variant=0):
+    seconds = min(seconds, end - _clock() - .35)
+    if seconds < .05:
         return None
-    s = cp.CpSolver()
-    s.parameters.num_workers = 2
-    s.parameters.random_seed = (P.seed + offset) & 0x7fffffff
-    s.parameters.max_time_in_seconds = left
-    s.parameters.log_search_progress = False
+    solver = cp.CpSolver()
+    p = solver.parameters
+    p.num_workers = 2
+    p.max_time_in_seconds = seconds
+    p.random_seed = (P.seed + 7919 * variant) & 0x7fffffff
+    p.log_search_progress = False
+    p.symmetry_level = 1
     if feasibility:
-        s.parameters.stop_after_first_solution = True
-        s.parameters.linearization_level = 2
-        s.parameters.symmetry_level = 1
-    return s
+        p.stop_after_first_solution = True
+        p.linearization_level = 2
+    return solver
 
 
 def _bucket_rescue(P, end, seconds, variant=0):
-    """
-    Exact feasibility projection of the aggregate model.
-
-    Push every chain right until its final departure is L and all
-    earlier returns touch their successors. A nonfinal trip of duration
-    d can be represented as a job of size d in reverse time. Its latest
-    permitted reverse completion is L minus its passenger-release bucket.
-
-    Within one release bucket, route/load choice is independent of the
-    exact departure. Pool equal-duration slots and reconnect them to the
-    integer route counts after the solve. No minute-by-route product is
-    needed. Final trips consume a separate free terminal slot.
-    """
-    if _clock() + .35 >= end or not P.events:
-        return False
+    """Reverse-time job assignment with nested release workload limits."""
     cp = _cp_module(P)
-    routes = _feasibility_catalogue(P, end)
-    if not routes:
-        return False
+    routes = _catalogue(P, end, True)
     M = min(P.M, P.N)
     Q = P.Q
-    if not M:
+    if not routes or not M:
         return False
-    raw_events = P.events
-    # A restricted pass may coarsen releases upward; a decoded solution
-    # always satisfies the original releases. Exact passes use every event.
-    arc_count = sum(1 + len(P.use[r]) for r in routes)
+    events = P.events
+    cells = sum(1 + len(P.use[r]) for r in routes)
     exact = True
-    events = raw_events
-    if len(events) * arc_count > 155000:
-        count = max(1, 115000 // max(1, arc_count))
-        step = (len(events) + count - 1) // count
+    if len(events) * cells > 150000:
+        step = max(1, (len(events) * cells + 109999) // 110000)
         events = [events[min(i + step - 1, len(events) - 1)]
                   for i in range(0, len(events), step)]
         exact = False
-    if len(events) * arc_count > 260000:
+    if len(events) * cells > 240000:
         return False
-    # The last terminal bucket may contain riders from all releases.
-    # A terminal trip need not consume any time before the deadline.
-    terminal_a = events[-1]
-    release = defaultdict(dict)
+    durations = sorted({P.d[r] for r in routes})
+    pairs = sum(bisect.bisect_right(durations, P.L - a) for a in events)
+    if pairs * M > 190000:
+        return False
+    release = defaultdict(Counter)
     for j in P.active:
         for a, q in P.coh[j]:
-            i = bisect.bisect_left(events, a)
-            z = release[events[i]]
-            z[j] = z.get(j, 0) + q
-    durations = sorted({P.d[r] for r in routes
-                        if P.d[r] <= P.L - events[0]})
-    feasible_pairs = sum(1 for a in events for d in durations if a + d <= P.L)
-    if feasible_pairs * M > 190000:
-        return False
+            release[events[bisect.bisect_left(events, a)]][j] += q
     model = cp.CpModel()
     var = model.new_int_var
     add = model.add
-    groups = []
-    byduration = defaultdict(list)
     alln = []
+    groups = []
     terminal = []
+    byduration = defaultdict(list)
     inv = {j: 0 for j in P.active}
-    cumul = {j: 0 for j in P.active}
-    hintn = Counter()
-    hinty = Counter()
-    hint_slots = Counter()
-    hint_source = P.partial_rows
-    # Preserve the served subset as positive hints, including boards.
-    # Unmentioned variables remain free, so missing demand can be inserted.
-    if hint_source:
-        colored = _color(P, hint_source)
-        ready, _ = _fifo(P, hint_source)
+    cumul = Counter()
+    hn = Counter()
+    hy = Counter()
+    if P.partial_rows:
+        colored = _color(P, P.partial_rows)
+        ready, _ = _fifo(P, P.partial_rows)
         if colored and ready is not None:
-            last_index = {}
-            for i, tr in enumerate(colored):
-                last_index[tr["vehicle"]] = i
-            kept_set = set(routes)
+            last = {tr["vehicle"]: i for i, tr in enumerate(colored)}
+            allowed = set(routes)
             for i, tr in enumerate(colored):
                 r = tr["route"]
-                term = last_index[tr["vehicle"]] == i
-                b = tr["board"]
-                a = terminal_a if term else events[
-                    bisect.bisect_left(events, ready[i])]
-                loaded = [j for j, k in P.use[r] if b[k]]
-                if r not in kept_set and loaded:
-                    anchor = min(loaded, key=lambda j: len(P.by[j]))
-                    alt = next((s for s in P.by[anchor]
-                                if s in kept_set and P.d[s] <= P.d[r]
-                                and all(j in P.pos[s] for j in loaded)), None)
-                    if alt is None:
-                        continue
-                    original = r
-                    r = alt
-                    nb = [0] * len(P.st[r])
-                    for j in loaded:
-                        nb[P.pos[r][j]] = b[P.pos[original][j]]
-                    b = nb
-                if not term and a + P.d[r] > P.L:
+                if r not in allowed:
                     continue
-                key = (a, r, term)
-                hintn[key] += 1
+                term = last[tr["vehicle"]] == i
+                a = events[-1] if term else events[
+                    bisect.bisect_left(events, ready[i])]
+                hn[a, r, term] += 1
                 for j, k in P.use[r]:
-                    if b[k]:
-                        hinty[a, r, term, k] += b[k]
-                if not term:
-                    hint_slots[a, P.d[r], tr["vehicle"]] += 1
-
-    first = {j: events[bisect.bisect_left(events, P.times[j][0])]
-             for j in P.active}
+                    hy[a, r, term, k] += tr["board"][k]
     for ii, a in enumerate(events):
         _check(end)
-        for j, q in release[a].items():
-            cumul[j] += q
+        cumul.update(release[a])
         boarding = defaultdict(list)
         for ri, r in enumerate(routes):
             if ri % 512 == 0:
                 _check(end)
-            entries = [(j, k) for j, k in P.use[r] if first[j] <= a]
+            entries = [(j, k) for j, k in P.use[r] if cumul[j]]
             if not entries:
                 continue
-            maxpass = sum(cumul[j] for j, k in entries)
             kinds = []
             if a + P.d[r] <= P.L:
                 kinds.append(False)
-            if a == terminal_a:
+            if a == events[-1]:
                 kinds.append(True)
             for term in kinds:
-                upper = min(maxpass, M if term else
-                            M * ((P.L - a) // P.d[r]))
-                if upper <= 0:
-                    continue
+                upper = min(sum(cumul[j] for j, k in entries),
+                            M if term else M * ((P.L - a) // P.d[r]))
                 n = var(0, upper, "")
                 ys = []
                 for j, k in entries:
-                    y = var(0, min(cumul[j], upper * Q), "")
+                    cap = min(cumul[j], Q * upper)
+                    y = var(0, cap, "")
                     boarding[j].append(y)
                     ys.append((k, y))
-                    h = hinty.get((a, r, term, k), 0)
-                    if h:
-                        model.add_hint(y, min(h, cumul[j], upper * Q))
+                    if hy[a, r, term, k]:
+                        model.add_hint(y, min(cap, hy[a, r, term, k]))
                 load = sum(y for k, y in ys)
-                if Q == 1:
-                    add(load == n)
-                else:
-                    add(load >= n)
-                    add(load <= Q * n)
+                add(load >= n)
+                add(load <= Q * n)
+                if hn[a, r, term]:
+                    model.add_hint(n, min(upper, hn[a, r, term]))
                 if term:
                     terminal.append(n)
                 else:
                     byduration[a, P.d[r]].append(n)
-                alln.append(n)
                 groups.append((a, r, term, n, ys))
-                h = hintn.get((a, r, term), 0)
-                if h:
-                    model.add_hint(n, min(upper, h))
+                alln.append(n)
         for j in P.active:
             if not cumul[j]:
                 continue
-            nxt = 0 if ii == len(events) - 1 else var(0, cumul[j], "")
-            add(nxt + sum(boarding[j]) == inv[j] + release[a].get(j, 0))
+            nxt = 0 if ii + 1 == len(events) else var(0, cumul[j], "")
+            add(nxt + sum(boarding[j]) == inv[j] + release[a][j])
             inv[j] = nxt
-    if not terminal or not groups:
+    if not terminal:
         return False
     add(sum(terminal) <= M)
     add(sum(alln) >= (P.N + Q - 1) // Q)
-    # Every reverse-time job belongs to one vehicle. EDF in reverse
-    # time is exact for fixed job assignment: the nested prefix-work
-    # inequalities are both necessary and sufficient.
-    slot_vars = []
+    add(sum(alln) <= min(P.N, M * (1 + (P.L - events[0]) // P.dm)))
+    jobs = []
     work = [0] * M
     byevent = defaultdict(list)
     for (a, d), counts in byduration.items():
         byevent[a].append((d, counts))
-    totalwork = []
-    for ii, a in enumerate(reversed(events)):
+    for a in reversed(events):
         _check(end)
-        additions = [[] for _ in range(M)]
+        terms = [[] for v in range(M)]
         for d, counts in byevent[a]:
             xs = []
-            cap = (P.L - a) // d
             for v in range(M):
-                x = var(0, cap, "")
+                x = var(0, (P.L - a) // d, "")
+                terms[v].append(d * x)
+                jobs.append((a, d, v, x))
                 xs.append(x)
-                additions[v].append(d * x)
-                slot_vars.append((a, d, v, x))
-                h = hint_slots.get((a, d, v), 0)
-                if h:
-                    model.add_hint(x, min(cap, h))
             add(sum(xs) == sum(counts))
-            totalwork.append(d * sum(counts))
         for v in range(M):
-            if additions[v]:
-                nw = var(0, P.L - a, "")
-                add(nw == work[v] + sum(additions[v]))
-                work[v] = nw
-    # Vehicle names are interchangeable. Relabeling by final reverse
-    # workload is always possible, even with unequal release buckets.
+            if terms[v]:
+                nxt = var(0, P.L - a, "")
+                add(nxt == work[v] + sum(terms[v]))
+                work[v] = nxt
     if variant % 2 == 0:
         for v in range(1, M):
             add(work[v - 1] >= work[v])
-    if totalwork:
-        add(sum(totalwork) <= M * (P.L - events[0]))
-    # Strengthen the near-full fleet case without excluding partial loads.
-    maxtrips = M * (1 + (P.L - events[0]) // P.dm)
-    add(sum(alln) <= min(maxtrips, P.N))
     model.minimize(sum(alln))
     solver = _solver(P, cp, seconds, end, True, variant)
     if solver is None:
@@ -1174,107 +1282,92 @@ def _bucket_rescue(P, end, seconds, variant=0):
         P.proven = True
     if status not in (cp.OPTIMAL, cp.FEASIBLE):
         return False
-    _check(end)
-    jobs = [[] for _ in range(M)]
-    for a, d, v, x in slot_vars:
-        count = int(solver.value(x))
-        if count:
-            jobs[v].extend([(a, d)] * count)
+    chains = [[] for v in range(M)]
+    for a, d, v, x in jobs:
+        q = int(solver.value(x))
+        if q:
+            chains[v].extend([(a, d)] * q)
     slots = defaultdict(list)
-    for chain in jobs:
+    for chain in chains:
         boundary = P.L
         for a, d in sorted(chain, reverse=True):
             boundary -= d
             if boundary < a:
                 return False
             slots[a, d].append(boundary)
-    terminal_count = sum(int(solver.value(x)) for x in terminal)
-    slots[terminal_a, 0] = [P.L] * terminal_count
+    slots[events[-1], 0] = [P.L] * sum(
+        int(solver.value(n)) for n in terminal)
     rows = _decode_buckets(P, solver, groups, slots)
-    if rows is None:
-        return False
-    # The CP model is itself an integral passenger flow. Preserve that
-    # certificate before optional min-cost recovery.
-    _keep(P, rows)
-    if P.best is not None and _clock() + .08 < end:
-        try:
-            _compress(P, rows, end, 3, True)
-        except Exception:
-            pass
+    if rows is not None:
+        _keep(P, rows)
     return P.best is not None
 
 
-def _event_grid(P, releases, routes, extra, upper, limit, end):
-    seeds = sorted({a for a in releases if a <= upper} |
-                   {t for t in extra if 0 <= t <= upper})
+def _grid(P, seeds, routes, upper, limit, end):
+    seeds = sorted({t for t in seeds if 0 <= t <= upper})
     if not seeds:
         return [], False
-    if upper - seeds[0] + 1 <= limit:
-        return list(range(seeds[0], upper + 1)), True
     durations = sorted({P.d[r] for r in routes})
     seen = set(seeds)
-    h = seeds[:]
-    heapq.heapify(h)
-    exact = True
-    work = 0
-    while h:
-        a = heapq.heappop(h)
+    heap = seeds[:]
+    heapq.heapify(heap)
+    scans = 0
+    while heap:
+        t = heapq.heappop(heap)
         for d in durations:
-            work += 1
-            if work % 4096 == 0:
+            scans += 1
+            if scans % 4096 == 0:
                 _check(end)
-            b = a + d
-            if b > upper:
+            u = t + d
+            if u > upper:
                 break
-            if b not in seen:
+            if u not in seen:
                 if len(seen) >= limit:
-                    exact = False
-                    break
-                seen.add(b)
-                heapq.heappush(h, b)
-        if not exact:
-            break
-    if not exact:
-        seen = set(seeds)
-        for d in durations[:12]:
-            for a in seeds:
-                b = a + d
-                if b <= upper and len(seen) < limit:
-                    seen.add(b)
-        if durations:
-            for a in seeds:
-                b = a + durations[0]
-                while b <= upper and len(seen) < limit:
-                    seen.add(b)
-                    b += durations[0]
-                if len(seen) >= limit:
-                    break
-    return sorted(seen), exact
+                    seen = set(seeds)
+                    wave = seeds
+                    for depth in range(4):
+                        nxt = []
+                        for dd in durations:
+                            for a in wave:
+                                u = a + dd
+                                if len(seen) >= limit:
+                                    return sorted(seen), False
+                                if u <= upper and u not in seen:
+                                    seen.add(u)
+                                    nxt.append(u)
+                        if not nxt:
+                            break
+                        wave = nxt
+                    return sorted(seen), False
+                seen.add(u)
+                heapq.heappush(heap, u)
+    return sorted(seen), True
 
 
-def _cp_repair(P, end, seconds, optimize, removed=None, budget=90000,
-               variant=0):
+def _repair(P, end, seconds, removed=None, variant=0, budget=70000,
+            columns=None):
     """
-    Integer aggregate inventory and busy-interval model. Feasibility
-    phases use the served subset of the partial construction as hints.
+    Release-compressed passenger network. A departure connects directly
+    to the most recent release node of each destination. Waiting between
+    releases is charged on carry arcs, and remaining wait on boarding arcs.
     """
-    if _clock() + .2 >= end:
+    if _clock() + .40 >= end:
         return False, False
     cp = _cp_module(P)
-    current = P.best_rows
+    optimize = P.best is not None
     frozen = []
     hint = []
     if removed is None:
         pool = {j: P.coh[j] for j in P.active}
-        hint = current if current is not None else P.partial_rows
+        hint = P.best_rows if optimize else P.partial_rows
     else:
-        if not current:
+        if not P.best_rows:
             return False, False
-        ready, pieces = _fifo(P, current, True)
+        ready, pieces = _fifo(P, P.best_rows, True)
         if ready is None:
             return False, False
-        tmp = defaultdict(lambda: defaultdict(int))
-        for i, row in enumerate(current):
+        tmp = defaultdict(Counter)
+        for i, row in enumerate(P.best_rows):
             if i in removed:
                 hint.append(row)
                 for j, a, q in pieces[i]:
@@ -1289,578 +1382,865 @@ def _cp_repair(P, end, seconds, optimize, removed=None, budget=90000,
     N = sum(total.values())
     if N * (P.L * P.w + max(P.d, default=0) * P.p + 1) >= 2 ** 60:
         return False, False
-    poolset = set(dests)
-    if not optimize and removed is None:
-        routes = _feasibility_catalogue(P, end)
-        routes = sorted(set(routes) | {r for t, r, b in hint})
+    if columns is not None:
+        routes = {r for t, r in columns}
+        routes.update(r for t, r, b in hint)
     else:
-        routes = sorted({r for j in dests for r in P.by[j]})
+        allowed = set(_catalogue(P, end, not optimize))
+        routes = {r for j in dests for r in P.by[j] if r in allowed}
+        routes.update(r for t, r, b in hint)
+    routes = sorted(routes)
     if not routes:
         return False, False
-    live = {r: [(j, k) for j, k in P.use[r] if j in poolset]
+    live = {r: [(j, k) for j, k in P.use[r] if j in pool]
             for r in routes}
-    releases = sorted({a for j in dests for a, q in pool[j]})
-    lower = releases[0]
+    times = {j: [a for a, q in pool[j]] for j in dests}
+    prefix = {}
+    for j in dests:
+        z = []
+        count = 0
+        for a, q in pool[j]:
+            count += q
+            z.append(count)
+        prefix[j] = z
+    seeds = {a for j in dests for a in times[j]}
+    lower = min(seeds)
     upper = P.L
-    extra = {t for t, r, b in hint}
+    seeds.update(t for t, r, b in hint)
     if removed is not None:
         upper = min(P.L, max(t for t, r, b in hint) +
                     max(P.d[r] for t, r, b in hint))
-        extra.update(t + P.d[r] for t, r, b in frozen
+        seeds.update(t + P.d[r] for t, r, b in frozen
                      if lower <= t + P.d[r] <= upper)
     if not optimize:
-        extra.add(P.L)
-    cells = sum(len(z) + 1 for z in live.values()) + len(dests)
-    grid, exact = _event_grid(P, releases, routes, extra, upper,
-                              max(2, budget // max(1, cells)), end)
-    if not grid:
-        return False, False
-    if len(grid) * cells > max(2 * budget, 145000):
+        seeds.add(P.L)
+    exact = True
+    cells = sum(1 + len(live[r]) for r in routes)
+    if columns is None and cells * len(seeds) > budget:
         selected = {r for t, r, b in hint}
         for j in dests:
             choices = [r for r in P.by[j] if r in live]
-            if choices:
-                selected.add(choices[0])
-                selected.add(min(choices, key=lambda r: (
-                    -len(live[r]), P.d[r], r)))
-                if optimize:
-                    selected.add(min(choices, key=lambda r:
-                                     P.rt[r][P.pos[r][j]]))
+            if not choices:
+                return False, False
+            selected.add(choices[0])
+            selected.add(min(choices, key=lambda r: (
+                P.rt[r][P.pos[r][j]], P.d[r])))
+            selected.add(min(choices, key=lambda r: (
+                P.d[r] / max(1, len(live[r])), -len(live[r]))))
+            if variant and len(choices) > 3:
+                selected.add(P.rng.choice(choices))
         routes = sorted(selected)
+        cells = sum(1 + len(live[r]) for r in routes)
         exact = False
-        cells = sum(len(live[r]) + 1 for r in routes) + len(dests)
-        grid, _ = _event_grid(P, releases, routes, extra, upper,
-                              max(2, budget // max(1, cells)), end)
-    if not grid or len(grid) * cells > 240000:
-        return False, False
-    _check(end)
+    bytime = None
+    if columns is not None:
+        bytime = defaultdict(list)
+        for t, r in sorted(set(columns) | {(t, r) for t, r, b in hint}):
+            if 0 <= t <= P.L and r in live and live[r]:
+                bytime[t].append(r)
+        grid = sorted(bytime)
+        exact = False
+        if not grid:
+            return False, False
+    else:
+        grid, full = _grid(P, seeds, routes, upper,
+                           max(len(seeds), budget // max(1, cells)), end)
+        exact = exact and full and removed is None
+        if not grid or len(grid) * cells > max(2 * budget, 180000):
+            return False, False
+
     model = cp.CpModel()
     var = model.new_int_var
     add = model.add
-    first = {j: pool[j][0][0] for j in dests}
-    releases_at = defaultdict(dict)
-    for j in dests:
-        for a, q in pool[j]:
-            releases_at[a][j] = q
-    hintn = Counter((t, r) for t, r, b in hint)
-    hinty = Counter()
+    hn = Counter((t, r) for t, r, b in hint)
+    hy = Counter()
     for t, r, b in hint:
         for j, k in live[r]:
-            hinty[t, r, k] += b[k]
-    cumul = {j: 0 for j in dests}
-    inv = {j: 0 for j in dests}
+            if b[k]:
+                hy[t, r, k] += b[k]
+    boarding = defaultdict(list)
+    hinted_boarding = Counter()
+    objective = []
     starts = defaultdict(list)
     returns = defaultdict(list)
     variables = []
-    objective = []
     alln = []
-    maxfleet = min(P.M, N)
+    M = min(P.M, N)
+    cutoff = None
+    if optimize:
+        cutoff = (sum(P.w * t * sum(b) + P.p * sum(
+            q * c for q, c in zip(b, P.rt[r])) for t, r, b in hint)
+                  - P.w * sum(a * q for j in dests for a, q in pool[j])
+                  - P.p * sum(total[j] * P.minride[j] for j in dests))
+        if cutoff <= 0:
+            return False, exact
     count = 0
-    for ii, t in enumerate(grid):
+    for t in grid:
         _check(end)
-        arrivals = releases_at.get(t, {})
-        for j, q in arrivals.items():
-            cumul[j] += q
-        boarding = defaultdict(list)
-        for r in routes:
+        for r in (routes if bytime is None else bytime[t]):
             count += 1
-            if count % 1024 == 0:
+            if count % 512 == 0:
                 _check(end)
-            entries = [(j, k) for j, k in live[r] if first[j] <= t]
+            entries = []
+            maxpass = 0
+            for j, k in live[r]:
+                h = bisect.bisect_right(times[j], t) - 1
+                if h < 0:
+                    continue
+                coeff = (P.w * (t - times[j][h])
+                         + P.p * (P.rt[r][k] - P.minride[j]))
+                if optimize and coeff > cutoff and not hy[t, r, k]:
+                    continue
+                entries.append((j, k, h, coeff))
+                maxpass += prefix[j][h]
             if not entries:
                 continue
-            cap = min(maxfleet, sum(cumul[j] for j, k in entries))
-            if cap <= 0:
-                continue
-            n = var(0, cap, "")
+            upper_n = min(M, maxpass)
+            n = var(0, upper_n, "")
             ys = []
-            for j, k in entries:
-                y = var(0, min(cumul[j], P.Q * cap), "")
+            for j, k, h, coeff in entries:
+                cap = min(prefix[j][h], P.Q * upper_n)
+                if optimize and coeff:
+                    cap = min(cap, cutoff // coeff)
+                y = var(0, cap, "")
                 ys.append((k, y))
-                boarding[j].append(y)
-                if optimize:
-                    coeff = P.p * (P.rt[r][k] - P.minride[j])
-                    if coeff:
-                        objective.append(coeff * y)
-                h = hinty.get((t, r, k), 0)
-                if h or (optimize and hint):
-                    model.add_hint(y, h)
+                boarding[j, h].append(y)
+                if optimize and coeff:
+                    objective.append(coeff * y)
+                q = hy[t, r, k]
+                hinted_boarding[j, h] += q
+                if optimize or q:
+                    model.add_hint(y, min(q, cap))
             load = sum(y for k, y in ys)
             if P.Q == 1:
                 add(load == n)
             else:
                 add(load <= P.Q * n)
                 add(load >= n)
+            if optimize or hn[t, r]:
+                model.add_hint(n, min(upper_n, hn[t, r]))
             starts[t].append(n)
             returns[t + P.d[r]].append(n)
             variables.append((t, r, n, ys))
             alln.append(n)
-            h = hintn.get((t, r), 0)
-            if h or (optimize and hint):
-                model.add_hint(n, h)
-        for j in dests:
-            if not cumul[j]:
-                continue
-            new = 0 if ii + 1 == len(grid) else var(0, cumul[j], "")
-            add(new + sum(boarding[j]) == inv[j] + arrivals.get(j, 0))
-            inv[j] = new
-            if optimize and ii + 1 < len(grid):
-                objective.append(P.w * (grid[ii + 1] - t) * new)
     if not variables:
         return False, False
+    for j in dests:
+        inv = 0
+        hint_inv = 0
+        for h, (a, q) in enumerate(pool[j]):
+            if h + 1 < len(pool[j]):
+                gap = times[j][h + 1] - a
+                cap = prefix[j][h]
+                if optimize:
+                    cap = min(cap, cutoff // (P.w * gap))
+                nxt = var(0, cap, "")
+                if optimize:
+                    objective.append(P.w * gap * nxt)
+                    hint_inv += q - hinted_boarding[j, h]
+                    model.add_hint(nxt, max(0, min(cap, hint_inv)))
+            else:
+                nxt = 0
+            add(nxt + sum(boarding[j, h]) == inv + q)
+            inv = nxt
     add(sum(alln) >= (N + P.Q - 1) // P.Q)
-    frozen_delta = Counter()
+    fixed_delta = Counter()
     for t, r, b in frozen:
-        frozen_delta[t] += 1
-        frozen_delta[t + P.d[r]] -= 1
-    busy = 0
+        fixed_delta[t] += 1
+        fixed_delta[t + P.d[r]] -= 1
     fixed = 0
-    for i, t in enumerate(sorted(set(starts) | set(returns) |
-                                 set(frozen_delta))):
-        if i % 512 == 0:
+    busy = 0
+    hint_busy = 0
+    hint_delta = Counter()
+    for t, r, b in hint:
+        hint_delta[t] += 1
+        hint_delta[t + P.d[r]] -= 1
+    for ii, t in enumerate(sorted(set(starts) | set(returns) |
+                                  set(fixed_delta))):
+        if ii % 512 == 0:
             _check(end)
-        fixed += frozen_delta.get(t, 0)
+        fixed += fixed_delta[t]
+        hint_busy += hint_delta[t]
         if t > upper and not frozen:
             break
-        residual = min(maxfleet, P.M - fixed)
-        if residual < 0:
+        cap = min(M, P.M - fixed)
+        if cap < 0:
             return False, False
-        nxt = var(0, residual, "")
-        add(nxt == busy + sum(starts.get(t, ())) - sum(returns.get(t, ())))
+        nxt = var(0, cap, "")
+        add(nxt == busy + sum(starts[t]) - sum(returns[t]))
+        if optimize:
+            model.add_hint(nxt, max(0, min(cap, hint_busy)))
         busy = nxt
     if optimize:
         expr = sum(objective)
-        if hint:
-            old = (sum(P.w * t * sum(b) + P.p * sum(
-                q * c for q, c in zip(b, P.rt[r]))
-                       for t, r, b in hint)
-                   - P.w * sum(a * q for j in dests for a, q in pool[j])
-                   - P.p * sum(total[j] * P.minride[j] for j in dests))
-            if old <= 0:
-                return False, removed is None and exact
-            add(expr <= old)
+        add(expr <= cutoff)
         model.minimize(expr)
     else:
         model.minimize(sum(alln))
     solver = _solver(P, cp, seconds, end, not optimize, variant)
     if solver is None:
         return False, False
+    if optimize and len(variables) < 9000:
+        solver.parameters.linearization_level = 2
     status = solver.solve(model)
-    is_global = removed is None and exact
-    if status == cp.INFEASIBLE and is_global and not optimize:
+    if status == cp.INFEASIBLE and exact and not optimize:
         P.proven = True
     if status not in (cp.OPTIMAL, cp.FEASIBLE):
         return False, False
-    result = list(frozen)
+    rows = list(frozen)
     for i, (t, r, n, ys) in enumerate(variables):
         if i % 4096 == 0:
             _check(end)
-        count = int(solver.value(n))
-        if count:
-            b = [0] * len(P.st[r])
-            for k, y in ys:
-                b[k] = int(solver.value(y))
-            part = _split(P, t, r, count, b)
-            if part is None:
-                return False, False
-            result.extend(part)
-    improved = _keep(P, result)
-    if _clock() + .08 < end:
+        g = int(solver.value(n))
+        if not g:
+            continue
+        b = [0] * len(P.st[r])
+        for k, y in ys:
+            b[k] = int(solver.value(y))
+        part = _split(P, t, r, g, b)
+        if part is None:
+            return False, False
+        rows.extend(part)
+    improved = _keep(P, rows)
+    if _clock() + .1 < end:
         try:
-            val = _flow(P, [(t, r) for t, r, b in result], end)
-            if val is not None:
-                improved = _keep(P, val[1]) or improved
+            previous = P.best["objective_value"] if P.best else None
+            _compress(P, rows, min(end, _clock() + .65), 2, True)
+            if P.best and (previous is None or
+                           P.best["objective_value"] < previous):
+                improved = True
         except Exception:
             pass
-    return improved, bool(is_global and optimize and status == cp.OPTIMAL
-                          and P.best is not None)
+    return improved, bool(exact and optimize and status == cp.OPTIMAL)
+
+
+def _pool_columns(P, end, limit=45000):
+    """Pool of seen route-time columns, plus local time/route perturbations."""
+    if not P.best_rows:
+        return None
+    rng = P.rng
+    ev = P.events
+
+    def size(c):
+        return 1 + len(P.use[c[1]])
+
+    base = {(t, r) for t, r, b in P.best_rows}
+    cols = set(base)
+    total = sum(size(c) for c in cols)
+    pool = list(getattr(P, "colpool", set()) - cols)
+    rng.shuffle(pool)
+    extras = []
+    for i, (t, r, b) in enumerate(P.best_rows):
+        if i % 256 == 0:
+            _check(end)
+        h = bisect.bisect_left(ev, t)
+        near = {t - 1, t + 1}
+        if h > 0:
+            near.add(ev[h - 1])
+        if h < len(ev):
+            near.add(ev[h])
+        if h + 1 < len(ev):
+            near.add(ev[h + 1])
+        for u in near:
+            if 0 <= u <= P.L and u != t:
+                extras.append((u, r))
+        loaded = [j for j, k in P.use[r] if b[k]]
+        if loaded:
+            anchor = min(loaded, key=lambda j: len(P.by[j]))
+            for s in _candidates(P, anchor, 12, True)[:5]:
+                if s != r:
+                    extras.append((t, s))
+    rng.shuffle(extras)
+    merged = []
+    for a, b in zip(pool, extras):
+        merged.append(a)
+        merged.append(b)
+    merged.extend(pool[len(extras):])
+    merged.extend(extras[len(pool):])
+    for c in merged:
+        if c in cols:
+            continue
+        s = size(c)
+        if total + s > limit:
+            continue
+        cols.add(c)
+        total += s
+    return list(cols)
+
+
+def _pool_solve(P, end, seconds, variant):
+    if not P.best_rows or _clock() + .8 >= end:
+        return False
+    cols = _pool_columns(P, end)
+    if not cols:
+        return False
+    improved, _ = _repair(P, end, seconds, variant=variant, columns=cols)
+    return improved
+
+
+def _push(P, schedule):
+    heap = []
+    unused = min(P.M, len(schedule))
+    out = []
+    for t, r in sorted(schedule):
+        if unused:
+            unused -= 1
+        else:
+            t = max(t, heapq.heappop(heap))
+        if t > P.L:
+            return None
+        heapq.heappush(heap, t + P.d[r])
+        out.append((t, r))
+    return sorted(out)
+
+
+def _residual(P, end):
+    """Recover missing passengers by maximum-service flow and route exchanges."""
+    if not P.partial_rows:
+        return
+    trips = _color(P, P.partial_rows)
+    if not trips:
+        return
+    boundary = {}
+    schedule = []
+    for tr in reversed(trips):
+        v, r = tr["vehicle"], tr["route"]
+        t = P.L if v not in boundary else boundary[v] - P.d[r]
+        boundary[v] = t
+        schedule.append((t, r))
+    schedule.sort()
+    val = _flow(P, schedule, end, True)
+    if not val:
+        return
+    missing, rows, residual = val
+    _keep(P, rows, True)
+    for iteration in range(8):
+        if not missing or P.best:
+            return
+        _check(end)
+        proposals = []
+        indices = list(range(len(rows)))
+        if len(indices) > 120:
+            indices = P.rng.sample(indices, 100) + indices[-20:]
+        for j in sorted(residual, key=lambda j: (
+                -P.times[j][-1], len(P.by[j]), -residual[j]))[:12]:
+            choices = _candidates(P, j, 32, True)
+            for s in choices[:5]:
+                for t in {P.times[j][0], P.times[j][-1], P.L}:
+                    proposals.append((-P.Q, -1, t, s))
+            for i in indices:
+                t, r, b = rows[i]
+                if t < P.times[j][0]:
+                    continue
+                load = sum(b)
+                for s in choices:
+                    if s == r:
+                        continue
+                    retained = sum(b[k] for z, k in P.use[r]
+                                   if z in P.pos[s])
+                    gain = min(residual[j], P.Q - retained) - (load - retained)
+                    if gain < -1:
+                        continue
+                    proposals.append((-gain + .04 * (P.d[s] - P.d[r])
+                                      + .05 * P.rng.random(), i, t, s))
+                    if len(proposals) >= 6000:
+                        break
+                if len(proposals) >= 6000:
+                    break
+            if len(proposals) >= 6000:
+                break
+        proposals.sort()
+        if len(proposals) > 160:
+            proposals = proposals[:100] + P.rng.sample(proposals[100:], 60)
+        best = None
+        for score, i, t, s in proposals:
+            if _clock() + max(.025, 3 * P.flow_time) >= end:
+                return
+            trial = schedule[:]
+            if i >= 0:
+                trial[i] = (t, s)
+            else:
+                trial.append((t, s))
+            trial = _push(P, trial)
+            if trial is None or trial == schedule:
+                continue
+            val = _flow(P, trial, end, True)
+            if not val:
+                continue
+            m, rr, miss = val
+            if m < missing:
+                _keep(P, rr, True)
+                best = (m, rr, miss)
+                break
+            if m == missing and best is None:
+                if sum(P.d[r] for t, r in trial) < sum(
+                        P.d[r] for t, r in schedule):
+                    best = (m, rr, miss)
+        if best is None:
+            return
+        missing, rows, residual = best
+        schedule = [(t, r) for t, r, b in rows]
 
 
 def _rescue(P, end):
-    """Spend the remaining safe budget on complete service before quality."""
     if P.partial_rows:
         try:
-            limit = min(end, _clock() + min(1.4, .055 * (end - _clock())))
-            _residual_repair(P, limit, 5)
+            _residual(P, min(end, _clock() + 1.3))
         except Exception:
             pass
-    if P.best is not None:
-        return
     trial = 0
-    while P.best is None and not P.proven and _clock() + .45 < end:
+    while P.best is None and not P.proven and _clock() + .5 < end:
         trial += 1
         left = end - _clock()
         try:
             if trial % 3 != 2:
-                seconds = left * (.46 if trial == 1 else .67)
-                _bucket_rescue(P, end, seconds, trial - 1)
+                _bucket_rescue(P, end, left * (.47 if trial == 1 else .65),
+                               trial - 1)
             else:
-                _cp_repair(P, end, left * .52, False,
-                           budget=110000, variant=trial)
+                _repair(P, end, left * .55, variant=trial, budget=110000)
         except Exception:
             pass
-        if P.best is not None or P.proven:
-            break
-        phase = min(end, _clock() + min(1.5, .14 * (end - _clock())))
-        for k in range(36):
-            if _clock() >= phase or P.best is not None:
+        if P.best or P.proven:
+            return
+        limit = min(end, _clock() + min(1.6, .14 * (end - _clock())))
+        for k in range(40):
+            if _clock() >= limit or P.best:
                 break
             try:
-                if k % 7 == 6:
-                    rows, left = _forward(P, 3 + trial, phase)
+                if k % 6 == 0:
+                    rows, left = _forward(P, 4 + trial + k, limit)
                 else:
-                    rows, left = _backward(P, 5 + trial * 37 + k, phase)
+                    rows, left = _backward(P, 5 + 41 * trial + k, limit)
                 if not left or P.N - left > P.partial_served:
                     _keep(P, rows, bool(left))
             except Exception:
                 pass
-        if P.best is None and P.partial_rows and _clock() + .2 < end:
+        if not P.best and _clock() + .2 < end:
             try:
-                phase = min(end, _clock() + min(.8, .08 * (end - _clock())))
-                _residual_repair(P, phase, 3)
+                _residual(P, min(end, _clock() + .75))
             except Exception:
                 pass
 
 
-def _route_candidates(P, r, b, rng):
-    loaded = [j for j, k in P.use[r] if b[k]]
-    if not loaded:
-        return []
-    anchor = min(loaded, key=lambda j: len(P.by[j]))
-    choices = P.by[anchor]
-    if len(choices) > 60:
-        choices = choices[:20] + rng.sample(choices[20:], 32)
-    alternatives = []
-    for s in choices:
-        if s == r:
-            continue
-        pos = P.pos[s]
-        if all(j in pos for j in loaded):
-            delta = sum(b[P.pos[r][j]] *
-                        (P.rt[s][pos[j]] - P.rt[r][P.pos[r][j]])
-                        for j in loaded)
-            alternatives.append((P.p * delta +
-                                 .35 * P.w * (P.d[s] - P.d[r]), s))
-    alternatives.sort()
-    out = [s for score, s in alternatives[:5]]
-    if len(choices) > 1:
-        out.append(rng.choice(choices))
-    return out
-
-
-def _moves(P, rows, ready, events, index, rng):
-    t, r, b = rows[index]
-    n = len(rows)
-    load = sum(b)
-    moves = []
-    loc = bisect.bisect_left(events, t)
-    times = {ready[index]}
-    if loc:
-        times.add(events[loc - 1])
-    hi = bisect.bisect_right(events, t)
-    if hi < len(events):
-        times.add(events[hi])
-    if t:
-        times.add(t - 1)
-    if t < P.L:
-        times.add(t + 1)
-    for a in sorted(times):
-        if a != t and 0 <= a <= P.L:
-            moves.append(((a - t) * load * P.w, (index,), ((a, r),)))
-    for s in _route_candidates(P, r, b, rng):
-        if s == r:
-            continue
-        score = (P.d[s] - P.d[r]) * P.w
-        for j, k in P.use[r]:
-            if b[k]:
-                kk = P.pos[s].get(j)
-                score += b[k] * P.p * ((P.rt[s][kk] if kk is not None
-                                        else P.rt[r][k] + 3) - P.rt[r][k])
-        moves.append((score, (index,), ((t, s),)))
-        if ready[index] < t:
-            moves.append((score + (ready[index] - t) * load * P.w,
-                          (index,), ((ready[index], s),)))
-    if (n - 1) * P.Q >= P.N:
-        moves.append((load * P.w, (index,), ()))
-    if n < P.N:
-        loaded = [j for j, k in P.use[r] if b[k]]
-        if loaded:
-            j = rng.choice(loaded)
-            h = bisect.bisect_right(P.times[j], t) - 1
-            if h >= 0:
-                if h and rng.random() < .4:
-                    h -= 1
-                a = P.times[j][h]
-                possible = P.by[j]
-                shortest_ride = min(possible[:100], key=lambda s:
-                                    P.rt[s][P.pos[s][j]])
-                for s in dict.fromkeys((shortest_ride, possible[0], r)):
-                    gain = (t - a) * P.w + P.p * (
-                        P.rt[r][P.pos[r][j]] - P.rt[s][P.pos[s][j]])
-                    moves.append((-gain, (), ((a, s),)))
-    neighbors = []
-    if index:
-        neighbors.append(index - 1)
-    if index + 1 < n:
-        neighbors.append(index + 1)
-    if n > 2:
-        neighbors.append(rng.randrange(max(0, index - 5), min(n, index + 6)))
-    for h in dict.fromkeys(neighbors):
-        if h == index:
-            continue
-        u, s, c = rows[h]
-        if s != r and u != t:
-            moves.append((.1, (index, h), ((t, s), (u, r))))
-        if load + sum(c) <= P.Q and (n - 1) * P.Q >= P.N:
-            need = {j for j, k in P.use[r] if b[k]}
-            need.update(j for j, k in P.use[s] if c[k])
-            if need:
-                anchor = min(need, key=lambda j: (len(P.by[j]), j))
-                for route in P.by[anchor][:40]:
-                    if all(j in P.pos[route] for j in need):
-                        a = max(ready[index], ready[h])
-                        moves.append((P.w * ((a - t) * load +
-                                              (a - u) * sum(c)),
-                                      (index, h), ((a, route),)))
-                        break
-    rng.shuffle(moves)
-    moves.sort(key=lambda z: z[0])
-    return moves
-
-
-def _local(P, end, max_calls):
-    """First improvement, exact load evaluation, protected restarts."""
+def _exchange(P, end, rounds=3):
+    """Explore coordinated route/return-time changes with global flow scoring."""
     if not P.best_rows:
         return
     rng = P.rng
-    current = P.best_rows[:]
-    current_cost = P.best["objective_value"]
-    calls = 0
-    stagnation = 0
-    tabu = set()
-    while calls < max_calls and _clock() + .04 < end:
-        if P.best["objective_value"] == P.lb:
-            return
-        ready, _ = _fifo(P, current)
+    for iteration in range(rounds):
+        _check(end)
+        rows = P.best_rows
+        ready, pieces = _fifo(P, rows, True)
         if ready is None:
             return
-        schedule = [(t, r) for t, r, b in current]
+        schedule = [(t, r) for t, r, b in rows]
+        n = len(rows)
         events = sorted(set(P.events) |
                         {t + P.d[r] for t, r in schedule if t + P.d[r] <= P.L})
-        order = list(range(len(current)))
-        rng.shuffle(order)
-        if len(order) > 1500:
-            order = order[:1500]
+        scores = []
+        for i, (t, r, b) in enumerate(rows):
+            loss = sum(q * (P.w * (t - a) + P.p * (
+                P.rt[r][P.pos[r][j]] - P.minride[j]))
+                       for j, a, q in pieces[i])
+            scores.append((-(loss + 1) * rng.uniform(.45, 1.55), i))
+        order = [i for z, i in heapq.nsmallest(min(n, 180), scores)]
+        seen = set()
         improved = False
-        before = calls
-        for index in order:
-            if calls >= max_calls or _clock() + max(.025, 3 * P.flow_time) >= end:
+        for i in order:
+            if _clock() + max(.035, 3 * P.flow_time) >= end:
                 return
-            proposals = _moves(P, current, ready, events, index, rng)
-            if len(proposals) > 11:
-                proposals = proposals[:7] + rng.sample(proposals[7:], 4)
-            for score, delete, insert in proposals:
-                if calls >= max_calls or _clock() + max(.02, 3 * P.flow_time) >= end:
+            t, r, b = rows[i]
+            loaded = [j for j, k in P.use[r] if b[k]]
+            if not loaded:
+                continue
+            anchor = min(loaded, key=lambda j: len(P.by[j]))
+            choices = _candidates(P, anchor, 45, True)
+            alternatives = []
+            for s in choices:
+                if s == r:
+                    continue
+                pos = P.pos[s]
+                lost = sum(b[P.pos[r][j]] for j in loaded if j not in pos)
+                delta = sum(b[P.pos[r][j]] * (
+                    P.rt[s][pos[j]] - P.rt[r][P.pos[r][j]])
+                            for j in loaded if j in pos)
+                alternatives.append((P.p * delta + P.w * (
+                    .45 * (P.d[s] - P.d[r]) + lost * P.dm), s))
+            alternatives.sort()
+            moves = []
+            h = bisect.bisect_left(events, t)
+            times = {ready[i], max(0, t - 1)}
+            times.update(events[max(0, h - 2):h + 2])
+            for a in times:
+                if a != t and a <= P.L:
+                    moves.append(((a - t) * sum(b), (i,), ((a, r),)))
+            for delta, s in alternatives[:5]:
+                moves.append((delta, (i,), ((t, s),)))
+                if ready[i] < t:
+                    moves.append((delta - P.w * (t - ready[i]) * sum(b),
+                                  (i,), ((ready[i], s),)))
+            if (n - 1) * P.Q >= P.N:
+                moves.append((sum(b), (i,), ()))
+            if n < P.N:
+                for j, a, q in sorted(pieces[i], key=lambda z: z[1])[:3]:
+                    rr = _candidates(P, j, 35, False)
+                    if not rr:
+                        continue
+                    s = min(rr, key=lambda z: (
+                        P.rt[z][P.pos[z][j]], P.d[z]))
+                    for z in {s, rr[0]}:
+                        gain = q * (P.w * (t - a) + P.p * (
+                            P.rt[r][P.pos[r][j]] - P.rt[z][P.pos[z][j]]))
+                        moves.append((-gain, (), ((a, z),)))
+            near = list(range(max(0, i - 5), min(n, i + 6)))
+            rng.shuffle(near)
+            for h in near[:6]:
+                if i == h:
+                    continue
+                u, s, c = rows[h]
+                if r != s and t != u:
+                    moves.append((.1, (i, h), ((t, s), (u, r))))
+                destinations = set(loaded)
+                destinations.update(j for j, k in P.use[s] if c[k])
+                if sum(b) + sum(c) <= P.Q:
+                    j = min(destinations, key=lambda z: len(P.by[z]))
+                    for z in _candidates(P, j, 36, False):
+                        if all(x in P.pos[z] for x in destinations):
+                            a = max(ready[i], ready[h])
+                            moves.append((P.w * ((a - t) * sum(b) +
+                                                  (a - u) * sum(c)),
+                                          (i, h), ((a, z),)))
+                            break
+                if alternatives:
+                    for delta, z in alternatives[:2]:
+                        if P.d[z] >= P.d[r]:
+                            continue
+                        a = max(ready[h], min(u, t + P.d[z]))
+                        moves.append((delta + P.w * (a - u) * sum(c),
+                                      (i, h), ((t, z), (a, s))))
+            rng.shuffle(moves)
+            moves.sort(key=lambda z: z[0])
+            if len(moves) > 16:
+                moves = moves[:11] + rng.sample(moves[11:], 5)
+            for score, deleted, inserted in moves:
+                if _clock() + max(.025, 3 * P.flow_time) >= end:
                     return
-                key = (tuple(schedule[k] for k in delete), insert)
-                if key in tabu:
+                key = (tuple(schedule[h] for h in deleted), inserted)
+                if key in seen:
                     continue
-                tabu.add(key)
-                if len(tabu) > 15000:
-                    tabu.clear()
-                cand = [z for i, z in enumerate(schedule) if i not in delete]
-                cand.extend(insert)
-                cand.sort()
-                if cand == schedule:
+                seen.add(key)
+                trial = [z for h, z in enumerate(schedule) if h not in deleted]
+                trial.extend(inserted)
+                trial.sort()
+                if not _fleet_ok(P, trial):
+                    trial = _push(P, trial)
+                if trial is None or trial == schedule:
                     continue
-                if not _fleet_ok(P, cand):
-                    if score > 0 and rng.random() < .75:
-                        continue
-                    cand = _push(P, cand)
-                    if cand is None or cand == schedule:
-                        continue
-                calls += 1
-                val = _flow(P, cand, end)
+                val = _flow(P, trial, end)
                 if val is None:
                     continue
-                cost, trial = val
-                if cost < current_cost:
-                    trips = _color(P, trial)
-                    checked = _validate(P, trips) if trips is not None else None
-                    if checked is None or checked[0] != cost:
-                        continue
-                    _keep(P, trial)
-                    current = trial
-                    current_cost = cost
-                    if _clock() + .025 < end:
-                        compressed = _compress(P, trial, end, 2, False)
-                        z = _row_cost(P, compressed)
-                        if z <= current_cost:
-                            current, current_cost = compressed, z
-                    tabu.clear()
+                cost, candidate = val
+                if cost < P.best["objective_value"] and _keep(P, candidate):
                     improved = True
+                    _compress(P, candidate, end, 2, True)
                     break
             if improved:
                 break
-        if improved:
-            stagnation = 0
-            continue
-        stagnation += 1
-        if stagnation > 5 or (before == calls and stagnation > 1):
+        if not improved:
             return
-        current = P.best_rows[:]
-        current_cost = P.best["objective_value"]
-        schedule = [(t, r) for t, r, b in current]
-        tabu.clear()
-        for attempt in range(6):
-            if _clock() + .03 >= end or calls >= max_calls:
-                return
-            cand = schedule[:]
-            for i in rng.sample(range(len(cand)), min(len(cand), rng.randint(3, 8))):
-                t, r = cand[i]
-                if rng.random() < .45:
-                    alt = _route_candidates(P, r, current[i][2], rng)
-                    if alt:
-                        r = rng.choice(alt)
-                k = bisect.bisect_left(events, t)
-                if events:
-                    t = events[max(0, min(len(events) - 1, k + rng.randint(-2, 2)))]
-                cand[i] = (t, r)
-            cand = _push(P, cand)
-            if cand is None or cand == schedule:
-                continue
-            calls += 1
-            val = _flow(P, cand, end)
-            if val is not None:
-                cost, trial = val
-                if cost <= current_cost + max(5, (current_cost - P.lb) // 6):
-                    trips = _color(P, trial)
-                    checked = _validate(P, trips) if trips is not None else None
-                    if checked is None or checked[0] != cost:
-                        continue
-                    _keep(P, trial)
-                    current, current_cost = trial, cost
-                    break
 
 
-def _window(P, end, iteration):
+def _neighborhood(P, iteration):
+    """Destroy linked trips by shared cohorts, fleet succession or congestion."""
     rows = P.best_rows
-    if not rows or len(rows) < 2:
-        return False
-    rng = P.rng
     n = len(rows)
-    ready, _ = _fifo(P, rows)
+    if n < 2:
+        return None
+    rng = P.rng
+    ready, pieces = _fifo(P, rows, True)
     if ready is None:
-        return False
-    size = min(n, rng.randint(5, 20))
-    if iteration % 3 == 0:
-        sample = rng.sample(range(n), min(90, n))
-        center = max(sample, key=lambda i:
-                     (rows[i][0] - ready[i]) * sum(rows[i][2]) +
-                     sum((P.rt[rows[i][1]][k] - P.minride[j]) *
-                         rows[i][2][k] for j, k in P.use[rows[i][1]]))
+        return None
+    sample = rng.sample(range(n), min(n, 100))
+    loss = {}
+    for i in sample:
+        t, r, b = rows[i]
+        loss[i] = sum(q * (P.w * (t - a) +
+                           P.p * (P.rt[r][P.pos[r][j]] - P.minride[j]))
+                      for j, a, q in pieces[i])
+    if iteration % 4:
+        center = max(sample, key=lambda i: (loss[i] + 1) * rng.uniform(.4, 1.6))
     else:
-        center = rng.randrange(n)
-    if iteration % 3 == 2:
-        t, r, b = rows[center]
-        dests = {j for j, k in P.use[r] if b[k]}
-        selected = {center}
-        for h in range(1, min(n, 4 * size)):
-            for i in (center - h, center + h):
-                if 0 <= i < n:
-                    a, s, c = rows[i]
-                    if any(j in dests and c[k] for j, k in P.use[s]):
-                        selected.add(i)
-                        if len(selected) >= size:
-                            break
-            if len(selected) >= size:
-                break
-    else:
+        center = rng.choice(sample)
+    size = min(n, rng.randint(6, 18))
+    style = iteration % 5
+    if style == 0:
         a = max(0, min(n - size, center - rng.randrange(size)))
-        selected = set(range(a, a + size))
-    if len(selected) < 2:
-        return False
-    improved, _ = _cp_repair(P, end, min(1.35, end - _clock() - .4),
-                             True, selected, budget=21000, variant=iteration)
-    return improved
+        return set(range(a, a + size))
+    selected = {center}
+    cohorts = {(j, a) for j, a, q in pieces[center]}
+    stops = {j for j, a in cohorts}
+    t0, r0, b0 = rows[center]
+    if style == 1:
+        colored = _color(P, rows)
+        if colored:
+            vehicle = colored[center]["vehicle"]
+            same = [i for i, z in enumerate(colored)
+                    if z["vehicle"] == vehicle]
+            same.sort(key=lambda i: abs(i - center))
+            selected.update(same[:max(2, size // 2)])
+    indices = range(max(0, center - 5 * size),
+                    min(n, center + 5 * size + 1))
+    ranks = []
+    for i in indices:
+        if i in selected:
+            continue
+        t, r, b = rows[i]
+        shared = sum(q for j, a, q in pieces[i] if (j, a) in cohorts)
+        common = sum(q for j, a, q in pieces[i] if j in stops)
+        overlap = max(0, min(t + P.d[r], t0 + P.d[r0]) - max(t, t0))
+        adjacency = min(abs(t + P.d[r] - t0), abs(t0 + P.d[r0] - t))
+        slack = P.Q - sum(b)
+        if style == 2:
+            rank = 5 * shared + 2 * common - .15 * abs(t - t0)
+        elif style == 3:
+            rank = 2 * overlap + common + .3 * slack - .25 * abs(t - t0)
+        else:
+            rank = common + shared + 3 * P.dm / (1 + adjacency) - .12 * abs(t - t0)
+        ranks.append((-rank + rng.random(), i))
+    for _, i in sorted(ranks):
+        selected.add(i)
+        if len(selected) >= size:
+            break
+    return selected
+
+
+def _window_destroy(P, op, size):
+    """Departure-window destroy: trips nearest in departure time to a
+    loss-weighted center (op 0), or destination-related trips within a
+    wider time window (op 1)."""
+    rows = P.best_rows
+    n = len(rows)
+    if n < 2:
+        return None
+    rng = P.rng
+    ready, pieces = _fifo(P, rows, True)
+    if ready is None:
+        return None
+    sample = rng.sample(range(n), min(n, 120))
+    best = None
+    center = sample[0]
+    for i in sample:
+        t, r, b = rows[i]
+        loss = sum(q * (P.w * (t - a) +
+                        P.p * (P.rt[r][P.pos[r][j]] - P.minride[j]))
+                   for j, a, q in pieces[i])
+        key = (loss + 1) * rng.uniform(.3, 1.7)
+        if best is None or key > best:
+            best = key
+            center = i
+    S = max(2, min(n, size))
+    t0 = rows[center][0]
+    if op == 0:
+        shift = rng.uniform(-.5, .5) * P.dm
+        ranked = sorted(range(n), key=lambda i: (
+            abs(rows[i][0] - t0 - shift) + .5 * rng.random()))
+        return set(ranked[:S])
+    stops = {j for j, a, q in pieces[center]}
+    lo = max(0, center - 3 * S)
+    hi = min(n, center + 3 * S + 1)
+    ranks = []
+    for i in range(lo, hi):
+        if i == center:
+            continue
+        t, r, b = rows[i]
+        common = sum(q for j, a, q in pieces[i] if j in stops)
+        rank = P.dm * (2 * common + (1 if common else 0)) - abs(t - t0)
+        ranks.append((-rank - rng.random() * P.dm, i))
+    ranks.sort()
+    return {center} | {i for _, i in ranks[:S - 1]}
+
+
+def _alns(P, end):
+    """Adaptive departure-window ALNS with CP-SAT sub-repair until deadline."""
+    rng = P.rng
+    nops = 6
+    weights = [1.0] * nops
+    size = 12
+    seen = set()
+    stale = 0
+    global_done = False
+    iteration = 0
+    while _clock() + .55 < end and P.best["objective_value"] > P.lb:
+        iteration += 1
+        previous = P.best["objective_value"]
+        total = sum(weights)
+        x = rng.random() * total
+        op = 0
+        for k, wgt in enumerate(weights):
+            x -= wgt
+            if x <= 0:
+                op = k
+                break
+        try:
+            if op < 2:
+                removed = _window_destroy(P, op, size + rng.randint(-2, 2))
+            else:
+                removed = _neighborhood(P, 5 * iteration + (op - 1))
+            if removed and len(removed) >= 2:
+                key = (previous, frozenset(removed))
+                if key not in seen:
+                    seen.add(key)
+                    if len(seen) > 20000:
+                        seen.clear()
+                    seconds = min(.45 + .09 * len(removed), 3.0,
+                                  end - _clock() - .4)
+                    if seconds > .1:
+                        start = _clock()
+                        _repair(P, end, seconds, removed, iteration,
+                                min(60000, 12000 + 2500 * len(removed)))
+                        used = _clock() - start
+                        if op < 2:
+                            if used < .5 * seconds:
+                                size = min(40, size + 1)
+                            elif used >= .95 * seconds:
+                                size = max(4, size - 2)
+        except Exception:
+            pass
+        gain = P.best["objective_value"] < previous
+        reward = 5.0 if gain else 0.0
+        weights[op] = max(.15, .85 * weights[op] + .15 * (reward + .3))
+        if gain:
+            stale = 0
+            try:
+                _exchange(P, min(end, _clock() + .6), 3)
+            except Exception:
+                pass
+            continue
+        stale += 1
+        if stale % 6 == 3 and _clock() + 1.5 < end:
+            try:
+                _pool_solve(P, end, min(4, .2 * (end - _clock())),
+                            iteration + 211)
+            except Exception:
+                pass
+        if stale % 8 == 0 and _clock() + .8 < end:
+            try:
+                _exchange(P, min(end, _clock() + .85), 6)
+            except Exception:
+                pass
+        if stale % 20 == 0 and _clock() + 1.0 < end:
+            try:
+                limit = min(end, _clock() + 1.5)
+                if len(P.active) <= 80 and min(P.M, P.N) <= 50:
+                    _beam(P, limit, 24 + 8 * (iteration % 4), iteration + 3)
+                else:
+                    rows, left = _forward(P, 5 + iteration, limit)
+                    if not left:
+                        _keep(P, rows)
+                        _compress(P, rows, limit, 3, True)
+            except Exception:
+                pass
+        if stale >= 40 and not global_done and _clock() + 2.0 < end:
+            global_done = True
+            try:
+                _, proven = _repair(P, end, min(6, end - _clock() - .45),
+                                    variant=iteration + 101, budget=65000)
+                if proven:
+                    return
+            except Exception:
+                pass
 
 
 def _improve(P, end):
     if not P.best_rows or P.best["objective_value"] == P.lb:
         return
     try:
-        _compress(P, P.best_rows, min(end, _clock() + 2.5), 5, True)
+        _compress(P, P.best_rows, min(end, _clock() + 1.5), 5, True)
     except Exception:
         pass
-    if P.best["objective_value"] == P.lb or _clock() + .2 >= end:
+    if P.best["objective_value"] == P.lb:
         return
-    try:
-        local_end = min(end, _clock() + min(4.5, .16 * (end - _clock())))
-        _local(P, local_end, 3500)
-    except Exception:
-        pass
-    if P.best["objective_value"] == P.lb or _clock() + .4 >= end:
-        return
-    exact_done = False
-    estimated = (P.arcs + len(P.routes) + len(P.active)) * (
-        P.L - P.events[0] + 1)
-    try:
-        if estimated <= 180000 or len(P.events) <= 100:
-            remain = end - _clock()
-            allowance = min(25.0, remain * (.72 if estimated < 40000 else .4))
-            if allowance > .35:
-                _, exact_done = _cp_repair(P, end, allowance, True,
-                                            budget=95000)
-    except Exception:
-        pass
-    if exact_done or P.best["objective_value"] == P.lb:
-        return
-    last = P.best["objective_value"]
-    stale = 0
-    for iteration in range(60):
-        if _clock() + .4 >= end or P.best["objective_value"] == P.lb:
-            break
+    for mode in range(8):
+        if _clock() + .5 >= end:
+            return
         try:
-            _local(P, min(end, _clock() + 1.65), 1400)
+            limit = min(end, _clock() + .24)
+            rows, left = _forward(P, mode, limit)
+            if not left:
+                _keep(P, rows)
+                _compress(P, rows, limit, 2, True)
         except Exception:
             pass
-        if _clock() + .65 < end:
+    if P.best["objective_value"] == P.lb:
+        return
+    estimated = (P.arcs + len(P.routes)) * (P.L - P.events[0] + 1)
+    try:
+        limit = min(end, _clock() + min(3.3, .10 * (end - _clock())))
+        _exchange(P, limit, 20)
+    except Exception:
+        pass
+    if P.best["objective_value"] == P.lb or _clock() + .5 >= end:
+        return
+    if len(P.active) <= 100 and min(P.M, P.N) <= 80:
+        for k, width in enumerate((16, 40)):
+            if _clock() + .6 >= end:
+                break
             try:
-                _window(P, end, iteration)
+                limit = min(end, _clock() + min(2.5, .07 * (end - _clock())))
+                _beam(P, limit, width, k)
             except Exception:
                 pass
-        if last == P.best["objective_value"]:
-            stale += 1
-        else:
-            stale = 0
-            last = P.best["objective_value"]
-        if stale >= 12:
-            break
-        if stale and stale % 4 == 0 and _clock() + .1 < end:
-            try:
-                limit = min(end, _clock() + .5)
-                if iteration % 8:
-                    rows, left = _forward(P, 3 + iteration, limit)
-                else:
-                    rows, left = _backward(P, 10 + iteration, limit)
-                if not left:
-                    _keep(P, rows)
-                    _compress(P, rows, limit, 2, True)
-            except Exception:
-                pass
+    if P.best["objective_value"] == P.lb or _clock() + .5 >= end:
+        return
+    try:
+        remaining = end - _clock()
+        allowance = min(28, remaining * (
+            .76 if estimated <= 35000 else .50 if estimated <= 150000 else .31))
+        if allowance > .5:
+            _, proven = _repair(P, end, allowance, budget=95000)
+            if proven:
+                return
+    except Exception:
+        pass
+    if P.best["objective_value"] != P.lb and _clock() + .8 < end:
+        try:
+            _pool_solve(P, end, min(8, .25 * (end - _clock())), 7)
+        except Exception:
+            pass
+    try:
+        _alns(P, end)
+    except Exception:
+        pass
 
 
 def _run(P):
     if not P.N:
         _keep(P, [])
         return
-    reserve = min(3.0, .3 + .000017 * (
+    reserve = min(3.0, .32 + .000017 * (
         len(P.events) + len(P.active) + (P.N + P.Q - 1) // P.Q))
     end = P.end - reserve
     try:
         _construct(P, end)
     except Exception:
         pass
+    if P.best is None and _clock() + .15 < end:
+        limit = min(end, _clock() + min(1.8, .06 * (end - _clock())))
+        for mode in range(6):
+            if _clock() >= limit or P.best:
+                break
+            try:
+                rows, left = _forward(P, mode, limit)
+                if not left or P.N - left > P.partial_served:
+                    _keep(P, rows, bool(left))
+            except Exception:
+                pass
+    if (P.best is None and _clock() + .3 < end and
+            len(P.active) <= 80 and min(P.M, P.N) <= 60):
+        try:
+            _beam(P, min(end, _clock() + 1.2), 12, 1)
+        except Exception:
+            pass
     if P.best is None and _clock() < end:
         try:
             _rescue(P, end)

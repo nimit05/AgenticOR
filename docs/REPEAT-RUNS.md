@@ -114,25 +114,70 @@ does not certify that an idea works. Each proposal needs an independent developm
 
 ## Standalone A3
 
-`python -m fora.evolution --session NAME [SLUG ...]` starts a research-only search when explicitly
-invoked. It uses the selected registry (`FORA_REGISTRY`), compatible verified baseline records,
-the earlier formulation and dossier, and public and TRAIN inputs. It makes no fresh literature
-requests. Preflight checks all requested problems before the first search. Each needs an editable
-parent, a checker and compatible training data. It skips suspended registry entries.
+First use the offline input check. It reads eligible parents, published checkers and previous
+formulations, then separates TRAIN and confirmation inputs. No models or solvers run.
 
-The default is 120 minutes per problem, sequentially. Search allocates 35 minutes to structure,
-30 to neighborhoods, 25 to mathematical ideas, 15 to crossover and 15 to refinement. Shorter
-budgets scale those allocations. Each worker measures its parent again. A flat panel or plateau
-moves the search to another slice. The two writers alternate. A single available parent can supply
-several independent rewrites. Scores from different panels are never ranked together.
+```sh
+starter/.venv/bin/python -m fora.evolution --check
+```
 
-The process tree is sampled with a 3,500 MiB stop threshold. This leaves headroom below 4 GB,
-but short spikes between samples and unrelated system memory are outside that guard. Missing
-monitoring, provider outages and worker failures pause the session. Inspect
-`state/evolution/<slug>/<name>/a3-session.json` and repeat the same command with `--resume`.
-Resume checks the problem key, source hashes, development inputs, budget, models, code and
-saved drafts. A changed input requires a new session. An interrupted slice is charged up to its
-limit. Drafts have no release rights. The full workflow must verify any proposed improvement.
+The history index locates earlier combined runs across checkouts. The loader rechecks the actual
+problem, key and input paths. Missing files, suspended parents and incompatible runs cannot provide
+an executable baseline. If the history index is missing, use the shared history command above.
+To transfer just the development inputs to another machine with the same published problems and
+protected registry, export a local bundle. Keep the bundle outside Git.
+
+```sh
+starter/.venv/bin/python -m fora.evolution --export-inputs state/portable
+starter/.venv/bin/python -m fora.evolution --check --panels state/portable/panels.json
+```
+
+The bundle contains the formulation, TRAIN and confirmation files with hashes and relative paths.
+A fresh draw can also be supplied as JSON keyed by problem slug, each value containing
+`train` and `confirm` arrays of serialized cases. Their reference answers are stripped.
+Keep final cases in a separate file. A standalone search reuses available literature.
+A new combined workflow refreshes the literature review.
+
+A search starts only on explicit invocation. For example, use
+`starter/.venv/bin/python -m fora.evolution --session focused --minutes 120 --panels state/portable/panels.json`.
+Problems run sequentially. Two lanes search concurrently, each with the specified budget.
+Each slice measures its parent again. Both lanes can use a leader confirmed on the complete shared
+panel. If every parent fails a case, qualification stops with that case named. No case is removed.
+
+Qualification, search, confirmation and the final comparison use metered process trees. Each lane's
+1,750 MiB threshold counts the controller, worker, solvers and checkers. At most two lanes run at
+once. Sampling leaves headroom under 4 GB. Short spikes between samples and unrelated processes
+remain outside this guarantee. A monitoring failure stops the work. Check
+`state/evolution/<slug>/<session>/a3-session.json` before using `--resume`.
+Resume verifies the problem, source hashes, panels, code, models and frozen research context.
+
+## Final comparison and package review
+
+After a new session completes, use a separate file of fresh A5 validation cases. Its keys are the
+slugs to compare, and each value is an array of serialized validation or adversarial validation cases.
+The session stores its measured leader and canonical development hashes. The final step refuses
+modified leaders, reused development or public inputs, incomplete evidence and suspended programs.
+Older sessions without this evidence require a new session for this step.
+
+```sh
+starter/.venv/bin/python -m fora.finalize --session focused --panels state/final.json --out state/review
+```
+
+The comparison uses the exact current incumbent. Both programs run against the same published and
+final cases. Ordinary failures block the new solver. Extreme failures contribute to the mean.
+A positive lower bound on the paired 90% bootstrap interval and a mean improvement above 0.0002
+select a challenger for review. Inconclusive evidence keeps the incumbent and saves the challenger
+alongside its evidence. Each session is bound to its first final panel. An unchanged comparison
+can be restaged in a new output directory without another evaluation.
+
+The output includes `algorithms/`, `manifest.txt`, `decision.json` and the comparison evidence.
+The export is for operator review. It grants no release approval, makes no registry change and never uploads.
+The [tester integration](../integrations/tester/README.md) checks a proposed package.
+Keep the exact uploaded files beside each portal receipt. The history importer requires a matching
+`submission-N-manifest.txt`, `submission-N/algorithms/` and `submission-N-result.json`.
+It checks the receipt ID against the upload log when available.
+
+## Combined history
 
 Completed combined runs write one digest under `state/experience/<slug>/<key>/<run>.json`. Older compatible
 combined and paired runs in the same checkout are discovered automatically. The current run, incomplete

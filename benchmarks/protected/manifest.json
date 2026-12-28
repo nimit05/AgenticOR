@@ -7,7 +7,7 @@
       "env": "a175692731763383e060eadf5a1a5a92178a0e8cd0b044c354384731a278e6ac"
     },
     "champion": "2791bcb348dff2247fb3180ac2f2c64aa532bdc8f7eec35540e3c26c4bba37fa",
-    "incumbent": "2791bcb348dff2247fb3180ac2f2c64aa532bdc8f7eec35540e3c26c4bba37fa"
+    "incumbent": "594bf264fd69dd0817fb236d1981f379a051b3ee9a837db5919fd1f0730ebcef"
   },
   "bodur2017": {
     "key": {
@@ -67,7 +67,9 @@
       "env": "a175692731763383e060eadf5a1a5a92178a0e8cd0b044c354384731a278e6ac"
     },
     "champion": "f3246e824cc76e873535835c51711829461042a1ee7837f66d6b6ee5d38a0b01",
-    "incumbent": "6b1974e6b93f1bfa1eea6bfe66f87a537b2fa52d89a67f2b64e5f94c3635bbf3"
+    "incumbent": "6c995f07fe0c9484ec7a9aab7d6d13396cd7c884704eabd408eafcd95ad3413e",
+    "previous": "6b1974e6b93f1bfa1eea6bfe66f87a537b2fa52d89a67f2b64e5f94c3635bbf3",
+    "working": "9202ea8e72038d03e466447c631ad54fc8ce65ecd3edaa004e8ef628e475238a"
   },
   "wang2019_lmts": {
     "key": {
@@ -77,6 +79,7 @@
       "env": "a175692731763383e060eadf5a1a5a92178a0e8cd0b044c354384731a278e6ac"
     },
     "champion": "dee3511175bd37fdec72b55ae31052565261d9ded6fffb604fc2c18376507e6d",
-    "incumbent": "3a4e7d033c9d53e6fe6e72bc3fd90a380a4771113c4f466b1b68e4e0db4fb99f"
+    "incumbent": "f64194732deb13c4ba77e588930847cb7e571a6c751e648af5299fb27b96b279",
+    "previous": "3a4e7d033c9d53e6fe6e72bc3fd90a380a4771113c4f466b1b68e4e0db4fb99f"
   }
 }
